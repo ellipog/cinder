@@ -1,10 +1,10 @@
-module examples.plugins.hide_blocked.plugin
+module plugins.hide_blocked.plugin
 
 // Hides everything from people you've blocked. Their messages are taken out
 // of what Discord receives, so it never has them and never draws its
 // "Blocked message" rows. See README.md. Build it from the repository root
 // with
-// `calx build --target wasm32 -o hide_blocked.wasm examples/plugins/hide_blocked/plugin.calx`.
+// `calx build --target wasm32 -o hide_blocked.wasm plugins/hide_blocked/plugin.calx`.
 //
 // - Who's hidden comes from the state cache's relationships: type 2 is
 //   blocked, and `user_ignored` marks someone ignored. They're read again
@@ -26,7 +26,7 @@ module examples.plugins.hide_blocked.plugin
 //   Discord starts (`saved.hide_authors`).
 
 import std.json.{Json}
-import sdk.{DROP, KEEP, call_json, debug, event, info, object, parse, replace, set_state, setting, state, storage_get, storage_set, subscribe, text_of, unsubscribe, warn}
+import sdk.{DROP, KEEP, call_json, debug, event, info, now_ms, object, parse, replace, set_state, setting, state, storage_get, storage_set, subscribe, text_of, unsubscribe, warn}
 
 const CREATE: str = "gateway.receive.MESSAGE_CREATE"
 const UPDATE: str = "gateway.receive.MESSAGE_UPDATE"
@@ -717,6 +717,28 @@ fn forget(key: i64) {
     while take(key) != none {}
 }
 
+/// Whether a history request with `key` was raised and its answer hasn't
+/// come yet.
+fn is_raised(key: i64) -> bool {
+    for i in 0..RING_SIZE {
+        if state(RING_AT + i * 2) == key {
+            return true
+        }
+    }
+    return false
+}
+
+/// The method of the request an answer to `url` is for. Cinder builds that
+/// only know a request's method by its URL name it `OTHER` once a plugin
+/// changed the URL, as raising a page does; a raised page was a GET.
+fn asked_with(method: own String, url: String) -> String {
+    if method != "OTHER" {
+        return method
+    }
+    let Route.History(channel) = route_of(String("GET"), url.copy()) ?? Route.Messages else return method
+    return if is_raised(page_key(page_of(channel, url))) { String("GET") } else { method }
+}
+
 // ---------------------------------------------------------------------------
 // The filters.
 
@@ -732,6 +754,7 @@ fn on_request(source: String) -> i32 {
 }
 
 fn on_response(source: String, h: Hidden) -> i32 {
+    let started = now_ms()
     var url = String()
     var method = String()
     if let (u, m) = head_of(source) {
@@ -742,7 +765,7 @@ fn on_response(source: String, h: Hidden) -> i32 {
         url = text_of(whole, "url")
         method = text_of(whole, "method")
     }
-    let route = route_of(method, url.copy()) else return KEEP
+    let route = route_of(asked_with(method, url.copy()), url.copy()) else return KEEP
     var want: usize? = none
     var label = String()
     match route {
@@ -768,7 +791,7 @@ fn on_response(source: String, h: Hidden) -> i32 {
     let a = answer_body(route, url, parse(text_of(payload, "body")), h, state(REPLIES) == 1, want)
     if not label.is_empty() {
         let asked_for = if let w = want { " of {w} asked for" } else { String() }
-        debug("{label}: {a.got} from Discord, {a.dropped} hidden, {a.kept} on{asked_for}")
+        debug("{label}: {a.got} from Discord, {a.dropped} hidden, {a.kept} on{asked_for}, in {now_ms() - started} ms")
     }
     let body = a.body else return KEEP
     return replace("{with_member(payload, "body", Json.Str(body.copy()))}")

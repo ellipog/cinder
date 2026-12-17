@@ -72,7 +72,7 @@ key = "limit"
 type = "number"
 label = "Log size (MiB)"
 min = 4
-max = 128
+max = 64
 step = 4
 default = 32
 

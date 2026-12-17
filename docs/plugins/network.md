@@ -6,15 +6,15 @@ Network covers what Phoenix and Discord send each other: the gateway (the live c
 | --- | --- | --- |
 | `gateway.receive`, `gateway.receive.<TYPE>` | points (filters) | Unit-tested on fake payloads. Not checked in Discord |
 | `gateway.send` | point (filter) | Unit-tested. Not checked in Discord |
-| `http.request` | point (filter) | Unit-tested on fake requests laid out as Phoenix's. Not checked in Discord |
-| `http.response` | point (filter) | Unit-tested. Not checked in Discord |
+| `http.request` | point (filter) | Unit-tested on fake requests laid out as Phoenix's. Checked in Discord: plugins see Phoenix's requests, and a changed URL goes out |
+| `http.response` | point (filter) | Unit-tested. Checked in Discord: a changed history body is what Phoenix shows |
 | `state.ready`, `state.guild`, `state.channel`, `state.role`, `state.member`, `state.relationship`, `state.user`, `state.message` | points (events) | Unit-tested |
 | `discord.request` | capability | Works against a local fake API. Not yet sent to the real one |
 | `state.get`, `state.list`, `state.messages` | capabilities | Unit-tested |
-| `saved.hide_authors` | capability | Unit-tested on stores laid out as Phoenix's. Not checked in Discord |
+| `saved.hide_authors` | capability | Unit-tested on stores laid out as Phoenix's. Checked in Discord |
 | `media.image` | point (media's, run here) | Unit-tested. Not checked in Discord |
 
-The hooks are found in Phoenix 2.0.101652 and come out of `cinder plan` as the `[net]` table and five `net_*` hooks. Nothing has run inside Discord yet: see [Not checked in Discord](#not-checked-in-discord).
+The hooks are found in Phoenix 2.0.101652 and come out of `cinder plan` as the `[net]` table and five `net_*` hooks. Hide Blocked Users (plugins/hide_blocked) ran in Discord on 2026-12-17: the receive, request and response hooks fire, and Phoenix showed the history it changed. The rest is under [Not checked in Discord](#not-checked-in-discord).
 
 ## Permissions
 
@@ -128,7 +128,7 @@ A filter for the answers to Phoenix's requests, once the whole body has arrived 
 
 - Return it with a different `body` to give Phoenix that. `url`, `method` and `status` are read-only. A drop keeps the answer.
 - Only bodies of at most 8 MB that are UTF-8 text. Answers from Discord's media hosts aren't shown.
-- `method` is `OTHER` when Cinder didn't see the request go out.
+- `method` is `OTHER` when Cinder didn't see the request go out. A request whose URL a plugin changed at `http.request` keeps its method.
 - Keys ending in `token` in the body read `"<token>"`, and account paths aren't shown (see [Other tokens and account data](#other-tokens-and-account-data)).
 
 ### `messages.outgoing`
@@ -262,7 +262,7 @@ These are the three cases the area was built to make possible. Each is a unit te
 
 **Translating history** (`translated_history`). A plugin with `http.intercept` subscribes to `http.response`, and for `GET .../channels/{id}/messages` answers with the body's `content` fields translated. Phoenix shows the translated history, and `state.messages` holds the translated text too.
 
-**A message logger** (`message_logger`). A plugin with `gateway.intercept` and `messages.read` subscribes to `state.message` and `gateway.receive.MESSAGE_DELETE`. It gets every edit with `before` and `after`. For a delete it reads the message with `state.messages` and drops the delete, so Phoenix keeps showing the message; the logger can then mark it with its own UI. [examples/plugins/message_logger](../../examples/plugins/message_logger) is the full plugin.
+**A message logger** (`message_logger`). A plugin with `gateway.intercept` and `messages.read` subscribes to `state.message` and `gateway.receive.MESSAGE_DELETE`. It gets every edit with `before` and `after`. For a delete it reads the message with `state.messages` and drops the delete, so Phoenix keeps showing the message; the logger can then mark it with its own UI. [plugins/message_logger](../../plugins/message_logger) is the full plugin.
 
 **Outgoing text** (`outgoing_text_changed_and_cancelled`). A plugin with `http.intercept` subscribes to `http.request`, rewrites `content` in a `POST .../messages` body (the length header follows), and cancels another message by dropping it, so it never leaves.
 
@@ -296,7 +296,7 @@ When no plugin wants anything, each network hook does one atomic load and return
 
 The harness was paused before any live run, so these are still to check in a test instance:
 
-- That all five hooks fire, and the gateway payload variant and the order of `"t"` in Discord's messages.
+- That the gateway send hook fires (receive, request and response do), and the gateway payload variant and the order of `"t"` in Discord's messages.
 - That Phoenix ignores `CINDER_DROPPED`, and reads a swapped gateway payload correctly.
 - That the token and session headers are captured from Phoenix's first API request.
 - Translation on a real DM's history, with a screenshot.

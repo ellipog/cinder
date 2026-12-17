@@ -1,6 +1,6 @@
 module tests.message_logger_e2e
 
-// The Message Logger example end to end: examples/plugins/message_logger,
+// Message Logger end to end: plugins/message_logger,
 // built to build/message_logger.wasm, runs in the plugin host as it does
 // inside Discord, beside the network area's real state cache. Each gateway
 // dispatch goes through the plugins' filters and then into the cache, as
@@ -87,7 +87,7 @@ fn install() ! String {
     if let err(e) = fs.make_dir_all(plugins.copy()) {
         fail "{e}"
     }
-    if let err(e) = fs.copy("examples/plugins/message_logger/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+    if let err(e) = fs.copy("plugins/message_logger/plugin.toml", "{plugins}/{PLUGIN}.toml") {
         fail "{e}"
     }
     if let err(e) = fs.copy("build/message_logger.wasm", "{plugins}/{PLUGIN}.wasm") {
@@ -571,7 +571,7 @@ fn old_format() ! String {
     try put("{files}/pending/1-0.json", #"{"deleted_at":3000,"guild_id":"1","messages":[{"id":"5902","channel_id":"100","content":"left over","author":{"id":"20","username":"friend"}}]}"#)
 }
 
-/// FAKE records in segments of about 256 KiB, for generation `g`, before
+/// FAKE records in segments of about 64 KiB, for generation `g`, before
 /// the segments it has: deleted an hour ago, the first OLD of them two days
 /// ago.
 fn big_log(g: i64) ! String {
@@ -584,7 +584,7 @@ fn big_log(g: i64) ! String {
         let channel = if i % 2 == 0 { GENERAL } else { MEMES }
         seg.push_str(#"{"id":"#{1000000 + i}","channel_id":"#{channel}","guild_id":"1","author":{"id":"#{20 + i % 7}","username":"user#{i % 7}"},"content":"fake message number #{i} with a little more text in it, as people write","attachments":[],"timestamp":"2026-12-17T10:00:00+00:00","edits":[],"deleted_at":#{at},"channel_name":"general","guild_name":"Home"}"#)
         seg.push_str("\n")
-        if seg.len() >= 262144 {
+        if seg.len() >= 65536 {
             try put("{dir}/{n}.jsonl", seg)
             seg = String()
             n += 1

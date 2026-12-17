@@ -545,17 +545,16 @@ test-network: build/libcinder_host.a build/libcinder_net.a
 	calx test -L build native/net_outgoing.calx
 	calx test -L build native/net.calx
 
-# The message logger example (examples/plugins/message_logger): its unit
-# tests, then the plugin in the host with the state cache, fed gateway
-# messages.
-build/message_logger.wasm: examples/plugins/message_logger/plugin.calx sdk.calx | build
+# Message Logger (plugins/message_logger): its unit tests, then the plugin
+# in the host with the state cache, fed gateway messages.
+build/message_logger.wasm: plugins/message_logger/plugin.calx sdk.calx | build
 	calx build --target wasm32 -o $@ $<
 
 .PHONY: test-message-logger
 test: test-message-logger
 test-message-logger: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_net.a build/message_logger.wasm
-	calx fmt --check examples/plugins/message_logger tests/message_logger_e2e.calx
-	calx test examples/plugins/message_logger/plugin.calx
+	calx fmt --check plugins/message_logger tests/message_logger_e2e.calx
+	calx test plugins/message_logger/plugin.calx
 	rm -rf -- "$(CURDIR)/build/message-logger-test"
 	mkdir -p "$(CURDIR)/build/message-logger-test"
 	CINDER_CONFIG="$(CURDIR)/build/message-logger-test" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/message_logger_e2e.calx
@@ -575,17 +574,17 @@ test-translator: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_n
 	mkdir -p "$(CURDIR)/build/translator-test"
 	CINDER_CONFIG="$(CURDIR)/build/translator-test" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/translator_e2e.calx
 
-# The Hide Blocked Users example (examples/plugins/hide_blocked): its unit
-# tests, then the plugin in the host with the state cache, fed gateway
-# messages and HTTP requests and answers.
-build/hide_blocked.wasm: examples/plugins/hide_blocked/plugin.calx sdk.calx | build
+# Hide Blocked Users (plugins/hide_blocked): its unit tests, then the
+# plugin in the host with the state cache, fed gateway messages and HTTP
+# requests and answers.
+build/hide_blocked.wasm: plugins/hide_blocked/plugin.calx sdk.calx | build
 	calx build --target wasm32 -o $@ $<
 
 .PHONY: test-hide-blocked
 test: test-hide-blocked
 test-hide-blocked: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_net.a build/hide_blocked.wasm
-	calx fmt --check examples/plugins/hide_blocked tests/hide_blocked_e2e.calx
-	calx test examples/plugins/hide_blocked/plugin.calx
+	calx fmt --check plugins/hide_blocked tests/hide_blocked_e2e.calx
+	calx test plugins/hide_blocked/plugin.calx
 	rm -rf -- "$(CURDIR)/build/hide-blocked-test"
 	mkdir -p "$(CURDIR)/build/hide-blocked-test"
 	CINDER_CONFIG="$(CURDIR)/build/hide-blocked-test" LIBDISCORD_DATA_DIR="$(CURDIR)/build/hide-blocked-test/phoenix" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/hide_blocked_e2e.calx

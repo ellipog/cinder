@@ -30,7 +30,7 @@ Who's hidden comes from your relationships in the state cache: type 2 is blocked
 
 A history page with fewer messages than Discord asked for can read as the start of the channel. So while anyone's hidden, a history request for fewer than 100 messages asks for 100, and the answer is cut back to the number first asked for once their messages are out. When most of those 100 are theirs, the page still comes back short, and Discord may stop loading older messages in that channel. With nobody hidden, the plugin unsubscribes from all of these and Discord runs without it.
 
-Discord draws a channel from the messages it saved on this computer before anything comes over the network, so the filters never see those. The plugin names who's hidden with `saved.hide_authors`, and Cinder removes their saved messages when Discord starts, before Discord reads them (see [network.md](../../../docs/plugins/network.md#savedhide_authors)). When the list loses someone, Cinder clears the saved messages instead, since theirs were never saved.
+Discord draws a channel from the messages it saved on this computer before anything comes over the network, so the filters never see those. The plugin names who's hidden with `saved.hide_authors`, and Cinder removes their saved messages when Discord starts, before Discord reads them (see [network.md](../../docs/plugins/network.md#savedhide_authors)). When the list loses someone, Cinder clears the saved messages instead, since theirs were never saved.
 
 ## Permissions
 
@@ -45,14 +45,14 @@ Discord draws a channel from the messages it saved on this computer before anyth
 This folder is the plugin's source: `plugin.toml` and `plugin.calx`. To install it without the store, from the repository's root:
 
 ```sh
-calx build --target wasm32 -o build/hide_blocked.wasm examples/plugins/hide_blocked/plugin.calx
-cp examples/plugins/hide_blocked/plugin.toml ~/.config/cinder/plugins/hide_blocked.toml
+calx build --target wasm32 -o build/hide_blocked.wasm plugins/hide_blocked/plugin.calx
+cp plugins/hide_blocked/plugin.toml ~/.config/cinder/plugins/hide_blocked.toml
 cp build/hide_blocked.wasm ~/.config/cinder/plugins/hide_blocked.wasm
 cinder --enable hide_blocked
 ```
 
 `cinder --enable` lists the plugin's permissions and asks before turning it on.
 
-Or run it in dev mode: `cinder-dev examples/plugins/hide_blocked`.
+Or run it in dev mode: `cinder-dev plugins/hide_blocked`.
 
 `make test-hide-blocked` builds it and runs it in the plugin host with the state cache, feeding it gateway messages and HTTP answers (tests/hide_blocked_e2e.calx). Nothing reaches Discord.
