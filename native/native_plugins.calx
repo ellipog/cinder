@@ -1,0 +1,2405 @@
+module native.native_plugins
+
+// Native plugins: shared libraries that run inside Phoenix with Cinder's own
+// access. This is libcinder's side: finding them, loading them in order,
+// the crash guard, the API table each gets, and the one hook registry all
+// their hooks share, so two plugins can hook the same function and each can
+// take its own hook off again. docs/plugins/native.md is the plugin's side.
+//
+// Calx has no globals, so the manager is a box whose address sits in
+// native_plugins_rt.c, behind a spin lock. Hook stubs never take the lock:
+// they read only raw records, which are never freed or moved. Nothing calls
+// plugin code while holding the lock, so a plugin may call back in anywhere.
+
+import native.bus
+import native.config.{config_dir, plugin_on, set_plugin}
+import native.dispatch_locate.{HEADER}
+import native.hook.{peek, poke, read_mem, relocate, stub, write_bytes}
+import native.native_plugins_abi.{ABI_SYSV_X64, API_VERSION, ENTRY_BYTES, E_ACTIVE, E_AFTER, E_BEFORE, E_PLUGIN, E_RECORD, E_REPLACE, E_USER, HOOK_CALL, HOOK_FUNCTION, HOOK_SLOT, MAX_ENTRIES, OP_BUS_CALL, OP_BUS_EMIT, OP_BUS_FILTER, OP_BUS_OFFER, OP_BUS_PERMISSION, OP_BUS_PROVIDE, OP_BUS_WANTS, OP_HOOK, OP_LOG, OP_MODULE, OP_ON_MODULE, OP_POST_MAIN, OP_TEXT, OP_UNHOOK, PHASE_AFTER, PHASE_BEFORE, PHASE_REPLACE, RECORD_BYTES, R_ABI, R_COUNT, R_ENTRIES_AT, R_INVOKE, R_KIND, R_ORIGINAL, R_STACK, R_TARGET, SKIP, TABLE_WORDS, TEXT_BUILD_ID, TEXT_CACHE, TEXT_DATA, TEXT_EXE, TEXT_LIBRARY, TEXT_NAME, TEXT_PLAN}
+import native.plan.{PLAN_VERSION}
+import manifest.{PluginManifest, load_v3, plugins_v3}
+import std.c.{CLibrary}
+import std.env.{os, variable}
+import std.fs.{FsError, append_text, copy as copy_file, exists, make_dir_all, read_link, read_text, remove_dir_all, remove_file, temp_dir, write_text}
+import std.thread.{Task, sleep}
+import std.time.{Timestamp}
+import std.toml.{Toml, parse}
+
+@link("cinder_native_rt")
+extern "C" {
+    fn cinder_native_ptr(addr: u64) -> *u8
+    fn cinder_native_set_state(addr: u64)
+    fn cinder_native_state() -> u64
+    fn cinder_native_cas(addr: u64, old: u64, new_value: u64) -> u64
+    fn cinder_native_store(addr: u64, value: u64)
+    fn cinder_native_invoke(f: u64, ctx: u64, nstack: u64) -> u64
+    fn cinder_native_fns(out: u64)
+    fn cinder_native_guard_add(lo: u64, hi: u64, name: u64, len: u64)
+    fn cinder_native_guard_install(dir: u64, len: u64) -> i32
+    fn cinder_native_patch(addr: u64, old: u64, now: u64, n: u64, prot: i32) -> i32
+    fn calloc(n: u64, size: u64) -> u64
+    fn malloc(n: u64) -> u64
+    fn free(p: u64)
+    fn strlen(p: u64) -> u64
+    fn mmap(addr: u64, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64
+    fn munmap(addr: u64, len: usize) -> i32
+    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
+    fn dlsym(handle: u64, name: u64) -> u64
+    fn sched_yield() -> i32
+    fn clock_gettime(clock: i32, ts: u64) -> i32
+}
+
+const PROT_READ: i32 = 1
+const PROT_WRITE: i32 = 2
+const PROT_EXEC: i32 = 4
+const MAP_PRIVATE: i32 = 0x02
+const MAP_ANONYMOUS: i32 = 0x20
+const MAP_FIXED_NOREPLACE: i32 = 0x100000
+const PAGE: u64 = 4096
+/// What a plugin's note says when it waits for Discord to restart, to
+/// start or to unload.
+pub const RESTART_TO_START: str = "Restart Discord to start it."
+pub const RESTART_TO_UNLOAD: str = "Off. Restart Discord to unload it."
+/// How far from a hook site its stub may be: a rel32 reaches 2 GiB.
+const NEAR: u64 = 0x70000000
+const CLOCK_MONOTONIC: i32 = 1
+
+// A record's private words, after the ones native_plugins_abi.calx names.
+/// The bytes the patch replaced (up to 24) and how many.
+const R_SAVED: u64 = 6
+const R_SAVED_LEN: u64 = 9
+/// The patch (up to 16 bytes) and its length.
+const R_PATCH: u64 = 10
+const R_PATCH_LEN: u64 = 12
+/// 1 while the patch is in place.
+const R_LIVE: u64 = 14
+const R_STUB: u64 = 15
+/// An entry's index in its record.
+const E_INDEX: u64 = 7
+
+/// The fewest stack words a stub copies for the original, so a hook that
+/// didn't say still works on functions with a few stack arguments.
+const MIN_STACK: u64 = 8
+/// How many starts in a row may end in a crash before a plugin is turned off.
+const CRASHES: u32 = 2
+/// How long Discord must stay up with a plugin before its start counts as
+/// good: 20 s, as for Cinder's own start guard in inject.calx.
+const SETTLE_NS: u64 = 20000000000
+
+/// A native plugin's manifest, `{config}/plugins/{name}.toml` with
+/// `trust = "native"`, and its library beside it.
+pub struct NativePlugin {
+    pub name: String
+    pub version: String
+    pub description: String
+    /// Plugins it loads after, when they're installed too.
+    pub after: List<String>
+    pub library: String
+}
+
+/// A native plugin as the Plugins page shows it.
+pub struct NativeInfo {
+    pub name: String
+    pub description: String
+    pub on: bool
+    /// Running in this Discord now.
+    pub running: bool
+    /// One short line about its state, or "".
+    pub note: String
+}
+
+/// A loaded plugin.
+struct Loaded {
+    name: String
+    library: String
+    /// A raw word, 1 while the plugin runs. Hooks, tasks and watchers check
+    /// it, so stopping a plugin is one store.
+    status: u64
+    table: u64
+    stop: u64
+    note: String
+    /// A dev mode plugin's `{dir}/log`, which cinder-dev shows, or "".
+    dev_log: String
+}
+
+struct Watcher {
+    name: String
+    f: u64
+    data: u64
+    status: u64
+}
+
+struct Module {
+    path: String
+    base: u64
+}
+
+struct Provider {
+    name: String
+    f: u64
+    data: u64
+    status: u64
+}
+
+struct Manager {
+    log: String
+    base: u64
+    build: String
+    plan: Toml
+    plan_path: String
+    cache: String
+    plugins: List<Loaded>
+    records: List<u64>
+    /// Code pages for trampolines and stubs, and how much of each is used.
+    pages: List<(u64, u64)>
+    pre: u64
+    post: u64
+    /// Always 1: Cinder's own hooks in the registry.
+    ours: u64
+    watchers: List<Watcher>
+    modules: List<Module>
+    /// `_r_debug`, and the hook on its `r_brk` once someone watches.
+    r_debug: u64
+    module_hook: u64
+    providers: List<Provider>
+    poster: Poster
+    /// How long a start must last before its start marks are cleared, in
+    /// ns: `SETTLE_NS`, shorter in tests.
+    settle_ns: u64
+}
+
+/// Posting work to GPUI's main thread, with Cinder's own task: the
+/// dispatcher is found by hooking its `dispatch_on_main_thread` slot until
+/// Phoenix next posts something.
+struct Poster {
+    ready: bool
+    slot: u64
+    vtable: u64
+    post_fn: u64
+    dispatcher: u64
+    priority: u64
+    task_vtable: u64
+    location_at: u64
+    secs_at: u64
+    nanos_at: u64
+    tasks: u64
+    location: u64
+    capture: u64
+    /// Work posted before the dispatcher was found: function, data, status.
+    pending: List<(u64, u64, u64)>
+}
+
+fn note(log: String, text: String) {
+    if let err(_) = append_text(log, "{text}\n") {
+        return
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The manager and its lock.
+
+/// Takes the lock and gives the root block (lock word, manager address), or
+/// 0 before native plugins started.
+fn lock() -> u64 {
+    let root = unsafe { cinder_native_state() }
+    if root == 0 {
+        return 0
+    }
+    var spins: u32 = 0
+    while unsafe { cinder_native_cas(root, 0, 1) } != 0 {
+        spins += 1
+        if spins > 64 {
+            _ = unsafe { sched_yield() }
+        }
+    }
+    return root
+}
+
+fn unlock(root: u64) {
+    unsafe { cinder_native_store(root, 0) }
+}
+
+fn ptr_bytes(bytes: List<u8>) -> u64 {
+    return unsafe { u64(bytes.as_ptr().addr()) }
+}
+
+fn text_at(p: u64, n: u64) -> String {
+    if p == 0 or n == 0 or n > (1 << 24) {
+        return String()
+    }
+    return String.from_utf8(read_mem(p, usize.wrap(n))) ?? String()
+}
+
+fn c_text(p: u64) -> String {
+    if p == 0 {
+        return String()
+    }
+    let n = unsafe { strlen(p) }
+    return text_at(p, if n > 4096 { 4096 } else { n })
+}
+
+/// Hands `s` to a plugin as `malloc`ed bytes (NUL-terminated) and their
+/// length at `out`, which it frees with libc's `free`.
+fn give_text(out: u64, s: String) {
+    if out == 0 {
+        return
+    }
+    let b = s.to_bytes()
+    let n = u64(b.len())
+    let p = unsafe { malloc(n + 1) }
+    if p == 0 {
+        poke(out, 0)
+        poke(out + 8, 0)
+        return
+    }
+    write_bytes(p, b)
+    write_bytes(p + n, [0])
+    poke(out, p)
+    poke(out + 8, n)
+}
+
+/// Takes text a plugin made with `malloc`: frees it.
+fn take_text(p: u64, n: u64) -> String {
+    let s = text_at(p, n)
+    if p != 0 {
+        unsafe { free(p) }
+    }
+    return s
+}
+
+fn word_at(req: u64, i: u64) -> u64 {
+    return peek(req + i * 8)
+}
+
+fn text_arg(req: u64, i: u64) -> String {
+    return text_at(word_at(req, i), word_at(req, i + 1))
+}
+
+// ---------------------------------------------------------------------------
+// Manifests and load order.
+
+fn valid_name(name: String) -> bool {
+    if name.is_empty() or name.len() >= 40 {
+        return false
+    }
+    for b in name.to_bytes() {
+        let ok_ = (b >= 0x30 and b <= 0x39) or (b >= 0x41 and b <= 0x5A) or (b >= 0x61 and b <= 0x7A) or b == 0x2D or b == 0x5F
+        if not ok_ {
+            return false
+        }
+    }
+    return true
+}
+
+/// The library file a native plugin ships for this system.
+fn library_ext() -> String {
+    let sys = os()
+    if sys == "windows" {
+        return ".dll"
+    }
+    if sys == "macos" {
+        return ".dylib"
+    }
+    return ".so"
+}
+
+/// The native plugin `name` in `{config}/plugins`: an ABI 3 manifest with
+/// `trust = "native"` (checked as the host checks every manifest) and the
+/// library beside it.
+pub fn read_native(config: String, name: String) -> NativePlugin? {
+    if not valid_name(name) {
+        return none
+    }
+    let m = match load_v3(config.copy(), name.copy()) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    return native_of(config, m)
+}
+
+fn native_of(config: String, m: PluginManifest) -> NativePlugin? {
+    if m.trust != "native" or not valid_name(m.name) {
+        return none
+    }
+    let dir = "{config}/plugins"
+    let library = "{dir}/{m.name}{library_ext()}"
+    if not exists(library.copy()) {
+        return none
+    }
+    return some(NativePlugin {
+        name: m.name.copy(),
+        version: m.version.copy(),
+        description: m.description.copy(),
+        after: m.after.copy(),
+        library: library,
+    })
+}
+
+/// The native plugins in `{config}/plugins`, in the order they load: by
+/// name, except that a plugin loads after the ones its `after` names.
+pub fn native_manifests(config: String) -> List<NativePlugin> {
+    var found: List<NativePlugin> = []
+    for f in plugins_v3(config.copy()) {
+        if let m = f.manifest {
+            if let p = native_of(config.copy(), m) {
+                found.push(p)
+            }
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(b.name))
+    return load_order(found)
+}
+
+fn load_order(sorted: own List<NativePlugin>) -> List<NativePlugin> {
+    var left = sorted
+    var out: List<NativePlugin> = []
+    while not left.is_empty() {
+        // The first by name whose `after` plugins are all placed; with a
+        // cycle, the first by name.
+        var pick: usize = 0
+        var i: usize = 0
+        while i < left.len() {
+            var waits = false
+            for a in left[i].after {
+                for q in left {
+                    if q.name == a and q.name != left[i].name {
+                        waits = true
+                    }
+                }
+            }
+            if not waits {
+                pick = i
+                break
+            }
+            i += 1
+        }
+        out.push(left.remove(pick))
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The crash guard.
+
+fn guard_dir(cache: String) -> String {
+    return "{cache}/native"
+}
+
+fn count_in(path: String) -> u32 {
+    let t = match read_text(path) {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    return u32.parse(t.trim()) ?? 0
+}
+
+fn drop_file(path: String) {
+    if exists(path.copy()) {
+        if let err(_) = remove_file(path) {
+            return
+        }
+    }
+}
+
+/// Before Cinder's own start guard: a plugin whose last start crashed
+/// Discord (a fault in its code, from the signal handler) or never got past
+/// the first 20 seconds counts a bad start. After `CRASHES` in a row it's
+/// turned off. Since an early crash counts against every plugin loaded and
+/// against Cinder, turning one off gives Cinder its tries back.
+pub fn native_guard(cache: String, build: String, log: String) {
+    let dir = guard_dir(cache.copy())
+    if let err(_) = make_dir_all(dir.copy()) {
+        return
+    }
+    var fresh = false
+    for p in native_manifests(config_dir()) {
+        let crashed = exists("{dir}/{p.name}.crashed")
+        let unsettled = exists("{dir}/{p.name}.pending")
+        drop_file("{dir}/{p.name}.crashed")
+        drop_file("{dir}/{p.name}.pending")
+        if not crashed and not unsettled {
+            drop_file("{dir}/{p.name}.bad")
+            continue
+        }
+        let bad = count_in("{dir}/{p.name}.bad") + 1
+        if bad < CRASHES {
+            if let err(_) = write_text("{dir}/{p.name}.bad", "{bad}\n") {
+                note(log.copy(), "native plugin {p.name}: cannot write its crash count")
+            }
+            continue
+        }
+        drop_file("{dir}/{p.name}.bad")
+        match set_plugin(p.name.copy(), false) {
+            ok => {},
+            err(e) => note(log.copy(), "native plugin {p.name}: {e}"),
+        }
+        let why = if crashed { "Turned off after crashing Discord twice in a row." } else { "Turned off: Discord didn't start with it twice in a row." }
+        if let err(_) = write_text("{dir}/{p.name}.off", "{why}\n") {
+            note(log.copy(), "native plugin {p.name}: cannot write {dir}/{p.name}.off")
+        }
+        note(log.copy(), "native plugin {p.name}: {why}")
+        fresh = true
+    }
+    if fresh {
+        drop_file("{cache}/plans/{build}.starts")
+    }
+}
+
+/// Clears each loaded plugin's start mark once Discord stayed up, and puts
+/// the crash handler in front of Phoenix's own after they're installed.
+struct Settled {
+    dir: String
+    names: List<String>
+    log: String
+    /// How long a start must last to count as good, in ns.
+    wait: u64
+}
+
+impl Task for Settled {
+    fn run(own self) {
+        // The crash handler goes in after 3 of the 20 seconds.
+        let first = self.wait / 20 * 3
+        unsafe { sleep(first) }
+        let d = self.dir.to_bytes()
+        if unsafe { cinder_native_guard_install(ptr_bytes(d), u64(d.len())) } != 0 {
+            note(self.log.copy(), "native plugins: no crash handler")
+        }
+        unsafe { sleep(self.wait - first) }
+        for n in self.names {
+            drop_file("{self.dir}/{n}.pending")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loaded libraries, from the dynamic loader's `r_debug` list.
+
+fn r_debug() -> u64 {
+    var name = "_r_debug".to_bytes()
+    name.push(0)
+    return unsafe { dlsym(0, ptr_bytes(name)) }
+}
+
+fn loaded_modules(rd: u64) -> List<Module> {
+    var out: List<Module> = []
+    if rd == 0 {
+        return out
+    }
+    var map = peek(rd + 8)
+    var n = 0
+    while map != 0 and n < 4096 {
+        let path = c_text(peek(map + 8))
+        if not path.is_empty() {
+            out.push(Module { path: path, base: peek(map) })
+        }
+        map = peek(map + 24)
+        n += 1
+    }
+    return out
+}
+
+fn file_name(path: String) -> String {
+    let parts = path.split("/")
+    if parts.is_empty() {
+        return path.copy()
+    }
+    return parts[parts.len() - 1].copy()
+}
+
+/// Where an ELF image loaded at `base` ends: its last PT_LOAD.
+fn module_end(base: u64) -> u64 {
+    let head = read_mem(base, 64)
+    if head[0] != 0x7F or head[1] != 0x45 or head[2] != 0x4C or head[3] != 0x46 {
+        return base
+    }
+    let phoff = peek(base + 32)
+    let phnum = u64(head[56]) | (u64(head[57]) << 8)
+    var end = base
+    var i: u64 = 0
+    while i < phnum and i < 64 {
+        let ph = base + phoff + i * 56
+        if (peek(ph) & 0xFFFFFFFF) == 1 {
+            let top = base + peek(ph + 16) + peek(ph + 40)
+            if top > end {
+                end = top
+            }
+        }
+        i += 1
+    }
+    return end
+}
+
+// ---------------------------------------------------------------------------
+// Code memory and patching.
+
+/// Swaps the code or slot at `addr` from `old` to `bytes`. Inside one
+/// aligned 8 or 16 bytes it's one compare-and-swap, so no thread runs half
+/// of it. The helper reads the pages' protection under the lock every
+/// patcher in libcinder shares, and puts it back after (native_plugins_rt.c).
+fn patch_mem(addr: u64, old: List<u8>, bytes: List<u8>) -> bool {
+    if old.len() != bytes.len() {
+        return false
+    }
+    return unsafe { cinder_native_patch(addr, ptr_bytes(old), ptr_bytes(bytes), u64(bytes.len()), -1) } == 0
+}
+
+fn same_bytes(addr: u64, want: List<u8>) -> bool {
+    return read_mem(addr, want.len()) == want
+}
+
+/// Room for `need` bytes of code within reach of `near`.
+fn code_space(m: mut Manager, near: u64, need: u64) -> u64 ! String {
+    var fits: usize? = none
+    for (i, pg) in m.pages.enumerate() {
+        let d = if pg.0 > near { pg.0 - near } else { near - pg.0 }
+        if fits == none and d < NEAR and ((pg.1 + 15) & ~(15)) + need <= PAGE {
+            fits = some(i)
+        }
+    }
+    if let i = fits {
+        let pg = m.pages[i]
+        let at = (pg.1 + 15) & ~(15)
+        m.pages[i] = (pg.0, at + need)
+        return pg.0 + at
+    }
+    let start = near & ~(0xFFFF)
+    var k: u64 = 1
+    while k * 0x10000 < NEAR {
+        for hint in [start - k * 0x10000, start + k * 0x10000] {
+            let got = unsafe { mmap(hint, usize.wrap(PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) }
+            if got == hint {
+                if unsafe { mprotect(got, usize.wrap(PAGE), PROT_READ | PROT_EXEC) } != 0 {
+                    fail "cannot make hook memory executable"
+                }
+                m.pages.push((got, need))
+                return got
+            }
+            // A kernel older than MAP_FIXED_NOREPLACE takes it as a hint.
+            if got != u64.MAX {
+                _ = unsafe { munmap(got, usize.wrap(PAGE)) }
+            }
+        }
+        k += 1
+    }
+    fail "no free memory near 0x{near:x}"
+}
+
+fn write_code(at: u64, bytes: List<u8>) ! String {
+    // Other stubs on the page may be running: the helper keeps it
+    // executable throughout, under the shared patch lock.
+    if unsafe { cinder_native_patch(at, 0, ptr_bytes(bytes), u64(bytes.len()), PROT_READ | PROT_EXEC) } != 0 {
+        fail "cannot write hook memory"
+    }
+}
+
+fn rel32(from_end: u64, to: u64) -> List<u8> ! String {
+    let d = i64.wrap(to - from_end)
+    if d < -0x80000000 or d > 0x7FFFFFFF {
+        fail "the hook's stub is out of reach"
+    }
+    let v = u32.wrap(d)
+    return [u8.wrap(v), u8.wrap(v >> 8), u8.wrap(v >> 16), u8.wrap(v >> 24)]
+}
+
+fn sign32(b: List<u8>, at: usize) -> u64 {
+    let v = u64(b[at]) | (u64(b[at + 1]) << 8) | (u64(b[at + 2]) << 16) | (u64(b[at + 3]) << 24)
+    return if (v & 0x80000000) != 0 { v | 0xFFFFFFFF00000000 } else { v }
+}
+
+fn put_saved(rec: u64, word: u64, bytes: List<u8>, len_word: u64) {
+    write_bytes(rec + word * 8, bytes)
+    poke(rec + len_word * 8, u64(bytes.len()))
+}
+
+fn saved(rec: u64, word: u64, len_word: u64) -> List<u8> {
+    return read_mem(rec + word * 8, usize.wrap(peek(rec + len_word * 8)))
+}
+
+// ---------------------------------------------------------------------------
+// The hook registry.
+
+fn entry_at(rec: u64, i: u64) -> u64 {
+    return rec + R_ENTRIES_AT + i * ENTRY_BYTES
+}
+
+fn live(e: u64) -> bool {
+    return peek(e + E_ACTIVE * 8) == 1 and peek(peek(e + E_PLUGIN * 8)) == 1
+}
+
+fn call_back(f: u64, ctx: u64, e: u64, phase: u64) -> i32 {
+    unsafe {
+        let g = cinder_native_ptr(f).to_fn<extern "C" fn(u64, u64, u64) -> i32>()
+        return g(ctx, e, phase)
+    }
+}
+
+fn run_afters(rec: u64, ctx: u64) {
+    let n = peek(rec + R_COUNT * 8)
+    var i: u64 = 0
+    while i < n and i < MAX_ENTRIES {
+        let e = entry_at(rec, i)
+        let f = peek(e + E_AFTER * 8)
+        if f != 0 and live(e) {
+            _ = call_back(f, ctx, e, PHASE_AFTER)
+        }
+        i += 1
+    }
+}
+
+/// Every hooked target's stub calls this first. Runs the before callbacks
+/// in load order, then the first replace callback, if any, in place of the
+/// original. Gives 1 when the original isn't to run: the stub then returns
+/// what the context holds, and the after callbacks have run here.
+@export_c("cinder_native_pre", on_panic: 0)
+fn native_pre(id: u64, ctx: u64, rec: u64) -> i32 {
+    _ = id
+    let n = peek(rec + R_COUNT * 8)
+    var answered = false
+    var i: u64 = 0
+    while i < n and i < MAX_ENTRIES {
+        let e = entry_at(rec, i)
+        let f = peek(e + E_BEFORE * 8)
+        if f != 0 and live(e) and call_back(f, ctx, e, PHASE_BEFORE) == SKIP {
+            answered = true
+            break
+        }
+        i += 1
+    }
+    i = 0
+    while not answered and i < n and i < MAX_ENTRIES {
+        let e = entry_at(rec, i)
+        let f = peek(e + E_REPLACE * 8)
+        if f != 0 and live(e) {
+            _ = call_back(f, ctx, e, PHASE_REPLACE)
+            // A plugin that stopped during its replace left no result.
+            if not live(e) {
+                _ = unsafe { cinder_native_invoke(peek(rec + R_ORIGINAL * 8), ctx, peek(rec + R_STACK * 8)) }
+            }
+            answered = true
+        }
+        i += 1
+    }
+    if not answered {
+        return 0
+    }
+    run_afters(rec, ctx)
+    return 1
+}
+
+@export_c("cinder_native_post", on_panic: 0)
+fn native_post(id: u64, ctx: u64, rec: u64) -> i32 {
+    _ = id
+    run_afters(rec, ctx)
+    return 0
+}
+
+/// A record for a new hook target, with its trampoline and stub built but
+/// not yet patched in.
+fn new_record(m: mut Manager, kind: u64, target: u64, stack: u64) -> u64 ! String {
+    let rec = unsafe { calloc(1, RECORD_BYTES) }
+    if rec == 0 {
+        fail "out of memory"
+    }
+    poke(rec + R_TARGET * 8, target)
+    poke(rec + R_KIND * 8, kind)
+    poke(rec + R_STACK * 8, stack)
+    var fns: List<u64> = [0, 0]
+    unsafe { cinder_native_fns(u64(fns.as_mut_ptr().addr())) }
+    poke(rec + R_INVOKE * 8, fns[0])
+    poke(rec + R_ABI * 8, ABI_SYSV_X64)
+    let code = try code_space(mut m, target, 640)
+    var patch: List<u8> = []
+    var original: u64 = 0
+    var stub_at: u64 = 0
+    if kind == HOOK_FUNCTION {
+        let moved = try relocate(target, code)
+        stub_at = (code + u64(moved.0.len()) + 15) & ~(15)
+        try write_code(code, moved.0)
+        original = code
+        patch.push(0xE9)
+        patch.extend(try rel32(target + 5, stub_at))
+        while patch.len() < moved.1 {
+            patch.push(0xCC)
+        }
+    } else if kind == HOOK_CALL {
+        let b = read_mem(target, 6)
+        stub_at = code
+        if b[0] == 0xE8 {
+            original = target + 5 + sign32(b, 1)
+            patch.push(0xE8)
+            patch.extend(try rel32(target + 5, stub_at))
+        } else if b[0] == 0xFF and b[1] == 0x15 {
+            original = peek(target + 6 + sign32(b, 2))
+            // A nop, then a 5-byte call that returns to target + 6, as the
+            // 6-byte one did: a thread still in the stub when the patch
+            // comes out returns to the next instruction either way.
+            patch.push(0x90)
+            patch.push(0xE8)
+            patch.extend(try rel32(target + 6, stub_at))
+        } else {
+            fail "0x{target:x} isn't a call instruction"
+        }
+    } else {
+        original = peek(target)
+        if original == 0 {
+            fail "the slot at 0x{target:x} is empty"
+        }
+        stub_at = code
+        var k: u64 = 0
+        while k < 8 {
+            patch.push(u8.wrap(code >> (k * 8)))
+            k += 1
+        }
+    }
+    try write_code(stub_at, stub(0, rec, m.pre, m.post, original, u32.wrap(stack)))
+    poke(rec + R_ORIGINAL * 8, original)
+    poke(rec + R_STUB * 8, stub_at)
+    put_saved(rec, R_SAVED, read_mem(target, patch.len()), R_SAVED_LEN)
+    put_saved(rec, R_PATCH, patch, R_PATCH_LEN)
+    m.records.push(rec)
+    return rec
+}
+
+/// Puts a record's patch in place, if the bytes there are still what it
+/// replaced.
+fn apply(rec: u64) ! String {
+    let target = peek(rec + R_TARGET * 8)
+    if peek(rec + R_LIVE * 8) == 1 {
+        return
+    }
+    if not same_bytes(target, saved(rec, R_SAVED, R_SAVED_LEN)) {
+        fail "something else changed 0x{target:x} since"
+    }
+    if not patch_mem(target, saved(rec, R_SAVED, R_SAVED_LEN), saved(rec, R_PATCH, R_PATCH_LEN)) {
+        fail "cannot write to 0x{target:x}"
+    }
+    poke(rec + R_LIVE * 8, 1)
+}
+
+/// Takes a record's patch out once none of its hooks is active. Threads
+/// already in its stub finish there: the stub and record stay.
+fn settle(rec: u64) {
+    if peek(rec + R_LIVE * 8) == 0 {
+        return
+    }
+    let n = peek(rec + R_COUNT * 8)
+    var i: u64 = 0
+    while i < n {
+        if peek(entry_at(rec, i) + E_ACTIVE * 8) == 1 {
+            return
+        }
+        i += 1
+    }
+    let target = peek(rec + R_TARGET * 8)
+    // Hooked again on top of ours by someone else: leave it, as a pass-through.
+    if not same_bytes(target, saved(rec, R_PATCH, R_PATCH_LEN)) {
+        return
+    }
+    if patch_mem(target, saved(rec, R_PATCH, R_PATCH_LEN), saved(rec, R_SAVED, R_SAVED_LEN)) {
+        poke(rec + R_LIVE * 8, 0)
+    }
+}
+
+/// Adds a hook. Gives its entry, which callbacks get and `unhook` takes.
+fn add_hook(m: mut Manager, status: u64, kind: u64, target: u64, fns: (u64, u64, u64), user: u64, stack_args: u64) -> u64 ! String {
+    if kind != HOOK_FUNCTION and kind != HOOK_CALL and kind != HOOK_SLOT {
+        fail "unknown hook kind {kind}"
+    }
+    if target < 0x10000 {
+        fail "no address to hook"
+    }
+    if fns.0 == 0 and fns.1 == 0 and fns.2 == 0 {
+        fail "the hook has no callback"
+    }
+    if stack_args > 64 {
+        fail "at most 64 stack arguments"
+    }
+    var rec: u64 = 0
+    for r in m.records {
+        if peek(r + R_TARGET * 8) == target and peek(r + R_KIND * 8) == kind {
+            rec = r
+        }
+    }
+    if rec == 0 {
+        rec = try new_record(mut m, kind, target, if stack_args > MIN_STACK { stack_args } else { MIN_STACK })
+    } else if stack_args > peek(rec + R_STACK * 8) {
+        fail "0x{target:x} is hooked with {peek(rec + R_STACK * 8)} stack arguments already"
+    }
+    let count = peek(rec + R_COUNT * 8)
+    var slot = count
+    var i: u64 = 0
+    while i < count {
+        if peek(entry_at(rec, i) + E_ACTIVE * 8) == 0 {
+            slot = i
+            break
+        }
+        i += 1
+    }
+    if slot >= MAX_ENTRIES {
+        fail "0x{target:x} has {MAX_ENTRIES} hooks already"
+    }
+    let e = entry_at(rec, slot)
+    poke(e + E_BEFORE * 8, fns.0)
+    poke(e + E_AFTER * 8, fns.1)
+    poke(e + E_REPLACE * 8, fns.2)
+    poke(e + E_USER * 8, user)
+    poke(e + E_PLUGIN * 8, status)
+    poke(e + E_RECORD * 8, rec)
+    poke(e + E_INDEX * 8, slot)
+    // Fields first, then the flag and count the stubs read without a lock.
+    unsafe {
+        cinder_native_store(e + E_ACTIVE * 8, 1)
+        if slot == count {
+            cinder_native_store(rec + R_COUNT * 8, count + 1)
+        }
+    }
+    match apply(rec) {
+        ok => {},
+        err(why) => {
+            unsafe { cinder_native_store(e + E_ACTIVE * 8, 0) }
+            fail why
+        },
+    }
+    return e
+}
+
+fn is_entry(m: Manager, e: u64) -> bool {
+    for r in m.records {
+        if e >= r + R_ENTRIES_AT and e < r + RECORD_BYTES and (e - r - R_ENTRIES_AT) % ENTRY_BYTES == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+fn remove_hook(m: Manager, e: u64, status: u64) -> bool {
+    if not is_entry(m, e) or peek(e + E_PLUGIN * 8) != status {
+        return false
+    }
+    unsafe { cinder_native_store(e + E_ACTIVE * 8, 0) }
+    settle(peek(e + E_RECORD * 8))
+    return true
+}
+
+/// Takes off every hook of the plugin whose status word is `status`.
+fn remove_all(m: Manager, status: u64) {
+    for r in m.records {
+        let n = peek(r + R_COUNT * 8)
+        var i: u64 = 0
+        while i < n {
+            let e = entry_at(r, i)
+            if peek(e + E_PLUGIN * 8) == status {
+                unsafe { cinder_native_store(e + E_ACTIVE * 8, 0) }
+            }
+            i += 1
+        }
+        settle(r)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Library loads.
+
+/// Called by the dynamic loader each time its list of libraries changes
+/// (`_dl_debug_state`, `r_debug.r_brk`): when it's consistent again, tells
+/// the watchers of each new library, before the library's constructors run.
+@export_c("cinder_native_module_event", on_panic: 0)
+fn module_event(ctx: u64, e: u64, phase: u64) -> i32 {
+    _ = ctx
+    _ = phase
+    let rd = peek(e + E_USER * 8)
+    if (peek(rd + 24) & 0xFFFFFFFF) != 0 {
+        return 0
+    }
+    let now = loaded_modules(rd)
+    var calls: List<(u64, u64, u64, String)> = []
+    let root = lock()
+    if root == 0 {
+        return 0
+    }
+    unsafe {
+        var m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        for mod in now {
+            var seen = false
+            for old in m.value.modules {
+                if old.path == mod.path and old.base == mod.base {
+                    seen = true
+                }
+            }
+            if seen {
+                continue
+            }
+            let name = file_name(mod.path)
+            for w in m.value.watchers {
+                if w.name == name and peek(w.status) == 1 {
+                    calls.push((w.f, w.data, mod.base, mod.path.copy()))
+                }
+            }
+        }
+        m.value.modules = now
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    for c in calls {
+        tell_module(c.0, c.1, c.2, c.3)
+    }
+    return 0
+}
+
+fn tell_module(f: u64, data: u64, base: u64, path: String) {
+    unsafe {
+        let g = cinder_native_ptr(f).to_fn<extern "C" fn(u64, u64, u64, u64) -> i32>()
+        _ = g(data, base, u64(path.as_ptr().addr()), u64(path.len()))
+    }
+}
+
+/// Hooks the loader's `r_brk` the first time a plugin watches for a library.
+fn watch_loads(m: mut Manager) ! String {
+    if m.module_hook != 0 {
+        return
+    }
+    if m.r_debug == 0 {
+        fail "the dynamic loader's library list isn't there"
+    }
+    let brk = peek(m.r_debug + 16)
+    let f: extern "C" fn(u64, u64, u64) -> i32 = module_event
+    let addr = unsafe { u64(f.addr()) }
+    m.modules = loaded_modules(m.r_debug)
+    let ours = m.ours
+    let rd = m.r_debug
+    m.module_hook = try add_hook(mut m, ours, HOOK_FUNCTION, brk, (addr, 0, 0), rd, 0)
+}
+
+// ---------------------------------------------------------------------------
+// GPUI's main thread.
+
+fn plan_word(t: Toml, key: String) -> u64? {
+    let v = t.get(key) else return none
+    let n = v.as_i64() else return none
+    return some(u64.wrap(n))
+}
+
+fn make_poster(plan: Toml, base: u64) -> Poster {
+    var p = Poster {
+        ready: false,
+        slot: 0,
+        vtable: 0,
+        post_fn: 0,
+        dispatcher: 0,
+        priority: 0,
+        task_vtable: 0,
+        location_at: 0,
+        secs_at: 0,
+        nanos_at: 0,
+        tasks: 0,
+        location: 0,
+        capture: 0,
+        pending: [],
+    }
+    let t = plan.get("dispatch") else return p
+    let vtable = plan_word(t, "vtable") else return p
+    let main = plan_word(t, "main") else return p
+    let run_at = plan_word(t, "task_run") else return p
+    if run_at % 8 != 0 or run_at >= 0x100 {
+        return p
+    }
+    p.vtable = base + vtable
+    p.slot = base + vtable + main
+    p.priority = plan_word(t, "priority") ?? 0
+    p.task_vtable = plan_word(t, "task_vtable") ?? 0
+    p.location_at = plan_word(t, "task_location") ?? 0
+    p.secs_at = plan_word(t, "task_secs") ?? 0
+    p.nanos_at = plan_word(t, "task_nanos") ?? 0
+    // async_task's TaskVTable: only `run` is called for a task that runs.
+    let run_fn: extern "C" fn(u64) -> i32 = native_task
+    let noop_fn: extern "C" fn(u64) -> i32 = native_task_noop
+    let run = unsafe { u64(run_fn.addr()) }
+    let noop = unsafe { u64(noop_fn.addr()) }
+    let words = if run_at / 8 + 1 > 8 { run_at / 8 + 1 } else { 8 }
+    let tasks = unsafe { calloc(words, 8) }
+    let file = "cinder/native/native_plugins.calx".to_bytes()
+    let location = unsafe { calloc(4 + u64(file.len()) / 8 + 1, 8) }
+    if tasks == 0 or location == 0 {
+        return p
+    }
+    var i: u64 = 0
+    while i < words {
+        poke(tasks + i * 8, if i * 8 == run_at { run } else { noop })
+        i += 1
+    }
+    // GPUI's profiler keeps a `Location` for every task: file, line, column.
+    write_bytes(location + 24, file.copy())
+    poke(location, location + 24)
+    poke(location + 8, u64(file.len()))
+    poke(location + 16, 1 | (1 << 32))
+    p.tasks = tasks
+    p.location = location
+    p.ready = true
+    return p
+}
+
+/// Hands GPUI's dispatcher a task of Cinder's that calls `f(data, 0)`.
+fn post_task(p: Poster, f: u64, data: u64, status: u64) -> bool {
+    let task = unsafe { calloc(1, HEADER + 24) }
+    if task == 0 {
+        return false
+    }
+    poke(task + p.task_vtable, p.tasks)
+    poke(task + p.location_at, p.location)
+    var ts: List<u64> = [0, 0]
+    unsafe {
+        _ = clock_gettime(CLOCK_MONOTONIC, u64(ts.as_mut_ptr().addr()))
+    }
+    poke(task + p.secs_at, ts[0])
+    let ns = u32.wrap(ts[1])
+    write_bytes(task + p.nanos_at, [u8.wrap(ns), u8.wrap(ns >> 8), u8.wrap(ns >> 16), u8.wrap(ns >> 24)])
+    poke(task + HEADER, f)
+    poke(task + HEADER + 8, data)
+    poke(task + HEADER + 16, status)
+    unsafe {
+        let g = cinder_native_ptr(p.post_fn).to_fn<extern "C" fn(u64, u64, u64) -> u64>()
+        _ = g(p.dispatcher, task, p.priority)
+    }
+    return true
+}
+
+@export_c("cinder_native_task", on_panic: 0)
+fn native_task(task: u64) -> i32 {
+    let f = peek(task + HEADER)
+    let data = peek(task + HEADER + 8)
+    let status = peek(task + HEADER + 16)
+    unsafe { free(task) }
+    if peek(status) == 1 {
+        unsafe {
+            let g = cinder_native_ptr(f).to_fn<extern "C" fn(u64, u64) -> i32>()
+            _ = g(data, 0)
+        }
+    }
+    return 0
+}
+
+@export_c("cinder_native_task_noop", on_panic: 0)
+fn native_task_noop(task: u64) -> i32 {
+    _ = task
+    return 0
+}
+
+/// The first `dispatch_on_main_thread` after a plugin posted: its `self` is
+/// the dispatcher. Keeps it (one more strong count, so it outlives every
+/// post), unhooks, and posts what was waiting.
+@export_c("cinder_native_capture", on_panic: 0)
+fn capture(ctx: u64, e: u64, phase: u64) -> i32 {
+    _ = e
+    _ = phase
+    let me = peek(ctx)
+    var waiting: List<(u64, u64, u64)> = []
+    var poster: Poster? = none
+    let root = lock()
+    if root == 0 {
+        return 0
+    }
+    unsafe {
+        var m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        if m.value.poster.dispatcher == 0 and me != 0 {
+            let align = peek(m.value.poster.vtable + 16)
+            if align != 0 and align <= 4096 and (align & (align - 1)) == 0 {
+                let inner = me - ((16 + align - 1) & ~(align - 1))
+                var old = peek(inner)
+                while cinder_native_cas(inner, old, old + 1) != old {
+                    old = peek(inner)
+                }
+                m.value.poster.dispatcher = me
+                waiting = m.value.poster.pending.copy()
+                m.value.poster.pending = []
+                poster = some(m.value.poster.copy())
+                _ = remove_hook(m.value, m.value.poster.capture, m.value.ours)
+            }
+        }
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    if let p = poster {
+        for w in waiting {
+            _ = post_task(p, w.0, w.1, w.2)
+        }
+    }
+    return 0
+}
+
+/// Runs `f(data, 0)` on the main thread soon. 0 when queued.
+fn post_main(m: mut Manager, status: u64, f: u64, data: u64) -> (i64, Poster?) {
+    if not m.poster.ready or f == 0 {
+        return (-1, none)
+    }
+    if m.poster.dispatcher != 0 {
+        return (0, some(m.poster.copy()))
+    }
+    m.poster.pending.push((f, data, status))
+    if m.poster.capture == 0 {
+        m.poster.post_fn = peek(m.poster.slot)
+        let cf: extern "C" fn(u64, u64, u64) -> i32 = capture
+        let addr = unsafe { u64(cf.addr()) }
+        let ours = m.ours
+        let slot = m.poster.slot
+        match add_hook(mut m, ours, HOOK_SLOT, slot, (addr, 0, 0), 0, 0) {
+            ok(e) => m.poster.capture = e,
+            err(_) => {
+                m.poster.ready = false
+                return (-1, none)
+            },
+        }
+    }
+    return (0, none)
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities native plugins provide to WebAssembly plugins.
+
+fn native_provider(c: bus.Call) -> bus.Reply {
+    var f: u64 = 0
+    var data: u64 = 0
+    var status: u64 = 0
+    let root = lock()
+    if root == 0 {
+        return bus.Reply.Failed("no capability {c.name}")
+    }
+    unsafe {
+        let m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        for p in m.value.providers {
+            if p.name == c.name {
+                f = p.f
+                data = p.data
+                status = p.status
+            }
+        }
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    if f == 0 or peek(status) != 1 {
+        return bus.Reply.Failed("the plugin providing {c.name} isn't running")
+    }
+    var out: List<u64> = [0, 0]
+    let rc = unsafe {
+        let g = cinder_native_ptr(f).to_fn<extern "C" fn(u64, u64, u64, u64, u64, u64) -> i32>()
+        g(data, u64(c.plugin.as_ptr().addr()), u64(c.plugin.len()), u64(c.json.as_ptr().addr()), u64(c.json.len()), u64(out.as_mut_ptr().addr()))
+    }
+    let text_ = take_text(out[0], out[1])
+    if rc == 0 {
+        return bus.Reply.Done(text_)
+    }
+    return bus.Reply.Failed(if text_.is_empty() { "{c.name} failed" } else { text_ })
+}
+
+// ---------------------------------------------------------------------------
+// The API table's `request`.
+
+fn plugin_index(m: Manager, handle: u64) -> usize? {
+    if handle == 0 or handle > u64(m.plugins.len()) {
+        return none
+    }
+    return some(usize.wrap(handle - 1))
+}
+
+/// Everything a plugin asks of Cinder, by `OP_` code, with the op's words
+/// at `req` (native_plugins_abi.calx). Any thread may call it.
+@export_c("cinder_native_request", on_panic: -1)
+fn request(handle: u64, op: u64, req: u64) -> i64 {
+    let root = lock()
+    if root == 0 {
+        return -1
+    }
+    var result: i64 = -1
+    // Work done after unlocking: callbacks into the plugin, log lines, the bus.
+    var log = String()
+    var line = String()
+    var calls: List<(u64, u64, u64, String)> = []
+    var post: (u64, u64, u64, Poster?) = (0, 0, 0, none)
+    var bus_op: u64 = 0
+    var name = String()
+    var dev_line = (String(), String())
+    unsafe {
+        var m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        log = m.value.log.copy()
+        if let k = plugin_index(m.value, handle) {
+            let me = m.value.plugins[k].status
+            name = m.value.plugins[k].name.copy()
+            if op == OP_LOG {
+                line = "{name}: {text_arg(req, 0)}"
+                if not m.value.plugins[k].dev_log.is_empty() {
+                    dev_line = (m.value.plugins[k].dev_log.copy(), text_arg(req, 0))
+                }
+                result = 0
+            } else if op == OP_HOOK {
+                let fns = (word_at(req, 2), word_at(req, 3), word_at(req, 4))
+                match add_hook(mut m.value, me, word_at(req, 0), word_at(req, 1), fns, word_at(req, 5), word_at(req, 6)) {
+                    ok(e) => result = i64.wrap(e),
+                    err(why) => {
+                        give_text(word_at(req, 7), why.copy())
+                        line = "{name}: hook at 0x{word_at(req, 1):x} failed: {why}"
+                        result = 0
+                    },
+                }
+            } else if op == OP_UNHOOK {
+                result = if remove_hook(m.value, word_at(req, 0), me) { 0 } else { -1 }
+            } else if op == OP_POST_MAIN {
+                let got = post_main(mut m.value, me, word_at(req, 0), word_at(req, 1))
+                result = got.0
+                post = (word_at(req, 0), word_at(req, 1), me, got.1)
+            } else if op == OP_ON_MODULE {
+                let lib = text_arg(req, 0)
+                match watch_loads(mut m.value) {
+                    ok => {
+                        m.value.watchers.push(Watcher { name: lib.copy(), f: word_at(req, 2), data: word_at(req, 3), status: me })
+                        for mod in m.value.modules {
+                            if file_name(mod.path) == lib {
+                                calls.push((word_at(req, 2), word_at(req, 3), mod.base, mod.path.copy()))
+                            }
+                        }
+                        result = 0
+                    },
+                    err(why) => line = "{name}: cannot watch for {lib}: {why}",
+                }
+            } else if op == OP_TEXT {
+                let what = word_at(req, 0)
+                var t: String? = none
+                if what == TEXT_BUILD_ID {
+                    t = some(m.value.build.copy())
+                } else if what == TEXT_PLAN {
+                    t = some(m.value.plan_path.copy())
+                } else if what == TEXT_CACHE {
+                    t = some("{m.value.cache}/native/{name}")
+                } else if what == TEXT_DATA {
+                    t = some("{config_dir()}/plugin-data/{name}")
+                } else if what == TEXT_NAME {
+                    t = some(name.copy())
+                } else if what == TEXT_EXE {
+                    t = some(exe_path())
+                } else if what == TEXT_LIBRARY {
+                    t = some(m.value.plugins[k].library.copy())
+                }
+                if let s = t {
+                    if what == TEXT_CACHE or what == TEXT_DATA {
+                        if let err(_) = make_dir_all(s.copy()) {
+                            line = "{name}: cannot make {s}"
+                        }
+                    }
+                    give_text(word_at(req, 1), s)
+                    result = 0
+                }
+            } else if op == OP_MODULE {
+                let lib = text_arg(req, 0)
+                let now = if m.value.module_hook != 0 { m.value.modules.copy() } else { loaded_modules(m.value.r_debug) }
+                for mod in now {
+                    if result != 0 and (file_name(mod.path) == lib or mod.path == lib) {
+                        poke(word_at(req, 2), mod.base)
+                        poke(word_at(req, 2) + 8, module_end(mod.base))
+                        result = 0
+                    }
+                }
+            } else if op >= OP_BUS_OFFER and op <= OP_BUS_PERMISSION {
+                bus_op = op
+                if op == OP_BUS_PROVIDE {
+                    let cap = text_arg(req, 0)
+                    var kept: List<Provider> = []
+                    for p in m.value.providers {
+                        if p.name != cap {
+                            kept.push(p.copy())
+                        }
+                    }
+                    kept.push(Provider { name: cap, f: word_at(req, 4), data: word_at(req, 5), status: me })
+                    m.value.providers = kept
+                }
+            }
+        }
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    if not line.is_empty() {
+        note(log.copy(), line)
+    }
+    if not dev_line.0.is_empty() {
+        // The plugin host's log format, which cinder-dev prints.
+        let at = unsafe { Timestamp.now() }.date_time(0).iso()
+        note(dev_line.0.copy(), "{at}Z info {dev_line.1.replace("\n", " ")}")
+    }
+    for c in calls {
+        tell_module(c.0, c.1, c.2, c.3)
+    }
+    if let p = post.3 {
+        result = if post_task(p, post.0, post.1, post.2) { 0 } else { -1 }
+    }
+    if bus_op != 0 {
+        result = bus_request(bus_op, req)
+    }
+    return result
+}
+
+fn bus_request(op: u64, req: u64) -> i64 {
+    if op == OP_BUS_OFFER {
+        return if bus.offer(text_arg(req, 0), text_arg(req, 2)) { 0 } else { -1 }
+    }
+    if op == OP_BUS_EMIT {
+        bus.emit(text_arg(req, 0), text_arg(req, 2))
+        return 0
+    }
+    if op == OP_BUS_FILTER {
+        if let v = bus.filter(text_arg(req, 0), text_arg(req, 2)) {
+            give_text(word_at(req, 4), v)
+            return 1
+        }
+        return 0
+    }
+    if op == OP_BUS_WANTS {
+        return if bus.wants(text_arg(req, 0)) { 1 } else { 0 }
+    }
+    if op == OP_BUS_PROVIDE {
+        return if bus.provide(text_arg(req, 0), text_arg(req, 2), native_provider) { 0 } else { -1 }
+    }
+    if op == OP_BUS_CALL {
+        match bus.call(text_arg(req, 0), text_arg(req, 2)) {
+            ok(v) => {
+                give_text(word_at(req, 4), v)
+                return 0
+            },
+            err(why) => {
+                give_text(word_at(req, 4), why)
+                return -1
+            },
+        }
+    }
+    let risk = word_at(req, 4)
+    let level = if risk == 0 { bus.Risk.Low } else if risk == 1 { bus.Risk.Medium } else { bus.Risk.High }
+    return if bus.add_permission(text_arg(req, 0), text_arg(req, 2), level) { 0 } else { -1 }
+}
+
+fn exe_path() -> String {
+    return match read_link("/proc/self/exe") {
+        ok(l) => if let t = l { t.target } else { String() },
+        err(_) => String(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panics and switches.
+
+/// A plugin panicked: Calx stops its library, so its hooks go off at once,
+/// before they could leave a call half answered again.
+@export_c("cinder_native_panic")
+fn plugin_panic(status: u64, info: u64) {
+    unsafe { cinder_native_store(status, 0) }
+    let what = if info != 0 { "{c_text(peek(info))} at {c_text(peek(info + 8))}" } else { "a panic" }
+    var log = String()
+    var name = String()
+    let root = lock()
+    if root == 0 {
+        return
+    }
+    unsafe {
+        var m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        remove_all(m.value, status)
+        log = m.value.log.copy()
+        for p in mut m.value.plugins {
+            if p.status == status {
+                name = p.name.copy()
+                p.note = "Stopped after an error: {what}"
+            }
+        }
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    note(log, "native plugin {name} stopped: {what}")
+}
+
+/// The Plugins page turned plugin `name` on or off. Off takes its hooks off
+/// now and calls its `cinder_native_stop`; its library stays loaded until
+/// Discord restarts, and turning it on again takes a restart. Gives the
+/// line to show, or "".
+pub fn native_switch(name: String, on: bool) -> String {
+    var stop: u64 = 0
+    var log = String()
+    var line = String()
+    let root = lock()
+    if root == 0 {
+        return String()
+    }
+    unsafe {
+        var m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        log = m.value.log.copy()
+        var found = false
+        for p in mut m.value.plugins {
+            if p.name != name {
+                continue
+            }
+            found = true
+            if not on and peek(p.status) == 1 {
+                cinder_native_store(p.status, 0)
+                stop = p.stop
+                p.note = String(RESTART_TO_UNLOAD)
+            } else if on and peek(p.status) == 0 {
+                p.note = String(RESTART_TO_START)
+            } else {
+                p.note = String()
+            }
+            line = p.note.copy()
+        }
+        if not on {
+            for p in m.value.plugins {
+                if p.name == name {
+                    remove_all(m.value, p.status)
+                }
+            }
+        }
+        if on {
+            drop_file("{guard_dir(m.value.cache.copy())}/{name}.off")
+            if not found and read_native(config_dir(), name.copy()) != none {
+                line = String(RESTART_TO_START)
+            }
+        }
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    if stop != 0 {
+        unsafe {
+            let g = cinder_native_ptr(stop).to_fn<extern "C" fn() -> i32>()
+            _ = g()
+        }
+    }
+    if not line.is_empty() {
+        note(log, "native plugin {name}: {line}")
+    }
+    return line
+}
+
+/// The native plugins installed, for the Plugins page.
+pub fn native_list() -> List<NativeInfo> {
+    var out: List<NativeInfo> = []
+    var running: List<(String, bool, String)> = []
+    var cache = String()
+    let root = lock()
+    if root != 0 {
+        unsafe {
+            let m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+            cache = m.value.cache.copy()
+            for p in m.value.plugins {
+                running.push((p.name.copy(), peek(p.status) == 1, p.note.copy()))
+            }
+            _ = m.into_ptr()
+        }
+        unlock(root)
+    }
+    for p in native_manifests(config_dir()) {
+        let on = plugin_on(p.name.copy())
+        var info = NativeInfo { name: p.name.copy(), description: p.description.copy(), on: on, running: false, note: String() }
+        for r in running {
+            if r.0 == p.name {
+                info.running = r.1
+                info.note = r.2.copy()
+            }
+        }
+        if not on and info.note.is_empty() and not cache.is_empty() {
+            let off = match read_text("{guard_dir(cache.copy())}/{p.name}.off") {
+                ok(t) => t ?? "",
+                err(_) => "",
+            }
+            info.note = off.trim()
+        }
+        out.push(info)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Start-up.
+
+/// Gets the native plugin loader ready once Cinder's own hooks are in: the
+/// plan, the image and where to log. Loads nothing yet.
+pub fn prepare_native(plan: Toml, base: u64, build: String, cache: String, log: String) -> bool {
+    return init_manager(plan, base, build, cache, log)
+}
+
+/// What `start_native` and `native_dev` need from the manager.
+fn manager_paths() -> (u64, String, String, u64)? {
+    let root = lock()
+    if root == 0 {
+        return none
+    }
+    var out: (u64, String, String, u64) = (0, String(), String(), 0)
+    unsafe {
+        let m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        out = (m.value.base, m.value.cache.copy(), m.value.log.copy(), m.value.settle_ns)
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    return some(out)
+}
+
+/// Loads the native plugins that are on, in load order. Call it after every
+/// area's start and before the plugin host's, so the points and capabilities
+/// native plugins offer exist before WebAssembly plugins subscribe. Gives how
+/// many started.
+pub fn start_native() -> u32 {
+    let paths = manager_paths() else return 0
+    let base = paths.0
+    let cache = paths.1.copy()
+    let log = paths.2.copy()
+    var wanted: List<NativePlugin> = []
+    for p in native_manifests(config_dir()) {
+        if plugin_on(p.name.copy()) {
+            wanted.push(p.copy())
+        }
+    }
+    if wanted.is_empty() {
+        return 0
+    }
+    let dir = guard_dir(cache.copy())
+    if let err(_) = make_dir_all(dir.copy()) {
+        note(log.copy(), "native plugins: cannot make {dir}")
+        return 0
+    }
+    var started: u32 = 0
+    var started_names: List<String> = []
+    for p in wanted {
+        if let err(_) = write_text("{dir}/{p.name}.pending", "1\n") {
+            note(log.copy(), "native plugins: cannot write {dir}/{p.name}.pending")
+        }
+        started_names.push(p.name.copy())
+        let guard_name = p.name.copy()
+        match load(p, base, guard_name, String()) {
+            ok => {
+                started += 1
+                note(log.copy(), "native plugin {p.name} started")
+            },
+            err(why) => note(log.copy(), "native plugin {p.name} didn't start: {why}"),
+        }
+    }
+    _ = unsafe { Thread.spawn(Settled { dir: dir, names: started_names, log: log.copy(), wait: paths.3 }) }
+    return started
+}
+
+/// Dev mode (native/inspect_dev.calx): starts plugin `name` from `{dir}`,
+/// its `plugin.so` (`.dylib`, `.dll`), when `generation` > 0 and stops it at
+/// 0. A library can't be loaded twice under one path, so each generation
+/// loads a copy in `{cache}/native/dev`; the old build is stopped first and
+/// stays mapped, unused, until Discord exits. No install prompt, and the
+/// crash guard notes a crash as `dev.{name}.crashed` without turning
+/// anything off. Gives a line for the log.
+pub fn native_dev(dir: String, name: String, generation: u64) -> String {
+    let paths = manager_paths() else return "Cinder's hooks aren't running"
+    let base = paths.0
+    let cache = paths.1.copy()
+    let log = paths.2.copy()
+    if not valid_name(name) {
+        return "invalid plugin name"
+    }
+    _ = stop_named(name.copy(), "Stopped by dev mode.")
+    if generation == 0 {
+        return "stopped"
+    }
+    let source = "{dir}/plugin{library_ext()}"
+    let dev_dir = "{guard_dir(cache.copy())}/dev"
+    if let err(_) = make_dir_all(dev_dir.copy()) {
+        return "cannot make {dev_dir}"
+    }
+    let staged = "{dev_dir}/{name}.{generation}{library_ext()}"
+    if let err(e) = copy_file(source.copy(), staged.copy()) {
+        return "cannot copy {source}: {e}"
+    }
+    let d = guard_dir(cache.copy()).to_bytes()
+    _ = unsafe { cinder_native_guard_install(ptr_bytes(d), u64(d.len())) }
+    let p = NativePlugin { name: name.copy(), version: String(), description: String(), after: [], library: staged }
+    match load(p, base, "dev.{name}", "{dir}/log") {
+        ok => {
+            note(log, "native plugin {name} started from {dir} (dev, generation {generation})")
+            return "started"
+        },
+        err(why) => {
+            note(log, "native plugin {name} didn't start from {dir}: {why}")
+            return why
+        },
+    }
+}
+
+/// Stops every running copy of plugin `name`: its hooks come off and its
+/// `cinder_native_stop` runs. Gives whether one was running.
+fn stop_named(name: String, why: String) -> bool {
+    var stops: List<u64> = []
+    var was = false
+    let root = lock()
+    if root == 0 {
+        return false
+    }
+    unsafe {
+        var m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        var statuses: List<u64> = []
+        for p in mut m.value.plugins {
+            if p.name == name and peek(p.status) == 1 {
+                cinder_native_store(p.status, 0)
+                stops.push(p.stop)
+                statuses.push(p.status)
+                p.note = why.copy()
+                was = true
+            }
+        }
+        for s in statuses {
+            remove_all(m.value, s)
+        }
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    for f in stops {
+        if f != 0 {
+            unsafe {
+                let g = cinder_native_ptr(f).to_fn<extern "C" fn() -> i32>()
+                _ = g()
+            }
+        }
+    }
+    return was
+}
+
+/// Makes the manager, once.
+fn init_manager(plan: Toml, base: u64, build: String, cache: String, log: String) -> bool {
+    if unsafe { cinder_native_state() } != 0 {
+        return true
+    }
+    let root = unsafe { calloc(2, 8) }
+    let ours = unsafe { calloc(1, 8) }
+    if root == 0 or ours == 0 {
+        return false
+    }
+    poke(ours, 1)
+    let pre_fn: extern "C" fn(u64, u64, u64) -> i32 = native_pre
+    let post_fn: extern "C" fn(u64, u64, u64) -> i32 = native_post
+    let manager = Manager {
+        log: log.copy(),
+        base: base,
+        build: build.copy(),
+        plan: plan.copy(),
+        plan_path: variable("CINDER_PLAN") ?? "{cache}/plans/{build}.v{PLAN_VERSION}.toml",
+        cache: cache.copy(),
+        plugins: [],
+        records: [],
+        pages: [],
+        pre: unsafe { u64(pre_fn.addr()) },
+        post: unsafe { u64(post_fn.addr()) },
+        ours: ours,
+        watchers: [],
+        modules: [],
+        r_debug: r_debug(),
+        module_hook: 0,
+        providers: [],
+        poster: make_poster(plan, base),
+        settle_ns: SETTLE_NS,
+    }
+    unsafe {
+        poke(root + 8, u64(Box(manager).into_ptr().addr()))
+        cinder_native_set_state(root)
+    }
+    return true
+}
+
+/// Opens one plugin's library and calls its `cinder_native_v1` with its
+/// API table.
+fn load(p: NativePlugin, base: u64, guard_name: String, dev_log: String) ! String {
+    let lib = match unsafe { CLibrary.open(p.library.copy()) } {
+        ok(l) => l,
+        err(e) => fail e,
+    }
+    let entry = unsafe { u64(lib.symbol("cinder_native_v1").addr()) }
+    if entry == 0 {
+        fail "the library has no cinder_native_v1"
+    }
+    let init = unsafe { u64(lib.symbol("calx_init").addr()) }
+    let on_panic = unsafe { u64(lib.symbol("calx_on_panic").addr()) }
+    let stop = unsafe { u64(lib.symbol("cinder_native_stop").addr()) }
+    let status = unsafe { calloc(1, 8) }
+    let table = unsafe { calloc(TABLE_WORDS, 8) }
+    if status == 0 or table == 0 {
+        fail "out of memory"
+    }
+    poke(status, 1)
+    // A crash in its code from here on is the plugin's.
+    let rd = r_debug()
+    for mod in loaded_modules(rd) {
+        if mod.path == p.library {
+            let n = guard_name.to_bytes()
+            unsafe { cinder_native_guard_add(mod.base, module_end(mod.base), ptr_bytes(n), u64(n.len())) }
+        }
+    }
+    let req_fn: extern "C" fn(u64, u64, u64) -> i64 = request
+    var fns: List<u64> = [0, 0]
+    unsafe { cinder_native_fns(u64(fns.as_mut_ptr().addr())) }
+    var handle: u64 = 0
+    let root = lock()
+    if root == 0 {
+        fail "native plugins aren't running"
+    }
+    unsafe {
+        var m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        m.value.plugins.push(Loaded { name: p.name.copy(), library: p.library.copy(), status: status, table: table, stop: stop, note: String(), dev_log: dev_log.copy() })
+        handle = u64(m.value.plugins.len())
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    let words: List<u64> = [API_VERSION, TABLE_WORDS, handle, base, ABI_SYSV_X64, fns[0], fns[1], unsafe { u64(req_fn.addr()) }]
+    for (i, w) in words.enumerate() {
+        poke(table + u64(i) * 8, w)
+    }
+    let panic_fn: extern "C" fn(u64, u64) = plugin_panic
+    unsafe {
+        if on_panic != 0 {
+            let g = cinder_native_ptr(on_panic).to_fn<extern "C" fn(u64, u64)>()
+            g(u64(panic_fn.addr()), status)
+        }
+        if init != 0 {
+            let g = cinder_native_ptr(init).to_fn<extern "C" fn()>()
+            g()
+        }
+    }
+    let rc = unsafe {
+        let g = cinder_native_ptr(entry).to_fn<extern "C" fn(u64) -> i32>()
+        g(table)
+    }
+    if rc != 0 or peek(status) != 1 {
+        unsafe { cinder_native_store(status, 0) }
+        let r2 = lock()
+        if r2 != 0 {
+            unsafe {
+                let m = cinder_native_ptr(peek(r2 + 8)).cast<Manager>().to_box()
+                remove_all(m.value, status)
+                _ = m.into_ptr()
+            }
+            unlock(r2)
+        }
+        fail "its cinder_native_v1 gave {rc}"
+    }
+    // The library stays loaded until Phoenix exits: its code may be on any
+    // thread's stack, and stubs point into it.
+    _ = lib
+}
+
+@test
+fn order() {
+    let a = NativePlugin { name: "a", version: "", description: "", after: ["c"], library: "" }
+    let b = NativePlugin { name: "b", version: "", description: "", after: [], library: "" }
+    let c = NativePlugin { name: "c", version: "", description: "", after: ["x"], library: "" }
+    let got = load_order([a, b, c])
+    assert(got[0].name == "b" and got[1].name == "c" and got[2].name == "a")
+    let d = NativePlugin { name: "d", version: "", description: "", after: ["e"], library: "" }
+    let e = NativePlugin { name: "e", version: "", description: "", after: ["d"], library: "" }
+    let cycle = load_order([d, e])
+    assert(cycle[0].name == "d" and cycle[1].name == "e")
+}
+
+@test
+fn manifests() ! FsError {
+    let config = try temp_dir()
+    let dir = "{config}/plugins"
+    try make_dir_all(dir.copy())
+    let head = "abi = 3\nversion = \"1.0.0\"\nauthors = [\"Ada\"]\n"
+    // Two native plugins, one without its library, a WebAssembly one with a
+    // library-named file beside it, and one whose manifest is broken.
+    try write_text("{dir}/Zeta.toml", "name = \"Zeta\"\n{head}trust = \"native\"\n")
+    try write_text("{dir}/Zeta{library_ext()}", "")
+    try write_text("{dir}/Alpha.toml", "name = \"Alpha\"\n{head}trust = \"native\"\ndescription = \"First\"\nafter = [\"Zeta\"]\n")
+    try write_text("{dir}/Alpha{library_ext()}", "")
+    try write_text("{dir}/Nolib.toml", "name = \"Nolib\"\n{head}trust = \"native\"\n")
+    try write_text("{dir}/Wasm.toml", "name = \"Wasm\"\n{head}\n")
+    try write_text("{dir}/Wasm{library_ext()}", "")
+    try write_text("{dir}/Bad.toml", "name = \"Other\"\n{head}trust = \"native\"\n")
+    try write_text("{dir}/Bad{library_ext()}", "")
+    let found = native_manifests(config.copy())
+    // Alpha comes first by name, but its manifest says it loads after Zeta.
+    assert(found.len() == 2 and found[0].name == "Zeta" and found[1].name == "Alpha")
+    assert(found[1].description == "First" and found[1].after == ["Zeta"])
+    assert(found[1].library == "{dir}/Alpha{library_ext()}")
+    assert(read_native(config.copy(), "Wasm") == none and read_native(config.copy(), "../Zeta") == none)
+    try remove_dir_all(config)
+}
+
+@test
+fn plugin_names() {
+    assert(valid_name("Media_Probe-2"))
+    assert(not valid_name(""))
+    assert(not valid_name("a/b"))
+    assert(not valid_name("a b"))
+    assert(not valid_name("x".repeat(40)))
+}
+
+// A test plugin's callbacks: before multiplies the second argument by 10,
+// replace doubles what the original gives, after adds `user` to the result.
+@export_c("cinder_native_test_before", on_panic: 0)
+fn test_before(ctx: u64, e: u64, phase: u64) -> i32 {
+    _ = e
+    _ = phase
+    poke(ctx + 8, peek(ctx + 8) * 10)
+    return 0
+}
+
+@export_c("cinder_native_test_replace", on_panic: 0)
+fn test_replace(ctx: u64, e: u64, phase: u64) -> i32 {
+    _ = phase
+    let rec = peek(e + E_RECORD * 8)
+    _ = unsafe { cinder_native_invoke(peek(rec + R_ORIGINAL * 8), ctx, peek(rec + R_STACK * 8)) }
+    poke(ctx + 22 * 8, peek(ctx + 22 * 8) * 2)
+    return 0
+}
+
+@export_c("cinder_native_test_after", on_panic: 0)
+fn test_after(ctx: u64, e: u64, phase: u64) -> i32 {
+    _ = phase
+    poke(ctx + 22 * 8, peek(ctx + 22 * 8) + peek(e + E_USER * 8))
+    return 0
+}
+
+fn test_plugin(name: String) -> u64 {
+    let status = unsafe { calloc(1, 8) }
+    poke(status, 1)
+    let root = lock()
+    var handle: u64 = 0
+    unsafe {
+        var m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        m.value.plugins.push(Loaded { name: name.copy(), library: "", status: status, table: 0, stop: 0, note: String(), dev_log: String() })
+        handle = u64(m.value.plugins.len())
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    return handle
+}
+
+fn test_hook(handle: u64, kind: u64, target: u64, fns: (u64, u64, u64), user: u64) -> u64 {
+    var err_text: List<u64> = [0, 0]
+    let req: List<u64> = [kind, target, fns.0, fns.1, fns.2, user, 0, unsafe { u64(err_text.as_mut_ptr().addr()) }]
+    let e = u64.wrap(request(handle, OP_HOOK, ptr_bytes_u64(req)))
+    let why = take_text(err_text[0], err_text[1])
+    assert(why == "")
+    return e
+}
+
+fn ptr_bytes_u64(words: List<u64>) -> u64 {
+    return unsafe { u64(words.as_ptr().addr()) }
+}
+
+fn test_unhook(handle: u64, e: u64) -> i64 {
+    let req: List<u64> = [e]
+    return request(handle, OP_UNHOOK, ptr_bytes_u64(req))
+}
+
+fn call2(f: u64, a: u64, b: u64) -> u64 {
+    unsafe {
+        let g = cinder_native_ptr(f).to_fn<extern "C" fn(u64, u64) -> u64>()
+        return g(a, b)
+    }
+}
+
+/// Hooks code made here: a function `a + b`, calls to it, and a pointer
+/// slot holding it.
+@test
+fn hooks() {
+    assert(init_manager(Toml.Table(LinkedMap()), 0, "test", "/tmp", "/dev/null"))
+    let code = unsafe { mmap(0, usize.wrap(PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+    // add: lea rax, [rdi + rsi]; ret. caller (at +64): call add; ret.
+    var bytes: List<u8> = [0x48, 0x8D, 0x04, 0x37, 0xC3]
+    while bytes.len() < 64 {
+        bytes.push(0xCC)
+    }
+    bytes.extend([0xE8, 0xBB, 0xFF, 0xFF, 0xFF, 0xC3])
+    // `call [rip + d]; ret` through the slot at +128: at +72 it fits one
+    // aligned word, at +84 one aligned 16 bytes, and at +108 neither.
+    for site in [72u64, 84, 108] {
+        while u64(bytes.len()) < site {
+            bytes.push(0xCC)
+        }
+        let d = u32.wrap(128 - (site + 6))
+        bytes.extend([0xFF, 0x15, u8.wrap(d), u8.wrap(d >> 8), u8.wrap(d >> 16), u8.wrap(d >> 24), 0xC3])
+    }
+    write_bytes(code, bytes)
+    poke(code + 128, code)
+    _ = unsafe { mprotect(code, usize.wrap(PAGE), PROT_READ | PROT_EXEC) }
+    let slot = unsafe { calloc(1, 8) }
+    poke(slot, code)
+    assert(call2(code, 2, 3) == 5)
+    assert(call2(code + 64, 2, 3) == 5)
+    let before_fn: extern "C" fn(u64, u64, u64) -> i32 = test_before
+    let replace_fn: extern "C" fn(u64, u64, u64) -> i32 = test_replace
+    let after_fn: extern "C" fn(u64, u64, u64) -> i32 = test_after
+    let before = unsafe { u64(before_fn.addr()) }
+    let replace = unsafe { u64(replace_fn.addr()) }
+    let after = unsafe { u64(after_fn.addr()) }
+    let one = test_plugin("One")
+    let two = test_plugin("Two")
+    let e1 = test_hook(one, HOOK_FUNCTION, code, (before, after, 0), 1)
+    assert(e1 != 0)
+    assert(call2(code, 2, 3) == 33)
+    let e2 = test_hook(two, HOOK_FUNCTION, code, (0, 0, replace), 0)
+    assert(call2(code, 2, 3) == 65)
+    // One plugin can't take another's hook off.
+    assert(test_unhook(one, e2) == -1)
+    assert(test_unhook(two, e2) == 0)
+    assert(call2(code, 2, 3) == 33)
+    assert(test_unhook(one, e1) == 0)
+    assert(call2(code, 2, 3) == 5)
+    assert(read_mem(code, 5) == [0x48u8, 0x8D, 0x04, 0x37, 0xC3])
+    // Hooked again after it was put back.
+    let e3 = test_hook(one, HOOK_FUNCTION, code, (0, after, 0), 7)
+    assert(call2(code, 2, 3) == 12)
+    let e4 = test_hook(two, HOOK_CALL, code + 64, (0, after, 0), 100)
+    assert(call2(code + 64, 2, 3) == 112)
+    assert(test_unhook(two, e4) == 0)
+    assert(test_unhook(one, e3) == 0)
+    assert(call2(code + 64, 2, 3) == 5)
+    // A 6-byte call becomes a nop and a 5-byte call to the stub, which
+    // returns to the same place as the original.
+    for site in [72u64, 84, 108] {
+        let was = read_mem(code + site, 6)
+        assert(call2(code + site, 2, 3) == 5)
+        let e = test_hook(two, HOOK_CALL, code + site, (0, after, 0), 100)
+        let now = read_mem(code + site, 6)
+        assert(now[0] == 0x90 and now[1] == 0xE8)
+        let stub_at = peek(peek(e + E_RECORD * 8) + R_STUB * 8)
+        assert(code + site + 6 + sign32(now, 2) == stub_at)
+        assert(call2(code + site, 2, 3) == 105)
+        assert(test_unhook(two, e) == 0)
+        assert(read_mem(code + site, 6) == was)
+        assert(call2(code + site, 2, 3) == 5)
+    }
+    let e5 = test_hook(one, HOOK_SLOT, slot, (0, after, 0), 1000)
+    assert(call2(peek(slot), 2, 3) == 1005)
+    assert(test_unhook(one, e5) == 0)
+    assert(peek(slot) == code)
+    // A stopped plugin's hooks pass through.
+    let e6 = test_hook(one, HOOK_FUNCTION, code, (before, 0, 0), 0)
+    let root = lock()
+    unsafe {
+        let m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        cinder_native_store(m.value.plugins[0].status, 0)
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    assert(call2(code, 2, 3) == 5)
+    assert(test_unhook(one, e6) == 0)
+    reset_manager()
+}
+
+/// A dev mode plugin's log lines also go to its folder's log, which
+/// cinder-dev shows.
+@test
+fn dev_logs() ! FsError {
+    let dir = try temp_dir()
+    let log = "{dir}/native.log"
+    assert(init_manager(Toml.Table(LinkedMap()), 0, "test", dir.copy(), log.copy()))
+    let status = unsafe { calloc(1, 8) }
+    poke(status, 1)
+    let root = lock()
+    unsafe {
+        var m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        m.value.plugins.push(Loaded { name: "Dev", library: "", status: status, table: 0, stop: 0, note: String(), dev_log: "{dir}/log" })
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    let t = "hello\nthere".to_bytes()
+    let req: List<u64> = [unsafe { u64(t.as_ptr().addr()) }, u64(t.len())]
+    assert(request(1, OP_LOG, ptr_bytes_u64(req)) == 0)
+    assert((try read_text(log.copy())) == some(String("Dev: hello\nthere\n")))
+    let dev = (try read_text("{dir}/log")) ?? ""
+    assert(dev.ends_with("Z info hello there\n"))
+    reset_manager()
+    try remove_dir_all(dir)
+}
+
+/// Points `config_dir()` at `dir`. Each test runs in a process of its own,
+/// so this reaches no other test.
+fn test_config(dir: String) {
+    var name = "setenv".to_bytes()
+    name.push(0)
+    var key = "CINDER_CONFIG".to_bytes()
+    key.push(0)
+    var value = dir.to_bytes()
+    value.push(0)
+    let f = unsafe { dlsym(0, ptr_bytes(name)) }
+    assert(f != 0)
+    let rc = unsafe {
+        let g = cinder_native_ptr(f).to_fn<extern "C" fn(u64, u64, i32) -> i32>()
+        g(ptr_bytes(key), ptr_bytes(value), 1)
+    }
+    assert(rc == 0 and config_dir() == dir)
+}
+
+/// The crash guard over restarts, as inject's start-up calls it: a start
+/// cut short counts once, a good start clears the count, the second bad
+/// start in a row turns the plugin off and gives Cinder its own tries back,
+/// a crash counts the same, and turning it on again clears the reason the
+/// Plugins page shows.
+@test
+fn crash_guard() ! FsError {
+    let config = try temp_dir()
+    let cache = try temp_dir()
+    test_config(config.copy())
+    let plugins = "{config}/plugins"
+    try make_dir_all(plugins.copy())
+    try write_text("{plugins}/Probe.toml", "name = \"Probe\"\nabi = 3\nversion = \"1.0.0\"\nauthors = [\"Ada\"]\ntrust = \"native\"\n")
+    // Not a library: start_native marks it as starting, then can't load it.
+    try write_text("{plugins}/Probe{library_ext()}", "")
+    try write_text("{config}/native.toml", "[plugins]\nProbe = true\n")
+    try make_dir_all("{cache}/plans")
+    let log = "{cache}/native.log"
+    let marks = guard_dir(cache.copy())
+    let starts = "{cache}/plans/b1.starts"
+    assert(init_manager(Toml.Table(LinkedMap()), 0, "b1", cache.copy(), log.copy()))
+    // Half a second stands for Discord's 20, so the test can wait it out.
+    test_settle(500000000)
+    // Start 1, stopped before it settled: the start mark stays.
+    native_guard(cache.copy(), "b1", log.copy())
+    assert(start_native() == 0)
+    assert(exists("{marks}/Probe.pending"))
+    // Start 2: counted once, still on. Cinder's own guard counted it too.
+    try write_text(starts.copy(), "2\nrelease\n")
+    native_guard(cache.copy(), "b1", log.copy())
+    assert((try read_text("{marks}/Probe.bad")) == some(String("1\n")))
+    assert(not exists("{marks}/Probe.pending") and plugin_on("Probe") and exists(starts.copy()))
+    _ = start_native()
+    // Start 3: off, and Cinder's count starts over so Cinder itself loads.
+    native_guard(cache.copy(), "b1", log.copy())
+    let off = String("Turned off: Discord didn't start with it twice in a row.")
+    assert(not plugin_on("Probe"))
+    assert(not exists("{marks}/Probe.bad") and not exists("{marks}/Probe.pending") and not exists(starts.copy()))
+    assert((try read_text("{marks}/Probe.off")) == some("{off}\n"))
+    assert(((try read_text(log.copy())) ?? "").contains("native plugin Probe: {off}"))
+    assert(start_native() == 0 and not exists("{marks}/Probe.pending"))
+    let shown = native_list()
+    assert(shown.len() == 1 and not shown[0].on and not shown[0].running and shown[0].note == off)
+    // Turned on again from the Plugins page.
+    match set_plugin("Probe", true) {
+        ok => {},
+        err(e) => panic(e),
+    }
+    assert(native_switch("Probe", true) == "Restart Discord to start it.")
+    assert(not exists("{marks}/Probe.off") and native_list()[0].note == "")
+    // A good start clears an earlier bad one.
+    try write_text("{marks}/Probe.bad", "1\n")
+    native_guard(cache.copy(), "b1", log.copy())
+    assert(not exists("{marks}/Probe.bad") and plugin_on("Probe"))
+    // A crash in its code after one bad start.
+    try write_text("{marks}/Probe.bad", "1\n")
+    try write_text("{marks}/Probe.crashed", "1\n")
+    native_guard(cache.copy(), "b1", log.copy())
+    assert(not plugin_on("Probe") and not exists("{marks}/Probe.crashed"))
+    assert((try read_text("{marks}/Probe.off")) == some(String("Turned off after crashing Discord twice in a row.\n")))
+    // A start that lasts: once the earlier starts' timers are done, its
+    // mark is cleared after the wait, so the next start counts nothing.
+    unsafe { sleep(700000000) }
+    match set_plugin("Probe", true) {
+        ok => {},
+        err(e) => panic(e),
+    }
+    _ = start_native()
+    assert(exists("{marks}/Probe.pending"))
+    unsafe { sleep(700000000) }
+    assert(not exists("{marks}/Probe.pending"))
+    native_guard(cache.copy(), "b1", log.copy())
+    assert(plugin_on("Probe") and not exists("{marks}/Probe.bad"))
+    reset_manager()
+    try remove_dir_all(config)
+    try remove_dir_all(cache)
+}
+
+/// Turning a running plugin off takes its hooks off at once; on again
+/// waits for a restart.
+@test
+fn switch_off() ! FsError {
+    let cache = try temp_dir()
+    assert(init_manager(Toml.Table(LinkedMap()), 0, "test", cache.copy(), "/dev/null"))
+    let code = unsafe { mmap(0, usize.wrap(PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+    write_bytes(code, [0x48, 0x8D, 0x04, 0x37, 0xC3])
+    _ = unsafe { mprotect(code, usize.wrap(PAGE), PROT_READ | PROT_EXEC) }
+    let after_fn: extern "C" fn(u64, u64, u64) -> i32 = test_after
+    let after = unsafe { u64(after_fn.addr()) }
+    let running = test_plugin("Live")
+    _ = test_hook(running, HOOK_FUNCTION, code, (0, after, 0), 7)
+    assert(call2(code, 2, 3) == 12)
+    assert(native_switch("Live", false) == "Off. Restart Discord to unload it.")
+    assert(call2(code, 2, 3) == 5)
+    assert(read_mem(code, 5) == [0x48u8, 0x8D, 0x04, 0x37, 0xC3])
+    assert(native_switch("Live", true) == "Restart Discord to start it.")
+    assert(call2(code, 2, 3) == 5)
+    reset_manager()
+    try remove_dir_all(cache)
+}
+
+// A test plugin's capability: says who called with what, and its data.
+@export_c("cinder_native_test_capability", on_panic: -1)
+fn test_capability(data: u64, plugin: u64, plugin_len: u64, json: u64, json_len: u64, out: u64) -> i32 {
+    let got = text_at(json, json_len)
+    if got == "[0]" {
+        give_text(out, "no zeros")
+        return 1
+    }
+    give_text(out, "\{\"from\":\"{text_at(plugin, plugin_len)}\",\"got\":{got},\"data\":{data}\}")
+    return 0
+}
+
+/// A bus request from plugin `handle`: two texts, then `more` words.
+fn test_bus(handle: u64, op: u64, a: String, b: String, more: List<u64>) -> i64 {
+    let x = a.to_bytes()
+    let y = b.to_bytes()
+    var req: List<u64> = [ptr_bytes(x), u64(x.len()), ptr_bytes(y), u64(y.len())]
+    req.extend(more)
+    return request(handle, op, ptr_bytes_u64(req))
+}
+
+/// Calls capability `name` through plugin `handle`'s request.
+fn test_call(handle: u64, name: String, json: String) -> (i64, String) {
+    var out: List<u64> = [0, 0]
+    let rc = test_bus(handle, OP_BUS_CALL, name, json, [unsafe { u64(out.as_mut_ptr().addr()) }])
+    return (rc, take_text(out[0], out[1]))
+}
+
+/// A plugin's bus requests: a permission, a capability it provides and
+/// calls to it, a point it offers, and wants, emit and filter with nobody
+/// subscribed.
+@test
+fn bus_requests() {
+    assert(init_manager(Toml.Table(LinkedMap()), 0, "test", "/tmp", "/dev/null"))
+    let p = test_plugin("Busy")
+    assert(test_bus(p, OP_BUS_PERMISSION, "busy.read", "Read what Busy found", [1]) == 0)
+    assert(test_bus(p, OP_BUS_PERMISSION, "busy", "Read", [0]) == -1)
+    let added = bus.added_permissions().filter(|q| q.name == "busy.read")
+    assert(added.len() == 1 and added[0].description == "Read what Busy found")
+    let cap_fn: extern "C" fn(u64, u64, u64, u64, u64, u64) -> i32 = test_capability
+    let cap = unsafe { u64(cap_fn.addr()) }
+    assert(test_bus(p, OP_BUS_PROVIDE, "busy.echo", "busy.read", [cap, 42]) == 0)
+    assert(bus.provided().any(|q| q.0 == "busy.echo" and q.1 == "busy.read"))
+    assert(test_call(p, "busy.echo", "[1]") == (0, String(#"{"from":"","got":[1],"data":42}"#)))
+    assert(test_call(p, "busy.echo", "[0]") == (-1, String("no zeros")))
+    assert(test_call(p, "busy.missing", "[]").0 == -1)
+    assert(test_bus(p, OP_BUS_OFFER, "busy.found", "busy.read", []) == 0)
+    assert(bus.offered().any(|q| q.0 == "busy.found" and q.1 == "busy.read"))
+    assert(test_bus(p, OP_BUS_WANTS, "busy.found", "", []) == 0)
+    assert(test_bus(p, OP_BUS_EMIT, "busy.found", "[2]", []) == 0)
+    var out: List<u64> = [0, 0]
+    assert(test_bus(p, OP_BUS_FILTER, "busy.found", "[3]", [unsafe { u64(out.as_mut_ptr().addr()) }]) == 1)
+    assert(take_text(out[0], out[1]) == "[3]")
+    // A stopped plugin's capability fails rather than calling its code.
+    let root = lock()
+    unsafe {
+        let m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        cinder_native_store(m.value.plugins[0].status, 0)
+        _ = m.into_ptr()
+    }
+    unlock(root)
+    assert(test_call(p, "busy.echo", "[1]") == (-1, String("the plugin providing busy.echo isn't running")))
+    bus.reset()
+    reset_manager()
+}
+
+/// How long a start must last before it counts as good, for tests.
+fn test_settle(ns: u64) {
+    let root = lock()
+    unsafe {
+        var m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        m.value.settle_ns = ns
+        _ = m.into_ptr()
+    }
+    unlock(root)
+}
+
+// A stand-in for GPUI's dispatcher, whose `dispatch_on_main_thread` the
+// fixture's post_main finds: it runs the task at once through its vtable's
+// `run` (at 8), and counts the tasks in the dispatcher's first word.
+@export_c("cinder_native_test_dispatch", on_panic: 0)
+fn test_dispatch(me: u64, task: u64, priority: u64) -> u64 {
+    _ = priority
+    poke(me, peek(me) + 1)
+    unsafe {
+        let g = cinder_native_ptr(peek(peek(task) + 8)).to_fn<extern "C" fn(u64) -> i32>()
+        _ = g(task)
+    }
+    return 0
+}
+
+/// A task of Phoenix's own: marks itself run.
+@export_c("cinder_native_test_task", on_panic: 0)
+fn test_task(task: u64) -> i32 {
+    poke(task + HEADER, 1)
+    return 0
+}
+
+/// The fixture's targets, `[function,site,slot]`, which the test wrote to
+/// its config folder.
+fn test_targets(c: bus.Call) -> bus.Reply {
+    _ = c
+    return match read_text("{config_dir()}/targets") {
+        ok(t) => bus.Reply.Done(t ?? "[]"),
+        err(_) => bus.Reply.Failed("no targets"),
+    }
+}
+
+fn test_logged(log: String, line: String) -> u64 {
+    let text_ = match read_text(log) {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    var n: u64 = 0
+    for l in text_.split("\n") {
+        if l == line {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// What the fixture's three hooks give for (2, 3): 64, 105 and 1005 when
+/// they're in, 5 each when they're not.
+fn test_results(code: u64) -> (u64, u64, u64) {
+    return (call2(code, 2, 3), call2(code + 72, 2, 3), call2(peek(code + 136), 2, 3))
+}
+
+/// Calls capability `name` as Cinder: its answer, or "failed: " and why.
+fn test_bus_call(name: String, json: String) -> String {
+    return match bus.call(name, json.copy()) {
+        ok(v) => v,
+        err(why) => "failed: {why}",
+    }
+}
+
+/// A real plugin library, tests/native_fixture.calx built with the SDK,
+/// loaded and run as in Discord: its API table and text queries, a
+/// permission, capability and offer, hooks of every kind with before,
+/// replace and after callbacks, `Api.call`, post_main through a dispatcher
+/// made here, the locators on its own library, the Plugins page switch, and
+/// dev mode reloading it. `make test-native` builds the fixture first.
+@test
+fn fixture_plugin() ! FsError {
+    let fixture = "build/native_fixture.so"
+    assert(exists(fixture))
+    let config = try temp_dir()
+    test_config(config.copy())
+    let cache = "{config}/cache"
+    let log = "{config}/native.log"
+    try make_dir_all("{config}/plugins")
+    try write_text("{config}/plugins/Fixture.toml", "name = \"Fixture\"\nabi = 3\nversion = \"1.0.0\"\nauthors = [\"Ada\"]\ntrust = \"native\"\n")
+    try copy_file(fixture, "{config}/plugins/Fixture{library_ext()}")
+    try write_text("{config}/native.toml", "[plugins]\nFixture = true\n")
+    // add at 0 and 32: lea rax, [rdi + rsi]; ret. At 72: call [rip + d]
+    // through the slot at 128; ret. At 136, a slot of its own.
+    let code = unsafe { mmap(0, usize.wrap(PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+    var bytes: List<u8> = []
+    for at in [0u64, 32] {
+        while u64(bytes.len()) < at {
+            bytes.push(0xCC)
+        }
+        bytes.extend([0x48, 0x8D, 0x04, 0x37, 0xC3])
+    }
+    while bytes.len() < 72 {
+        bytes.push(0xCC)
+    }
+    bytes.extend([0xFF, 0x15, 128 - 78, 0, 0, 0, 0xC3])
+    write_bytes(code, bytes)
+    poke(code + 128, code + 32)
+    poke(code + 136, code + 32)
+    _ = unsafe { mprotect(code, usize.wrap(PAGE), PROT_READ | PROT_EXEC) }
+    try write_text("{config}/targets", "[{code},{code + 72},{code + 136}]")
+    assert(bus.provide("test.targets", "", test_targets))
+    // The dispatcher: its vtable (align 8 at 16, the method at 24) and the
+    // Arc it lives in, strong and weak counts before it.
+    let dispatch_fn: extern "C" fn(u64, u64, u64) -> u64 = test_dispatch
+    let dispatch = unsafe { u64(dispatch_fn.addr()) }
+    let vtable = unsafe { calloc(8, 8) }
+    poke(vtable + 16, 8)
+    poke(vtable + 24, dispatch)
+    let arc = unsafe { calloc(4, 8) }
+    poke(arc, 1)
+    poke(arc + 8, 1)
+    let me = arc + 16
+    let plan = match parse("[dispatch]\nvtable = {vtable}\nmain = 24\ntask_run = 8\ntask_vtable = 0\ntask_location = 8\ntask_secs = 16\ntask_nanos = 24\n") {
+        ok(t) => t,
+        err(_) => panic("the plan doesn't parse"),
+    }
+    assert(prepare_native(plan, 0, "e2e", cache.copy(), log.copy()))
+    test_settle(100000000)
+
+    // Started as Discord starts it.
+    assert(start_native() == 1)
+    assert(test_logged(log.copy(), "native plugin Fixture started") == 1)
+    assert(test_logged(log.copy(), "Fixture: name Fixture, build e2e, library Fixture{library_ext()}") == 1)
+    assert(test_logged(log.copy(), "Fixture: call gave 64") == 1)
+    assert(test_logged(log.copy(), "Fixture: located") == 1)
+    assert(test_results(code) == (64, 105, 1005))
+
+    // post_main: queued until Phoenix next posts a task of its own, which
+    // shows Cinder the dispatcher; then both run.
+    assert(test_logged(log.copy(), "Fixture: posted true") == 1)
+    assert(test_logged(log.copy(), "Fixture: ran on the main thread, app 0") == 0)
+    assert(peek(vtable + 24) != dispatch)
+    let run_fn: extern "C" fn(u64) -> i32 = test_task
+    let task_vtable = unsafe { calloc(2, 8) }
+    poke(task_vtable + 8, unsafe { u64(run_fn.addr()) })
+    let task = unsafe { calloc(1, HEADER + 8) }
+    poke(task, task_vtable)
+    unsafe {
+        let g = cinder_native_ptr(peek(vtable + 24)).to_fn<extern "C" fn(u64, u64, u64) -> u64>()
+        _ = g(me, task, 0)
+    }
+    assert(peek(task + HEADER) == 1)
+    assert(test_logged(log.copy(), "Fixture: ran on the main thread, app 0") == 1)
+    assert(peek(me) == 2 and peek(arc) == 2 and peek(vtable + 24) == dispatch)
+    // Once it's known, posting goes straight to it.
+    assert(test_bus_call("fixture.control", "\"post\"") == "true")
+    assert(peek(me) == 3 and test_logged(log.copy(), "Fixture: ran on the main thread, app 0") == 2)
+
+    // The bus.
+    assert(test_bus_call("fixture.echo", "[1]") == #"{"from":"","got":[1]}"#)
+    assert(bus.offered().any(|q| q.0 == "fixture.found" and q.1 == "fixture.read"))
+    assert(bus.added_permissions().any(|q| q.name == "fixture.read"))
+
+    // Its own unhook, then hooked again.
+    assert(test_bus_call("fixture.control", "\"unhook\"") == "true")
+    assert(test_results(code) == (5, 5, 5))
+    assert(read_mem(code + 72, 6) == [0xFFu8, 0x15, 128 - 78, 0, 0, 0] and peek(code + 136) == code + 32)
+    assert(test_bus_call("fixture.control", "\"hook\"") == "true")
+    assert(test_results(code) == (64, 105, 1005))
+
+    // Turned off on the Plugins page: its hooks come off and it's told.
+    let shown = native_list()
+    assert(shown.len() == 1 and shown[0].name == "Fixture" and shown[0].on and shown[0].running)
+    assert(native_switch("Fixture", false) == "Off. Restart Discord to unload it.")
+    assert(test_results(code) == (5, 5, 5))
+    assert((try read_text("{config}/fixture.stops")) == some(String("stopped\n")))
+    assert(not native_list()[0].running)
+    assert(test_bus_call("fixture.echo", "[1]") == "failed: the plugin providing fixture.echo isn't running")
+
+    // Dev mode: each build loads as a new copy and stops the one before.
+    let dev = "{config}/dev/Fixture"
+    try make_dir_all(dev.copy())
+    try copy_file(fixture, "{dev}/plugin{library_ext()}")
+    assert(native_dev(dev.copy(), "Fixture", 1) == "started")
+    assert(test_results(code) == (64, 105, 1005))
+    assert(native_dev(dev.copy(), "Fixture", 2) == "started")
+    assert(test_results(code) == (64, 105, 1005))
+    assert((try read_text("{config}/fixture.stops")) == some(String("stopped\nstopped\n")))
+    let dev_log = (try read_text("{dev}/log")) ?? ""
+    assert(dev_log.contains("Z info name Fixture, build e2e, library Fixture.1{library_ext()}\n"))
+    assert(dev_log.contains("Z info name Fixture, build e2e, library Fixture.2{library_ext()}\n"))
+    assert(dev_log.contains("Z info located\n"))
+    assert(native_dev(dev.copy(), "Fixture", 0) == "stopped")
+    assert(test_results(code) == (5, 5, 5))
+    assert(test_logged(log.copy(), "native plugin Fixture started from {dev} (dev, generation 2)") == 1)
+
+    // start_native's timer, then everything this process made.
+    unsafe { sleep(300000000) }
+    bus.reset()
+    reset_manager()
+    try remove_dir_all(config)
+}
+
+/// Frees the manager, for tests: its hook memory stays.
+fn reset_manager() {
+    let root = lock()
+    if root == 0 {
+        return
+    }
+    unsafe {
+        _ = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
+        cinder_native_set_state(0)
+    }
+}

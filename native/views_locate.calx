@@ -1,0 +1,738 @@
+module native.views_locate
+
+import native.elf.{Image, Range}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, Step, function_loading, functions_at, hexs, is_location, steps, steps_in, steps_wide}
+import native.x86.{decode}
+
+const R8: u8 = 8
+const R9: u8 = 9
+
+/// The file GPUI's `AnyView` lives in. Each view type `V` gets its own
+/// `any_view::render::<V>`, which unwraps a downcast with a `Location` in
+/// this file and updates the entity under `type_name::<V>()`.
+const VIEW_FILE: str = "gpui-pre/src/view.rs"
+
+/// Render closures are big: event handlers that update an entity are
+/// mostly smaller, and leaving them out keeps the scan short.
+const MIN_CLOSURE: u64 = 2048
+
+/// How far into a function its first entity update may be.
+const MAX_PREFIX: u64 = 4096
+
+/// One view type Phoenix can render through `AnyView`.
+pub struct ViewInfo {
+    /// `type_name::<V>()`, such as `discord_desktop_voice::voice::go_live::GoLiveModal`.
+    pub name: String
+    /// `any_view::render::<V>(out, view, window, cx)`, which writes the
+    /// view's `AnyElement` to `out`. Cinder hooks this one.
+    pub wrapper: u64
+    /// `<V as Render>::render`, or 0 when it was inlined.
+    pub render: u64
+}
+
+/// A function that draws an entity's UI outside `AnyView`, such as a
+/// modal's body: it updates the entity first and gives back an
+/// `AnyElement` through its return pointer, with the window and the app
+/// in rdx and rcx.
+pub struct ClosureInfo {
+    /// The entity's type name.
+    pub name: String
+    pub start: u64
+    pub size: u64
+}
+
+/// How view wrappers call GPUI's entity update: through a GOT slot, or
+/// directly.
+pub struct Update {
+    pub slot: u64
+    pub callee: u64
+}
+
+/// Whether `text` reads like a Rust type path: identifiers joined by `::`,
+/// with generics allowed.
+fn type_path(text: String) -> bool {
+    if not text.contains("::") or text.len() < 4 {
+        return false
+    }
+    for b in text.to_bytes() {
+        let allowed = (b >= 0x30 and b <= 0x39) or (b >= 0x41 and b <= 0x5A) or (b >= 0x61 and b <= 0x7A) or b == 0x5F or b == 0x3A or b == 0x3C or b == 0x3E or b == 0x2C or b == 0x20 or b == 0x26 or b == 0x27 or b == 0x28 or b == 0x29 or b == 0x5B or b == 0x5D or b == 0x3B
+        if not allowed {
+            return false
+        }
+    }
+    let first = text.to_bytes()[0]
+    return (first >= 0x61 and first <= 0x7A) or first == 0x5F
+}
+
+/// The register-loaded value `reg` got from the last step before `k` that
+/// set it, within `window` steps and without crossing a call.
+fn set_before(ss: List<Step>, k: usize, kind: u8, reg: u8, window: usize) -> u64? {
+    var j = k
+    var seen: usize = 0
+    while j > 0 and seen < window {
+        j -= 1
+        seen += 1
+        if ss[j].kind == CALL {
+            return none
+        }
+        if ss[j].kind == kind and ss[j].reg == reg {
+            return some(if kind == MOV_IMM { ss[j].disp } else { ss[j].target })
+        }
+    }
+    return none
+}
+
+/// The `Render::render` a view's update closure calls: the last direct call
+/// before the closure loads the `Location` of its `into_any_element`.
+fn render_in_closure(image: Image, closure: u64) -> u64 {
+    let ss = steps(image, closure)
+    for k in 0..ss.len() {
+        if ss[k].kind != LEA_RIP or not is_location(image, ss[k].target) {
+            continue
+        }
+        let path = location_path(image, ss[k].target)
+        if not path.ends_with(VIEW_FILE) {
+            continue
+        }
+        var j = k
+        while j > 0 {
+            j -= 1
+            if ss[j].kind == CALL {
+                if let f = image.function(ss[j].target) {
+                    if f.start == ss[j].target {
+                        return ss[j].target
+                    }
+                }
+                return 0
+            }
+        }
+    }
+    return 0
+}
+
+fn location_path(image: Image, slot: u64) -> String {
+    return image.text_at(image.u64_at(slot), usize.wrap(image.u64_at(slot + 8)))
+}
+
+/// A view's render wrapper in `f`: a call that gets a type name in rdx and
+/// rcx and the update closure's vtable in r9. Gives the view and how it
+/// calls the entity update.
+fn wrapper_in(image: Image, f: Range) -> (ViewInfo, Update)? {
+    let ss = steps_in(image, f)
+    for k in 0..ss.len() {
+        if ss[k].kind != CALL {
+            continue
+        }
+        let name_at = set_before(ss, k, LEA_RIP, RDX, 12) else continue
+        let len = set_before(ss, k, MOV_IMM, RCX, 12) else continue
+        let vtable = set_before(ss, k, LEA_RIP, R9, 12) else continue
+        if len == 0 or len > 512 {
+            continue
+        }
+        let name = image.text_at(name_at, usize.wrap(len))
+        if not type_path(name.copy()) {
+            continue
+        }
+        // A closure vtable: drop, size, align, then call_once, call_mut, call.
+        let call = image.u64_at(vtable + 0x20)
+        let callee = image.function(call) else continue
+        if callee.start != call {
+            continue
+        }
+        let view = ViewInfo { name: name, wrapper: f.start, render: render_in_closure(image, call) }
+        return some((view, Update { slot: ss[k].disp, callee: ss[k].target }))
+    }
+    return none
+}
+
+/// Every view type Phoenix renders through `AnyView`, sorted by name, and
+/// how their wrappers call the entity update.
+pub fn find_views(image: Image) -> (List<ViewInfo>, Update) {
+    var out: List<ViewInfo> = []
+    var votes: List<(u64, u64, u32)> = []
+    for f in functions_at(image, VIEW_FILE) {
+        if f.end - f.start > 2048 {
+            continue
+        }
+        if let found = wrapper_in(image, f) {
+            let v = found.0
+            if not out.any(|o| o.wrapper == v.wrapper) {
+                out.push(v)
+                var counted = false
+                for c in mut votes {
+                    if c.0 == found.1.slot and c.1 == found.1.callee {
+                        c.2 += 1
+                        counted = true
+                    }
+                }
+                if not counted {
+                    votes.push((found.1.slot, found.1.callee, 1))
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(b.name))
+    var best = Update { slot: 0, callee: 0 }
+    var most: u32 = 0
+    for c in votes {
+        if c.2 > most {
+            most = c.2
+            best = Update { slot: c.0, callee: c.1 }
+        }
+    }
+    return (out, best)
+}
+
+/// Whether one of the first steps keeps rdi, the return pointer, in a
+/// register or on the stack.
+fn saves_rdi(ss: List<Step>) -> bool {
+    var n: usize = 0
+    for s in ss {
+        if n >= 24 {
+            return false
+        }
+        if (s.kind == MOV_REG and s.base == RDI) or (s.kind == STORE and s.reg == RDI and s.base == RSP) {
+            return true
+        }
+        n += 1
+    }
+    return false
+}
+
+/// Whether some `ret` in `f` comes right after `mov %reg, %rax`, the
+/// frame's `add rsp` and its pops: how a function hands back the return
+/// pointer it kept.
+fn returns_saved(image: Image, f: Range) -> bool {
+    let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+    var p: usize = 0
+    while p < code.len() {
+        if code[p] != 0xC3 {
+            p += 1
+            continue
+        }
+        var q = p
+        var pops = 0
+        while q > 0 and pops < 8 {
+            if q >= 2 and code[q - 2] == 0x41 and code[q - 1] >= 0x58 and code[q - 1] <= 0x5F {
+                q -= 2
+            } else if code[q - 1] >= 0x58 and code[q - 1] <= 0x5F {
+                q -= 1
+            } else {
+                break
+            }
+            pops += 1
+        }
+        if q >= 7 and code[q - 7] == 0x48 and code[q - 6] == 0x81 and code[q - 5] == 0xC4 {
+            q -= 7
+        } else if q >= 4 and code[q - 4] == 0x48 and code[q - 3] == 0x83 and code[q - 2] == 0xC4 {
+            q -= 4
+        }
+        if q >= 3 and (code[q - 3] == 0x48 or code[q - 3] == 0x4C) and code[q - 2] == 0x89 and (code[q - 1] & 0xC7) == 0xC0 and code[q - 1] != 0xC0 {
+            return true
+        }
+        p += 1
+    }
+    return false
+}
+
+/// Functions that draw an entity's UI outside `AnyView`, named by the
+/// entity they update first, sorted by name and then biggest first.
+pub fn find_closures(image: Image, update: Update) -> List<ClosureInfo> {
+    var sites: List<u64> = []
+    if update.slot != 0 {
+        for r in image.rip_refs([update.slot]) {
+            let at = r.1 - 2
+            if image.u8_at(at) == 0xFF and image.u8_at(at + 1) == 0x15 {
+                sites.push(at)
+            }
+        }
+    } else if update.callee != 0 {
+        for r in image.branches_to([update.callee]) {
+            if image.u8_at(r.1) == 0xE8 {
+                sites.push(r.1)
+            }
+        }
+    }
+    sites.sort()
+    var out: List<ClosureInfo> = []
+    var last: u64 = 0
+    for site in sites {
+        let f = image.function(site) else continue
+        // Sites are sorted, so a function's first update comes first.
+        if f.start == last {
+            continue
+        }
+        last = f.start
+        let size = f.end - f.start
+        if size < MIN_CLOSURE or site - f.start > MAX_PREFIX {
+            continue
+        }
+        let ss = steps_wide(image, Range { start: f.start, end: site + 6 })
+        if ss.is_empty() or ss[ss.len() - 1].at != site or ss[ss.len() - 1].kind != CALL {
+            continue
+        }
+        let k = ss.len() - 1
+        let name_at = set_before(ss, k, LEA_RIP, RDX, 16) else continue
+        let len = set_before(ss, k, MOV_IMM, RCX, 16) else continue
+        if len == 0 or len > 512 {
+            continue
+        }
+        let name = image.text_at(name_at, usize.wrap(len))
+        if not type_path(name.copy()) or library_type(name.copy()) or not saves_rdi(ss) or not returns_saved(image, f) {
+            continue
+        }
+        out.push(ClosureInfo { name: name, start: f.start, size: size })
+    }
+    out.sort_by(|a, b| if a.name == b.name { b.size.cmp(a.size) } else { a.name.cmp(b.name) })
+    return out
+}
+
+/// Whether an entity's type is one of Rust's own, such as an `Option`
+/// some event handler updates: not something Discord draws.
+fn library_type(name: String) -> bool {
+    return name.starts_with("core::") or name.starts_with("alloc::") or name.starts_with("std::")
+}
+
+/// Thunks and `call_once` shims are this small: a `jmp`, or saving two
+/// registers around the call and dropping the captures after it.
+const SHIM_MAX: u64 = 0x60
+
+/// The data slots each closure is called through: closure vtables hold it,
+/// or a thunk that jumps to it, or a `call_once` shim that calls it with
+/// the same arguments. Hooking a slot is one aligned store, so it's safe
+/// while Phoenix runs. One list per closure, in order.
+pub fn closure_slots(image: Image, closures: List<ClosureInfo>) -> List<List<u64>> {
+    var starts: List<u64> = []
+    for c in closures {
+        starts.push(c.start)
+    }
+    var out: List<List<u64>> = []
+    for c in closures {
+        out.push(image.pointers_to(c.start))
+    }
+    starts.sort()
+    for r in image.branches_to(starts) {
+        let f = image.function(r.1) else continue
+        if f.end - f.start > SHIM_MAX or f.start == r.0 {
+            continue
+        }
+        for (i, c) in closures.enumerate() {
+            if c.start != r.0 {
+                continue
+            }
+            for s in image.pointers_to(f.start) {
+                if not out[i].contains(s) {
+                    out[i].push(s)
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// Where StyleRefinement keeps `visibility` and `opacity`, read from its
+/// Debug impl as native/ui_locate.calx reads the others: each field is
+/// printed with its name in rsi, the name's length in edx and the field's
+/// address in rcx. Zero for one not found.
+pub fn style_fields(image: Image) -> (u64, u64) {
+    let f = function_loading(image, "StyleRefinement") else return (0, 0)
+    let ss = steps_in(image, f)
+    var visibility: u64 = 0
+    var opacity: u64 = 0
+    for k in 0..ss.len() {
+        if ss[k].kind != LEA_RIP or ss[k].reg != RSI {
+            continue
+        }
+        var off: u64 = 0
+        var len: u64 = 0
+        let lo = if k >= 5 { k - 5 } else { 0 }
+        let hi = if k + 4 < ss.len() { k + 4 } else { ss.len() }
+        for j in lo..hi {
+            if ss[j].kind == LEA and ss[j].reg == RCX and off == 0 {
+                off = ss[j].disp
+            }
+            if j > k and ss[j].kind == MOV_IMM and ss[j].reg == RDX {
+                len = ss[j].disp
+            }
+        }
+        if off == 0 or len == 0 or len > 32 {
+            continue
+        }
+        let name = image.text_at(ss[k].target, usize.wrap(len))
+        if name == "visibility" and visibility == 0 {
+            visibility = off
+        } else if name == "opacity" and opacity == 0 {
+            opacity = off
+        }
+    }
+    return (visibility, opacity)
+}
+
+/// The function a vtable slot's thunk jumps to, or the slot's function.
+fn through_thunk(image: Image, addr: u64) -> u64 {
+    let f = image.function(addr) else return addr
+    let ss = steps_in(image, Range { start: addr, end: if f.end - addr > 16 { addr + 16 } else { f.end } })
+    if ss.len() > 0 and ss[0].at == addr and ss[0].kind == JUMP {
+        return ss[0].target
+    }
+    return addr
+}
+
+fn found_value(found: Found, key: str) -> u64? {
+    let prefix = "{key} = 0x"
+    for l in found.lines {
+        if l.starts_with(prefix.copy()) {
+            return u64.parse_radix(l[prefix.len()..].copy(), 16)
+        }
+    }
+    return none
+}
+
+/// The offset `cmpb $0xff, disp32(%rsi)` compares in `f`: where an
+/// `Interactivity` keeps its `Option<ElementId>`, 0xff meaning none.
+fn id_compare(image: Image, f: Range) -> u64 {
+    let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+    var p: usize = 0
+    while p + 7 <= code.len() {
+        if code[p] == 0x80 and code[p + 1] == 0xBE and code[p + 6] == 0xFF {
+            return u64(code[p + 2]) | (u64(code[p + 3]) << 8) | (u64(code[p + 4]) << 16) | (u64(code[p + 5]) << 24)
+        }
+        p += 1
+    }
+    return 0
+}
+
+/// `Div`'s own `request_layout` and `prepaint` and where its element id
+/// is, from the `Drawable<Div>` vtable `div_into_any` loads:
+/// [drop, size, align, inner_element, request_layout, prepaint, ...], each
+/// method a thunk that jumps to the generic `Drawable` method, which calls
+/// the `Div`'s.
+pub fn locate_elements(image: Image, gpui: Found, found: mut Found) -> bool {
+    let into_any = found_value(gpui, "div_into_any") else {
+        found.problems.push("elements: no div_into_any")
+        return false
+    }
+    for s in steps(image, into_any) {
+        if s.kind != LEA_RIP {
+            continue
+        }
+        let v = s.target
+        let size = image.u64_at(v + 8)
+        if size < 0x80 or size > 0x400 or image.u64_at(v + 16) != 8 or not image.is_function_start(image.u64_at(v)) {
+            continue
+        }
+        // inner_element: `lea off(%rdi), %rax; ret`.
+        var inner: u64 = 0
+        for t in steps(image, image.u64_at(v + 0x18)) {
+            if t.kind == LEA and t.base == RDI {
+                inner = t.disp
+            }
+        }
+        let layout = through_thunk(image, image.u64_at(v + 0x20))
+        let prepaint = through_thunk(image, image.u64_at(v + 0x28))
+        let lf = image.function(layout) else continue
+        let pf = image.function(prepaint) else continue
+        let id = id_compare(image, lf)
+        var div_layout: u64 = 0
+        let ls = steps_wide(image, lf)
+        for k in 0..ls.len() {
+            if ls[k].kind != CALL {
+                continue
+            }
+            var j = k
+            var back = 0
+            while j > 0 and back < 10 {
+                j -= 1
+                back += 1
+                if ls[j].kind == CALL {
+                    break
+                }
+                if ls[j].kind == LEA and ls[j].reg == RSI and ls[j].disp == inner {
+                    div_layout = ls[k].target
+                }
+            }
+            if div_layout != 0 {
+                break
+            }
+        }
+        var div_prepaint: u64 = 0
+        let ps = steps_wide(image, pf)
+        for k in 0..ps.len() {
+            if ps[k].kind != CALL {
+                continue
+            }
+            var r8 = false
+            var r9 = false
+            var rdi = false
+            var j = k
+            var back = 0
+            while j > 0 and back < 10 {
+                j -= 1
+                back += 1
+                if ps[j].kind == CALL {
+                    break
+                }
+                if ps[j].kind == LEA and ps[j].base == RSP {
+                    r8 = r8 or ps[j].reg == R8
+                    r9 = r9 or ps[j].reg == R9
+                    rdi = rdi or ps[j].reg == RDI
+                }
+            }
+            if r8 and r9 and rdi {
+                div_prepaint = ps[k].target
+            }
+        }
+        if inner == 0 or id == 0 or div_layout == 0 or div_prepaint == 0 {
+            continue
+        }
+        // Both are called only through one GOT slot each, which is what
+        // Cinder hooks.
+        let layout_slots = image.pointers_to(div_layout)
+        let prepaint_slots = image.pointers_to(div_prepaint)
+        if layout_slots.len() != 1 or prepaint_slots.len() != 1 {
+            found.problems.push("elements: Div's request_layout or prepaint isn't called through one slot")
+            return false
+        }
+        found.lines.push("div_vtable = {hexs(v)}")
+        found.lines.push("div_inner = {hexs(inner)}")
+        found.lines.push("div_layout = {hexs(div_layout)}")
+        found.lines.push("div_prepaint = {hexs(div_prepaint)}")
+        found.lines.push("layout_slot = {hexs(layout_slots[0])}")
+        found.lines.push("prepaint_slot = {hexs(prepaint_slots[0])}")
+        found.lines.push("id_offset = {hexs(id)}")
+        return true
+    }
+    found.problems.push("elements: Div's request_layout and prepaint not found")
+    return false
+}
+
+/// The channel header's toolbar: the function in the workspace's
+/// nav/toolbar.rs that sets the `tb-toolbar` element id and writes its
+/// element through rdi, called from one place through one GOT slot. Gives
+/// the slot and the function.
+fn header_part(image: Image) -> (u64, u64)? {
+    let f = function_loading(image, "tb-toolbar") else return none
+    let ss = steps_in(image, f)
+    if not ss.any(|s| s.kind == LEA_RIP and is_location(image, s.target) and location_path(image, s.target).ends_with("nav/toolbar.rs")) {
+        return none
+    }
+    if not saves_rdi(steps_wide(image, f)) {
+        return none
+    }
+    let slots = image.pointers_to(f.start)
+    if slots.len() != 1 or image.rip_refs([slots[0]]).len() != 1 {
+        return none
+    }
+    return some((slots[0], f.start))
+}
+
+/// The plan's `[views]` table:
+/// - `list`: every view, as `"slot wrapper name"`, where `slot` is the
+///   one GOT slot `AnyView` gets the view's render wrapper from.
+/// - `closures`: every render closure, as `"start slot,slot,... name"`.
+/// - `parts`: functions that build a piece of a view, called through one
+///   GOT slot, as `"slot function name"`. native/views.calx knows each
+///   part's arguments by its name.
+/// - Div's element functions and slots, and two style offsets.
+pub fn locate_views(image: Image, gpui: Found, found: mut Found) -> bool {
+    let both = find_views(image)
+    let views = both.0
+    if views.is_empty() {
+        found.problems.push("views: no view render wrappers found")
+        return false
+    }
+    var list = String("list = [\n")
+    var count = 0
+    for v in views {
+        let slots = image.pointers_to(v.wrapper)
+        if slots.len() != 1 {
+            continue
+        }
+        list.push_str("  \"{hexs(slots[0])} {hexs(v.wrapper)} {v.name}\",\n")
+        count += 1
+    }
+    list.push_str("]")
+    found.lines.push("count = {count}")
+    found.lines.push(list)
+    let closures = find_closures(image, both.1)
+    let slots = closure_slots(image, closures)
+    var cl = String("closures = [\n")
+    for (i, c) in closures.enumerate() {
+        if slots[i].is_empty() {
+            continue
+        }
+        var joined = String()
+        for s in slots[i] {
+            if not joined.is_empty() {
+                joined.push_str(",")
+            }
+            joined.push_str(hexs(s))
+        }
+        cl.push_str("  \"{hexs(c.start)} {joined} {c.name}\",\n")
+    }
+    cl.push_str("]")
+    found.lines.push(cl)
+    var parts = String("parts = [\n")
+    if let h = header_part(image) {
+        parts.push_str("  \"{hexs(h.0)} {hexs(h.1)} channel_header\",\n")
+    } else {
+        found.problems.push("views: the channel header's toolbar not found")
+    }
+    parts.push_str("]")
+    found.lines.push(parts)
+    let style = style_fields(image)
+    found.lines.push("style_visibility = {hexs(style.0)}")
+    found.lines.push("style_opacity = {hexs(style.1)}")
+    _ = locate_elements(image, gpui, mut found)
+    locate_layer(image, mut found)
+    return true
+}
+
+fn le32(bytes: List<u8>, at: usize) -> u32 {
+    return u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16) | (u32(bytes[at + 3]) << 24)
+}
+
+/// `Window::defer_draw`, which `Deferred`'s prepaint in elements/deferred.rs
+/// calls as `defer_draw(window, &child, offset, priority, &None)`: the
+/// window moved from r9 to rdi and the clip's address put in rcx just
+/// before the call.
+fn defer_draw_fn(image: Image) -> u64? {
+    var found: List<u64> = []
+    for f in functions_at(image, "elements/deferred.rs") {
+        let ss = steps_wide(image, f)
+        for k in 0..ss.len() {
+            if ss[k].kind != CALL {
+                continue
+            }
+            var window = false
+            var clip = false
+            var j = k
+            var back = 0
+            while j > 0 and back < 12 {
+                j -= 1
+                back += 1
+                if ss[j].kind == CALL {
+                    break
+                }
+                window = window or (ss[j].kind == MOV_REG and ss[j].reg == RDI and ss[j].base == R9)
+                clip = clip or (ss[j].kind == LEA and ss[j].reg == RCX and ss[j].base == RSP)
+            }
+            let t = ss[k].target
+            if window and clip and image.is_function_start(t) and not found.contains(t) {
+                found.push(t)
+            }
+        }
+    }
+    return if found.len() == 1 { some(found[0]) } else { none }
+}
+
+/// What Cinder needs to draw a dialog over the whole window
+/// (native/views.calx `draw_layer`), in one pass over .text:
+/// - `defer_draw`: `Window::defer_draw`.
+/// - `viewport`: where a Window keeps its viewport's size. Every inlined
+///   `viewport_size()` marks the view first with `movw $0x101, mark(%reg)`
+///   and then reads the size at `viewport(%reg)`; the most common pair wins.
+/// - `occlude`: the Interactivity byte that makes a Div's hitbox block the
+///   mouse for what's under it, the one `should_insert_hitbox` tests first
+///   as `cmpb $0, d(%rdi); mov $1, %al; jne`, and `.occlude()` sets with
+///   `movb $1, d(%rax)`.
+/// x86-64 SysV only: these are GPUI's Rust calling convention there.
+fn locate_layer(image: Image, found: mut Found) {
+    if image.arch != "x86_64" or image.abi != "sysv" {
+        return
+    }
+    let draw = defer_draw_fn(image) else {
+        found.problems.push("layer: Window::defer_draw not found")
+        return
+    }
+    let text = image.section(".text") else return
+    let start = usize.wrap(text.offset)
+    let end = start + usize.wrap(text.size)
+    var pairs: List<u64> = []
+    var counts: List<u64> = []
+    var tests: List<u64> = []
+    var i = start
+    while i + 32 < end {
+        let b0 = image.bytes[i]
+        if b0 == 0x80 and image.bytes[i + 1] == 0xBF and image.bytes[i + 6] == 0 and image.bytes[i + 7] == 0xB0 and image.bytes[i + 8] == 1 and (image.bytes[i + 9] == 0x75 or (image.bytes[i + 9] == 0x0F and image.bytes[i + 10] == 0x85)) {
+            let d = u64(le32(image.bytes, i + 2))
+            if image.is_function_start(text.addr + u64(i - start)) and not tests.contains(d) {
+                tests.push(d)
+            }
+            i += 1
+            continue
+        }
+        if b0 != 0x66 {
+            i += 1
+            continue
+        }
+        var p = i + 1
+        if (image.bytes[p] & 0xF0) == 0x40 {
+            p += 1
+        }
+        let m = u32(image.bytes[p + 1])
+        if image.bytes[p] != 0xC7 or (m >> 6) != 2 or ((m >> 3) & 7) != 0 {
+            i += 1
+            continue
+        }
+        var q = p + 2
+        if (m & 7) == 4 {
+            q += 1
+        }
+        if image.bytes[q + 4] != 1 or image.bytes[q + 5] != 1 {
+            i += 1
+            continue
+        }
+        let mark = u64(le32(image.bytes, q))
+        let next = q + 6
+        let insn = decode(image.bytes, next)
+        let m2 = u32(insn.modrm)
+        if insn.len == 0 or not insn.has_modrm or insn.rip_disp_at != 0 or (m2 >> 6) != 2 {
+            i += 1
+            continue
+        }
+        var d = next + insn.opcode_at + 2
+        if (m2 & 7) == 4 {
+            d += 1
+        }
+        let key = (mark << 32) | (u64(le32(image.bytes, d)) & ~(7))
+        var known = false
+        for (n, k) in pairs.enumerate() {
+            if k == key {
+                counts[n] += 1
+                known = true
+            }
+        }
+        if not known and pairs.len() < 64 {
+            pairs.push(key)
+            counts.push(1)
+        }
+        i = next
+    }
+    var best: usize = 0
+    var total: u64 = 0
+    for (n, c) in counts.enumerate() {
+        total += c
+        if c > counts[best] {
+            best = n
+        }
+    }
+    if pairs.is_empty() or counts[best] < 16 or counts[best] * 2 < total {
+        found.problems.push("layer: the viewport's size not found")
+        return
+    }
+    let viewport = pairs[best] & 0xFFFFFFFF
+    if tests.len() != 1 or tests[0] == 0 or tests[0] > 0x2000 {
+        found.problems.push("layer: the hitbox's mouse behaviour not found")
+        return
+    }
+    let occlude = tests[0]
+    let sets = image.find_bytes(".text", [0xC6, 0x80, u8.wrap(occlude), u8.wrap(occlude >> 8), 0, 0, 1])
+    if sets.len() < 2 {
+        found.problems.push("layer: nothing sets the hitbox to block the mouse")
+        return
+    }
+    found.lines.push("defer_draw = {hexs(draw)}")
+    found.lines.push("viewport = {hexs(viewport)}")
+    found.lines.push("occlude = {hexs(occlude)}")
+}

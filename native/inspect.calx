@@ -1,0 +1,305 @@
+module native.inspect
+
+// The inspector's data: the views and elements on screen, with their names,
+// ids and bounds, for finding what to hook (docs/plugins/devtools.md).
+//
+// The views hooks (native/views*.calx) report what they see drawn to a
+// `Recorder`. A keeper thread holds the latest of each and, while a plugin
+// subscribes to `devtools.frame`, sends it the screen a few times a second.
+// With no subscriber, `recording()` is one atomic load and the hooks report
+// nothing, so the inspector costs nothing when it's closed.
+
+import native.bus
+import std.json.{Json, parse}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+
+/// The point the screen goes to.
+pub const POINT: str = "devtools.frame"
+/// What a plugin needs to subscribe to it.
+pub const PERMISSION: str = "devtools.inspect"
+
+/// How often the keeper sends the screen, at most.
+const EMIT_MS: u64 = 250
+/// How long something not drawn again stays listed. GPUI reuses cached
+/// views without drawing them, so what wasn't drawn may still be there.
+const KEEP_MS: u64 = 3000
+/// The most views and elements one frame lists, each.
+const LIMIT: usize = 4000
+
+const VIEW: u8 = 1
+const ELEMENT: u8 = 2
+const FRAME: u8 = 3
+
+/// A rectangle in the window, in GPUI's logical pixels.
+pub struct Bounds {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+struct Rec {
+    kind: u8
+    /// A view's Rust type, or an element's id.
+    name: String
+    /// A view's entity id, or for an element the entity of the view it's in (0 if unknown).
+    entity: u64
+    bounds: Bounds
+}
+
+/// Where hooks report what they see. Copies send to the same keeper.
+pub struct Recorder {
+    to: Sender<Rec>
+}
+
+/// Whether a plugin is inspecting. Hooks check it before they report.
+pub fn recording() -> bool {
+    return bus.wants(POINT)
+}
+
+impl Recorder {
+    /// A view was drawn: its Rust type name, entity id and bounds.
+    pub fn view(mut self, type_name: String, entity: u64, bounds: Bounds) {
+        self.to.send(Rec { kind: VIEW, name: type_name.copy(), entity: entity, bounds: bounds })
+    }
+
+    /// An element with an id was laid out: the id, the entity of the view
+    /// it's in (0 if unknown) and its bounds.
+    pub fn element(mut self, id: String, view: u64, bounds: Bounds) {
+        self.to.send(Rec { kind: ELEMENT, name: id.copy(), entity: view, bounds: bounds })
+    }
+
+    /// The window finished a frame.
+    pub fn frame(mut self) {
+        self.to.send(Rec { kind: FRAME, name: String(), entity: 0, bounds: Bounds { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } })
+    }
+}
+
+/// Devtools' start-up, from native/inject.calx: offers `devtools.frame`.
+/// Its permission is in native/host_perms.calx.
+pub fn start_devtools() {
+    _ = bus.offer(String(POINT), String(PERMISSION))
+}
+
+/// Starts a keeper and gives the recorder that feeds it. The views hooks
+/// call it once at their start and keep it in their state.
+pub fn recorder() -> Recorder {
+    let recs = Receiver<Rec>()
+    let to = recs.sender()
+    _ = unsafe { Thread.spawn(Keeper { recs: recs }) }
+    return Recorder { to: to }
+}
+
+struct Seen {
+    rec: Rec
+    at_ms: u64
+}
+
+struct Keeper {
+    recs: Receiver<Rec>
+}
+
+impl Task for Keeper {
+    fn run(own self) {
+        var recs = self.recs
+        let t0 = unsafe { Instant.now() }
+        var seen = Map<String, Seen>()
+        var dirty = false
+        var last_emit: u64 = 0
+        loop {
+            let before = unsafe { Instant.now() }.nanos_since(t0) / 1000000
+            var first = unsafe { recs.wait_for(EMIT_MS * 1000000) }
+            let waited = unsafe { Instant.now() }.nanos_since(t0) / 1000000 - before
+            if first == none and not recording() {
+                // Nobody looks, so the hooks report nothing: keep nothing and
+                // sleep until one does, or until every recorder is gone.
+                seen = Map<String, Seen>()
+                dirty = false
+                first = recs.wait()
+                if first == none {
+                    return
+                }
+            } else if first == none and waited < EMIT_MS / 2 {
+                // `wait_for` gave up early: every recorder is gone.
+                return
+            }
+            var batch: List<Rec> = []
+            if let r = first {
+                batch.push(r)
+                while let more = recs.next() {
+                    batch.push(more)
+                }
+            }
+            let now = unsafe { Instant.now() }.nanos_since(t0) / 1000000
+            for r in batch {
+                if r.kind == FRAME {
+                    continue
+                }
+                let key = key_of(r)
+                seen.insert(key, Seen { rec: r.copy(), at_ms: now })
+                dirty = true
+            }
+            if dirty and now >= last_emit + EMIT_MS {
+                bus.emit(String(POINT), frame_json(mut seen, now))
+                last_emit = now
+                dirty = false
+            }
+        }
+    }
+}
+
+/// One entry per view, and per element id at each place it's drawn, since
+/// list rows share ids.
+fn key_of(r: Rec) -> String {
+    if r.kind == VIEW {
+        return "v{r.entity}"
+    }
+    return "e{r.name}@{r.bounds.x},{r.bounds.y}"
+}
+
+/// The screen as `devtools.frame` sends it, dropping what's gone stale.
+fn frame_json(seen: mut Map<String, Seen>, now: u64) -> String {
+    var stale: List<String> = []
+    var views: List<(String, Seen)> = []
+    var elements: List<(String, Seen)> = []
+    for (key, s) in seen {
+        if now > s.at_ms + KEEP_MS {
+            stale.push(key.copy())
+        } else if s.rec.kind == VIEW {
+            views.push((key.copy(), s.copy()))
+        } else {
+            elements.push((key.copy(), s.copy()))
+        }
+    }
+    for key in stale {
+        _ = seen.remove(key)
+    }
+    return frame_text(views, elements, now)
+}
+
+/// Top to bottom, then left to right, as a reader scans the window.
+fn by_place(items: mut List<(String, Seen)>) {
+    items.sort_by(|a, b| {
+        let by_y = a.1.rec.bounds.y.total_cmp(b.1.rec.bounds.y)
+        if by_y != Ordering.Equal { by_y } else { a.1.rec.bounds.x.total_cmp(b.1.rec.bounds.x) }
+    })
+}
+
+fn frame_text(views: own List<(String, Seen)>, elements: own List<(String, Seen)>, now: u64) -> String {
+    var vs = views
+    var es = elements
+    by_place(mut vs)
+    by_place(mut es)
+    var out = String("\{\"views\":[")
+    for (i, v) in vs.enumerate() {
+        if i >= LIMIT {
+            break
+        }
+        if i > 0 {
+            out.push_str(",")
+        }
+        let r = v.1.rec.copy()
+        out.push_str("\{\"name\":{Json.Str(short_name(r.name))},\"type\":{Json.Str(r.name.copy())},\"entity\":\"{r.entity}\",\"bounds\":{bounds_json(r.bounds)},\"age_ms\":{now - v.1.at_ms}\}")
+    }
+    out.push_str("],\"elements\":[")
+    for (i, e) in es.enumerate() {
+        if i >= LIMIT {
+            break
+        }
+        if i > 0 {
+            out.push_str(",")
+        }
+        let r = e.1.rec.copy()
+        out.push_str("\{\"id\":{Json.Str(r.name.copy())},\"view\":\"{r.entity}\",\"bounds\":{bounds_json(r.bounds)},\"age_ms\":{now - e.1.at_ms}\}")
+    }
+    out.push_str("]\}")
+    return out
+}
+
+fn bounds_json(b: Bounds) -> String {
+    return "[{b.x},{b.y},{b.w},{b.h}]"
+}
+
+/// A type's last path segment without generic arguments:
+/// `a::b::Picker<c::D>` is `Picker`.
+pub fn short_name(type_name: String) -> String {
+    var base = type_name.copy()
+    if let lt = base.find("<") {
+        base = base[0..lt].copy()
+    }
+    if let at = base.find_last("::") {
+        return base[at + 2..].copy()
+    }
+    return base
+}
+
+@test
+fn names() {
+    assert(short_name("discord_desktop_friends::nav::friends::FriendsPage") == "FriendsPage")
+    assert(short_name("mana::picker::Picker<gpui::app::Entity<x::Y>>") == "Picker")
+    assert(short_name("Plain") == "Plain")
+}
+
+@test
+fn frames() {
+    var seen = Map<String, Seen>()
+    let a = Rec { kind: ELEMENT, name: "add-friend-send", entity: 7, bounds: Bounds { x: 10.0, y: 40.0, w: 80.0, h: 32.0 } }
+    let b = Rec { kind: VIEW, name: "discord_desktop_friends::nav::friends::FriendsPage", entity: 7, bounds: Bounds { x: 0.0, y: 0.0, w: 900.0, h: 700.0 } }
+    let old = Rec { kind: ELEMENT, name: "gone \"quoted\"", entity: 0, bounds: Bounds { x: 1.0, y: 1.0, w: 1.0, h: 1.0 } }
+    seen.insert(key_of(a), Seen { rec: a.copy(), at_ms: 5000 })
+    seen.insert(key_of(b), Seen { rec: b.copy(), at_ms: 5100 })
+    seen.insert(key_of(old), Seen { rec: old.copy(), at_ms: 100 })
+    let text = frame_json(mut seen, 5200)
+    assert(seen.len() == 2)
+    let v = match parse(text) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+    assert(text_at(v, "/views/0/name") == "FriendsPage")
+    assert(text_at(v, "/views/0/entity") == "7")
+    assert(text_at(v, "/elements/0/id") == "add-friend-send")
+    assert(text_at(v, "/elements/0/age_ms") == "200")
+    assert(text_at(v, "/elements/0/bounds/2").starts_with("80"))
+    assert(text_at(v, "/elements/1") == "")
+}
+
+@test
+fn through_the_bus() ! String {
+    start_devtools()
+    var rec = recorder()
+    assert(not recording())
+    var jobs = Receiver<bus.Job>()
+    let slot = bus.attach("inspector", [String(PERMISSION)], [String(POINT)], jobs.sender())
+    assert(slot >= 0)
+    try bus.subscribe(slot, String(POINT))
+    assert(recording())
+    rec.view("discord_desktop_friends::nav::friends::FriendsPage", 42, Bounds { x: 0.0, y: 0.0, w: 640.0, h: 480.0 })
+    rec.element("add-friend-send", 42, Bounds { x: 20.0, y: 30.0, w: 90.0, h: 32.0 })
+    rec.frame()
+    let job = unsafe { jobs.wait_for(2000000000) } else fail "no frame within 2 s"
+    bus.taken(slot)
+    assert(job.kind == bus.JOB_EVENT)
+    assert(job.name == POINT)
+    let v = match parse(job.json.copy()) {
+        ok(j) => j,
+        err(e) => fail "not JSON: {e}",
+    }
+    assert(text_at(v, "/views/0/name") == "FriendsPage")
+    assert(text_at(v, "/elements/0/id") == "add-friend-send")
+    bus.detach(slot)
+    assert(not recording())
+    // Without a recorder the keeper ends.
+    rec.to.close()
+    unsafe { sleep(600000000) }
+    bus.reset()
+}
+
+/// The value at `path` as text, for tests: "" when it's missing.
+fn text_at(v: Json, path: String) -> String {
+    let found = v.pointer(path) else return String()
+    if let s = found.as_str() {
+        return s
+    }
+    return "{found}"
+}

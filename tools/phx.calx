@@ -1,0 +1,330 @@
+module tools.phx
+
+import native.elf.{Image}
+import native.locate.{calls, functions_at, steps_in}
+import native.plan.{plan}
+import native.x86.{decode}
+import std.env.{args}
+import tools.atlas
+import std.process.{Command}
+import std.time.{Instant}
+
+fn hexu(x: u64) -> String {
+    return "0x{x:x}"
+}
+
+fn parse_addr(text: String) -> u64 ! String {
+    let digits = if text.starts_with("0x") { text[2..].copy() } else { text.copy() }
+    let n = u64.parse_radix(digits, 16) else fail "bad address {text}"
+    return n
+}
+
+fn main() ! String {
+    let argv = args()
+    if argv.len() < 2 {
+        fail "usage: phx BINARY (info|str TEXT|loc TEXT|xref ADDR|at PATH|func ADDR|callers ADDR|dis ADDR|ptrs ADDR|words ADDR [N]|fields ADDR|plan|atlas DIR)"
+    }
+    let t0 = unsafe { Instant.now() }
+    let image = try Image.open(argv[0])
+    println("loaded in {ms(t0)} ms, build {image.build_id}, {image.starts.len()} functions, {image.pointers.len()} pointers")
+    match argv[1] {
+        "info" => {
+            for s in image.sections {
+                println("{s.name} {hexu(s.addr)} {hexu(s.size)}")
+            }
+        },
+        "str" => {
+            let t1 = unsafe { Instant.now() }
+            let hits = image.find_bytes(".rodata", argv[2].to_bytes())
+            println("{hits.len()} hits in {ms(t1)} ms")
+            for h in hits {
+                println("  {hexu(h)} ptrs={image.pointers_to(h).len()}")
+            }
+        },
+        "xref" => {
+            let target = try parse_addr(argv[2])
+            let t1 = unsafe { Instant.now() }
+            let refs = image.rip_refs([target])
+            println("{refs.len()} refs in {ms(t1)} ms")
+            for r in refs {
+                let f = image.function(r.1)
+                let fs = if let range = f { "{hexu(range.start)}..{hexu(range.end)}" } else { "?" }
+                println("  {hexu(r.1)} in {fs}")
+            }
+        },
+        "loc" => {
+            let needle = argv[2].to_bytes()
+            let hits = image.find_bytes(".rodata", needle.copy())
+            var slots: List<u64> = []
+            for h in hits {
+                let lo = if h > 512 { h - 512 } else { 0 }
+                for pair in image.pointers_into(lo, h + 1) {
+                    let len = image.u64_at(pair.1 + 8)
+                    if pair.0 + len >= h + u64(needle.len()) and len < 4096 {
+                        let line = image.u32_at(pair.1 + 16)
+                        let col = image.u32_at(pair.1 + 20)
+                        println("  slot {hexu(pair.1)} line {line}:{col} {image.text_at(pair.0, usize.wrap(len))}")
+                        slots.push(pair.1)
+                    }
+                }
+            }
+            slots.sort()
+            let t1 = unsafe { Instant.now() }
+            let refs = image.rip_refs(slots)
+            println("{refs.len()} refs in {ms(t1)} ms")
+            for r in refs {
+                let fs = if let range = image.function(r.1) { "{hexu(range.start)}..{hexu(range.end)}" } else { "?" }
+                println("  {hexu(r.0)} <- {hexu(r.1)} in {fs} line {image.u32_at(r.0 + 16)}")
+            }
+        },
+        "lens" => {
+            let a = try parse_addr(argv[2])
+            let range = image.function(a) else fail "no function"
+            let code = image.slice_at(range.start, usize.wrap(range.end - range.start))
+            var i: usize = 0
+            while i < code.len() {
+                let insn = decode(code, i)
+                if insn.len == 0 {
+                    println("BAD {hexu(range.start + u64(i))}")
+                    break
+                }
+                println("{(range.start + u64(i)):x}")
+                i += insn.len
+            }
+        },
+        "dis" => {
+            let a = try parse_addr(argv[2])
+            let range = image.function(a) else fail "no function"
+            let listing = match Command.new("objdump").args(["-d", "--no-show-raw-insn", "--start-address={hexu(range.start)}", "--stop-address={hexu(range.end)}", argv[0].copy()]).read() {
+                ok(t) => t,
+                err(_) => fail "objdump failed",
+            }
+            for line in listing.lines() {
+                let insn = line.trim()
+                if insn.is_empty() or not insn.contains(":\t") {
+                    continue
+                }
+                println("{insn}{annotate(image, insn)}")
+            }
+        },
+        "ptrs" => {
+            let target = try parse_addr(argv[2])
+            for slot in image.pointers_to(target) {
+                let refs = image.rip_refs([slot])
+                println("  slot {hexu(slot)} {describe(image, slot)} refs={refs.len()}")
+                for r in refs {
+                    let fs = if let range = image.function(r.1) { "{hexu(range.start)}..{hexu(range.end)}" } else { "?" }
+                    println("    {hexu(r.1)} in {fs}")
+                }
+            }
+        },
+        "words" => {
+            let a = try parse_addr(argv[2])
+            let n = if argv.len() > 3 { usize.parse(argv[3]) ?? 8 } else { 8 }
+            for k in 0..n {
+                let at = a + u64(k) * 8
+                let w = image.u64_at(at)
+                var note = String("")
+                if let r = image.function(w) {
+                    if r.start == w {
+                        note = "fn {r.end - r.start}b"
+                    }
+                }
+                println("  {hexu(at)}: {hexu(w)} {note}")
+            }
+        },
+        "fields" => {
+            let a = try parse_addr(argv[2])
+            try print_fields(image, argv[0].copy(), a, "", 0, 2)
+        },
+        "plan" => {
+            let t1 = unsafe { Instant.now() }
+            let result = plan(image)
+            println(result.0)
+            for p in result.1 {
+                println("# problem: {p}")
+            }
+            println("# located in {ms(t1)} ms")
+        },
+        "atlas" => {
+            let out = if argv.len() > 2 { argv[2].copy() } else { "docs/plugins/atlas" }
+            try atlas.run(image, argv[0].copy(), out)
+        },
+        "at" => {
+            for f in functions_at(image, argv[2].copy()) {
+                let ss = steps_in(image, f)
+                let cs = calls(ss)
+                let first = if cs.is_empty() { 0u64 } else { ss[cs[0]].target }
+                println("{hexu(f.start)}..{hexu(f.end)} first call {hexu(first)}")
+            }
+        },
+        "func" => {
+            let a = try parse_addr(argv[2])
+            if let range = image.function(a) {
+                println("{hexu(range.start)}..{hexu(range.end)}")
+            } else {
+                println("no function")
+            }
+        },
+        "callers" => {
+            let target = try parse_addr(argv[2])
+            let t1 = unsafe { Instant.now() }
+            let refs = image.branches_to([target])
+            println("{refs.len()} branches in {ms(t1)} ms")
+            for r in refs {
+                let f = image.function(r.1)
+                let fs = if let range = f { hexu(range.start) } else { "?" }
+                println("  {hexu(r.1)} in {fs}")
+            }
+        },
+        _ => fail "unknown command",
+    }
+}
+
+fn ms(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+/// What an objdump line refers to: a call's callee size, or the string or
+/// panic Location a RIP-relative operand points at.
+fn annotate(image: Image, insn: String) -> String {
+    if let at = insn.find("# ") {
+        let t = hex_of(insn[at + 2..].trim().split(" ")[0].copy()) else return ""
+        return "    ; {describe(image, t)}"
+    }
+    if insn.contains("call") or insn.contains("\tj") {
+        let parts = insn.split_whitespace()
+        if parts.len() >= 3 {
+            let t = hex_of(parts[2].copy()) else return ""
+            if let f = image.function(t) {
+                if f.start == t {
+                    return "    ; fn {f.end - f.start}b"
+                }
+            }
+        }
+    }
+    return ""
+}
+
+fn describe(image: Image, t: u64) -> String {
+    let ro = image.section(".rodata") else return ""
+    if t >= ro.addr and t < ro.addr + ro.size {
+        return "\"{printable(image.slice_at(t, 60))}\""
+    }
+    let rel = image.section(".data.rel.ro") else return ""
+    if t >= rel.addr and t < rel.addr + rel.size {
+        let p = image.u64_at(t)
+        let len = image.u64_at(t + 8)
+        if p >= ro.addr and p < ro.addr + ro.size and len > 0 and len < 400 {
+            let text = image.text_at(p, usize.wrap(len))
+            let line = image.u32_at(t + 16)
+            if line > 0 and line < 100000 and text.ends_with(".rs") {
+                let short = if let cut = text.find("/src/") { text[cut + 5..].copy() } else { text.copy() }
+                let crate_name = crate_of(text)
+                return "loc {crate_name}/{short}:{line}:{image.u32_at(t + 20)}"
+            }
+            return "ptr -> \"{printable(image.slice_at(p, usize.wrap(len)))}\""
+        }
+        return "rel.ro word 0x{p:x}"
+    }
+    let got = image.section(".got") else return ""
+    if t >= got.addr and t < got.addr + got.size {
+        let f = image.u64_at(t)
+        if let r = image.function(f) {
+            if r.start == f {
+                return "-> fn 0x{f:x} {r.end - r.start}b"
+            }
+        }
+        return "got 0x{f:x}"
+    }
+    return ""
+}
+
+fn crate_of(path: String) -> String {
+    let cut = path.find("/src/") else return ""
+    let head = path[0..cut].copy()
+    let slash = head.find_last("/") else return head
+    return head[slash + 1..].copy()
+}
+
+fn printable(b: List<u8>) -> String {
+    var out: List<u8> = []
+    for c in b {
+        if c == 0 {
+            break
+        }
+        if c >= 32 and c < 127 {
+            out.push(c)
+        } else {
+            for e in "\\x{c:02x}".to_bytes() {
+                out.push(e)
+            }
+        }
+    }
+    return String.from_utf8(out) ?? ""
+}
+
+fn hex_of(text: String) -> u64? {
+    let digits = if text.starts_with("0x") { text[2..].copy() } else { text.copy() }
+    let n = u64.parse_radix(digits, 16) else return none
+    return some(n)
+}
+
+/// Prints the fields a derived or refineable `Debug::fmt` names, with their
+/// offsets, by pairing each `field(name, len, &self.f, vtable)` call's
+/// arguments. Nested structs are followed through the field vtable's fmt.
+fn print_fields(image: Image, binary: String, f: u64, prefix: String, base: u64, depth: u32) ! String {
+    let range = image.function(f) else fail "no function at {hexu(f)}"
+    let listing = match Command.new("objdump").args(["-d", "--no-show-raw-insn", "--start-address={hexu(range.start)}", "--stop-address={hexu(range.end)}", binary.copy()]).read() {
+        ok(t) => t,
+        err(_) => fail "objdump failed",
+    }
+    var off: u64 = 0
+    var name = String("")
+    var len: u64 = 0
+    var vt: u64 = 0
+    for line in listing.lines() {
+        let insn = line.trim()
+        if insn.contains(",%rcx") and insn.contains("lea ") and insn.contains("(%r") and not insn.contains("(%rip)") {
+            let ops = insn.split_whitespace()
+            if ops.len() >= 3 {
+                let operand = ops[2].copy()
+                if let paren = operand.find("(") {
+                    off = if paren == 0 { 0 } else { hex_of(operand[0..paren].copy()) ?? 0 }
+                }
+            }
+        } else if insn.contains(",%rcx") and insn.contains("mov ") and insn.contains("%r") and not insn.contains("(") {
+            off = 0
+        }
+        if insn.contains("(%rip),%rsi") {
+            if let at = insn.find("# ") {
+                let t = hex_of(insn[at + 2..].trim().split(" ")[0].copy()) ?? 0
+                name = printable(image.slice_at(t, 40))
+            }
+        }
+        if insn.contains(",%edx") and insn.contains("mov ") and insn.contains("$0x") {
+            if let at = insn.find("$0x") {
+                len = hex_of(insn[at + 1..].split(",")[0].copy()) ?? 0
+            }
+        }
+        if insn.contains("(%rip),%r8") {
+            if let at = insn.find("# ") {
+                vt = hex_of(insn[at + 2..].trim().split(" ")[0].copy()) ?? 0
+            }
+        }
+        if insn.contains("call") and len > 0 and len < 40 {
+            let field = if usize.wrap(len) <= name.len() { name[0..usize.wrap(len)].copy() } else { name.copy() }
+            let fmt = if vt > 0 { image.u64_at(vt + 24) } else { 0 }
+            println("{prefix}{field} @ 0x{(base + off):x} fmt {hexu(fmt)}")
+            if depth > 0 and fmt > 0 and fmt != f {
+                if let r = image.function(fmt) {
+                    if r.end - r.start > 120 {
+                        try print_fields(image, binary.copy(), fmt, "{prefix}{field}.", base + off, depth - 1)
+                    }
+                }
+            }
+            len = 0
+            vt = 0
+        }
+    }
+}

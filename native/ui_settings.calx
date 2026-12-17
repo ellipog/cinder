@@ -1,0 +1,243 @@
+module native.ui_settings
+
+// The page Cinder draws at `ui.settings` for one plugin: a control for each
+// setting its manifest declares, built from the host's settings.schema and
+// settings.get, and what a change on it saves through settings.set.
+
+import native.ui_tree.{MAX_LABEL, MAX_TEXT, read_value}
+import std.json.{Json, parse}
+
+/// The name Cinder's own controls go under at `ui.settings`. Plugin names
+/// can't have a dot, so it never meets a plugin's.
+pub const SETTINGS_PLUGIN: str = "cinder.settings"
+
+/// The key of the page's root node. A control's key path starts
+/// `page/<setting key>`, which is how a change finds its setting.
+const ROOT: str = "page"
+
+fn object(pairs: own List<(String, Json)>) -> Json {
+    var o = LinkedMap<String, Json>()
+    for (k, v) in pairs {
+        o.insert(k.copy(), v.copy())
+    }
+    return Json.Object(o)
+}
+
+fn text_of(j: Json, key: str) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? String()
+}
+
+/// `t` cut to at most `most` bytes on a rune boundary, so a long saved
+/// value still fits the tree's limits.
+fn shown(t: String, most: usize) -> String {
+    if t.len() <= most {
+        return t.copy()
+    }
+    var out = String()
+    for r in t.runes() {
+        if out.len() + 7 > most {
+            break
+        }
+        out.push(r)
+    }
+    out.push_str("...")
+    return out
+}
+
+fn muted(t: String) -> Json {
+    return object([("type", Json.Str("text")), ("text", Json.Str(shown(t, MAX_TEXT))), ("size", Json.Str("sm")), ("color", Json.Str("text-muted"))])
+}
+
+/// Whether `t` is `#RRGGBB`.
+fn is_color(t: String) -> bool {
+    let b = t.to_bytes()
+    if b.len() != 7 or b[0] != 0x23 {
+        return false
+    }
+    for c in b[1..b.len()] {
+        let hex = (c >= 0x30 and c <= 0x39) or (c >= 0x41 and c <= 0x46) or (c >= 0x61 and c <= 0x66)
+        if not hex {
+            return false
+        }
+    }
+    return true
+}
+
+fn number(j: Json?, fallback: f64) -> f64 {
+    let v = j else return fallback
+    return v.as_f64() ?? fallback
+}
+
+/// The control for one setting with a value, keyed `value`.
+fn control(st: Json, kind: String, value: Json) -> Json {
+    let placeholder = text_of(st, "placeholder")
+    if kind == "number" {
+        let step = number(st.get("step"), 1.0)
+        let lo = number(st.get("min"), -1000000000.0)
+        var hi = number(st.get("max"), 1000000000.0)
+        if hi <= lo {
+            hi = lo + (if step > 0.0 { step } else { 1.0 })
+        }
+        return object([("type", Json.Str("slider")), ("key", Json.Str("value")), ("min", Json.Float(lo)), ("max", Json.Float(hi)), ("step", Json.Float(if step > 0.0 { step } else { 1.0 })), ("value", Json.Float(number(some(value.copy()), lo))), ("on_change", Json.Str("set"))])
+    }
+    if kind == "select" {
+        var options: List<Json> = []
+        if let Json.Array(xs) = st.get("options") ?? Json.Null {
+            for x in xs {
+                let v = text_of(x, "value")
+                let label = text_of(x, "label")
+                options.push(object([("value", Json.Str(shown(v.copy(), MAX_LABEL))), ("label", Json.Str(shown(if label.is_empty() { v } else { label }, MAX_LABEL)))]))
+            }
+        }
+        let multiple = (st.get("multiple") ?? Json.Null).as_bool() ?? false
+        var picked = Json.Null
+        if multiple {
+            var xs: List<Json> = []
+            if let Json.Array(vs) = value {
+                for v in vs {
+                    if let t = v.as_str() {
+                        xs.push(Json.Str(shown(t, MAX_LABEL)))
+                    }
+                }
+            }
+            picked = Json.Array(xs)
+        } else if let t = value.as_str() {
+            picked = Json.Str(shown(t, MAX_LABEL))
+        }
+        return object([("type", Json.Str("select")), ("key", Json.Str("value")), ("options", Json.Array(options)), ("multiple", Json.Bool(multiple)), ("value", picked), ("on_change", Json.Str("set"))])
+    }
+    if kind == "list" {
+        var lines: List<String> = []
+        if let Json.Array(vs) = value {
+            for v in vs {
+                if let t = v.as_str() {
+                    lines.push(t.copy())
+                }
+            }
+        }
+        // One item a line; a submit saves the lines as the list.
+        return object([("type", Json.Str("text_area")), ("key", Json.Str("value")), ("value", Json.Str(shown(lines.join("\n"), MAX_TEXT))), ("placeholder", Json.Str(shown(placeholder, MAX_LABEL))), ("on_submit", Json.Str("lines"))])
+    }
+    let t = value.as_str() ?? String()
+    let field = object([("type", Json.Str(if kind == "text" and ((st.get("multiline") ?? Json.Null).as_bool() ?? false) { "text_area" } else { "text_input" })), ("key", Json.Str("value")), ("value", Json.Str(shown(t.copy(), MAX_TEXT))), ("placeholder", Json.Str(shown(if kind == "color" { String("#5865f2") } else if kind == "keybind" and placeholder.is_empty() { String("Ctrl+Shift+K") } else { placeholder }, MAX_LABEL))), ("on_submit", Json.Str("set"))])
+    if kind == "color" and is_color(t) {
+        let swatch = object([("type", Json.Str("row")), ("key", Json.Str("swatch")), ("width", Json.Int(20)), ("height", Json.Int(20)), ("radius", Json.Int(4)), ("background", Json.Str(t.copy()))])
+        return object([("type", Json.Str("row")), ("key", Json.Str("color")), ("gap", Json.Int(8)), ("align", Json.Str("center")), ("children", Json.Array([swatch, field]))])
+    }
+    return field
+}
+
+/// The page's tree for a plugin's settings `schema` (settings.schema) and
+/// `values` (settings.get): one column with a part for each setting, or an
+/// empty list when it has none.
+pub fn settings_page(schema: Json, values: Json) -> Json {
+    let Json.Array(list) = schema else return Json.Array([])
+    var parts: List<Json> = []
+    for (i, st) in list.enumerate() {
+        let kind = text_of(st, "type")
+        let label = shown(text_of(st, "label"), MAX_LABEL)
+        let description = text_of(st, "description")
+        if kind == "section" {
+            var kids: List<Json> = [object([("type", Json.Str("heading")), ("level", Json.Int(3)), ("text", Json.Str(label))])]
+            if not description.is_empty() {
+                kids.push(muted(description))
+            }
+            parts.push(object([("type", Json.Str("column")), ("key", Json.Str("section-{i}")), ("gap", Json.Int(4)), ("children", Json.Array(kids))]))
+            continue
+        }
+        let key = text_of(st, "key")
+        if key.is_empty() {
+            continue
+        }
+        let value = values.get(key) ?? st.get("default") ?? Json.Null
+        if kind == "switch" {
+            var sw: List<(String, Json)> = [("type", Json.Str("switch")), ("key", Json.Str(key.copy())), ("label", Json.Str(label)), ("checked", Json.Bool(value.as_bool() ?? false)), ("on_change", Json.Str("set"))]
+            if not description.is_empty() {
+                sw.push(("description", Json.Str(shown(description, MAX_TEXT))))
+            }
+            parts.push(object(sw))
+            continue
+        }
+        var kids: List<Json> = [object([("type", Json.Str("text")), ("text", Json.Str(label)), ("weight", Json.Str("medium"))])]
+        if not description.is_empty() {
+            kids.push(muted(description))
+        }
+        kids.push(control(st, kind, value))
+        parts.push(object([("type", Json.Str("column")), ("key", Json.Str(key.copy())), ("gap", Json.Int(4)), ("children", Json.Array(kids))]))
+    }
+    if parts.is_empty() {
+        return Json.Array([])
+    }
+    return Json.Array([object([("type", Json.Str("column")), ("key", Json.Str(ROOT)), ("gap", Json.Int(20)), ("children", Json.Array(parts))])])
+}
+
+/// The page's tree from settings.schema's and settings.get's answers.
+pub fn settings_page_text(schema: String, values: String) -> Json {
+    let s = match parse(schema) {
+        ok(v) => v,
+        err(_) => Json.Null,
+    }
+    let v = match parse(values) {
+        ok(v) => v,
+        err(_) => Json.Null,
+    }
+    return settings_page(s, v)
+}
+
+/// What a change on the page saves: the setting's key and its new value,
+/// from the control's `handler`, the event's key path and its value.
+pub fn setting_change(handler: String, path: String, value: Json) -> (String, Json)? {
+    let parts = path.split("/")
+    if parts.len() < 2 or parts[0] != ROOT or parts[1].is_empty() {
+        return none
+    }
+    let key = parts[1].copy()
+    if handler == "lines" {
+        let text = value.as_str() else return none
+        var items: List<Json> = []
+        for line in text.lines() {
+            let t = line.trim()
+            if not t.is_empty() {
+                items.push(Json.Str(t.copy()))
+            }
+        }
+        return some((key, Json.Array(items)))
+    }
+    // The stepper sends floats; a whole number saves as one.
+    if let Json.Float(f) = value {
+        if f == f.floor() and f.abs() < 1000000000000000.0 {
+            return some((key, Json.Int(i64.saturate(f))))
+        }
+    }
+    return some((key, value.copy()))
+}
+
+@test
+fn builds_a_page_for_every_kind() ! String {
+    let schema = ##"[{"type":"section","label":"Test settings","description":"Only for tests"},{"type":"switch","key":"greet","label":"Greet","description":"Says hi","default":true},{"type":"text","key":"name","label":"Name","default":"","placeholder":"xi","max_length":1000,"multiline":false},{"type":"select","key":"size","label":"Size","default":"medium","options":[{"value":"small","label":"Small"},{"value":"medium","label":"Medium"}],"multiple":false},{"type":"number","key":"volume","label":"Volume","default":50,"min":0.0,"max":100.0,"step":5.0},{"type":"color","key":"accent","label":"Accent","default":"#5865f2"},{"type":"keybind","key":"shortcut","label":"Shortcut","default":""},{"type":"list","key":"words","label":"Words","default":[],"max_length":1000,"max_items":5},{"type":"number","key":"free","label":"Free","default":3}]"##
+    let values = ##"{"greet":false,"name":"xi","size":"small","volume":55,"accent":"#ff0000","shortcut":"Ctrl+K","words":["a","b"],"free":3}"##
+    let tree = settings_page_text(String(schema), String(values))
+    let nodes = try read_value("ui.settings", tree)
+    assert(nodes.len() == 1 and nodes[0].children.len() == 9)
+    let page = nodes[0].copy()
+    assert(page.children[0].children[0].text == "Test settings")
+    assert(page.children[1].path == "page/greet" and page.children[1].checked == 1)
+    assert(page.children[2].children[1].value == "xi" and page.children[2].children[1].on_submit == "set")
+    assert(page.children[3].children[1].value == "small" and page.children[3].children[1].options.len() == 2)
+    assert(page.children[4].children[1].number == 55.0 and page.children[4].children[1].step == 5.0)
+    assert(page.children[5].children[1].children.len() == 2 and page.children[5].children[1].children[1].path == "page/accent/color/value")
+    assert(page.children[7].children[1].value == "a\nb" and page.children[7].children[1].on_submit == "lines")
+    assert(page.children[8].children[1].max > page.children[8].children[1].min)
+    assert(settings_page_text(String("[]"), String("\{\}")) == Json.Array([]))
+}
+
+@test
+fn reads_changes() {
+    let (k, v) = setting_change("set", "page/volume/value", Json.Float(60.0)) ?? (String(), Json.Null)
+    assert(k == "volume" and v == Json.Int(60))
+    let (k2, v2) = setting_change("lines", "page/words/value", Json.Str(" a \n\nb")) ?? (String(), Json.Null)
+    assert(k2 == "words" and v2 == Json.Array([Json.Str("a"), Json.Str("b")]))
+    let (k3, v3) = setting_change("set", "page/greet", Json.Bool(true)) ?? (String(), Json.Null)
+    assert(k3 == "greet" and v3 == Json.Bool(true))
+    assert(setting_change("set", "other/greet", Json.Bool(true)) == none)
+}

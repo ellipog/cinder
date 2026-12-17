@@ -1,0 +1,332 @@
+module window.x11
+
+import std.c.{CLibrary}
+import window.canvas.{Backend, Canvas, Input, key_for}
+
+// libX11 is opened while running, as libwayland is, for a system without
+// Wayland. The window manager draws the title bar. `Xft.dpi` in the X
+// resources gives the scale, as GTK and Qt take it.
+
+const EXPOSE: i32 = 12
+const KEY_PRESS: i32 = 2
+const BUTTON_PRESS: i32 = 4
+const BUTTON_RELEASE: i32 = 5
+const MOTION: i32 = 6
+const ENTER: i32 = 7
+const LEAVE: i32 = 8
+const CLIENT_MESSAGE: i32 = 33
+const MAPPING_NOTIFY: i32 = 34
+// KeyPress, ButtonPress, ButtonRelease, EnterWindow, LeaveWindow, PointerMotion, Exposure and
+// StructureNotify.
+const EVENTS: i64 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 15) | (1 << 17)
+const ZPIXMAP: i32 = 2
+// XC_left_ptr and XC_hand2.
+const ARROW: u32 = 68
+const HAND: u32 = 60
+
+struct Fns {
+    open_display: extern "C" fn(usize) -> usize
+    default_screen: extern "C" fn(usize) -> i32
+    root_window: extern "C" fn(usize, i32) -> u64
+    default_visual: extern "C" fn(usize, i32) -> usize
+    default_depth: extern "C" fn(usize, i32) -> i32
+    black_pixel: extern "C" fn(usize, i32) -> u64
+    create_simple_window: extern "C" fn(usize, u64, i32, i32, u32, u32, u32, u64, u64) -> u64
+    store_name: extern "C" fn(usize, u64, usize) -> i32
+    set_class_hint: extern "C" fn(usize, u64, usize) -> i32
+    intern_atom: extern "C" fn(usize, usize, i32) -> u64
+    set_wm_protocols: extern "C" fn(usize, u64, usize, i32) -> i32
+    set_wm_normal_hints: extern "C" fn(usize, u64, usize)
+    select_input: extern "C" fn(usize, u64, i64) -> i32
+    map_window: extern "C" fn(usize, u64) -> i32
+    create_gc: extern "C" fn(usize, u64, u64, usize) -> usize
+    free_gc: extern "C" fn(usize, usize) -> i32
+    create_image: extern "C" fn(usize, usize, u32, i32, i32, usize, u32, u32, i32, i32) -> usize
+    put_image: extern "C" fn(usize, u64, usize, usize, i32, i32, i32, i32, u32, u32) -> i32
+    free: extern "C" fn(usize) -> i32
+    flush: extern "C" fn(usize) -> i32
+    pending: extern "C" fn(usize) -> i32
+    next_event: extern "C" fn(usize, usize) -> i32
+    connection_number: extern "C" fn(usize) -> i32
+    lookup_keysym: extern "C" fn(usize, i32) -> u64
+    refresh_mapping: extern "C" fn(usize) -> i32
+    create_font_cursor: extern "C" fn(usize, u32) -> u64
+    define_cursor: extern "C" fn(usize, u64, u64) -> i32
+    resource_manager_string: extern "C" fn(usize) -> usize
+    destroy_window: extern "C" fn(usize, u64) -> i32
+    close_display: extern "C" fn(usize) -> i32
+    poll: extern "C" fn(usize, u64, i32) -> i32
+    memcpy: extern "C" fn(usize, usize, usize) -> usize
+}
+
+fn load(x: CLibrary, libc: CLibrary) -> Fns ! Error {
+    let names = ["XOpenDisplay", "XDefaultScreen", "XRootWindow", "XDefaultVisual", "XDefaultDepth", "XBlackPixel", "XCreateSimpleWindow", "XStoreName", "XSetClassHint", "XInternAtom", "XSetWMProtocols", "XSetWMNormalHints", "XSelectInput", "XMapWindow", "XCreateGC", "XFreeGC", "XCreateImage", "XPutImage", "XFree", "XFlush", "XPending", "XNextEvent", "XConnectionNumber", "XLookupKeysym", "XRefreshKeyboardMapping", "XCreateFontCursor", "XDefineCursor", "XResourceManagerString", "XDestroyWindow", "XCloseDisplay"]
+    for name in names {
+        if not x.has(name) {
+            fail "libX11 has no {name}."
+        }
+    }
+    unsafe {
+        return Fns {
+            open_display: x.symbol("XOpenDisplay").to_fn<extern "C" fn(usize) -> usize>(),
+            default_screen: x.symbol("XDefaultScreen").to_fn<extern "C" fn(usize) -> i32>(),
+            root_window: x.symbol("XRootWindow").to_fn<extern "C" fn(usize, i32) -> u64>(),
+            default_visual: x.symbol("XDefaultVisual").to_fn<extern "C" fn(usize, i32) -> usize>(),
+            default_depth: x.symbol("XDefaultDepth").to_fn<extern "C" fn(usize, i32) -> i32>(),
+            black_pixel: x.symbol("XBlackPixel").to_fn<extern "C" fn(usize, i32) -> u64>(),
+            create_simple_window: x.symbol("XCreateSimpleWindow").to_fn<extern "C" fn(usize, u64, i32, i32, u32, u32, u32, u64, u64) -> u64>(),
+            store_name: x.symbol("XStoreName").to_fn<extern "C" fn(usize, u64, usize) -> i32>(),
+            set_class_hint: x.symbol("XSetClassHint").to_fn<extern "C" fn(usize, u64, usize) -> i32>(),
+            intern_atom: x.symbol("XInternAtom").to_fn<extern "C" fn(usize, usize, i32) -> u64>(),
+            set_wm_protocols: x.symbol("XSetWMProtocols").to_fn<extern "C" fn(usize, u64, usize, i32) -> i32>(),
+            set_wm_normal_hints: x.symbol("XSetWMNormalHints").to_fn<extern "C" fn(usize, u64, usize)>(),
+            select_input: x.symbol("XSelectInput").to_fn<extern "C" fn(usize, u64, i64) -> i32>(),
+            map_window: x.symbol("XMapWindow").to_fn<extern "C" fn(usize, u64) -> i32>(),
+            create_gc: x.symbol("XCreateGC").to_fn<extern "C" fn(usize, u64, u64, usize) -> usize>(),
+            free_gc: x.symbol("XFreeGC").to_fn<extern "C" fn(usize, usize) -> i32>(),
+            create_image: x.symbol("XCreateImage").to_fn<extern "C" fn(usize, usize, u32, i32, i32, usize, u32, u32, i32, i32) -> usize>(),
+            put_image: x.symbol("XPutImage").to_fn<extern "C" fn(usize, u64, usize, usize, i32, i32, i32, i32, u32, u32) -> i32>(),
+            free: x.symbol("XFree").to_fn<extern "C" fn(usize) -> i32>(),
+            flush: x.symbol("XFlush").to_fn<extern "C" fn(usize) -> i32>(),
+            pending: x.symbol("XPending").to_fn<extern "C" fn(usize) -> i32>(),
+            next_event: x.symbol("XNextEvent").to_fn<extern "C" fn(usize, usize) -> i32>(),
+            connection_number: x.symbol("XConnectionNumber").to_fn<extern "C" fn(usize) -> i32>(),
+            lookup_keysym: x.symbol("XLookupKeysym").to_fn<extern "C" fn(usize, i32) -> u64>(),
+            refresh_mapping: x.symbol("XRefreshKeyboardMapping").to_fn<extern "C" fn(usize) -> i32>(),
+            create_font_cursor: x.symbol("XCreateFontCursor").to_fn<extern "C" fn(usize, u32) -> u64>(),
+            define_cursor: x.symbol("XDefineCursor").to_fn<extern "C" fn(usize, u64, u64) -> i32>(),
+            resource_manager_string: x.symbol("XResourceManagerString").to_fn<extern "C" fn(usize) -> usize>(),
+            destroy_window: x.symbol("XDestroyWindow").to_fn<extern "C" fn(usize, u64) -> i32>(),
+            close_display: x.symbol("XCloseDisplay").to_fn<extern "C" fn(usize) -> i32>(),
+            poll: libc.symbol("poll").to_fn<extern "C" fn(usize, u64, i32) -> i32>(),
+            memcpy: libc.symbol("memcpy").to_fn<extern "C" fn(usize, usize, usize) -> usize>(),
+        }
+    }
+}
+
+/// A NUL-terminated copy of `text`, for C.
+fn cstr(text: String) -> List<u8> {
+    var out = text.to_bytes()
+    out.push(0)
+    return out
+}
+
+/// The scale `Xft.dpi` gives in the X resources, such as `Xft.dpi:\t192` for 2.
+fn dpi_scale(resources: String) -> f64 {
+    for line in resources.lines() {
+        if line.starts_with("Xft.dpi:") {
+            if let dpi = f64.parse(line.trim_prefix("Xft.dpi:").trim()) {
+                if dpi >= 48.0 and dpi <= 960.0 {
+                    return dpi / 96.0
+                }
+            }
+        }
+    }
+    return 1.0
+}
+
+pub struct X11 {
+    x: CLibrary
+    libc: CLibrary
+    f: Fns
+    display: usize
+    window: u64
+    gc: usize
+    visual: usize
+    depth: i32
+    delete: u64
+    arrow: u64
+    hand_cursor: u64
+    factor: f64
+    // An XEvent, 192 bytes.
+    event: List<u64>
+}
+
+impl X11 {
+    /// Connects to the X server and opens a window `width` by `height` logical pixels, or fails
+    /// when there's no X server to talk to.
+    pub fn open(width: i32, height: i32, title: String, app_id: String) -> X11 ! Error {
+        let x = match unsafe { CLibrary.open("libX11.so.6") } {
+            ok(lib) => lib,
+            err(e) => fail e,
+        }
+        let libc = match unsafe { CLibrary.open("libc.so.6") } {
+            ok(lib) => lib,
+            err(e) => fail e,
+        }
+        let f = try load(x, libc)
+        let display = unsafe { (f.open_display)(0) }
+        if display == 0 {
+            fail "No X display."
+        }
+        var w = X11 { x: x, libc: libc, f: f, display: display, window: 0, gc: 0, visual: 0, depth: 0, delete: 0, arrow: 0, hand_cursor: 0, factor: 1.0, event: [0; 24] }
+        w.setup(width, height, title, app_id)
+        return w
+    }
+
+    fn setup(mut self, width: i32, height: i32, title: String, app_id: String) {
+        let d = self.display
+        unsafe {
+            let screen = (self.f.default_screen)(d)
+            let resources = (self.f.resource_manager_string)(d)
+            if resources != 0 {
+                self.factor = dpi_scale(c_text(self.f, resources))
+            }
+            let w = u32.wrap(i64.round(f64(width) * self.factor))
+            let h = u32.wrap(i64.round(f64(height) * self.factor))
+            let root = (self.f.root_window)(d, screen)
+            let black = (self.f.black_pixel)(d, screen)
+            self.visual = (self.f.default_visual)(d, screen)
+            self.depth = (self.f.default_depth)(d, screen)
+            let window = (self.f.create_simple_window)(d, root, 0, 0, w, h, 0, black, black)
+            self.window = window
+            let name = cstr(title)
+            _ = (self.f.store_name)(d, window, name.as_ptr().addr())
+            let class_name = cstr(app_id)
+            let class: List<u64> = [u64(class_name.as_ptr().addr()), u64(name.as_ptr().addr())]
+            _ = (self.f.set_class_hint)(d, window, class.as_ptr().addr())
+            let atom_name = cstr(String("WM_DELETE_WINDOW"))
+            self.delete = (self.f.intern_atom)(d, atom_name.as_ptr().addr(), 0)
+            let atoms: List<u64> = [self.delete]
+            _ = (self.f.set_wm_protocols)(d, window, atoms.as_ptr().addr(), 1)
+            // XSizeHints with the same minimum and maximum size, PMinSize | PMaxSize.
+            var hints: List<u32> = [0; 20]
+            hints[0] = 48
+            hints[6] = w
+            hints[7] = h
+            hints[8] = w
+            hints[9] = h
+            (self.f.set_wm_normal_hints)(d, window, hints.as_ptr().addr())
+            _ = (self.f.select_input)(d, window, EVENTS)
+            self.gc = (self.f.create_gc)(d, window, 0, 0)
+            self.arrow = (self.f.create_font_cursor)(d, ARROW)
+            self.hand_cursor = (self.f.create_font_cursor)(d, HAND)
+            _ = (self.f.define_cursor)(d, window, self.arrow)
+            _ = (self.f.map_window)(d, window)
+            _ = (self.f.flush)(d)
+        }
+    }
+
+    fn word(self, byte: usize) -> u64 {
+        return self.event[byte / 8]
+    }
+
+    fn int(self, byte: usize) -> i32 {
+        let w = self.event[byte / 8]
+        return i32.wrap(if byte % 8 == 0 { w & 0xffffffff } else { w >> 32 })
+    }
+
+    fn translate(mut self, out: mut List<Input>) {
+        let kind = self.int(0)
+        let s = self.factor
+        if kind == EXPOSE {
+            out.push(Input.Redraw)
+        } else if kind == MOTION or kind == ENTER {
+            out.push(Input.Move { x: f64(self.int(64)) / s, y: f64(self.int(68)) / s })
+        } else if kind == LEAVE {
+            out.push(Input.Leave)
+        } else if (kind == BUTTON_PRESS or kind == BUTTON_RELEASE) and self.int(84) == 1 {
+            let x = f64(self.int(64)) / s
+            let y = f64(self.int(68)) / s
+            out.push(if kind == BUTTON_PRESS { Input.Press { x: x, y: y } } else { Input.Release { x: x, y: y } })
+        } else if kind == KEY_PRESS {
+            let sym = unsafe { (self.f.lookup_keysym)(self.event.as_mut_ptr().addr(), 0) }
+            let shift = self.int(80) & 1 != 0
+            if let key = key_for(sym, shift) {
+                out.push(Input.Key(key))
+            }
+        } else if kind == MAPPING_NOTIFY {
+            // The keymap changed, such as for another layout; Xlib keeps its own copy until told.
+            unsafe {
+                _ = (self.f.refresh_mapping)(self.event.as_mut_ptr().addr())
+            }
+        } else if kind == CLIENT_MESSAGE and self.word(56) == self.delete {
+            out.push(Input.Close)
+        }
+    }
+}
+
+/// The NUL-terminated text C keeps at `p`.
+fn c_text(f: Fns, p: usize) -> String {
+    var out = List<u8>()
+    var one: List<u8> = [0]
+    var at = p
+    loop {
+        unsafe {
+            _ = (f.memcpy)(one.as_mut_ptr().addr(), at, 1)
+        }
+        if one[0] == 0 {
+            break
+        }
+        out.push(one[0])
+        at += 1
+    }
+    return String.from_utf8(out) ?? String()
+}
+
+impl Backend for X11 {
+    fn scale(self) -> f64 {
+        return self.factor
+    }
+
+    fn decorated(self) -> bool {
+        return true
+    }
+
+    fn wait(mut self, timeout_ms: i32, out: mut List<Input>) -> bool {
+        if self.display == 0 {
+            return false
+        }
+        unsafe {
+            if (self.f.pending)(self.display) == 0 {
+                var fds: List<u64> = [u64.wrap(i64((self.f.connection_number)(self.display))) | (1 << 32)]
+                _ = (self.f.poll)(fds.as_mut_ptr().addr(), 1, timeout_ms)
+            }
+            while (self.f.pending)(self.display) > 0 {
+                _ = (self.f.next_event)(self.display, self.event.as_mut_ptr().addr())
+                self.translate(mut out)
+            }
+        }
+        return true
+    }
+
+    fn present(mut self, canvas: Canvas) -> bool {
+        if self.display == 0 {
+            return false
+        }
+        let w = u32.wrap(canvas.width)
+        let h = u32.wrap(canvas.height)
+        unsafe {
+            let image = (self.f.create_image)(self.display, self.visual, u32.wrap(i64(self.depth)), ZPIXMAP, 0, canvas.pixels.as_ptr().addr(), w, h, 32, i32.wrap(i64(w) * 4))
+            if image == 0 {
+                return false
+            }
+            _ = (self.f.put_image)(self.display, self.window, self.gc, image, 0, 0, 0, 0, w, h)
+            // XFree leaves the pixels, which are the canvas's.
+            _ = (self.f.free)(image)
+            _ = (self.f.flush)(self.display)
+        }
+        return true
+    }
+
+    fn drag(mut self) {}
+
+    fn hand(mut self, on: bool) {
+        unsafe {
+            _ = (self.f.define_cursor)(self.display, self.window, if on { self.hand_cursor } else { self.arrow })
+            _ = (self.f.flush)(self.display)
+        }
+    }
+
+    fn close(mut self) {
+        if self.display == 0 {
+            return
+        }
+        unsafe {
+            _ = (self.f.free_gc)(self.display, self.gc)
+            _ = (self.f.destroy_window)(self.display, self.window)
+            _ = (self.f.close_display)(self.display)
+        }
+        self.display = 0
+    }
+}

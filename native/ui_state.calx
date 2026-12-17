@@ -1,0 +1,398 @@
+module native.ui_state
+
+import native.ui_tree.{EV_CHANGE, EV_CLICK, Node, Reply, read_reply, read_value}
+import std.json.{Json, parse}
+
+/// One plugin's nodes at a mount.
+pub struct Item {
+    pub plugin: String
+    pub nodes: List<Node>
+}
+
+/// What a mount is waiting for.
+pub const NEW: u8 = 0
+pub const ASKING: u8 = 1
+pub const READY: u8 = 2
+
+/// One place plugin UI goes: a point, and which one of it (a message, a
+/// channel's header, a user's popout), with the trees plugins gave for it.
+pub struct Mount {
+    pub point: String
+    pub instance: String
+    /// JSON about where it is, given to plugins as `context`.
+    pub context: String
+    /// The GPUI entity to notify when its trees change, or 0.
+    pub entity: u64
+    pub items: List<Item>
+    pub state: u8
+    /// The frame it was last drawn in, so old ones can go.
+    pub used: u64
+}
+
+/// What one of Cinder's elements does when it's used: tell `plugin`'s
+/// handler, with the node's key path and, for choices, the value it picks.
+pub struct Handler {
+    pub mount: String
+    pub plugin: String
+    pub handler: String
+    pub path: String
+    pub event: u8
+    /// The event's value as JSON, fixed when the element is drawn (a
+    /// choice's value, a slider step), or empty to take it from Discord.
+    pub value: String
+    pub used: u64
+}
+
+/// The most handlers kept at once: each one has an element id and a click
+/// payload made once at start.
+pub const HANDLERS: usize = 4096
+/// The most mounts kept; the ones drawn least recently go first.
+pub const MOUNTS: usize = 2048
+
+/// A toast waiting for the main thread.
+pub struct Toast {
+    pub text: String
+    /// 0 info, 1 success, 2 error.
+    pub kind: u8
+}
+
+/// Everything the plugin UI keeps between frames.
+pub struct Ui {
+    pub log: String
+    pub mounts: Map<String, Mount>
+    pub handlers: List<Handler>
+    pub handler_keys: Map<String, usize>
+    pub frame: u64
+    pub toasts: List<Toast>
+    /// Test trees and answers from CINDER_UI_FIXTURE, or null.
+    pub fixture: Json
+    /// Things logged once.
+    pub said: List<String>
+}
+
+pub fn new_ui(log: own String, fixture: own Json) -> Ui {
+    return Ui { log: log, mounts: Map(), handlers: [], handler_keys: Map(), frame: 0, toasts: [], fixture: fixture, said: [] }
+}
+
+pub fn mount_key(point: String, instance: String) -> String {
+    return "{point}\n{instance}"
+}
+
+impl Ui {
+    /// Whether `what` hasn't been said yet; it counts as said after this.
+    pub fn first_time(mut self, what: String) -> bool {
+        if self.said.contains(what) {
+            return false
+        }
+        if self.said.len() < 1000 {
+            self.said.push(what.copy())
+        }
+        return true
+    }
+
+    /// The mount for `point` and `instance`, made if it's new; gives
+    /// whether it still needs its trees asked for.
+    pub fn touch(mut self, point: String, instance: String, context: String, entity: u64) -> bool {
+        let key = mount_key(point, instance)
+        let frame = self.frame
+        if let m = mut self.mounts.find(key) {
+            m.used = frame
+            if entity != 0 {
+                m.entity = entity
+            }
+            if m.context != context {
+                // Same place, new facts (an edited message): ask again.
+                m.context = context.copy()
+                m.state = NEW
+            }
+            if m.state == NEW {
+                m.state = ASKING
+                return true
+            }
+            return false
+        }
+        if self.mounts.len() >= MOUNTS {
+            self.drop_oldest()
+        }
+        self.mounts.insert(key, Mount { point: point.copy(), instance: instance.copy(), context: context.copy(), entity: entity, items: [], state: ASKING, used: frame })
+        return true
+    }
+
+    fn drop_oldest(mut self) {
+        var oldest = String()
+        var when = u64.MAX
+        for (k, m) in self.mounts {
+            if m.used < when {
+                when = m.used
+                oldest = k.copy()
+            }
+        }
+        if not oldest.is_empty() {
+            _ = self.mounts.remove(oldest)
+        }
+    }
+
+    /// Puts what plugins gave for a mount in place, and gives the entity
+    /// to redraw, or 0.
+    pub fn answered(mut self, key: String, items: own List<Item>) -> u64 {
+        let m = mut self.mounts.find(key) else return 0
+        m.items = items
+        m.state = READY
+        return m.entity
+    }
+
+    /// Replaces `plugin`'s nodes at every mount `point` has for `instance`
+    /// ("*" for all of them), or takes them away when `nodes` is none.
+    /// Gives the entities to redraw.
+    pub fn update(mut self, plugin: String, point: String, instance: String, nodes: List<Node>?) -> List<u64> {
+        var redraw: List<u64> = []
+        for m in mut self.mounts.values() {
+            if m.point != point or (instance != "*" and m.instance != instance) {
+                continue
+            }
+            var kept: List<Item> = []
+            var replaced = false
+            for it in m.items {
+                if it.plugin != plugin {
+                    kept.push(it.copy())
+                } else if let ns = nodes {
+                    kept.push(Item { plugin: plugin.copy(), nodes: ns.copy() })
+                    replaced = true
+                }
+            }
+            if not replaced {
+                if let ns = nodes {
+                    kept.push(Item { plugin: plugin.copy(), nodes: ns.copy() })
+                }
+            }
+            m.items = kept
+            m.state = READY
+            if m.entity != 0 and not redraw.contains(m.entity) {
+                redraw.push(m.entity)
+            }
+        }
+        return redraw
+    }
+
+    /// The handler slot for an element: the same element drawn again gets
+    /// the same slot, so its id and click payload stay the same.
+    pub fn handler(mut self, h: own Handler) -> usize {
+        let key = "{h.mount}\n{h.plugin}\n{h.path}\n{h.event}\n{h.value}"
+        let frame = self.frame
+        if let i = self.handler_keys.find(key) {
+            let at = i
+            self.handlers[at].used = frame
+            self.handlers[at].handler = h.handler.copy()
+            return at
+        }
+        var h2 = h
+        h2.used = frame
+        if self.handlers.len() < HANDLERS {
+            self.handlers.push(h2)
+            self.handler_keys.insert(key, self.handlers.len() - 1)
+            return self.handlers.len() - 1
+        }
+        // Full: reuse the slot drawn least recently.
+        var at: usize = 0
+        for (i, old) in self.handlers.enumerate() {
+            if old.used < self.handlers[at].used {
+                at = i
+            }
+        }
+        let old = self.handlers[at].copy()
+        _ = self.handler_keys.remove("{old.mount}\n{old.plugin}\n{old.path}\n{old.event}\n{old.value}")
+        self.handlers[at] = h2
+        self.handler_keys.insert(key, at)
+        return at
+    }
+}
+
+/// The fixture's trees for `point`, as plugin items. A fixture is
+/// `{"contributions": {POINT: [{"plugin": NAME, "tree": NODE}]}, "replies":
+/// {HANDLER: ANSWER}}`; only tests set one.
+pub fn fixture_items(ui: Ui, point: String, log: mut List<String>) -> List<Item> {
+    var out: List<Item> = []
+    let all = ui.fixture.get("contributions") ?? Json.Null
+    let list = all.get(point.copy()) ?? Json.Null
+    var i: usize = 0
+    loop {
+        let c = list.at(i) else break
+        i += 1
+        let plugin = (c.get("plugin") ?? Json.Null).as_str() ?? "fixture"
+        let tree = c.get("tree") ?? Json.Null
+        match read_value(point.copy(), tree) {
+            ok(nodes) => out.push(Item { plugin: plugin, nodes: nodes }),
+            err(e) => log.push("{point}: {plugin}: {e}"),
+        }
+    }
+    return out
+}
+
+/// The fixture's answer to `handler`, or empty.
+pub fn fixture_reply(ui: Ui, handler: String) -> String {
+    let all = ui.fixture.get("replies") ?? Json.Null
+    let r = all.get(handler) else return String()
+    return "{r}"
+}
+
+/// Reads a fixture file's text; null when it isn't JSON.
+pub fn read_fixture(text: String) -> Json {
+    return match parse(text) {
+        ok(v) => v,
+        err(_) => Json.Null,
+    }
+}
+
+/// The value an event carries: the one fixed when the element was drawn,
+/// else what Discord gave (a switch's state).
+pub fn event_value(h: Handler, checked: u8?) -> Json {
+    if not h.value.is_empty() {
+        return match parse(h.value.copy()) {
+            ok(v) => v,
+            err(_) => Json.Null,
+        }
+    }
+    if let c = checked {
+        return Json.Bool(c != 0)
+    }
+    return Json.Null
+}
+
+/// Reads a plugin's answer for `point`, keeping what's wrong for the log.
+pub fn answer(point: String, text: String, log: mut List<String>) -> Reply? {
+    return match read_reply(point, text) {
+        ok(r) => some(r),
+        err(e) => {
+            log.push("{point}: {e}")
+            none
+        },
+    }
+}
+
+/// A click in a channel's composer that a plugin is answering now, with
+/// what it asked of that composer meanwhile (`composer.open_menu`,
+/// `composer.insert`). Cinder does those once the answer is in.
+pub struct Clicking {
+    pub plugin: String
+    pub channel: String
+    pub menu: List<Node>
+    pub has_menu: bool
+    pub insert: String
+}
+
+/// The most text `composer.insert` takes, in bytes.
+pub const INSERT_MAX: usize = 8192
+
+pub fn clicking(plugin: String, channel: String) -> Clicking {
+    return Clicking { plugin: plugin.copy(), channel: channel.copy(), menu: [], has_menu: false, insert: String() }
+}
+
+/// `clicking` with the `composer.open_menu` or `composer.insert` call
+/// `name` from `plugin` added. Fails with the reason the plugin gets.
+pub fn compose(now: Clicking?, name: String, plugin: String, json: String) -> Clicking ! String {
+    let j = match parse(json) {
+        ok(v) => v,
+        err(_) => fail "{name} takes an object",
+    }
+    let channel = (j.get("channel_id") ?? Json.Null).as_str() ?? String()
+    if channel.is_empty() {
+        fail "{name} needs channel_id"
+    }
+    let busy = "{name} works only while the plugin answers a click in that channel's composer"
+    let c = now else fail busy
+    if c.plugin != plugin or c.channel != channel {
+        fail busy
+    }
+    var out = c.copy()
+    if name == "composer.open_menu" {
+        let items = j.get("items") else fail "composer.open_menu needs items"
+        let nodes = try read_value("menu.composer", items)
+        if nodes.is_empty() {
+            fail "composer.open_menu needs items"
+        }
+        out.menu = nodes
+        out.has_menu = true
+    } else {
+        let text = (j.get("text") ?? Json.Null).as_str() ?? String()
+        if text.is_empty() {
+            fail "composer.insert needs text"
+        }
+        if text.to_bytes().len() > INSERT_MAX {
+            fail "composer.insert takes at most {INSERT_MAX} bytes"
+        }
+        out.insert = text
+    }
+    return out
+}
+
+fn test_handler(mount: str, path: str, event: u8, value: str) -> Handler {
+    return Handler { mount: String(mount), plugin: "p", handler: "go", path: String(path), event: event, value: String(value), used: 0 }
+}
+
+@test
+fn keeps_mounts_and_handlers() ! String {
+    var ui = new_ui("", Json.Null)
+    assert(ui.touch("ui.message_accessory", "1", "\{\}", 7))
+    assert(not ui.touch("ui.message_accessory", "1", "\{\}", 7))
+    let key = mount_key("ui.message_accessory", "1")
+    let nodes = try read_value("ui.message_accessory", Json.Str("hi"))
+    assert(ui.answered(key.copy(), [Item { plugin: "p", nodes: nodes.copy() }]) == 7)
+    assert(ui.mounts[key.copy()].items.len() == 1)
+    let redraw = ui.update("p", "ui.message_accessory", "*", none)
+    assert(redraw == [7u64] and ui.mounts[key.copy()].items.is_empty())
+    _ = ui.update("q", "ui.message_accessory", "1", some(nodes))
+    assert(ui.mounts[key].items[0].plugin == "q")
+    // A changed context asks again.
+    assert(ui.touch("ui.message_accessory", "1", #"{"edited": true}"#, 0))
+    let a = ui.handler(test_handler("m", "0/b", EV_CLICK, ""))
+    let b = ui.handler(test_handler("m", "0/c", EV_CLICK, ""))
+    assert(a == 0 and b == 1 and ui.handler(test_handler("m", "0/b", EV_CLICK, "")) == 0)
+    assert(ui.handler(test_handler("m", "0/b", EV_CHANGE, "\"x\"")) == 2)
+    assert(event_value(ui.handlers[2], none) == Json.Str("x"))
+    assert(event_value(ui.handlers[0], some(1)) == Json.Bool(true))
+}
+
+@test
+fn reads_fixtures() ! String {
+    let f = read_fixture(#"{"contributions": {"menu.user": [{"plugin": "demo", "tree": {"type": "menu_item", "label": "Hi", "on_click": "hi"}}, {"plugin": "bad", "tree": {"type": "text"}}]}, "replies": {"hi": {"toast": {"text": "ok"}}}}"#)
+    let ui = new_ui("", f)
+    var log: List<String> = []
+    let items = fixture_items(ui, "menu.user", mut log)
+    assert(items.len() == 1 and items[0].plugin == "demo" and items[0].nodes[0].label == "Hi")
+    assert(log.len() == 1)
+    assert(fixture_reply(ui, "hi") == #"{"toast":{"text":"ok"}}"#)
+    assert(fixture_reply(ui, "nope").is_empty())
+}
+
+@test
+fn composer_calls_need_a_click() ! String {
+    let menu = #"{"channel_id": "5", "items": [{"type": "menu_item", "label": "On", "checked": true, "on_click": "on"}, {"type": "menu_separator"}]}"#
+    let missing = match compose(none, "composer.open_menu", "p", menu) {
+        ok(_) => String(),
+        err(e) => e,
+    }
+    assert(missing.contains("only while"))
+    // Another plugin's click, or another channel's, doesn't count.
+    let other = match compose(some(clicking("q", "5")), "composer.open_menu", "p", menu) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(other)
+    let c = try compose(some(clicking("p", "5")), "composer.open_menu", "p", menu)
+    assert(c.has_menu and c.menu.len() == 2 and c.menu[0].label == "On" and c.insert.is_empty())
+    let both = try compose(some(c), "composer.insert", "p", #"{"channel_id": "5", "text": "hola"}"#)
+    assert(both.has_menu and both.insert == "hola")
+    let bad = [#"{"channel_id": "5", "items": [{"type": "text", "text": "x"}]}"#, #"{"channel_id": "5", "items": []}"#, #"{"items": []}"#, "[]"]
+    for b in bad {
+        let failed = match compose(some(clicking("p", "5")), "composer.open_menu", "p", String(b)) {
+            ok(_) => false,
+            err(_) => true,
+        }
+        assert(failed)
+    }
+    let empty = match compose(some(clicking("p", "5")), "composer.insert", "p", #"{"channel_id": "5", "text": ""}"#) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(empty)
+}

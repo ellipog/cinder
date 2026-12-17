@@ -1,0 +1,613 @@
+module native.elf
+
+import native.layout.{Area, Layout}
+import native.macho
+import native.pe
+import std.bytes.{i32_le, set_u64_le, u16_le, u32_le, u64_le, hex}
+import std.fs.{read, read_part, remove_dir_all, temp_dir, write}
+
+// One `Image` for the three executable formats Phoenix ships: ELF (Linux),
+// PE32+ (Windows, `native.pe`) and Mach-O (macOS, `native.macho`). The
+// locators see the same methods on all of them. Addresses are always the
+// file's link-time virtual addresses: base 0 for the ELF PIE, ImageBase
+// (0x140000000) for PE, the `__TEXT` VM address (0x100000000) for Mach-O.
+//
+// Section names: `sections` keeps each format's own names (".rdata",
+// "__TEXT,__const"), and `section()` also answers the ELF names the
+// locators ask for, through `aliases`:
+//
+//   ELF name       PE            Mach-O
+//   .text          .text         __TEXT,__text
+//   .rodata        .rdata        __TEXT,__const through __TEXT,__cstring
+//   .data.rel.ro   .rdata        __DATA_CONST,__const
+//   .got           the IAT       __DATA_CONST,__got
+//   .data          .data         __DATA,__data
+
+pub struct Section {
+    pub name: String
+    pub addr: u64
+    pub offset: u64
+    pub size: u64
+}
+
+pub struct Segment {
+    pub vaddr: u64
+    pub offset: u64
+    pub filesz: u64
+    pub flags: u32
+}
+
+/// A loaded executable whose pointers are rebased to its link-time base, so
+/// pointers read from its data are link-time addresses: ELF RELATIVE
+/// relocations are applied at base 0, PE pointers already hold ImageBase
+/// addresses, and Mach-O chained-fixup rebases are decoded in place.
+pub struct Image {
+    pub bytes: List<u8>
+    pub sections: List<Section>
+    pub segments: List<Segment>
+    /// ELF: the GNU build id. PE: the CodeView RSDS GUID (in its text
+    /// order) and age. Mach-O: LC_UUID. All lowercase hex.
+    pub build_id: String
+    /// Function start addresses, sorted: `.eh_frame_hdr` (ELF), `.pdata`
+    /// (PE), LC_FUNCTION_STARTS (Mach-O).
+    pub starts: List<u64>
+    /// ELF only: the FDE address for each entry of `starts`.
+    pub fdes: List<u64>
+    /// `(target, slot)` for every pointer the loader rebases, sorted by
+    /// target: ELF RELATIVE relocations, PE DIR64 base relocations, Mach-O
+    /// chained-fixup rebases.
+    pub pointers: List<(u64, u64)>
+    /// "elf", "pe" or "macho".
+    pub format: String
+    /// "x86_64" or "arm64".
+    pub arch: String
+    /// The calling convention: "sysv" (Linux, and macOS on x86_64),
+    /// "win64", "win-arm64" or "apple-arm64".
+    pub abi: String
+    /// The link-time address the image's first byte maps to: 0 for ELF,
+    /// ImageBase for PE, the `__TEXT` VM address for Mach-O.
+    pub base: u64
+    /// PE and Mach-O: the end of each function range in `starts`. Empty
+    /// for ELF, whose ends come from the FDEs.
+    pub ends: List<u64>
+    /// ELF section names for the format's own sections (see the table at
+    /// the top). Empty for ELF.
+    pub aliases: List<Section>
+    /// What the PE or Mach-O parser counted or skipped.
+    pub notes: List<String>
+}
+
+pub struct Range {
+    pub start: u64
+    pub end: u64
+}
+
+const RELATIVE: u64 = 8
+
+impl Image {
+    pub fn open(path: String) -> Image ! String {
+        let bytes = match read(path.copy()) {
+            ok(b) => b,
+            err(e) => fail "cannot read {path}: {e}",
+        }
+        return try Image.parse(bytes)
+    }
+
+    /// Reads an ELF, PE32+ or thin Mach-O executable, picked by its magic.
+    pub fn parse(bytes: own List<u8>) -> Image ! String {
+        if pe.is_pe(bytes) {
+            let found = try pe.layout(bytes)
+            return Image.from_layout(bytes, found)
+        }
+        if macho.is_universal(bytes) {
+            fail "universal Mach-O: extract one architecture first"
+        }
+        if macho.is_macho(bytes) {
+            var b = bytes
+            let found = try macho.layout(mut b)
+            return Image.from_layout(b, found)
+        }
+        if bytes.len() < 64 or bytes[0] != 0x7F or bytes[1] != 0x45 or bytes[4] != 2 or u16_le(bytes, 18) != 62 {
+            fail "not an x86-64 ELF executable"
+        }
+        let shoff = usize.wrap(u64_le(bytes, 40))
+        let shentsize = usize(u16_le(bytes, 58))
+        let shnum = usize(u16_le(bytes, 60))
+        let shstrndx = usize(u16_le(bytes, 62))
+        let phoff = usize.wrap(u64_le(bytes, 32))
+        let phentsize = usize(u16_le(bytes, 54))
+        let phnum = usize(u16_le(bytes, 56))
+        if shoff + shnum * shentsize > bytes.len() or shstrndx >= shnum {
+            fail "truncated section table"
+        }
+        let strtab = usize.wrap(u64_le(bytes, shoff + shstrndx * shentsize + 24))
+        var sections: List<Section> = []
+        for i in 0..shnum {
+            let at = shoff + i * shentsize
+            let name_at = strtab + usize(u32_le(bytes, at))
+            var end = name_at
+            while end < bytes.len() and bytes[end] != 0 {
+                end += 1
+            }
+            let name = String.from_utf8(bytes[name_at..end]) ?? ""
+            sections.push(Section {
+                name: name,
+                addr: u64_le(bytes, at + 16),
+                offset: u64_le(bytes, at + 24),
+                size: u64_le(bytes, at + 32),
+            })
+        }
+        var segments: List<Segment> = []
+        for i in 0..phnum {
+            let at = phoff + i * phentsize
+            if u32_le(bytes, at) == 1 {
+                segments.push(Segment {
+                    vaddr: u64_le(bytes, at + 16),
+                    offset: u64_le(bytes, at + 8),
+                    filesz: u64_le(bytes, at + 32),
+                    flags: u32_le(bytes, at + 4),
+                })
+            }
+        }
+        var image = Image {
+            bytes: bytes,
+            sections: sections,
+            segments: segments,
+            build_id: "",
+            starts: [],
+            fdes: [],
+            pointers: [],
+            format: "elf",
+            arch: "x86_64",
+            abi: "sysv",
+            base: 0,
+            ends: [],
+            aliases: [],
+            notes: [],
+        }
+        image.build_id = image.read_build_id()
+        try image.apply_relocations()
+        try image.read_functions()
+        return image
+    }
+
+    fn from_layout(bytes: own List<u8>, found: own Layout) -> Image {
+        let l = found
+        return Image {
+            bytes: bytes,
+            sections: sections_of(l.sections),
+            segments: segments_of(l.segments),
+            build_id: l.build_id,
+            starts: l.starts,
+            fdes: [],
+            pointers: l.pointers,
+            format: l.format,
+            arch: l.arch,
+            abi: l.abi,
+            base: l.base,
+            ends: l.ends,
+            aliases: sections_of(l.aliases),
+            notes: l.notes,
+        }
+    }
+
+    /// The section named `name`. In a PE or Mach-O image an ELF name means
+    /// the section it stands for, even where the file has its own section of
+    /// that name (the ARM64 PE has a small `.rodata` next to `.rdata`).
+    pub fn section(self, name: str) -> Section? {
+        for s in self.aliases {
+            if s.name == name {
+                return some(s.copy())
+            }
+        }
+        for s in self.sections {
+            if s.name == name {
+                return some(s.copy())
+            }
+        }
+        return none
+    }
+
+    /// File offset of a virtual address, or none outside the file's segments.
+    pub fn offset_of(self, addr: u64) -> usize? {
+        for s in self.segments {
+            if addr >= s.vaddr and addr < s.vaddr + s.filesz {
+                return some(usize.wrap(addr - s.vaddr + s.offset))
+            }
+        }
+        return none
+    }
+
+    pub fn u8_at(self, addr: u64) -> u8 {
+        let at = self.offset_of(addr) ?? 0
+        return self.bytes[at]
+    }
+
+    pub fn u32_at(self, addr: u64) -> u32 {
+        let at = self.offset_of(addr) ?? 0
+        return u32_le(self.bytes, at)
+    }
+
+    pub fn i32_at(self, addr: u64) -> i32 {
+        let at = self.offset_of(addr) ?? 0
+        return i32_le(self.bytes, at)
+    }
+
+    pub fn u64_at(self, addr: u64) -> u64 {
+        let at = self.offset_of(addr) ?? 0
+        return u64_le(self.bytes, at)
+    }
+
+    pub fn slice_at(self, addr: u64, n: usize) -> List<u8> {
+        let at = self.offset_of(addr) ?? 0
+        let end = if at + n > self.bytes.len() { self.bytes.len() } else { at + n }
+        return self.bytes[at..end]
+    }
+
+    /// The UTF-8 text of `n` bytes at `addr`, or "" if it isn't text.
+    pub fn text_at(self, addr: u64, n: usize) -> String {
+        return String.from_utf8(self.slice_at(addr, n)) ?? ""
+    }
+
+    fn read_build_id(self) -> String {
+        let note = self.section(".note.gnu.build-id") else return ""
+        let at = usize.wrap(note.offset)
+        let namesz = usize(u32_le(self.bytes, at))
+        let descsz = usize(u32_le(self.bytes, at + 4))
+        let desc = at + 12 + ((namesz + 3) / 4) * 4
+        return hex(self.bytes[desc..desc + descsz])
+    }
+
+    fn apply_relocations(mut self) ! String {
+        let rela = self.section(".rela.dyn") else fail "missing .rela.dyn"
+        let start = usize.wrap(rela.offset)
+        let count = usize.wrap(rela.size) / 24
+        var pointers: List<(u64, u64)> = []
+        pointers.reserve(count)
+        for i in 0..count {
+            let at = start + i * 24
+            if u64_le(self.bytes, at + 8) & 0xFFFFFFFF != RELATIVE {
+                continue
+            }
+            let slot = u64_le(self.bytes, at)
+            let target = u64_le(self.bytes, at + 16)
+            if let file_at = self.offset_of(slot) {
+                set_u64_le(mut self.bytes, file_at, target)
+            }
+            pointers.push((target, slot))
+        }
+        pointers.sort()
+        self.pointers = pointers
+    }
+
+    fn read_functions(mut self) ! String {
+        let hdr = self.section(".eh_frame_hdr") else fail "missing .eh_frame_hdr"
+        let at = usize.wrap(hdr.offset)
+        if self.bytes[at] != 1 or self.bytes[at + 1] != 0x1B or self.bytes[at + 2] != 0x03 or self.bytes[at + 3] != 0x3B {
+            fail "unexpected .eh_frame_hdr encoding"
+        }
+        let count = usize(u32_le(self.bytes, at + 8))
+        var starts: List<u64> = []
+        var fdes: List<u64> = []
+        starts.reserve(count)
+        fdes.reserve(count)
+        for i in 0..count {
+            let entry = at + 12 + i * 8
+            starts.push(hdr.addr + u64.wrap(i64(i32_le(self.bytes, entry))))
+            fdes.push(hdr.addr + u64.wrap(i64(i32_le(self.bytes, entry + 4))))
+        }
+        self.starts = starts
+        self.fdes = fdes
+    }
+
+    /// Index into `starts` of the function containing `addr`.
+    fn function_index(self, addr: u64) -> usize? {
+        if self.starts.is_empty() or addr < self.starts[0] {
+            return none
+        }
+        var lo: usize = 0
+        var hi = self.starts.len()
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if self.starts[mid] <= addr {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        return some(lo)
+    }
+
+    /// The function whose unwind range contains `addr`.
+    pub fn function(self, addr: u64) -> Range? {
+        let i = self.function_index(addr) else return none
+        let start = self.starts[i]
+        if not self.ends.is_empty() {
+            let end = self.ends[i]
+            if addr >= end {
+                return none
+            }
+            return some(Range { start: start, end: end })
+        }
+        let fde = self.fdes[i]
+        // FDE: length, CIE pointer, pc_begin (pcrel sdata4), pc_range (sdata4).
+        let begin = fde + 8 + u64.wrap(i64(self.i32_at(fde + 8)))
+        if begin != start {
+            return none
+        }
+        let end = start + u64(self.u32_at(fde + 12))
+        if addr >= end {
+            return none
+        }
+        return some(Range { start: start, end: end })
+    }
+
+    pub fn is_function_start(self, addr: u64) -> bool {
+        let i = self.function_index(addr) else return false
+        return self.starts[i] == addr
+    }
+
+    /// Every slot holding a relocated pointer to `target`.
+    pub fn pointers_to(self, target: u64) -> List<u64> {
+        var out: List<u64> = []
+        var lo: usize = 0
+        var hi = self.pointers.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self.pointers[mid].0 < target {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var i = lo
+        while i < self.pointers.len() and self.pointers[i].0 == target {
+            out.push(self.pointers[i].1)
+            i += 1
+        }
+        return out
+    }
+
+    /// Slots holding pointers into `[start, end)`, as `(target, slot)`.
+    pub fn pointers_into(self, start: u64, end: u64) -> List<(u64, u64)> {
+        var out: List<(u64, u64)> = []
+        var lo: usize = 0
+        var hi = self.pointers.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self.pointers[mid].0 < start {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var i = lo
+        while i < self.pointers.len() and self.pointers[i].0 < end {
+            out.push(self.pointers[i])
+            i += 1
+        }
+        return out
+    }
+
+    /// Addresses of every occurrence of `needle` in `section`.
+    pub fn find_bytes(self, section: str, needle: List<u8>) -> List<u64> {
+        var out: List<u64> = []
+        let s = self.section(section) else return out
+        if needle.is_empty() {
+            return out
+        }
+        let start = usize.wrap(s.offset)
+        let end = start + usize.wrap(s.size)
+        let first = needle[0]
+        let n = needle.len()
+        var i = start
+        while i + n <= end {
+            if self.bytes[i] == first {
+                var j: usize = 1
+                while j < n and self.bytes[i + j] == needle[j] {
+                    j += 1
+                }
+                if j == n {
+                    out.push(s.addr + u64(i - start))
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+
+    /// Code addresses whose RIP-relative 32-bit displacement reaches one of
+    /// `targets` (sorted), as `(target, displacement address)`. x86-64
+    /// only: an arm64 image gives none, since its references are ADRP
+    /// pairs that need an AArch64 decoder.
+    pub fn rip_refs(self, targets: List<u64>) -> List<(u64, u64)> {
+        var out: List<(u64, u64)> = []
+        if self.arch != "x86_64" {
+            return out
+        }
+        let text = self.section(".text") else return out
+        if targets.is_empty() {
+            return out
+        }
+        let low = targets[0]
+        let span = targets[targets.len() - 1] - low
+        let start = usize.wrap(text.offset)
+        let end = start + usize.wrap(text.size) - 4
+        let delta = text.addr - u64(start) + 4
+        unsafe {
+            let p = self.bytes.as_ptr()
+            var i = start
+            while i < end {
+                let disp = u64.wrap(i64(p.add(i).cast<i32>().read()))
+                let target = u64(i) + delta + disp
+                // `low <= target <= high` as one unsigned compare: two
+                // compares on random displacements mispredict often.
+                if target.wrapping_sub(low) <= span and contains(targets, target) {
+                    out.push((target, u64(i) + delta - 4))
+                }
+                i += 1
+            }
+        }
+        return out
+    }
+
+    /// Call sites (`E8 rel32`) and tail jumps (`E9 rel32`) reaching one of
+    /// `targets` (sorted), as `(target, instruction address)`. x86-64 only,
+    /// as `rip_refs` is: an arm64 image gives none (BL/B need a decoder).
+    pub fn branches_to(self, targets: List<u64>) -> List<(u64, u64)> {
+        var out: List<(u64, u64)> = []
+        if self.arch != "x86_64" {
+            return out
+        }
+        let text = self.section(".text") else return out
+        if targets.is_empty() {
+            return out
+        }
+        let low = targets[0]
+        let span = targets[targets.len() - 1] - low
+        let start = usize.wrap(text.offset)
+        let end = start + usize.wrap(text.size) - 5
+        let base = text.addr - u64(start)
+        unsafe {
+            let p = self.bytes.as_ptr()
+            var i = start
+            while i < end {
+                let op = p.add(i).read()
+                if op == 0xE8 or op == 0xE9 {
+                    let disp = u64.wrap(i64(p.add(i + 1).cast<i32>().read()))
+                    let target = u64(i) + base + 5 + disp
+                    if target.wrapping_sub(low) <= span and contains(targets, target) {
+                        out.push((target, u64(i) + base))
+                    }
+                }
+                i += 1
+            }
+        }
+        return out
+    }
+}
+
+fn sections_of(areas: List<Area>) -> List<Section> {
+    var out: List<Section> = []
+    for a in areas {
+        out.push(Section { name: a.name.copy(), addr: a.addr, offset: a.offset, size: a.size })
+    }
+    return out
+}
+
+fn segments_of(areas: List<Area>) -> List<Segment> {
+    var out: List<Segment> = []
+    for a in areas {
+        out.push(Segment { vaddr: a.addr, offset: a.offset, filesz: a.size, flags: a.flags })
+    }
+    return out
+}
+
+pub fn contains(sorted: List<u64>, x: u64) -> bool {
+    var lo: usize = 0
+    var hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < x {
+            lo = mid + 1
+        } else if sorted[mid] > x {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+/// The GNU build id of the ELF executable at `path`, which Cinder names its
+/// plans by, read from its notes without reading the rest of the file.
+pub fn file_build_id(path: String) -> String ! String {
+    let head = match read_part(path.copy(), 0, 64) {
+        ok(b) => b,
+        err(e) => fail "cannot read {path}: {e}",
+    }
+    if head.len() < 64 or head[0] != 0x7F or head[1] != 0x45 or head[4] != 2 {
+        fail "{path} isn't a 64-bit ELF file"
+    }
+    let size = usize(u16_le(head, 54))
+    let count = usize(u16_le(head, 56))
+    let table = match read_part(path.copy(), u64_le(head, 32), size * count) {
+        ok(b) => b,
+        err(e) => fail "cannot read {path}: {e}",
+    }
+    if size < 56 or table.len() < size * count {
+        fail "{path} has a broken program header table"
+    }
+    for i in 0..count {
+        let at = i * size
+        let length = u64_le(table, at + 32)
+        if u32_le(table, at) != PT_NOTE or length > 0x10000 {
+            continue
+        }
+        let notes = match read_part(path.copy(), u64_le(table, at + 8), usize.wrap(length)) {
+            ok(b) => b,
+            err(e) => fail "cannot read {path}: {e}",
+        }
+        if let id = gnu_build_id(notes) {
+            return id
+        }
+    }
+    fail "{path} has no build id"
+}
+
+const PT_NOTE: u32 = 4
+const NT_GNU_BUILD_ID: u32 = 3
+
+fn gnu_build_id(notes: List<u8>) -> String? {
+    var at = 0usize
+    while at + 12 <= notes.len() {
+        let name = usize(u32_le(notes, at))
+        let desc = usize(u32_le(notes, at + 4))
+        let start = at + 12 + (name + 3) / 4 * 4
+        let end = start + desc
+        if end > notes.len() {
+            return none
+        }
+        if u32_le(notes, at + 8) == NT_GNU_BUILD_ID and notes[at + 12..at + 12 + name] == [0x47, 0x4E, 0x55, 0] {
+            return some(hex(notes[start..end]))
+        }
+        at = start + (desc + 3) / 4 * 4
+    }
+    return none
+}
+
+@test
+fn reads_the_build_id_from_the_notes() ! Error {
+    var bytes: List<u8> = [0x7F, 0x45, 0x4C, 0x46, 2]
+    zeros(mut bytes, 64)
+    set_u64_le(mut bytes, 32, 64)
+    bytes[54] = 56
+    bytes[56] = 2
+    // A program header that isn't a note, then the note segment at 176.
+    zeros(mut bytes, 176)
+    bytes[64] = 1
+    bytes[120] = 4
+    set_u64_le(mut bytes, 128, 176)
+    set_u64_le(mut bytes, 152, 36)
+    for b in [4u8, 0, 0, 0, 20, 0, 0, 0, 3, 0, 0, 0, 0x47, 0x4E, 0x55, 0] {
+        bytes.push(b)
+    }
+    for i in 0..20 {
+        bytes.push(u8.wrap(i))
+    }
+    let dir = try temp_dir()
+    let path = "{dir}/exe"
+    try write(path.copy(), bytes)
+    let id = match file_build_id(path.copy()) {
+        ok(i) => i,
+        err(e) => e,
+    }
+    try remove_dir_all(dir)
+    assert(id == "000102030405060708090a0b0c0d0e0f10111213")
+}
+
+fn zeros(bytes: mut List<u8>, len: usize) {
+    while bytes.len() < len {
+        bytes.push(0)
+    }
+}

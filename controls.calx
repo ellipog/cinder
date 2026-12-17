@@ -1,0 +1,117 @@
+import std.json.{json}
+import std.time.{Timestamp}
+
+@json
+struct Preset {
+    id: String
+    label: String
+    seconds: u32
+    format: String
+}
+
+@json
+struct Menu {
+    target: String
+    label: String
+}
+
+@json
+struct Controls {
+    version: u32
+    account: String
+    composer: String
+    presets: List<Preset>
+    menus: List<Menu>
+}
+
+fn controls() -> Controls {
+    return Controls {
+        version: 1,
+        account: "Cinder",
+        composer: "Copy timestamp",
+        presets: [
+            Preset { id: "now", label: "Now", seconds: 0, format: "t" },
+            Preset { id: "15m", label: "In 15 minutes", seconds: 900, format: "R" },
+            Preset { id: "30m", label: "In 30 minutes", seconds: 1800, format: "R" },
+            Preset { id: "1h", label: "In an hour", seconds: 3600, format: "R" },
+        ],
+        menus: [
+            Menu { target: "message", label: "Copy message time" },
+            Menu { target: "user", label: "Copy account creation time" },
+            Menu { target: "channel", label: "Copy channel creation time" },
+            Menu { target: "server", label: "Copy server creation time" },
+        ],
+    }
+}
+
+/// The label of Cinder's own item in the `target` context menu, if it has one.
+pub fn menu_label(target: String) -> String? {
+    for menu in controls().menus {
+        if menu.target == target {
+            return some(menu.label.copy())
+        }
+    }
+    return none
+}
+
+pub fn control_spec() -> String {
+    return controls().to_json_text()
+}
+
+// Return the text to copy. The caller owns the clipboard, never a plugin.
+pub fn invoke(target: String, value: String, now: i64) -> String ! Error {
+    let spec = controls()
+    if target == "composer" {
+        for preset in spec.presets {
+            if preset.id == value {
+                return "<t:{now + i64(preset.seconds)}:{preset.format}>"
+            }
+        }
+        fail "Unknown timestamp preset: {value}"
+    }
+    if not spec.menus.any(|menu| menu.target == target) {
+        fail "Unknown menu target: {target}"
+    }
+    let id = u64.parse(value) else fail "Invalid Discord ID"
+    if id == 0 or "{id}" != value {
+        fail "Invalid Discord ID"
+    }
+    // Discord snowflakes encode milliseconds since 2015 in the upper 42 bits.
+    return "<t:{((id >> 22) + 1420070400000) / 1000}:F>"
+}
+
+pub fn action(argv: List<String>) ! Error {
+    if argv == ["--controls"] {
+        println(control_spec())
+    } else if argv.len() == 3 and argv[0] == "--invoke" {
+        let now = unsafe { Timestamp.now() }
+        println(try invoke(argv[1], argv[2], now.unix_ms / 1000))
+    } else {
+        fail "usage: --controls | --invoke composer now|15m|30m|1h | --invoke message|user|channel|server ID"
+    }
+}
+
+@test
+fn timestamp_formats() ! Error {
+    assert((try invoke("composer", "now", 1800000000)) == "<t:1800000000:t>")
+    assert((try invoke("composer", "15m", 1800000000)) == "<t:1800000900:R>")
+    assert((try invoke("composer", "1h", 1800000000)) == "<t:1800003600:R>")
+    for target in ["message", "channel", "user", "server"] {
+        assert((try invoke(target, "1593540240998400005", 0)) == "<t:1800000000:F>")
+    }
+    assert((try invoke("message", "18446744073709551615", 0)) == "<t:5818116911:F>")
+}
+
+@test
+fn reject_invalid_actions() ! Error {
+    for id in ["", "0", "+1", "01", " 1", "1.0", "-1", "18446744073709551616"] {
+        if let ok(_) = invoke("message", id, 0) {
+            fail "Accepted invalid ID {id}"
+        }
+    }
+    for target in ["composer", "other"] {
+        if let ok(_) = invoke(target, "123", 0) {
+            fail "Accepted unknown action"
+        }
+    }
+}

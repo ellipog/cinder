@@ -1,0 +1,458 @@
+module native.hook
+
+import native.x86.{Branch, decode}
+import std.fs.{read_text}
+
+// Addresses go to libc as integers: Calx can't make a pointer from one.
+extern "C" {
+    fn mmap(addr: u64, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64
+    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
+    fn getauxval(kind: u64) -> u64
+    fn mempcpy(dst: u64, src: u64, n: usize) -> u64
+}
+
+const PROT_READ: i32 = 1
+const PROT_WRITE: i32 = 2
+const PROT_EXEC: i32 = 4
+const MAP_PRIVATE: i32 = 0x02
+const MAP_ANONYMOUS: i32 = 0x20
+const MAP_FIXED_NOREPLACE: i32 = 0x100000
+const AT_PHDR: u64 = 3
+const PAGE: u64 = 4096
+
+/// Saved registers a pre or post handler sees, as u64 words:
+/// 0..6 rdi rsi rdx rcx r8 r9, 6..22 xmm0..xmm7 (two words each),
+/// 22 rax, 23 rdx, 24..26 xmm0, 26..28 xmm1 (return values), 28 stack args.
+pub const CTX_RAX: usize = 22
+pub const CTX_RDX: usize = 23
+pub const CTX_XMM0_RET: usize = 24
+pub const CTX_STACK: usize = 28
+
+/// The executable's load address, from the program headers' address.
+pub fn image_base() -> u64 {
+    return unsafe { getauxval(AT_PHDR) } - 64
+}
+
+/// A copy of `n` bytes of this process's memory at `addr`.
+pub fn read_mem(addr: u64, n: usize) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(n)
+    unsafe {
+        _ = mempcpy(u64(out.as_mut_ptr().addr()), addr, n)
+        out.set_len(n)
+    }
+    return out
+}
+
+pub fn read_code(addr: u64, n: usize) -> List<u8> {
+    return read_mem(addr, n)
+}
+
+/// Writes `bytes` over this process's memory at `addr`.
+pub fn write_bytes(addr: u64, bytes: List<u8>) {
+    unsafe {
+        _ = mempcpy(addr, u64(bytes.as_ptr().addr()), bytes.len())
+    }
+}
+
+/// Copies `n` bytes of this process's memory from `src` to `dst`.
+pub fn copy_mem(dst: u64, src: u64, n: u64) {
+    unsafe {
+        _ = mempcpy(dst, src, usize.wrap(n))
+    }
+}
+
+pub fn peek(addr: u64) -> u64 {
+    var v: u64 = 0
+    unsafe {
+        _ = mempcpy(u64(addr_of(mut v).addr()), addr, 8)
+    }
+    return v
+}
+
+pub fn poke(addr: u64, v: u64) {
+    var x = v
+    unsafe {
+        _ = mempcpy(addr, u64(addr_of(mut x).addr()), 8)
+    }
+}
+
+/// Code a hook wrote over, kept so it can be put back.
+struct Overwritten {
+    at: u64
+    was: List<u8>
+}
+
+/// Executable memory within 2 GiB of the image for stubs and trampolines.
+pub struct CodeArena {
+    pub start: u64
+    pub size: u64
+    pub used: u64
+    // Hook sites already jumping into the arena, for `seal` to put back.
+    sites: List<Overwritten>
+}
+
+impl CodeArena {
+    pub fn near(base: u64, image_size: u64, size: u64) -> CodeArena ! String {
+        var hint = (base + image_size + 0x100000) & ~(0xFFFF)
+        var tries = 0
+        while tries < 256 {
+            let got = unsafe { mmap(hint, usize.wrap(size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) }
+            if got == hint {
+                return CodeArena { start: hint, size: size, used: 0, sites: [] }
+            }
+            hint += 0x1000000
+            tries += 1
+        }
+        fail "no free memory near the image"
+    }
+
+    pub fn put(mut self, bytes: List<u8>) -> u64 ! String {
+        let at = (self.used + 15) & ~(15)
+        if at + u64(bytes.len()) > self.size {
+            fail "hook arena is full"
+        }
+        write_bytes(self.start + at, bytes)
+        self.used = at + u64(bytes.len())
+        return self.start + at
+    }
+
+    /// Makes the arena executable. If it can't be, the hooks written so far
+    /// get their sites' own code back first, last one first, so nothing
+    /// jumps into memory that can't run.
+    pub fn seal(self) ! String {
+        let rc = unsafe { mprotect(self.start, usize.wrap(self.size), PROT_READ | PROT_EXEC) }
+        if rc != 0 {
+            var stuck = 0
+            var i = self.sites.len()
+            while i > 0 {
+                i -= 1
+                if not write_code(self.sites[i].at, self.sites[i].was.copy()) {
+                    stuck += 1
+                }
+            }
+            if stuck > 0 {
+                fail "cannot make hook arena executable, and {stuck} hook sites couldn't be put back"
+            }
+            fail "cannot make hook arena executable; its hooks were taken out"
+        }
+    }
+}
+
+/// Writes `bytes` over code at `at`, which is read and execute again after.
+fn write_code(at: u64, bytes: List<u8>) -> bool {
+    let page = at & ~(PAGE - 1)
+    let span = usize.wrap(((at + u64(bytes.len()) + PAGE - 1) & ~(PAGE - 1)) - page)
+    unsafe {
+        if mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+            return false
+        }
+        write_bytes(at, bytes)
+        return mprotect(page, span, PROT_READ | PROT_EXEC) == 0
+    }
+}
+
+/// Writes a hook's jump or call over the code at `at`, keeping what was
+/// there for `seal`.
+fn write_site(arena: mut CodeArena, at: u64, patch: List<u8>) ! String {
+    let page = at & ~(PAGE - 1)
+    let span = usize.wrap(((at + u64(patch.len()) + PAGE - 1) & ~(PAGE - 1)) - page)
+    unsafe {
+        if mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+            fail "cannot unprotect the hook site"
+        }
+        arena.sites.push(Overwritten { at: at, was: read_mem(at, patch.len()) })
+        write_bytes(at, patch)
+        if mprotect(page, span, PROT_READ | PROT_EXEC) != 0 {
+            fail "cannot protect the hook site"
+        }
+    }
+}
+
+fn put_u32(out: mut List<u8>, v: u32) {
+    out.push(u8.wrap(v))
+    out.push(u8.wrap(v >> 8))
+    out.push(u8.wrap(v >> 16))
+    out.push(u8.wrap(v >> 24))
+}
+
+fn put_u64(out: mut List<u8>, v: u64) {
+    put_u32(mut out, u32.wrap(v))
+    put_u32(mut out, u32.wrap(v >> 32))
+}
+
+fn put_all(out: mut List<u8>, bytes: List<u8>) {
+    for b in bytes {
+        out.push(b)
+    }
+}
+
+fn rel32(from_end: u64, to: u64) -> u32 ! String {
+    let d = i64.wrap(to - from_end)
+    if d < -0x80000000 or d > 0x7FFFFFFF {
+        fail "branch out of range"
+    }
+    return u32.wrap(d)
+}
+
+/// Copies the instructions covering at least 5 bytes at `target` into a
+/// trampoline at `at`, fixing relative operands, and jumps back after them.
+/// Gives the trampoline's bytes and how many bytes were taken.
+pub fn relocate(target: u64, at: u64) -> (List<u8>, usize) ! String {
+    let code = read_code(target, 32)
+    var out: List<u8> = []
+    var i: usize = 0
+    while i < 5 {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            fail "cannot decode the hook site"
+        }
+        let start = out.len()
+        let old_end = target + u64(i + insn.len)
+        let new_end = at + u64(start + insn.len)
+        put_all(mut out, code[i..i + insn.len])
+        if insn.rip_disp_at != 0 {
+            let d = i64(code[insn.rip_disp_at + i]) | (i64(code[insn.rip_disp_at + i + 1]) << 8) | (i64(code[insn.rip_disp_at + i + 2]) << 16) | (i64(i8.wrap(code[insn.rip_disp_at + i + 3])) << 24)
+            let dest = old_end + u64.wrap(d)
+            let nd = try rel32(new_end, dest)
+            let p = start + insn.rip_disp_at
+            out[p] = u8.wrap(nd)
+            out[p + 1] = u8.wrap(nd >> 8)
+            out[p + 2] = u8.wrap(nd >> 16)
+            out[p + 3] = u8.wrap(nd >> 24)
+        }
+        match insn.branch {
+            Branch.None => {},
+            Branch.Short => fail "short branch in the hook site",
+            _ => {
+                let b = insn.branch_at
+                let d = i64(code[i + b]) | (i64(code[i + b + 1]) << 8) | (i64(code[i + b + 2]) << 16) | (i64(i8.wrap(code[i + b + 3])) << 24)
+                let dest = old_end + u64.wrap(d)
+                let nd = try rel32(new_end, dest)
+                let p = start + b
+                out[p] = u8.wrap(nd)
+                out[p + 1] = u8.wrap(nd >> 8)
+                out[p + 2] = u8.wrap(nd >> 16)
+                out[p + 3] = u8.wrap(nd >> 24)
+            },
+        }
+        i += insn.len
+    }
+    out.push(0xE9)
+    let back = try rel32(at + u64(out.len() + 4), target + u64(i))
+    put_u32(mut out, back)
+    return (out, i)
+}
+
+/// A stub that saves the argument registers, calls `pre(id, ctx, state)`,
+/// then, unless it gave nonzero, calls the original through `tramp` with
+/// `stack_args` stack arguments copied, saves its results, and calls
+/// `post(id, ctx, state)`.
+pub fn stub(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u32) -> List<u8> {
+    var c: List<u8> = []
+    put_all(mut c, [0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00])
+    // Save rdi, rsi, rdx, rcx, r8, r9.
+    put_all(mut c, [0x48, 0x89, 0x3C, 0x24, 0x48, 0x89, 0x74, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x18, 0x4C, 0x89, 0x44, 0x24, 0x20, 0x4C, 0x89, 0x4C, 0x24, 0x28])
+    xmm_block(mut c, 0x7F)
+    // ctx[28] = rbp + 16, the first stack argument.
+    put_all(mut c, [0x48, 0x8D, 0x45, 0x10, 0x48, 0x89, 0x84, 0x24, 0xE0, 0x00, 0x00, 0x00])
+    call_handler(mut c, id, state, pre)
+    put_all(mut c, [0x85, 0xC0, 0x0F, 0x85])
+    let skip_at = c.len()
+    put_u32(mut c, 0)
+    put_all(mut c, [0x48, 0x8B, 0x3C, 0x24, 0x48, 0x8B, 0x74, 0x24, 0x08, 0x48, 0x8B, 0x54, 0x24, 0x10, 0x48, 0x8B, 0x4C, 0x24, 0x18, 0x4C, 0x8B, 0x44, 0x24, 0x20, 0x4C, 0x8B, 0x4C, 0x24, 0x28])
+    xmm_block(mut c, 0x6F)
+    let pad = (stack_args & 1) == 1
+    if pad {
+        put_all(mut c, [0x48, 0x83, 0xEC, 0x08])
+    }
+    var k = stack_args
+    while k > 0 {
+        k -= 1
+        put_all(mut c, [0xFF, 0xB5])
+        put_u32(mut c, 0x10 + k * 8)
+    }
+    put_all(mut c, [0x49, 0xBB])
+    put_u64(mut c, tramp)
+    put_all(mut c, [0x41, 0xFF, 0xD3])
+    let pop = stack_args * 8 + if pad { 8 } else { 0 }
+    if pop > 0 {
+        put_all(mut c, [0x48, 0x81, 0xC4])
+        put_u32(mut c, pop)
+    }
+    put_all(mut c, [0x48, 0x89, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24, 0xB8, 0x00, 0x00, 0x00])
+    put_all(mut c, [0xF3, 0x0F, 0x7F, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x7F, 0x8C, 0x24, 0xD0, 0x00, 0x00, 0x00])
+    call_handler(mut c, id, state, post)
+    let skip = u32.wrap(c.len() - (skip_at + 4))
+    c[skip_at] = u8.wrap(skip)
+    c[skip_at + 1] = u8.wrap(skip >> 8)
+    c[skip_at + 2] = u8.wrap(skip >> 16)
+    c[skip_at + 3] = u8.wrap(skip >> 24)
+    put_all(mut c, [0x48, 0x8B, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x94, 0x24, 0xB8, 0x00, 0x00, 0x00])
+    put_all(mut c, [0xF3, 0x0F, 0x6F, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x6F, 0x8C, 0x24, 0xD0, 0x00, 0x00, 0x00])
+    put_all(mut c, [0xC9, 0xC3])
+    return c
+}
+
+/// movdqu between xmm0..xmm7 and ctx words 6..22; `op` 0x7F stores, 0x6F loads.
+fn xmm_block(c: mut List<u8>, op: u8) {
+    put_all(mut c, [0xF3, 0x0F, op, 0x44, 0x24, 0x30, 0xF3, 0x0F, op, 0x4C, 0x24, 0x40, 0xF3, 0x0F, op, 0x54, 0x24, 0x50, 0xF3, 0x0F, op, 0x5C, 0x24, 0x60, 0xF3, 0x0F, op, 0x64, 0x24, 0x70])
+    put_all(mut c, [0xF3, 0x0F, op, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00, 0xF3, 0x0F, op, 0xB4, 0x24, 0x90, 0x00, 0x00, 0x00, 0xF3, 0x0F, op, 0xBC, 0x24, 0xA0, 0x00, 0x00, 0x00])
+}
+
+fn call_handler(c: mut List<u8>, id: u64, state: u64, handler: u64) {
+    put_all(mut c, [0x48, 0xBF])
+    put_u64(mut c, id)
+    put_all(mut c, [0x48, 0x89, 0xE6, 0x48, 0xBA])
+    put_u64(mut c, state)
+    put_all(mut c, [0x48, 0xB8])
+    put_u64(mut c, handler)
+    put_all(mut c, [0xFF, 0xD0])
+}
+
+/// Hooks the function at `target`: builds its trampoline and stub in
+/// `arena` and writes a jump to the stub over the function's first bytes.
+/// Gives the trampoline's address, which calls the original.
+pub fn install(arena: mut CodeArena, target: u64, id: u64, state: u64, pre: u64, post: u64, stack_args: u32) -> u64 ! String {
+    let tramp_at = (arena.start + arena.used + 15) & ~(15)
+    let relocated = try relocate(target, tramp_at)
+    let tramp = try arena.put(relocated.0)
+    if tramp != tramp_at {
+        fail "trampoline moved while building it"
+    }
+    let entry = try arena.put(stub(id, state, pre, post, tramp, stack_args))
+    var patch: List<u8> = [0xE9]
+    put_u32(mut patch, try rel32(target + 5, entry))
+    while patch.len() < relocated.1 {
+        patch.push(0xCC)
+    }
+    try write_site(mut arena, target, patch)
+    return tramp
+}
+
+/// Hooks one `call *slot(%rip)` at `site`: points that call at a stub that
+/// calls the function the slot holds. Other callers aren't affected. Gives
+/// the called function's address.
+pub fn install_call(arena: mut CodeArena, site: u64, id: u64, state: u64, pre: u64, post: u64, stack_args: u32) -> u64 ! String {
+    let code = read_code(site, 6)
+    if code[0] != 0xFF or code[1] != 0x15 {
+        fail "the hook site isn't an indirect call"
+    }
+    let disp = u64(code[2]) | (u64(code[3]) << 8) | (u64(code[4]) << 16) | (u64(code[5]) << 24)
+    let disp64 = if (code[5] & 0x80) != 0 { disp | 0xFFFFFFFF00000000 } else { disp }
+    let callee = peek(site + 6 + disp64)
+    let entry = try arena.put(stub(id, state, pre, post, callee, stack_args))
+    // call rel32, then a nop so the return lands on the next instruction.
+    var patch: List<u8> = [0xE8]
+    put_u32(mut patch, try rel32(site + 5, entry))
+    patch.push(0x90)
+    try write_site(mut arena, site, patch)
+    return callee
+}
+
+/// `install_call` when the hook is on a call instruction, else `install`.
+pub fn install_hook(arena: mut CodeArena, target: u64, id: u64, state: u64, pre: u64, post: u64, stack_args: u32, call_site: bool) -> u64 ! String {
+    if call_site {
+        return try install_call(mut arena, target, id, state, pre, post, stack_args)
+    }
+    return try install(mut arena, target, id, state, pre, post, stack_args)
+}
+
+/// Reads ctx word `i`.
+pub unsafe fn ctx_get(ctx: *u64, i: usize) -> u64 {
+    return unsafe { ctx.add(i).read() }
+}
+
+pub unsafe fn ctx_set(ctx: *u64, i: usize, v: u64) {
+    unsafe { ctx.add(i).write(v) }
+}
+
+/// Read-write memory that lives as long as the process, for data Discord
+/// keeps pointers to: static strings, icon definitions, vtables, pinned
+/// `Rc` boxes.
+pub struct Statics {
+    pub start: u64
+    pub size: u64
+    pub used: u64
+}
+
+impl Statics {
+    pub fn new(size: u64) -> Statics ! String {
+        let got = unsafe { mmap(0, usize.wrap(size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+        if got == u64.MAX or got == 0 {
+            fail "cannot map static memory"
+        }
+        return Statics { start: got, size: size, used: 0 }
+    }
+
+    pub fn put(mut self, bytes: List<u8>) -> u64 ! String {
+        let at = (self.used + 15) & ~(15)
+        if at + u64(bytes.len()) > self.size {
+            fail "static memory is full"
+        }
+        write_bytes(self.start + at, bytes)
+        self.used = at + u64(bytes.len())
+        return self.start + at
+    }
+
+    pub fn words(mut self, words: List<u64>) -> u64 ! String {
+        var bytes: List<u8> = []
+        for w in words {
+            for k in 0u64..8 {
+                bytes.push(u8.wrap(w >> (k * 8)))
+            }
+        }
+        return try self.put(bytes)
+    }
+}
+
+extern "C" fn munmap(addr: u64, len: usize) -> i32
+
+/// The permissions /proc/self/maps gives the page at `addr`, as "r-xp".
+fn test_perms(addr: u64) -> String {
+    let maps = match read_text("/proc/self/maps") {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    for line in maps.split("\n") {
+        let fields = line.split(" ")
+        if fields.len() < 2 {
+            continue
+        }
+        let range = fields[0].split("-")
+        if range.len() != 2 {
+            continue
+        }
+        let lo = u64.parse_radix(range[0].copy(), 16) ?? 0
+        let hi = u64.parse_radix(range[1].copy(), 16) ?? 0
+        if addr >= lo and addr < hi {
+            return fields[1].copy()
+        }
+    }
+    return String()
+}
+
+@test
+fn failed_seal_puts_hook_sites_back() {
+    // A function that gives 42, and a `call *slot(%rip)` to it with the slot
+    // after it, read and execute as Phoenix's code is.
+    let page = unsafe { mmap(0, usize.wrap(PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+    let function: List<u8> = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]
+    let call: List<u8> = [0xFF, 0x15, 0x2A, 0x00, 0x00, 0x00, 0xC3]
+    write_bytes(page, function.copy())
+    write_bytes(page + 16, call.copy())
+    poke(page + 64, page)
+    assert(unsafe { mprotect(page, usize.wrap(PAGE), PROT_READ | PROT_EXEC) } == 0)
+    var arena = CodeArena.near(page & ~(0xFFFF), 0x10000, 0x10000)!
+    _ = install(mut arena, page, 0, 0, 0, 0, 0)!
+    assert(install_call(mut arena, page + 16, 1, 0, 0, 0, 0)! == page)
+    assert(read_mem(page, 1) == [0xE9] and read_mem(page + 16, 1) == [0xE8])
+    // Gone, so it can't be made executable.
+    assert(unsafe { munmap(arena.start, usize.wrap(arena.size)) } == 0)
+    match arena.seal() {
+        ok => panic("sealed an unmapped arena"),
+        err(e) => assert(e.contains("taken out")),
+    }
+    assert(read_mem(page, 6) == function and read_mem(page + 16, 7) == call)
+    assert(test_perms(page) == "r-xp")
+}

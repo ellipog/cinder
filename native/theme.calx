@@ -1,0 +1,1384 @@
+module native.theme
+
+// Discord's colours and fonts, changed by theme plugins and `theme.set`
+// (docs/plugins/theme.md).
+//
+// Colours: Discord parses its built-in themes once into a static array
+// (native/theme_locate.calx). Cinder keeps each theme's own colours and
+// writes the mix of every active layer over them, so turning a theme off
+// gives Discord's back exactly. A hook after the array is filled applies
+// the layers before anything reads them.
+//
+// Fonts: GPUI looks every font up by family through `resolve_font` and
+// `font_id`. Hooks on both hand them the theme's family in place of
+// Discord's, after giving the theme's font files to the platform's text
+// system. The hooks read one immutable record and never take the lock.
+//
+// Redrawing: a change asks GPUI's main thread to refresh every window.
+//
+// Calx has no globals yet, so the state's address sits in theme_rt.c,
+// behind a spin lock.
+
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir, plugin_on}
+import native.discord.{call2, call3}
+import native.dispatch.{CALL, MainJob, MainPoster, main_poster}
+import native.hook.{CodeArena, copy_mem, ctx_get, ctx_set, install_hook, peek, poke, read_mem, write_bytes}
+import native.theme_file.{Layer, color_text, mix, mix_fonts, plugin_theme, read_font, theme_from_json, theme_from_toml, theme_plugins, shown, unknown_scopes}
+import std.fs
+import std.fs.{append_text}
+import std.json
+import std.json.{Json}
+import std.toml
+import std.toml.{Toml}
+
+@link("cinder_theme_rt")
+extern "C" {
+    fn cinder_theme_ptr(addr: u64) -> *u8
+    fn cinder_theme_set_state(addr: u64)
+    fn cinder_theme_state() -> u64
+    fn cinder_theme_lock()
+    fn cinder_theme_unlock()
+    fn cinder_theme_swap(addr: u64, value: u64) -> u64
+    fn cinder_theme_add(addr: u64, value: u64) -> u64
+    fn calloc(n: u64, size: u64) -> u64
+    fn malloc(n: u64) -> u64
+    fn free(p: u64)
+    fn getpid() -> i32
+    fn process_vm_readv(pid: i32, local: u64, liovcnt: u64, remote: u64, riovcnt: u64, flags: u64) -> i64
+}
+
+// The hooks, by id.
+const H_FONT_ID: u64 = 0
+const H_RESOLVE: u64 = 1
+const H_INIT: u64 = 2
+const H_DRAW: u64 = 3
+
+// The record font hooks read, as word offsets into it.
+/// The family record (`Families`), or 0 when Discord's fonts stay.
+const F_MAP: u64 = 0
+/// Font files waiting for the text system: [count, (ptr, len)...], or 0.
+const F_PENDING: u64 = 8
+/// The next slot of the font copy ring, counting up.
+const F_RING_AT: u64 = 16
+const F_RING: u64 = 24
+/// Discord's allocator, `__rust_alloc(size, align)`.
+const F_ALLOC: u64 = 32
+/// The log's path: a record [ptr, len].
+const F_LOG: u64 = 40
+/// Set once the draw hook has what it needs, so it stops looking.
+const F_DRAWN: u64 = 48
+const F_BYTES: u64 = 64
+
+/// GPUI's `Font`, which the hooks copy to give another family.
+const FONT_BYTES: u64 = 0x30
+/// How many font lookups can be in flight at once on all threads.
+const RING_SLOTS: u64 = 64
+/// SmolStr's form for a `&'static str`: this tag, then pointer and length.
+const SMOL_STATIC: u64 = 0x18
+const SMOL_HEAP: u64 = 0x19
+
+/// The most windows the draw hook remembers, to find the App's window list.
+const MAX_WINDOWS: usize = 8
+/// How far into the App Cinder looks for its window list.
+const APP_SCAN: u64 = 0x800
+/// The App's window list in Phoenix 2.0.101652, tried first.
+const WINDOWS_AT: u64 = 0x108
+
+/// Cinder's own record of the themes and what's applied.
+struct ThemeState {
+    log: String
+    // Discord's themes, from the plan.
+    themes: u64
+    size: u64
+    count: u64
+    colors: u64
+    once: u64
+    refresh_fn: u64
+    dispatch: u64
+    notify: u64
+    block: u64
+    tokens: List<String>
+    index: Map<String, usize>
+    // Read once Discord has parsed its themes.
+    ready: bool
+    ids: List<String>
+    dark: List<bool>
+    /// Each theme's own colours, as 0xRRGGBBAA.
+    originals: List<List<u32>>
+    /// Where R, G, B and A sit in Discord's u32, as shifts.
+    shifts: List<u32>
+    // What's applied: theme plugins that are on, then `theme.set` layers.
+    files: List<Layer>
+    sets: List<Layer>
+    /// Font files already given to Discord.
+    loaded: List<String>
+    problems: List<String>
+    // Redrawing.
+    windows: List<u64>
+    windows_at: u64
+    poster: MainPoster?
+    poster_tries: u32
+}
+
+fn note(log: String, text: String) {
+    if let err(_) = append_text(log, "{text}\n") {
+        return
+    }
+}
+
+fn plan_word(t: Toml, key: str) -> u64 {
+    let v = t.get(key) else return 0
+    let n = v.as_i64() else return 0
+    return u64.wrap(n)
+}
+
+fn call1(f: u64, a: u64) -> u64 {
+    unsafe {
+        let g = cinder_theme_ptr(f).to_fn<extern "C" fn(u64) -> u64>()
+        return g(a)
+    }
+}
+
+fn peek32(addr: u64) -> u32 {
+    return u32.wrap(peek(addr))
+}
+
+/// `n` bytes at `addr`, or none when any can't be read. Linux only, like
+/// the window scan that needs it.
+fn safe_read(addr: u64, n: usize) -> List<u8>? {
+    if addr < 0x10000 or addr >= 0x800000000000 or n == 0 {
+        return none
+    }
+    var out: List<u8> = [0u8; n]
+    var local: List<u64> = [0, u64(n)]
+    let remote: List<u64> = [addr, u64(n)]
+    unsafe {
+        local[0] = u64(out.as_mut_ptr().addr())
+        let got = process_vm_readv(getpid(), u64(local.as_ptr().addr()), 1, u64(remote.as_ptr().addr()), 1, 0)
+        if got != i64.wrap(n) {
+            return none
+        }
+    }
+    return some(out)
+}
+
+fn word_at(bytes: List<u8>, at: usize) -> u64 {
+    var v: u64 = 0
+    var k: usize = 8
+    while k > 0 {
+        k -= 1
+        v = (v << 8) | u64(bytes[at + k])
+    }
+    return v
+}
+
+/// Takes the state out of its box, locked. None before `start_theme`.
+fn lock_state() -> Box<ThemeState>? {
+    unsafe {
+        let at = cinder_theme_state()
+        if at == 0 {
+            return none
+        }
+        cinder_theme_lock()
+        return some(cinder_theme_ptr(at).cast<ThemeState>().to_box())
+    }
+}
+
+fn unlock_state(b: own Box<ThemeState>) {
+    unsafe {
+        _ = b.into_ptr()
+        cinder_theme_unlock()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Start-up.
+
+/// Locates nothing itself: reads the plan's `[theme]` table, hooks Discord's
+/// themes and fonts, loads the theme plugins that are on, and registers the
+/// `theme.*` capabilities and point. Call it once, before `arena` is sealed.
+pub fn start_theme(plan: Toml, base: u64, arena: mut CodeArena, log: String, dispatch: u64) {
+    _ = bus.offer("theme.changed", "theme.read")
+    _ = bus.provide("theme.set", "theme.change", set_theme)
+    _ = bus.provide("theme.get", "theme.read", get_theme)
+    let t = plan.get("theme") else {
+        note(log.copy(), "theme: off, Discord's themes weren't located")
+        return
+    }
+    let block = make_state(plan, base, log.copy(), dispatch, load_files(log.copy()))
+    if block == 0 {
+        return
+    }
+    install_hooks(t, base, mut arena, log.copy(), block)
+    settle()
+}
+
+/// Applies the layers if Discord's themes are already filled in. Later
+/// they're applied by the hook after Discord fills them.
+fn settle() {
+    let b = lock_state() else return
+    var s = b
+    if peek32(s.value.once) == 0 {
+        ready_up(mut s.value)
+    }
+    _ = apply(mut s.value)
+    note(s.value.log.copy(), "theme: on, {s.value.tokens.len()} tokens, {s.value.files.len()} theme plugins on")
+    unlock_state(s)
+}
+
+/// Frees the theme state. For tests: in Discord the hooks keep using it.
+pub fn stop_theme() {
+    let b = lock_state() else return
+    unsafe {
+        cinder_theme_set_state(0)
+        cinder_theme_unlock()
+    }
+    _ = b
+}
+
+/// Builds the theme state from the plan and makes it the process's. Gives
+/// the record font hooks read, or 0 when the plan can't be used.
+fn make_state(plan: Toml, base: u64, log: String, dispatch: u64, files: own List<Layer>) -> u64 {
+    let t = plan.get("theme") else return 0
+    let themes = plan_word(t, "themes")
+    let count = plan_word(t, "theme_count")
+    let names_at = plan_word(t, "token_names")
+    let token_count = plan_word(t, "token_count")
+    if themes == 0 or count == 0 or count > 16 or names_at == 0 or token_count == 0 or token_count > 8192 {
+        note(log.copy(), "theme: off, the plan's theme table is incomplete")
+        return 0
+    }
+    var tokens: List<String> = []
+    var index = Map<String, usize>()
+    for i in 0u64..token_count {
+        let at = base + names_at + i * 16
+        let p = peek(at)
+        let n = peek(at + 8)
+        let text = if p != 0 and n > 0 and n <= 128 { String.from_utf8(read_mem(p, usize.wrap(n))) ?? String() } else { String() }
+        index.insert(text.copy(), usize.wrap(i))
+        tokens.push(text)
+    }
+    let block = unsafe { calloc(1, F_BYTES) }
+    let ring = unsafe { calloc(RING_SLOTS, FONT_BYTES) }
+    let log_bytes = log.to_bytes()
+    let log_text = unsafe { malloc(u64(log_bytes.len()) + 1) }
+    let log_record = unsafe { calloc(2, 8) }
+    if block == 0 or ring == 0 or log_text == 0 or log_record == 0 {
+        note(log.copy(), "theme: off, out of memory")
+        return 0
+    }
+    write_bytes(log_text, log_bytes.copy())
+    poke(log_record, log_text)
+    poke(log_record + 8, u64(log_bytes.len()))
+    poke(block + F_RING, ring)
+    poke(block + F_LOG, log_record)
+    let menu = plan.get("menu") ?? Toml.Table(LinkedMap())
+    let alloc = plan_word(menu, "alloc")
+    if alloc != 0 {
+        poke(block + F_ALLOC, base + alloc)
+    }
+    let settings = plan.get("settings") ?? Toml.Table(LinkedMap())
+    let notify = plan_word(settings, "notify")
+    let refresh = plan_word(t, "window_refresh")
+    let state = ThemeState {
+        log: log.copy(),
+        themes: base + themes,
+        size: plan_word(t, "theme_size"),
+        count: count,
+        colors: plan_word(t, "colors"),
+        once: base + plan_word(t, "theme_state"),
+        refresh_fn: if refresh != 0 { base + refresh } else { 0 },
+        dispatch: dispatch,
+        notify: if notify != 0 { base + notify } else { 0 },
+        block: block,
+        tokens: tokens,
+        index: index,
+        ready: false,
+        ids: [],
+        dark: [],
+        originals: [],
+        shifts: [24, 16, 8, 0],
+        files: files,
+        sets: [],
+        loaded: [],
+        problems: [],
+        windows: [],
+        windows_at: 0,
+        poster: none,
+        poster_tries: 0,
+    }
+    unsafe {
+        let p = Box(state).into_ptr()
+        cinder_theme_set_state(u64(p.addr()))
+    }
+    return block
+}
+
+fn install_hooks(t: Toml, base: u64, arena: mut CodeArena, log: String, block: u64) {
+    let font_fn: extern "C" fn(u64, *u64, *u8) -> i32 = font_pre
+    let init_fn: extern "C" fn(u64, *u64, *u8) -> i32 = init_post
+    let draw_fn: extern "C" fn(u64, *u64, *u8) -> i32 = draw_pre
+    let noop_fn: extern "C" fn(u64, *u64, *u8) -> i32 = theme_noop
+    let font = unsafe { u64(font_fn.addr()) }
+    let init = unsafe { u64(init_fn.addr()) }
+    let draw = unsafe { u64(draw_fn.addr()) }
+    let noop = unsafe { u64(noop_fn.addr()) }
+    let font_bytes = plan_word(t, "font_bytes")
+    // (plan key, hook id, pre, post)
+    let hooks: List<(str, u64, u64, u64)> = [
+        ("theme_init", H_INIT, noop, init),
+        ("window_draw", H_DRAW, draw, noop),
+        ("font_id", H_FONT_ID, font, noop),
+        ("resolve_font", H_RESOLVE, font, noop),
+    ]
+    for h in hooks {
+        let at = plan_word(t, h.0)
+        if at == 0 {
+            note(log.copy(), "theme: no {h.0} in the plan")
+            continue
+        }
+        if (h.1 == H_FONT_ID or h.1 == H_RESOLVE) and font_bytes != FONT_BYTES {
+            note(log.copy(), "theme: fonts off, GPUI's Font isn't {FONT_BYTES} bytes here")
+            continue
+        }
+        match install_hook(mut arena, base + at, h.1, block, h.2, h.3, 0, false) {
+            ok(_) => {},
+            err(e) => note(log.copy(), "theme: {h.0} not hooked: {e}"),
+        }
+    }
+}
+
+/// The layers of the theme plugins that are on, by name.
+fn load_files(log: String) -> List<Layer> {
+    let config = config_dir()
+    var out: List<Layer> = []
+    for name in theme_plugins(config.copy()) {
+        if not plugin_on(name.copy()) {
+            continue
+        }
+        match plugin_theme(config.copy(), name.copy()) {
+            ok(found) => if let layer = found {
+                out.push(layer)
+            },
+            err(e) => note(log.copy(), "theme: {e}"),
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Discord's themes.
+
+/// Reads what Discord parsed: each theme's id, mode and colours, and how
+/// its u32s hold a colour. Only once the themes are filled in.
+fn ready_up(s: mut ThemeState) {
+    if s.ready or peek32(s.once) != 0 or s.size == 0 {
+        return
+    }
+    var raw: List<List<u32>> = []
+    for t in 0u64..s.count {
+        let bytes = read_mem(s.themes + t * s.size + s.colors, s.tokens.len() * 4)
+        var vals: List<u32> = []
+        for i in 0..s.tokens.len() {
+            vals.push((u32(bytes[i * 4 + 3]) << 24) | (u32(bytes[i * 4 + 2]) << 16) | (u32(bytes[i * 4 + 1]) << 8) | u32(bytes[i * 4]))
+        }
+        raw.push(vals)
+        s.ids.push(theme_id(s.themes + t * s.size, s.colors, t))
+    }
+    // Dark's background-brand is Discord's blurple, #5865f2ff: where its
+    // bytes are says how the u32 holds a colour.
+    if let brand = s.index.get("background-brand") {
+        let v = raw[0][brand]
+        let want: List<u32> = [0x58, 0x65, 0xF2, 0xFF]
+        var found: List<u32> = []
+        for w in want {
+            for k in 0u32..4 {
+                if ((v >> (k * 8)) & 0xFF) == w and not found.contains(k * 8) {
+                    found.push(k * 8)
+                    break
+                }
+            }
+        }
+        if found.len() == 4 {
+            s.shifts = found
+        } else {
+            s.problems.push("background-brand is {v:08x}, not Discord's blurple; colours taken as 0xRRGGBBAA")
+        }
+    }
+    for t in 0..raw.len() {
+        var vals: List<u32> = []
+        for v in raw[t] {
+            vals.push(decode(s.shifts, v))
+        }
+        s.dark.push(is_dark(s.index, vals, s.ids[t]))
+        s.originals.push(vals)
+    }
+    s.ready = true
+    var names: List<String> = []
+    for t in 0..s.ids.len() {
+        names.push("{s.ids[t]} {if s.dark[t] { "dark" } else { "light" }}")
+    }
+    let brand_text = if let b = s.index.get("background-brand") { color_text(s.originals[0][b]) } else { "?" }
+    note(s.log.copy(), "theme: Discord's themes: {names.join(", ")}; shifts {s.shifts[0]} {s.shifts[1]} {s.shifts[2]} {s.shifts[3]}; background-brand {brand_text}")
+}
+
+/// A theme's `id`: the first short, lowercase string in the theme's header.
+/// Its `name` is capitalised, so it's passed over.
+fn theme_id(at: u64, header: u64, t: u64) -> String {
+    var off: u64 = 0
+    while off + 24 <= header {
+        let head = read_mem(at + off, 24)
+        let n = usize(head[0])
+        if n >= 1 and n <= 23 {
+            var good = true
+            for k in 1..n + 1 {
+                let b = head[k]
+                if not ((b >= 0x61 and b <= 0x7A) or (b >= 0x30 and b <= 0x39) or b == 0x2D) {
+                    good = false
+                }
+            }
+            if good {
+                return String.from_utf8(head[1..n + 1].copy()) ?? "theme{t}"
+            }
+        }
+        off += 8
+    }
+    return "theme{t}"
+}
+
+/// Whether a theme is dark, by how light its main background is.
+fn is_dark(index: Map<String, usize>, vals: List<u32>, id: String) -> bool {
+    for name in ["background-base-low", "background-base-lowest", "chat-background"] {
+        if let i = index.get(name) {
+            let v = vals[i]
+            let lum = 299 * ((v >> 24) & 0xFF) + 587 * ((v >> 16) & 0xFF) + 114 * ((v >> 8) & 0xFF)
+            return lum < 127500
+        }
+    }
+    return id != "light"
+}
+
+fn decode(shifts: List<u32>, v: u32) -> u32 {
+    return (((v >> shifts[0]) & 0xFF) << 24) | (((v >> shifts[1]) & 0xFF) << 16) | (((v >> shifts[2]) & 0xFF) << 8) | ((v >> shifts[3]) & 0xFF)
+}
+
+fn encode(shifts: List<u32>, rgba: u32) -> u32 {
+    return (((rgba >> 24) & 0xFF) << shifts[0]) | (((rgba >> 16) & 0xFF) << shifts[1]) | (((rgba >> 8) & 0xFF) << shifts[2]) | ((rgba & 0xFF) << shifts[3])
+}
+
+fn layers(s: ThemeState) -> List<Layer> {
+    var out = s.files.copy()
+    out.extend(s.sets.copy())
+    return out
+}
+
+/// Writes every theme's colours as its own colours under the layers, or,
+/// when a layer shows one theme, that theme's colours in every theme. Gives
+/// the fonts to the font hooks. Gives what didn't fit this Discord.
+fn apply(s: mut ThemeState) -> List<String> {
+    let all = layers(s)
+    var problems: List<String> = []
+    if s.ready {
+        problems = unknown_scopes(all, s.ids)
+        var each: List<List<u8>> = []
+        for t in 0..s.originals.len() {
+            let mixed = mix(s.originals[t], s.tokens, s.ids[t], s.dark[t], all)
+            if t == 0 {
+                problems.extend(mixed.1)
+            }
+            var bytes: List<u8> = []
+            for v in mixed.0 {
+                let w = encode(s.shifts, v)
+                bytes.push(u8.wrap(w))
+                bytes.push(u8.wrap(w >> 8))
+                bytes.push(u8.wrap(w >> 16))
+                bytes.push(u8.wrap(w >> 24))
+            }
+            each.push(bytes)
+        }
+        let show = shown(all, s.ids)
+        var from = each.len()
+        for t in 0..s.ids.len() {
+            if s.ids[t] == show {
+                from = t
+            }
+        }
+        for t in 0..each.len() {
+            let pick = if from < each.len() { from } else { t }
+            write_bytes(s.themes + u64(t) * s.size + s.colors, each[pick])
+        }
+    }
+    apply_fonts(mut s, all)
+    for p in problems {
+        if not s.problems.contains(p) {
+            note(s.log.copy(), "theme: {p}")
+            s.problems.push(p.copy())
+        }
+    }
+    return problems
+}
+
+// ---------------------------------------------------------------------------
+// Fonts.
+
+/// A string in memory that's never freed, for records hooks read.
+fn forever(text: String) -> u64 {
+    let bytes = text.to_bytes()
+    if bytes.is_empty() {
+        return 0
+    }
+    let p = unsafe { malloc(u64(bytes.len())) }
+    if p != 0 {
+        write_bytes(p, bytes)
+    }
+    return p
+}
+
+fn apply_fonts(s: mut ThemeState, all: List<Layer>) {
+    let fonts = mix_fonts(all)
+    // Font files first, so a family is there when the hooks ask for it.
+    var fresh: List<(u64, u64)> = []
+    for path in fonts.files {
+        if s.loaded.contains(path) {
+            continue
+        }
+        s.loaded.push(path.copy())
+        match read_font(path.copy()) {
+            ok(data) => {
+                let n = u64(data.len())
+                let p = unsafe { malloc(n) }
+                if p != 0 {
+                    write_bytes(p, data)
+                    fresh.push((p, n))
+                }
+            },
+            err(e) => note(s.log.copy(), "theme: {e}"),
+        }
+    }
+    if not fresh.is_empty() {
+        let old = unsafe { cinder_theme_swap(s.block + F_PENDING, 0) }
+        var all_files: List<(u64, u64)> = []
+        if old != 0 {
+            for k in 0u64..peek(old) {
+                all_files.push((peek(old + 8 + k * 16), peek(old + 16 + k * 16)))
+            }
+        }
+        all_files.extend(fresh)
+        let batch = unsafe { calloc(1, 8 + u64(all_files.len()) * 16) }
+        if batch != 0 {
+            poke(batch, u64(all_files.len()))
+            for (k, f) in all_files.enumerate() {
+                poke(batch + 8 + u64(k) * 16, f.0)
+                poke(batch + 16 + u64(k) * 16, f.1)
+            }
+            _ = unsafe { cinder_theme_swap(s.block + F_PENDING, batch) }
+        }
+    }
+    var record: u64 = 0
+    if not fonts.text.is_empty() or not fonts.mono.is_empty() or not fonts.display.is_empty() {
+        // Three (pointer, length) families, then each one's check: 0 not
+        // yet, 1 Discord has it, 2 it doesn't.
+        record = unsafe { calloc(9, 8) }
+        if record != 0 {
+            let names = [fonts.text.copy(), fonts.mono.copy(), fonts.display.copy()]
+            for (k, name) in names.enumerate() {
+                poke(record + u64(k) * 16, forever(name.copy()))
+                poke(record + u64(k) * 16 + 8, u64(name.len()))
+            }
+        }
+    }
+    // The old record stays: a hook on another thread may be reading it.
+    _ = unsafe { cinder_theme_swap(s.block + F_MAP, record) }
+}
+
+/// The 8 bytes of `name` from `from`, as a little-endian word, with zeros
+/// past its end.
+fn name_word(name: String, from: usize) -> u64 {
+    var v: u64 = 0
+    var k: usize = 8
+    while k > 0 {
+        k -= 1
+        let b = if from + k < name.len() { u64(name.byte_at(from + k)) } else { 0 }
+        v = (v << 8) | b
+    }
+    return v
+}
+
+/// Whether the `n` bytes at `at` are `name`, `n` at least 8. Reads only
+/// those bytes, a word at a time, the last word overlapping.
+fn same_text(at: u64, n: u64, name: String) -> bool {
+    var k: u64 = 0
+    while k + 8 <= n {
+        if peek(at + k) != name_word(name, usize.wrap(k)) {
+            return false
+        }
+        k += 8
+    }
+    return k == n or peek(at + n - 8) == name_word(name, usize.wrap(n - 8))
+}
+
+/// Which of Discord's families `font` asks for: 1 text, 2 mono,
+/// 3 display, 0 another.
+fn family_slot(font: u64) -> u64 {
+    let head = peek(font)
+    let tag = head & 0xFF
+    var at: u64 = 0
+    var n: u64 = 0
+    if tag < SMOL_STATIC {
+        at = font + 1
+        n = tag
+    } else if tag == SMOL_STATIC {
+        at = peek(font + 8)
+        n = peek(font + 16)
+    } else if tag == SMOL_HEAP {
+        at = peek(font + 8) + 16
+        n = peek(font + 16)
+    } else {
+        return 0
+    }
+    if n == 7 {
+        // "gg sans", read with the byte before it so no byte after it is.
+        return if (peek(at - 1) >> 8) == name_word("gg sans", 0) { 1 } else { 0 }
+    }
+    if n == 12 and same_text(at, n, "gg sans mono") {
+        return 2
+    }
+    if (n == 14 and same_text(at, n, "ABC Ginto Nord")) or (n == 22 and same_text(at, n, "ABC Ginto Discord Nord")) {
+        return 3
+    }
+    return 0
+}
+
+fn block_log(block: u64) -> String {
+    let record = peek(block + F_LOG)
+    return String.from_utf8(read_mem(peek(record), usize.wrap(peek(record + 8)))) ?? String()
+}
+
+/// GPUI's TextSystem, from a font hook's arguments: `resolve_font` gets it
+/// as `self`, and `font_id`'s second argument holds it at +8.
+fn text_system(id: u64, first: u64, second: u64) -> u64 {
+    if id == H_RESOLVE {
+        return first
+    }
+    return if second == 0 { 0 } else { peek(second + 8) }
+}
+
+/// The platform's text system in a TextSystem, which starts with its
+/// `Arc<dyn PlatformTextSystem>`: the value inside the Arc and the vtable.
+fn platform(ts: u64) -> (u64, u64) {
+    if ts == 0 {
+        return (0, 0)
+    }
+    let arc = peek(ts)
+    let vtable = peek(ts + 8)
+    if arc == 0 or vtable == 0 {
+        return (0, 0)
+    }
+    let align = peek(vtable + 16)
+    return (arc + ((align - 1) & ~15u64) + 16, vtable)
+}
+
+/// Gives font files waiting in the record to the platform's text system.
+/// `add_fonts` is the trait's first method.
+fn load_pending(block: u64, ts: u64) {
+    let batch = unsafe { cinder_theme_swap(block + F_PENDING, 0) }
+    if batch == 0 {
+        return
+    }
+    let log = block_log(block)
+    let alloc = peek(block + F_ALLOC)
+    let p = platform(ts)
+    let system = p.0
+    let vtable = p.1
+    let n = peek(batch)
+    if alloc == 0 or system == 0 or n == 0 {
+        note(log, "theme: font files not loaded, Discord's allocator or text system wasn't found")
+        return
+    }
+    let add_fonts = peek(vtable + 0x18)
+    // add_fonts takes a Vec<Cow<'static, [u8]>> and frees its buffer, so
+    // the buffer comes from Discord's allocator. Borrowed Cows leave the
+    // bytes, which live forever, alone.
+    let buffer = call2(alloc, n * 24, 8)
+    let vec = unsafe { calloc(3, 8) }
+    if buffer == 0 or vec == 0 {
+        note(log, "theme: font files not loaded, out of memory")
+        return
+    }
+    for k in 0u64..n {
+        poke(buffer + k * 24, 0x8000000000000000)
+        poke(buffer + k * 24 + 8, peek(batch + 8 + k * 16))
+        poke(buffer + k * 24 + 16, peek(batch + 16 + k * 16))
+    }
+    poke(vec, n)
+    poke(vec + 8, buffer)
+    poke(vec + 16, n)
+    let failed = call2(add_fonts, system, vec)
+    unsafe { free(vec) }
+    if failed == 0 {
+        note(log, "theme: gave Discord {n} font files")
+    } else {
+        note(log, "theme: Discord didn't take the font files")
+    }
+}
+
+/// A copy of `font` with family `name`, in the ring. Lives until the ring
+/// comes round again, long after the lookup it's for.
+fn renamed(block: u64, font: u64, name: u64, n: u64) -> u64 {
+    let k = unsafe { cinder_theme_add(block + F_RING_AT, 1) } % RING_SLOTS
+    let copy = peek(block + F_RING) + k * FONT_BYTES
+    copy_mem(copy, font, FONT_BYTES)
+    poke(copy, (peek(copy) & ~0xFFu64) | SMOL_STATIC)
+    poke(copy + 8, name)
+    poke(copy + 16, n)
+    return copy
+}
+
+/// Whether the platform has the family in `map`'s `slot`, asked once per
+/// record. A family it lacks is never given: GPUI panics when a font and
+/// all its fallbacks fail.
+fn usable(block: u64, map: u64, slot: u64, font: u64, ts: u64) -> bool {
+    let check_at = map + 48 + (slot - 1) * 8
+    let known = peek(check_at)
+    if known != 0 {
+        return known == 1
+    }
+    let p = platform(ts)
+    if p.0 == 0 {
+        return false
+    }
+    let name = peek(map + (slot - 1) * 16)
+    let n = peek(map + (slot - 1) * 16 + 8)
+    let out = unsafe { calloc(4, 8) }
+    if out == 0 {
+        return false
+    }
+    // The platform's own font_id, vtable+0x30: Result<FontId> with a zero
+    // tag byte for Ok. An Err's error is left alone; it's once per family.
+    _ = call3(peek(p.1 + 0x30), out, p.0, renamed(block, font, name, n))
+    let found = (peek(out) & 0xFF) == 0
+    unsafe { free(out) }
+    poke(check_at, if found { 1 } else { 2 })
+    let family = String.from_utf8(read_mem(name, usize.wrap(n))) ?? String()
+    if found {
+        note(block_log(block), "theme: font {family} in use")
+    } else {
+        note(block_log(block), "theme: no font {family} here, Discord's own stays")
+    }
+    return found
+}
+
+/// Before `font_id` and `resolve_font`: puts the theme's family in place
+/// of Discord's own in a copy of the `Font`.
+@export_c("cinder_theme_font", on_panic: 0)
+fn font_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
+    let block = unsafe { u64(state.addr()) }
+    let map = peek(block + F_MAP)
+    if map == 0 and peek(block + F_PENDING) == 0 {
+        return 0
+    }
+    let ts = text_system(id, unsafe { ctx_get(ctx, 0) }, unsafe { ctx_get(ctx, 1) })
+    if peek(block + F_PENDING) != 0 {
+        load_pending(block, ts)
+    }
+    if map == 0 {
+        return 0
+    }
+    let arg: usize = if id == H_FONT_ID { 2 } else { 1 }
+    let font = unsafe { ctx_get(ctx, arg) }
+    if font == 0 {
+        return 0
+    }
+    let slot = family_slot(font)
+    if slot == 0 {
+        return 0
+    }
+    let name = peek(map + (slot - 1) * 16)
+    let n = peek(map + (slot - 1) * 16 + 8)
+    if name == 0 or not usable(block, map, slot, font, ts) {
+        return 0
+    }
+    unsafe { ctx_set(ctx, arg, renamed(block, font, name, n)) }
+    return 0
+}
+
+@export_c("cinder_theme_noop", on_panic: 0)
+fn theme_noop(id: u64, ctx: *u64, state: *u8) -> i32 {
+    _ = id
+    unsafe { _ = ctx }
+    unsafe { _ = state }
+    return 0
+}
+
+/// After Discord fills in its themes: puts the layers over them before
+/// anything reads a colour.
+@export_c("cinder_theme_init", on_panic: 0)
+fn init_post(id: u64, ctx: *u64, state: *u8) -> i32 {
+    _ = id
+    unsafe { _ = ctx }
+    unsafe { _ = state }
+    let b = lock_state() else return 0
+    var s = b
+    if not s.value.ready {
+        ready_up(mut s.value)
+        if s.value.ready {
+            _ = apply(mut s.value)
+        }
+    }
+    unlock_state(s)
+    return 0
+}
+
+/// Before a window draws, on the main thread with the App borrowed: gets a
+/// main-thread poster and remembers windows, until it has both.
+@export_c("cinder_theme_draw", on_panic: 0)
+fn draw_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
+    _ = id
+    let block = unsafe { u64(state.addr()) }
+    if peek(block + F_DRAWN) != 0 {
+        return 0
+    }
+    let window = unsafe { ctx_get(ctx, 0) }
+    let app = unsafe { ctx_get(ctx, 1) }
+    let b = lock_state() else return 0
+    var s = b
+    if not s.value.ready and peek32(s.value.once) == 0 {
+        ready_up(mut s.value)
+        _ = apply(mut s.value)
+    }
+    if window != 0 and s.value.windows.len() < MAX_WINDOWS and not s.value.windows.contains(window) {
+        s.value.windows.push(window)
+    }
+    // main_poster checks the App once and remembers the answer, so only
+    // ask while the App is borrowed as it expects.
+    if s.value.poster == none and s.value.poster_tries < 3 and app > 8 and peek(app - 8) == u64.MAX {
+        s.value.poster_tries += 1
+        s.value.poster = main_poster(s.value.dispatch, app, s.value.notify)
+    }
+    if s.value.ready and (s.value.poster != none or s.value.poster_tries >= 3) {
+        poke(block + F_DRAWN, 1)
+    }
+    unlock_state(s)
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Redrawing.
+
+/// The App's window list: a SlotMap's Vec of 16-byte slots, each a
+/// `Option<Box<Window>>` and a version that's odd while the slot is used.
+/// Found as the Vec holding one of the windows the draw hook saw.
+fn find_windows(app: u64, windows: List<u64>) -> u64 {
+    let head = safe_read(app, usize.wrap(APP_SCAN)) ?? (safe_read(app, 0x598) ?? List<u8>())
+    var offsets: List<u64> = [WINDOWS_AT]
+    var at: u64 = 0
+    while at + 16 <= u64(head.len()) {
+        if at != WINDOWS_AT {
+            offsets.push(at)
+        }
+        at += 8
+    }
+    for off in offsets {
+        if off + 16 > u64(head.len()) {
+            continue
+        }
+        let ptr = word_at(head, usize.wrap(off))
+        let n = word_at(head, usize.wrap(off + 8))
+        if n == 0 or n > 64 or (ptr & 7) != 0 {
+            continue
+        }
+        let slots = safe_read(ptr, usize.wrap(n * 16)) else continue
+        for k in 0..usize.wrap(n) {
+            let value = word_at(slots, k * 16)
+            let version = word_at(slots, k * 16 + 8) & 0xFFFFFFFF
+            if (version & 1) == 1 and windows.contains(value) {
+                return off
+            }
+        }
+    }
+    return 0
+}
+
+/// Run on the main thread with the App held, between updates: refreshes
+/// every window, so each draws with the new colours and fonts.
+@export_c("cinder_theme_refresh", on_panic: 0)
+fn refresh_windows(app: u64) -> u64 {
+    let b = lock_state() else return 0
+    var s = b
+    if s.value.windows_at == 0 {
+        s.value.windows_at = find_windows(app, s.value.windows)
+        if s.value.windows_at == 0 {
+            note(s.value.log.copy(), "theme: the App's window list wasn't found; windows redraw on their next event")
+        }
+    }
+    let at = s.value.windows_at
+    let refresh = s.value.refresh_fn
+    unlock_state(s)
+    if at == 0 or refresh == 0 {
+        return 0
+    }
+    let ptr = peek(app + at)
+    let n = peek(app + at + 8)
+    let slots = safe_read(ptr, usize.wrap(n * 16)) ?? List<u8>()
+    for k in 0..slots.len() / 16 {
+        let window = word_at(slots, k * 16)
+        if (word_at(slots, k * 16 + 8) & 1) == 1 and window != 0 {
+            _ = call1(refresh, window)
+        }
+    }
+    return 0
+}
+
+/// Asks the main thread to redraw every window, when it can be asked.
+fn redraw(poster: MainPoster?) {
+    let p = poster else return
+    var q = p.copy()
+    let f: extern "C" fn(u64) -> u64 = refresh_windows
+    _ = q.post(MainJob { kind: CALL, entity: unsafe { u64(f.addr()) }, tries: 0 })
+}
+
+fn changed(plugin: String, reason: String) {
+    if not bus.wants("theme.changed") {
+        return
+    }
+    var m = LinkedMap<String, Json>()
+    m.insert("plugin", Json.Str(plugin.copy()))
+    m.insert("reason", Json.Str(reason.copy()))
+    bus.emit("theme.changed", "{Json.Object(m)}")
+}
+
+/// A plugin was switched on or off on the Plugins page. A theme plugin's
+/// colours come or go; a plugin switched off loses what it gave `theme.set`.
+pub fn theme_switched(name: String, on: bool) {
+    switch_layers(name, on, theme_plugins(config_dir()).contains(name))
+}
+
+fn switch_layers(name: String, on: bool, is_theme: bool) {
+    let b = lock_state() else return
+    var s = b
+    let had_set = s.value.sets.any(|l| l.name == name)
+    if not is_theme and (on or not had_set) {
+        unlock_state(s)
+        return
+    }
+    if is_theme {
+        s.value.files = load_files(s.value.log.copy())
+    }
+    if not on {
+        var kept: List<Layer> = []
+        for l in s.value.sets {
+            if l.name != name {
+                kept.push(l.copy())
+            }
+        }
+        s.value.sets = kept
+    }
+    _ = apply(mut s.value)
+    let poster = s.value.poster.copy()
+    unlock_state(s)
+    redraw(poster)
+    changed(name, "plugin")
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities.
+
+/// `theme.set`: the caller's colours and fonts, over Discord's and the
+/// theme plugins'. `{}` or `null` takes them away again.
+fn set_theme(c: Call) -> Reply {
+    let doc = match json.parse(c.json.copy()) {
+        ok(d) => d,
+        err(e) => return Reply.Failed("theme.set takes JSON: {e}"),
+    }
+    // Cinder itself calls with no plugin name.
+    let who = if c.plugin.is_empty() { String("Cinder") } else { c.plugin.copy() }
+    var layer: Layer? = none
+    if not doc.is_null() and not (doc.kind() == "an object" and doc.keys().is_empty()) {
+        match theme_from_json(who.copy(), doc) {
+            ok(l) => layer = some(l),
+            err(e) => return Reply.Failed(e),
+        }
+    }
+    let b = lock_state() else return Reply.Failed("Discord's themes weren't located in this version")
+    var s = b
+    var kept: List<Layer> = []
+    for l in s.value.sets {
+        if l.name != who {
+            kept.push(l.copy())
+        }
+    }
+    if let l = layer {
+        kept.push(l)
+    }
+    s.value.sets = kept
+    let problems = apply(mut s.value)
+    let ready = s.value.ready
+    let poster = s.value.poster.copy()
+    unlock_state(s)
+    redraw(poster)
+    changed(who.copy(), "set")
+    var out = LinkedMap<String, Json>()
+    out.insert("applied", Json.Bool(ready))
+    // Only the caller's own problems: the rest are other themes'.
+    let mine = "{who}: "
+    var list: List<Json> = []
+    for p in problems {
+        if p.starts_with(mine) {
+            list.push(Json.Str(p.copy()))
+        }
+    }
+    out.insert("problems", Json.Array(list))
+    return Reply.Done("{Json.Object(out)}")
+}
+
+/// `theme.get`: every theme's id, mode and colours as they are now, and the
+/// fonts in use. `{"theme": "<id>"}` gives just that theme.
+fn get_theme(c: Call) -> Reply {
+    var only = String()
+    if let ok(doc) = json.parse(c.json.copy()) {
+        if let t = doc.get("theme") {
+            only = t.as_str() ?? String()
+        }
+    }
+    let b = lock_state() else return Reply.Failed("Discord's themes weren't located in this version")
+    let s = b
+    var themes: List<Json> = []
+    if s.value.ready {
+        for t in 0..s.value.ids.len() {
+            if not only.is_empty() and s.value.ids[t] != only {
+                continue
+            }
+            let bytes = read_mem(s.value.themes + u64(t) * s.value.size + s.value.colors, s.value.tokens.len() * 4)
+            var colors = LinkedMap<String, Json>()
+            for (i, name) in s.value.tokens.enumerate() {
+                let w = (u32(bytes[i * 4 + 3]) << 24) | (u32(bytes[i * 4 + 2]) << 16) | (u32(bytes[i * 4 + 1]) << 8) | u32(bytes[i * 4])
+                colors.insert(name.copy(), Json.Str(color_text(decode(s.value.shifts, w))))
+            }
+            var one = LinkedMap<String, Json>()
+            one.insert("id", Json.Str(s.value.ids[t].copy()))
+            one.insert("mode", Json.Str(String(if s.value.dark[t] { "dark" } else { "light" })))
+            one.insert("colors", Json.Object(colors))
+            themes.push(Json.Object(one))
+        }
+    }
+    let fonts = mix_fonts(layers(s.value))
+    unlock_state(s)
+    var f = LinkedMap<String, Json>()
+    f.insert("text", Json.Str(if fonts.text.is_empty() { "gg sans" } else { fonts.text.copy() }))
+    f.insert("mono", Json.Str(if fonts.mono.is_empty() { "gg sans mono" } else { fonts.mono.copy() }))
+    f.insert("display", Json.Str(if fonts.display.is_empty() { "ABC Ginto Nord" } else { fonts.display.copy() }))
+    var out = LinkedMap<String, Json>()
+    out.insert("themes", Json.Array(themes))
+    out.insert("fonts", Json.Object(f))
+    return Reply.Done("{Json.Object(out)}")
+}
+
+// ---------------------------------------------------------------------------
+// Per-view colours, for native/views.calx.
+
+/// Gives `colors` (token, 0xRRGGBBAA) to every theme while one view
+/// renders. Call it on the main thread right before the view's render and
+/// give what it returns to `end_view_colors` right after.
+pub fn begin_view_colors(colors: List<(String, u32)>) -> List<(u64, u32, u32)> {
+    var saved: List<(u64, u32, u32)> = []
+    let b = lock_state() else return saved
+    let s = b
+    if s.value.ready {
+        for c in colors {
+            let i = s.value.index.get(c.0.copy()) else continue
+            let w = encode(s.value.shifts, c.1)
+            for t in 0u64..s.value.count {
+                let at = s.value.themes + t * s.value.size + s.value.colors + u64(i) * 4
+                let old = peek32(at)
+                write_bytes(at, [u8.wrap(w), u8.wrap(w >> 8), u8.wrap(w >> 16), u8.wrap(w >> 24)])
+                saved.push((at, old, w))
+            }
+        }
+    }
+    unlock_state(s)
+    return saved
+}
+
+/// Puts back what `begin_view_colors` changed, unless a theme change wrote
+/// something newer meanwhile.
+pub fn end_view_colors(saved: List<(u64, u32, u32)>) {
+    let b = lock_state() else return
+    var k = saved.len()
+    while k > 0 {
+        k -= 1
+        let e = saved[k]
+        if peek32(e.0) == e.2 {
+            write_bytes(e.0, [u8.wrap(e.1), u8.wrap(e.1 >> 8), u8.wrap(e.1 >> 16), u8.wrap(e.1 >> 24)])
+        }
+    }
+    unlock_state(b)
+}
+
+// ---------------------------------------------------------------------------
+// Tests, on themes laid out in memory as Discord lays them out.
+
+const TEST_SIZE: u64 = 0x80
+const TEST_COLORS: u64 = 0x60
+/// The fake themes keep red in the low byte, so the test also checks that
+/// the byte order is worked out from background-brand.
+fn test_shifts() -> List<u32> {
+    return [0, 8, 16, 24]
+}
+
+const TEST_THEME: str = ##"
+[colors]
+background-brand = "#14a38b"
+text-brand = "background-brand"
+
+[dark]
+background-base-low = "#1a2624"
+
+[light]
+background-base-low = "#f4f8f7"
+
+[midnight]
+text-default = "#ffffff"
+
+[fonts]
+text = "Roboto"
+"##
+
+fn put32(at: u64, v: u32) {
+    write_bytes(at, [u8.wrap(v), u8.wrap(v >> 8), u8.wrap(v >> 16), u8.wrap(v >> 24)])
+}
+
+/// A SmolStr holding `text` inline, as Discord's short strings are.
+fn put_inline(at: u64, text: String) {
+    var bytes: List<u8> = [0u8; 24]
+    bytes[0] = u8.wrap(text.len())
+    for (k, b) in text.to_bytes().enumerate() {
+        bytes[k + 1] = b
+    }
+    write_bytes(at, bytes)
+}
+
+fn test_color(themes: u64, t: u64, token: u64) -> u32 {
+    return decode(test_shifts(), peek32(themes + t * TEST_SIZE + TEST_COLORS + token * 4))
+}
+
+fn test_call(plugin: String, name: String, body: String) -> String ! String {
+    let reply = if name == "theme.set" {
+        set_theme(Call { plugin: plugin.copy(), name: name.copy(), json: body.copy() })
+    } else {
+        get_theme(Call { plugin: plugin.copy(), name: name.copy(), json: body.copy() })
+    }
+    return match reply {
+        Done(out) => out,
+        Failed(e) => fail e,
+    }
+}
+
+@test
+fn colours_apply() ! String {
+    let tokens: List<String> = ["background-brand", "background-base-low", "text-default", "text-brand"]
+    let names = unsafe { calloc(4, 16) }
+    for (i, n) in tokens.enumerate() {
+        poke(names + u64(i) * 16, forever(n.copy()))
+        poke(names + u64(i) * 16 + 8, u64(n.len()))
+    }
+    let own_colors: List<(String, String, List<u32>)> = [
+        ("Dark", "dark", [0x5865f2ffu32, 0x313338ffu32, 0xdbdee1ffu32, 0x949cf7ffu32]),
+        ("Light", "light", [0x5865f2ffu32, 0xffffffffu32, 0x313338ffu32, 0x4752c4ffu32]),
+        ("Midnight", "midnight", [0x5865f2ffu32, 0x000000ffu32, 0xdbdee1ffu32, 0x949cf7ffu32]),
+        ("Darker", "darker", [0x5865f2ffu32, 0x1a1a1effu32, 0xdbdee1ffu32, 0x949cf7ffu32]),
+    ]
+    let themes = unsafe { calloc(4, TEST_SIZE) }
+    let once = unsafe { calloc(1, 8) }
+    for (t, th) in own_colors.enumerate() {
+        let at = themes + u64(t) * TEST_SIZE
+        // Name first, then id, as in Discord's header.
+        put_inline(at, th.0.copy())
+        put_inline(at + 24, th.1.copy())
+        for (k, v) in th.2.enumerate() {
+            put32(at + TEST_COLORS + u64(k) * 4, encode(test_shifts(), v))
+        }
+    }
+    let plan_text = "[theme]\nthemes = {themes}\ntheme_count = 4\ntheme_size = {TEST_SIZE}\ncolors = {TEST_COLORS}\ntheme_state = {once}\ntoken_names = {names}\ntoken_count = 4\n"
+    let plan = match toml.parse(plan_text) {
+        ok(p) => p,
+        err(e) => fail "plan: {e}",
+    }
+    let doc = match toml.parse(String(TEST_THEME)) {
+        ok(d) => d,
+        err(e) => fail "theme: {e}",
+    }
+    let layer = try theme_from_toml("Tide", doc, "/nonexistent")
+    let dir = fs.temp_dir()!
+    let log = "{dir}/native.log"
+
+    let block = make_state(plan, 0, log.copy(), 0, [layer])
+    assert(block != 0)
+    settle()
+    let text = (fs.read_text(log.copy())!) ?? String()
+    assert(text.contains("theme: Discord's themes: dark dark, light light, midnight dark, darker dark; shifts 0 8 16 24; background-brand #5865f2ff"))
+    assert(text.contains("theme: on, 4 tokens, 1 theme plugins on"))
+
+    // Every theme gets `colors`, each mode its table, midnight its own, and
+    // text-brand copies the accent.
+    assert(test_color(themes, 0, 0) == 0x14a38bff)
+    assert(test_color(themes, 0, 1) == 0x1a2624ff)
+    assert(test_color(themes, 0, 2) == 0xdbdee1ff)
+    assert(test_color(themes, 0, 3) == 0x14a38bff)
+    assert(test_color(themes, 1, 0) == 0x14a38bff)
+    assert(test_color(themes, 1, 1) == 0xf4f8f7ff)
+    assert(test_color(themes, 1, 2) == 0x313338ff)
+    assert(test_color(themes, 2, 1) == 0x1a2624ff)
+    assert(test_color(themes, 2, 2) == 0xffffffff)
+    assert(test_color(themes, 3, 1) == 0x1a2624ff)
+    assert(test_color(themes, 3, 2) == 0xdbdee1ff)
+    // The font hooks' record names the text family only.
+    let map = peek(block + F_MAP)
+    assert(map != 0)
+    assert(read_mem(peek(map), usize.wrap(peek(map + 8))) == "Roboto".to_bytes())
+    assert(peek(map + 16) == 0 and peek(map + 32) == 0)
+
+    // theme.set goes over the theme plugin, in every dark theme, and only
+    // its caller's problems come back.
+    let set = try test_call("Glow", "theme.set", ##"{"dark": {"text-default": "#ff0000"}, "colors": {"no-such-token": "#fff"}}"##)
+    assert(set == #"{"applied":true,"problems":["Glow: no token no-such-token in this Discord"]}"#)
+    assert(test_color(themes, 0, 2) == 0xff0000ff)
+    assert(test_color(themes, 2, 2) == 0xff0000ff)
+    assert(test_color(themes, 1, 2) == 0x313338ff)
+    // Bad JSON and bad colours fail and leave the layer as it was.
+    for bad in [#"{bad"#, ##"{"dark": {"text-default": "#12345"}}"##, #"{"fonts": {"text": ""}}"#] {
+        let failed = match set_theme(Call { plugin: "Glow", name: "theme.set", json: String(bad) }) {
+            Done(_) => false,
+            Failed(_) => true,
+        }
+        assert(failed)
+    }
+    assert(test_color(themes, 0, 2) == 0xff0000ff)
+
+    // theme.get gives one theme, and the fonts in use.
+    let got = match json.parse(try test_call("Glow", "theme.get", #"{"theme": "light"}"#)) {
+        ok(j) => j,
+        err(e) => fail "theme.get: {e}",
+    }
+    let list = got.get("themes") else fail "no themes"
+    assert(list.len() == 1)
+    let light = list.at(0) else fail "no theme"
+    assert((light.get("id") ?? Json.Null).as_str() == some("light"))
+    assert((light.get("mode") ?? Json.Null).as_str() == some("light"))
+    let colors = light.get("colors") else fail "no colors"
+    assert((colors.get("background-base-low") ?? Json.Null).as_str() == some("#f4f8f7ff"))
+    let fonts = got.get("fonts") else fail "no fonts"
+    assert((fonts.get("text") ?? Json.Null).as_str() == some("Roboto"))
+    assert((fonts.get("mono") ?? Json.Null).as_str() == some("gg sans mono"))
+
+    // A view's colours last until its render ends.
+    let saved = begin_view_colors([("background-base-low", 0x112233ffu32), ("nope", 0u32)])
+    assert(saved.len() == 4)
+    for t in 0u64..4 {
+        assert(test_color(themes, t, 1) == 0x112233ff)
+    }
+    end_view_colors(saved)
+    assert(test_color(themes, 0, 1) == 0x1a2624ff)
+    assert(test_color(themes, 1, 1) == 0xf4f8f7ff)
+
+    // `null` takes the caller's layer away again, and so does switching
+    // the plugin off.
+    _ = try test_call("Glow", "theme.set", "null")
+    assert(test_color(themes, 0, 2) == 0xdbdee1ff)
+    assert(test_color(themes, 2, 2) == 0xffffffff)
+    _ = try test_call("Glow", "theme.set", ##"{"colors": {"text-default": "#00ff00"}}"##)
+    assert(test_color(themes, 1, 2) == 0x00ff00ff)
+    switch_layers("Other", false, false)
+    assert(test_color(themes, 1, 2) == 0x00ff00ff)
+    switch_layers("Glow", false, false)
+    assert(test_color(themes, 1, 2) == 0x313338ff)
+    assert(test_color(themes, 2, 2) == 0xffffffff)
+
+    // `show` puts the light theme's colours, Tide's [light] table included,
+    // in every theme, and each theme has its own again once it goes.
+    _ = try test_call("Sun", "theme.set", #"{"show": "light"}"#)
+    for t in 0u64..4 {
+        assert(test_color(themes, t, 0) == 0x14a38bff)
+        assert(test_color(themes, t, 1) == 0xf4f8f7ff)
+        assert(test_color(themes, t, 2) == 0x313338ff)
+    }
+    let sepia = try test_call("Sun", "theme.set", #"{"show": "sepia"}"#)
+    assert(sepia == #"{"applied":true,"problems":["Sun: no theme sepia in this Discord"]}"#)
+    assert(test_color(themes, 0, 1) == 0x1a2624ff)
+    _ = try test_call("Sun", "theme.set", "null")
+    assert(test_color(themes, 0, 1) == 0x1a2624ff)
+    assert(test_color(themes, 1, 1) == 0xf4f8f7ff)
+    assert(test_color(themes, 2, 2) == 0xffffffff)
+
+    // With the theme plugin off too, every colour is Discord's own again.
+    if let b = lock_state() {
+        var s = b
+        s.value.files = []
+        _ = apply(mut s.value)
+        unlock_state(s)
+    }
+    for (t, th) in own_colors.enumerate() {
+        for (k, v) in th.2.enumerate() {
+            assert(test_color(themes, u64(t), u64(k)) == v)
+        }
+    }
+    assert(peek(block + F_MAP) == 0)
+
+    stop_theme()
+    bus.reset()
+    fs.remove_dir_all(dir)!
+}
+
+@test
+fn font_families() {
+    let font = unsafe { calloc(1, FONT_BYTES) }
+    put_inline(font, "gg sans")
+    assert(family_slot(font) == 1)
+    put_inline(font, "gg sanz")
+    assert(family_slot(font) == 0)
+    put_inline(font, "gg sans mono")
+    assert(family_slot(font) == 2)
+    put_inline(font, "gg sans bold")
+    assert(family_slot(font) == 0)
+    put_inline(font, "ABC Ginto Nord")
+    assert(family_slot(font) == 3)
+    // A &'static str.
+    poke(font, SMOL_STATIC)
+    poke(font + 8, forever("ABC Ginto Discord Nord"))
+    poke(font + 16, 22)
+    assert(family_slot(font) == 3)
+    // An Arc<str>: its text after the two counts.
+    let arc = unsafe { calloc(1, 16 + 16) }
+    write_bytes(arc + 16, "gg sans".to_bytes())
+    poke(font, SMOL_HEAP)
+    poke(font + 8, arc)
+    poke(font + 16, 7)
+    assert(family_slot(font) == 1)
+    poke(font, 0x1A)
+    assert(family_slot(font) == 0)
+
+    // The renamed copy keeps everything but the family.
+    let block = unsafe { calloc(1, F_BYTES) }
+    let ring = unsafe { calloc(RING_SLOTS, FONT_BYTES) }
+    poke(block + F_RING, ring)
+    put_inline(font, "gg sans")
+    poke(font + 0x18, 0xAAAA)
+    poke(font + 0x20, 0xBBBB)
+    poke(font + 0x28, 0x0000000100000190)
+    let name = forever("Roboto")
+    let copy = renamed(block, font, name, 6)
+    assert(copy == ring)
+    assert((peek(copy) & 0xFF) == SMOL_STATIC)
+    assert(peek(copy + 8) == name and peek(copy + 16) == 6)
+    assert(peek(copy + 0x18) == 0xAAAA and peek(copy + 0x20) == 0xBBBB and peek(copy + 0x28) == 0x0000000100000190)
+    assert(family_slot(font) == 1)
+    assert(renamed(block, font, name, 6) == ring + FONT_BYTES)
+    unsafe {
+        free(font)
+        free(arc)
+        free(block)
+        free(ring)
+        free(name)
+    }
+}

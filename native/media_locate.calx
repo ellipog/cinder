@@ -1,0 +1,120 @@
+module native.media_locate
+
+// Locators for the plan's [media] table: where the message menu's input
+// keeps the media and the link under the pointer.
+
+import native.elf.{Image}
+import native.locate.{CALL, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RSI, RSP, STORE, Found, Step, function_loading, hexs, steps_in, steps_wide}
+
+/// The stack slot the message menu keeps its input pointer in.
+fn input_slot(ss: List<Step>) -> u64? {
+    for s in ss {
+        if s.kind == STORE and s.reg == RSI and s.base == RSP {
+            return some(s.disp)
+        }
+    }
+    return none
+}
+
+/// Whether the function at `target` loads the text "png" with a length of
+/// 3: Phoenix's helper that picks a file extension for media, which the
+/// menu calls with the media pointer to name a saved image.
+fn names_media(image: Image, target: u64) -> bool {
+    let f = image.function(target) else return false
+    if f.end - f.start > 4096 {
+        return false
+    }
+    let fs = steps_in(image, f)
+    let png = fs.any(|s| s.kind == LEA_RIP and image.slice_at(s.target, 3) == "png".to_bytes())
+    let three = fs.any(|s| s.kind == MOV_IMM and s.disp == 3)
+    return png and three
+}
+
+/// The offset of the media pointer in the message menu's input: the field
+/// loaded from the input whose value the menu hands, in rsi, to the
+/// extension helper.
+fn locate_menu_media(image: Image, ss: List<Step>, input: u64) -> u64 ! String {
+    for k in 0..ss.len() {
+        let s = ss[k]
+        if s.kind != LOAD or s.base != RSP or s.disp != input or k + 1 >= ss.len() {
+            continue
+        }
+        let field = ss[k + 1]
+        if field.kind != LOAD or field.base != s.reg or field.disp < 0x10 or field.disp >= 0x400 {
+            continue
+        }
+        var j = k + 2
+        while j < ss.len() and j < k + 48 {
+            let m = ss[j]
+            if m.kind == MOV_REG and m.reg == RSI and m.base == field.reg {
+                var c = j + 1
+                while c < ss.len() and c < j + 4 and ss[c].kind != CALL {
+                    c += 1
+                }
+                if c < ss.len() and ss[c].kind == CALL and names_media(image, ss[c].target) {
+                    return field.disp
+                }
+            }
+            // The register no longer holds the field.
+            if (m.kind == LOAD or m.kind == MOV_REG or m.kind == MOV_IMM or m.kind == LEA_RIP) and m.reg == field.reg {
+                break
+            }
+            j += 1
+        }
+    }
+    fail "media pointer not found"
+}
+
+/// The offset of the link in the message menu's input. The menu reads it
+/// where it also reads the media pointer, for its link items: a word that's
+/// all ones for none, the text's pointer and length (copied whole), and a
+/// byte after them, the one field of it that's read on its own.
+fn locate_menu_link(ss: List<Step>, input: u64, media: u64) -> u64 ! String {
+    for k in 0..ss.len() {
+        let s = ss[k]
+        if s.kind != LOAD or s.base != RSP or s.disp != input {
+            continue
+        }
+        var tail: u64? = none
+        var j = k + 1
+        while j < ss.len() and j < k + 12 and ss[j].kind != CALL {
+            let t = ss[j]
+            if t.kind == LOAD8 and t.base == s.reg and t.disp >= 0x18 and t.disp < media {
+                tail = some(t.disp)
+            }
+            if t.kind == LOAD and t.base == s.reg and t.disp == media {
+                if let at = tail {
+                    return at - 0x18
+                }
+            }
+            j += 1
+        }
+    }
+    fail "link not found"
+}
+
+/// Adds the `[media]` lines to `found`.
+pub fn locate_media(image: Image, found: mut Found) -> bool {
+    let message = function_loading(image, "message_context_menu") else {
+        found.problems.push("media: message menu not found")
+        return false
+    }
+    let ss = steps_wide(image, message)
+    let input = input_slot(ss) else {
+        found.problems.push("media: message menu input not found")
+        return false
+    }
+    let media = match locate_menu_media(image, ss, input) {
+        ok(m) => m,
+        err(e) => {
+            found.problems.push("media: {e}")
+            return false
+        },
+    }
+    found.lines.push("menu_media = {hexs(media)}")
+    match locate_menu_link(ss, input, media) {
+        ok(l) => found.lines.push("menu_link = {hexs(l)}"),
+        err(e) => found.problems.push("media: {e}"),
+    }
+    return true
+}

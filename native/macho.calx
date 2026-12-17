@@ -1,0 +1,260 @@
+module native.macho
+
+import native.layout.{Area, Layout, fixed_name}
+import std.bytes.{hex, set_u64_le, u16_le, u32_le, u64_le}
+
+// Reads a thin 64-bit Mach-O executable (arm64 or x86_64) into a `Layout`.
+// Addresses are the link-time VM addresses (`__TEXT` at 0x100000000 for an
+// executable). Chained-fixup rebases are rewritten in place to their target
+// addresses, and binds (imports) to 0, as `native.elf` leaves GOT entries.
+
+const MH_MAGIC_64: u32 = 0xFEEDFACF
+const CPU_ARM64: u32 = 0x0100000C
+const CPU_X86_64: u32 = 0x01000007
+
+const LC_SEGMENT_64: u32 = 0x19
+const LC_UUID: u32 = 0x1B
+const LC_FUNCTION_STARTS: u32 = 0x26
+const LC_DYLD_INFO: u32 = 0x22
+const LC_DYLD_INFO_ONLY: u32 = 0x80000022
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034
+
+/// DYLD_CHAINED_PTR_64: the rebase target is a VM address.
+const PTR_64: u16 = 2
+/// DYLD_CHAINED_PTR_64_OFFSET: the rebase target is an offset from the
+/// image base.
+const PTR_64_OFFSET: u16 = 6
+const PAGE_NONE: u16 = 0xFFFF
+
+pub fn is_macho(bytes: List<u8>) -> bool {
+    return bytes.len() >= 32 and u32_le(bytes, 0) == MH_MAGIC_64
+}
+
+/// A universal (fat) file, which holds one Mach-O per architecture.
+pub fn is_universal(bytes: List<u8>) -> bool {
+    return bytes.len() >= 8 and bytes[0] == 0xCA and bytes[1] == 0xFE and bytes[2] == 0xBA and bytes[3] == 0xBE
+}
+
+struct Segment {
+    name: String
+    vmaddr: u64
+    fileoff: u64
+    filesize: u64
+}
+
+pub fn layout(bytes: mut List<u8>) -> Layout ! String {
+    if not is_macho(bytes) {
+        fail "not a 64-bit Mach-O file"
+    }
+    let cpu = u32_le(bytes, 4)
+    var out = if cpu == CPU_ARM64 {
+        Layout.new("macho", "arm64", "apple-arm64", 0)
+    } else if cpu == CPU_X86_64 {
+        Layout.new("macho", "x86_64", "sysv", 0)
+    } else {
+        fail "Mach-O cpu type 0x{cpu:x} is neither arm64 nor x86_64"
+    }
+    let ncmds = usize(u32_le(bytes, 16))
+    var segs: List<Segment> = []
+    var starts_at: (usize, usize) = (0, 0)
+    var fixups_at: (usize, usize) = (0, 0)
+    var rebase_opcodes = false
+    var at: usize = 32
+    for _k in 0..ncmds {
+        if at + 8 > bytes.len() {
+            fail "truncated load commands"
+        }
+        let cmd = u32_le(bytes, at)
+        let size = usize(u32_le(bytes, at + 4))
+        if size < 8 {
+            fail "bad load command size"
+        }
+        if cmd == LC_SEGMENT_64 {
+            let seg = fixed_name(bytes, at + 8, 16)
+            let vmaddr = u64_le(bytes, at + 24)
+            let fileoff = u64_le(bytes, at + 40)
+            let filesize = u64_le(bytes, at + 48)
+            let prot = u32_le(bytes, at + 60)
+            if seg == "__TEXT" {
+                out.base = vmaddr
+            }
+            if filesize > 0 {
+                // VM_PROT_READ 1, WRITE 2, EXECUTE 4 as ELF's R 4, W 2, X 1.
+                let r: u32 = if (prot & 1) != 0 { 4 } else { 0 }
+                let w: u32 = if (prot & 2) != 0 { 2 } else { 0 }
+                let x: u32 = if (prot & 4) != 0 { 1 } else { 0 }
+                out.segments.push(Area { name: seg.copy(), addr: vmaddr, offset: fileoff, size: filesize, flags: r | w | x })
+            }
+            let nsects = usize(u32_le(bytes, at + 64))
+            for j in 0..nsects {
+                let s = at + 72 + j * 80
+                let name = fixed_name(bytes, s, 16)
+                let in_seg = fixed_name(bytes, s + 16, 16)
+                let kind = u32_le(bytes, s + 64) & 0xFF
+                // Zero-fill sections (S_ZEROFILL 1, S_GB_ZEROFILL 0xC,
+                // S_THREAD_LOCAL_ZEROFILL 0x12) have no file bytes.
+                let zero = kind == 1 or kind == 0xC or kind == 0x12
+                out.sections.push(Area {
+                    name: "{in_seg},{name}",
+                    addr: u64_le(bytes, s + 32),
+                    offset: if zero { 0 } else { u64(u32_le(bytes, s + 48)) },
+                    size: if zero { 0 } else { u64_le(bytes, s + 40) },
+                    flags: 0,
+                })
+            }
+            segs.push(Segment { name: seg, vmaddr: vmaddr, fileoff: fileoff, filesize: filesize })
+        } else if cmd == LC_UUID {
+            out.build_id = hex(bytes[at + 8..at + 24])
+        } else if cmd == LC_FUNCTION_STARTS {
+            starts_at = (usize(u32_le(bytes, at + 8)), usize(u32_le(bytes, at + 12)))
+        } else if cmd == LC_DYLD_CHAINED_FIXUPS {
+            fixups_at = (usize(u32_le(bytes, at + 8)), usize(u32_le(bytes, at + 12)))
+        } else if cmd == LC_DYLD_INFO or cmd == LC_DYLD_INFO_ONLY {
+            rebase_opcodes = u32_le(bytes, at + 12) > 0
+        }
+        at += size
+    }
+    if fixups_at.1 > 0 {
+        try chained_fixups(mut bytes, mut out, segs, fixups_at.0)
+    } else if rebase_opcodes {
+        fail "LC_DYLD_INFO rebase opcodes are not supported, only chained fixups"
+    }
+    try function_starts(bytes, mut out, starts_at)
+    rodata_alias(mut out)
+    out.alias(".text", "__TEXT,__text")
+    out.alias(".data.rel.ro", "__DATA_CONST,__const")
+    out.alias(".got", "__DATA_CONST,__got")
+    out.alias(".data", "__DATA,__data")
+    return out
+}
+
+/// `.rodata` is one span over the read-only data sections of `__TEXT`, from
+/// `__const` to the end of `__cstring`: Rust's `&str` literals are in
+/// `__const` and C strings in `__cstring`, and locators search both as one.
+fn rodata_alias(out: mut Layout) {
+    let c = out.find("__TEXT,__const") else return
+    var end = c.addr + c.size
+    if let s = out.find("__TEXT,__cstring") {
+        if s.addr > c.addr and s.addr - c.addr == s.offset - c.offset {
+            end = s.addr + s.size
+        }
+    }
+    out.aliases.push(Area { name: ".rodata", addr: c.addr, offset: c.offset, size: end - c.addr, flags: 0 })
+}
+
+/// Walks every chain of `LC_DYLD_CHAINED_FIXUPS`, writes each rebase's
+/// target address into its slot and collects the `(target, slot)` pairs.
+fn chained_fixups(bytes: mut List<u8>, out: mut Layout, segs: List<Segment>, hdr: usize) ! String {
+    let starts = hdr + usize(u32_le(bytes, hdr + 4))
+    let seg_count = usize(u32_le(bytes, starts))
+    var pointers: List<(u64, u64)> = []
+    var binds: usize = 0
+    for k in 0..seg_count {
+        let o = usize(u32_le(bytes, starts + 4 + k * 4))
+        if o == 0 {
+            continue
+        }
+        if k >= segs.len() {
+            fail "chained fixups name segment {k}, which doesn't exist"
+        }
+        let seg = segs[k].copy()
+        let s = starts + o
+        let page_size = u64(u16_le(bytes, s + 4))
+        let format = u16_le(bytes, s + 6)
+        if format != PTR_64 and format != PTR_64_OFFSET {
+            fail "chained pointer format {format} in {seg.name} is not supported (only 2 and 6)"
+        }
+        let page_count = usize(u16_le(bytes, s + 20))
+        for p in 0..page_count {
+            let first = u16_le(bytes, s + 22 + p * 2)
+            if first == PAGE_NONE {
+                continue
+            }
+            if (first & 0x8000) != 0 {
+                fail "multiple chain starts per page are not supported"
+            }
+            var off = u64(p) * page_size + u64(first)
+            loop {
+                if off + 8 > seg.filesize {
+                    fail "chain runs past {seg.name}"
+                }
+                let file_at = usize.wrap(seg.fileoff + off)
+                let raw = u64_le(bytes, file_at)
+                let next = (raw >> 51) & 0xFFF
+                if (raw >> 63) != 0 {
+                    set_u64_le(mut bytes, file_at, 0)
+                    binds += 1
+                } else {
+                    let low = raw & 0xFFFFFFFFF
+                    let high = ((raw >> 36) & 0xFF) << 56
+                    let target = (if format == PTR_64_OFFSET { out.base + low } else { low }) | high
+                    set_u64_le(mut bytes, file_at, target)
+                    pointers.push((target, seg.vmaddr + off))
+                }
+                if next == 0 {
+                    break
+                }
+                off += next * 4
+            }
+        }
+    }
+    pointers.sort()
+    out.notes.push("chained fixups: {pointers.len()} rebases, {binds} binds")
+    out.pointers = pointers
+}
+
+/// LC_FUNCTION_STARTS: ULEB128 deltas from the start of `__TEXT`. A range
+/// ends at the next start, or at the end of its section.
+fn function_starts(bytes: List<u8>, out: mut Layout, data: (usize, usize)) ! String {
+    if data.1 == 0 {
+        fail "missing LC_FUNCTION_STARTS"
+    }
+    var starts: List<u64> = []
+    var p = data.0
+    var addr = out.base
+    while p < data.0 + data.1 {
+        var delta: u64 = 0
+        var shift: u64 = 0
+        loop {
+            let b = bytes[p]
+            p += 1
+            delta = delta | (u64(b & 0x7F) << shift)
+            if (b & 0x80) == 0 {
+                break
+            }
+            shift += 7
+        }
+        if delta == 0 {
+            break
+        }
+        addr += delta
+        starts.push(addr)
+    }
+    var code: List<Area> = []
+    for s in out.sections {
+        if s.name.starts_with("__TEXT,") and s.size > 0 {
+            code.push(s.copy())
+        }
+    }
+    code.sort_by_key(|a| a.addr)
+    var ends: List<u64> = []
+    ends.reserve(starts.len())
+    var c: usize = 0
+    for i in 0..starts.len() {
+        let start = starts[i]
+        var end: u64 = if i + 1 < starts.len() { starts[i + 1] } else { start }
+        while c < code.len() and code[c].addr + code[c].size <= start {
+            c += 1
+        }
+        if c < code.len() and code[c].addr <= start {
+            let section_end = code[c].addr + code[c].size
+            if end > section_end or i + 1 == starts.len() {
+                end = section_end
+            }
+        }
+        ends.push(end)
+    }
+    out.notes.push("LC_FUNCTION_STARTS: {starts.len()} functions")
+    out.starts = starts
+    out.ends = ends
+}

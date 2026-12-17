@@ -1,0 +1,23 @@
+module tests.store_native.plugin
+
+// The native plugin tests/registry.calx publishes to a test registry, which
+// builds it from source: fixture.c into libstore_fixture.a, then this. It
+// logs the zlib version fixture.c was built with when it starts.
+
+import sdk_native.{Api, rust_str}
+
+@link("store_fixture")
+extern "C" {
+    fn store_fixture_text() -> u64
+    fn store_fixture_len() -> u64
+}
+
+@export_c("cinder_native_v1", on_panic: -1)
+fn start(table: u64) -> i32 {
+    let api = match Api.from(table) {
+        ok(a) => a,
+        err(_) => return -1,
+    }
+    api.log(rust_str(unsafe { store_fixture_text() }, unsafe { store_fixture_len() }))
+    return 0
+}

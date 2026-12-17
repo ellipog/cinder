@@ -1,0 +1,1146 @@
+module tools.atlas
+
+// The Phoenix atlas: a searchable map of a Phoenix build for plugin authors.
+// It reads what the stripped Rust binary still carries:
+//   - panic `Location`s (source path, line, column), which tie each function
+//     that can panic to the file it came from;
+//   - `type_name` strings: the full Rust paths of GPUI entities (views and
+//     models), their methods' closures and other types;
+//   - `&str` literals, found as a `lea` of .rodata paired with the `mov` of
+//     their length, tied to the function (and so the file) that loads them;
+//   - the element ids passed to GPUI's `ElementId` constructor;
+//   - what Cinder's own plan located.
+// `make atlas` regenerates it for the installed Phoenix.
+
+import native.elf.{Image, Range, contains}
+import native.plan.{plan}
+import native.x86.{Branch, decode}
+import std.fs.{Kind, is_file, list, make_dir_all, metadata, remove_dir, remove_file, walk, write_text}
+import std.time.{Instant, Timestamp}
+
+const RCX: u8 = 1
+const RDX: u8 = 2
+const RSI: u8 = 6
+const RDI: u8 = 7
+const NONE: u8 = 255
+
+/// A panic `Location`: a source path, line and column.
+struct Loc {
+    slot: u64
+    path: String
+    line: u32
+    col: u32
+    crate_index: usize
+}
+
+/// A crate (or Rust library) the source paths name.
+struct Crate {
+    key: String
+    file: String
+    owned: bool
+    functions: usize
+    strings: usize
+}
+
+/// What one slice of the function table refers to. Slices are scanned in parallel.
+struct Chunk {
+    first: usize
+    end: usize
+    /// (function start, Location slot)
+    locs: List<(u64, u64)>
+    /// (string address, length or 0 when unknown, function start)
+    strs: List<(u64, u64, u64)>
+    /// (string address, length, call site) for calls to the element id constructor
+    ids: List<(u64, u64, u64)>
+    /// Bytes decoded, and functions whose decoding stopped early.
+    bytes: u64
+    stopped: u64
+}
+
+/// Everything the atlas found in one binary.
+struct Found {
+    name: String
+    build_id: String
+    functions: usize
+    locs: List<Loc>
+    crates: List<Crate>
+    /// (function start, Location index), sorted
+    refs: List<(u64, usize)>
+    /// (function start, crate index), sorted by function
+    owners: List<(u64, usize)>
+    /// (string address, length, function start), in code order
+    strs: List<(u64, u64, u64)>
+    /// (string address, length, call site)
+    ids: List<(u64, u64, u64)>
+    /// Every .rodata address code loads or data points at, sorted.
+    starts: List<u64>
+}
+
+fn ms(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+fn put(path: String, text: String) ! String {
+    match write_text(path.copy(), text) {
+        ok => {},
+        err(e) => fail "cannot write {path}: {e}",
+    }
+}
+
+fn put_dir(path: String) ! String {
+    match make_dir_all(path.copy()) {
+        ok => {},
+        err(e) => fail "cannot make {path}: {e}",
+    }
+}
+
+/// Removes the pages under `out` that this run didn't write (a crate or library the new build
+/// dropped), then the folders that leaves empty. Only `.md` files: the atlas writes nothing else.
+fn prune(out: String, started_ms: i64) ! String {
+    let entries = match walk(out.copy()) {
+        ok(v) => v,
+        err(e) => fail "cannot list {out}: {e}",
+    }
+    var removed: usize = 0
+    for e in entries {
+        if e.kind != Kind.File or not e.path.ends_with(".md") {
+            continue
+        }
+        let old = match metadata(e.path.copy()) {
+            ok(m) => m.modified.unix_ms < started_ms,
+            err(_) => false,
+        }
+        if old {
+            match remove_file(e.path.copy()) {
+                ok => removed += 1,
+                err(why) => fail "cannot remove {e.path}: {why}",
+            }
+        }
+    }
+    // Deepest first, so a folder emptied by removing its subfolder goes too.
+    var i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].kind == Kind.Dir {
+            let empty = match list(entries[i].path.copy()) {
+                ok(v) => v.is_empty(),
+                err(_) => false,
+            }
+            if empty {
+                match remove_dir(entries[i].path.copy()) {
+                    ok => {},
+                    err(_) => {},
+                }
+            }
+        }
+    }
+    if removed > 0 {
+        eprintln("removed {removed} pages left from an older build")
+    }
+}
+
+fn hexu(x: u64) -> String {
+    return "0x{x:x}"
+}
+
+fn sx32(v: u32) -> u64 {
+    return u64.wrap(i64(i32.wrap(v)))
+}
+
+fn rd32(code: List<u8>, at: usize) -> u32 {
+    if at + 4 > code.len() {
+        return 0
+    }
+    return u32(code[at]) | (u32(code[at + 1]) << 8) | (u32(code[at + 2]) << 16) | (u32(code[at + 3]) << 24)
+}
+
+/// The register that carries a `&str`'s length when `reg` carries its pointer
+/// (the next SysV argument register), or NONE.
+fn pair_of(reg: u8) -> u8 {
+    if reg == RDI {
+        return RSI
+    }
+    if reg == RSI {
+        return RDX
+    }
+    if reg == RDX {
+        return RCX
+    }
+    if reg == RCX {
+        return 8
+    }
+    if reg == 8 {
+        return 9
+    }
+    return NONE
+}
+
+/// The crate a source path belongs to, as (key, own). `key` is the path from
+/// Discord's source root to the crate for Discord's code, else the crate's name.
+fn crate_key(path: String) -> (String, bool) {
+    if let at = path.find("ld_desktop_src/") {
+        var rest = path[at + 15..].copy()
+        if rest.starts_with("misc/incubator/") {
+            rest = rest[15..].copy()
+        }
+        if let cut = rest.find("/src/") {
+            return (rest[0..cut].copy(), true)
+        }
+        if let cut = rest.find_last("/") {
+            return (rest[0..cut].copy(), true)
+        }
+        return (rest, true)
+    }
+    if let at = path.find("ld_desktop_crates__") {
+        let rest = path[at + 19..]
+        if let cut = rest.find("/") {
+            return (rest[0..cut].copy(), false)
+        }
+        return (rest.copy(), false)
+    }
+    if path.starts_with("/rustc/") {
+        return ("rust-std", false)
+    }
+    if let at = path.find("/cargo/registry/") {
+        let parts = path[at + 16..].copy().split("/")
+        if parts.len() > 1 {
+            return (parts[1].copy(), false)
+        }
+    }
+    if let cut = path.find("/src/") {
+        let head = path[0..cut]
+        if let slash = head.find_last("/") {
+            return (head[slash + 1..].copy(), false)
+        }
+        return (head.copy(), false)
+    }
+    return ("other", false)
+}
+
+/// Every panic Location in the image, sorted by slot, and the crates they name.
+fn locations(image: Image) -> (List<Loc>, List<Crate>) {
+    var locs: List<Loc> = []
+    var crates: List<Crate> = []
+    var index = Map<String, usize>()
+    let ro = image.section(".rodata") else return (locs, crates)
+    let rel = image.section(".data.rel.ro") else return (locs, crates)
+    for p in image.pointers {
+        let slot = p.1
+        if slot < rel.addr or slot + 24 > rel.addr + rel.size or p.0 < ro.addr or p.0 >= ro.addr + ro.size {
+            continue
+        }
+        let len = image.u64_at(slot + 8)
+        if len < 4 or len > 400 {
+            continue
+        }
+        let line = image.u32_at(slot + 16)
+        if line == 0 or line >= 200000 {
+            continue
+        }
+        let path = image.text_at(p.0, usize.wrap(len))
+        if not path.ends_with(".rs") {
+            continue
+        }
+        let key = crate_key(path)
+        var ci: usize = 0
+        if let got = index.get(key.0) {
+            ci = got
+        } else {
+            ci = crates.len()
+            index.insert(key.0.copy(), ci)
+            crates.push(Crate { key: key.0.copy(), file: "", owned: key.1, functions: 0, strings: 0 })
+        }
+        locs.push(Loc { slot: slot, path: path, line: line, col: image.u32_at(slot + 20), crate_index: ci })
+    }
+    locs.sort_by_key(|l| l.slot)
+    return (locs, crates)
+}
+
+/// Decodes the functions `c.first..c.end` and records the Locations, string
+/// literals and element id calls each one makes.
+fn scan(image: Image, c: mut Chunk, slots: List<u64>, ro: Range, rel: Range, id_fns: List<u64>) {
+    for fi in c.first..c.end {
+        let f = image.function(image.starts[fi]) else continue
+        let n = f.end - f.start
+        if n == 0 or n > 4000000 {
+            continue
+        }
+        let code = image.slice_at(f.start, usize.wrap(n))
+        var imm_val = [0u64; 16]
+        var imm_at = [0usize; 16]
+        var lea_reg = NONE
+        var lea_at: usize = 0
+        var lea_idx: usize = 0
+        var rsi_idx: usize? = none
+        var k: usize = 100
+        var i: usize = 0
+        while i < code.len() {
+            let insn = decode(code, i)
+            if insn.len == 0 or i + insn.len > code.len() {
+                c.stopped += 1
+                break
+            }
+            k += 1
+            let next = f.start + u64(i) + u64(insn.len)
+            let rex: u8 = if insn.opcode_at > 0 and (code[i + insn.opcode_at - 1] & 0xF0) == 0x40 { code[i + insn.opcode_at - 1] } else { 0 }
+            // A direct call, or `call [rip+slot]` through the GOT, which is how
+            // Phoenix reaches functions shared across its codegen units.
+            let via_slot = insn.map == 0 and insn.opcode == 0xFF and insn.has_modrm and insn.rip_disp_at > 0 and ((u32(insn.modrm) >> 3) & 7) == 2
+            if insn.branch == Branch.Call or via_slot {
+                let target = if via_slot { image.u64_at(next + sx32(rd32(code, i + insn.rip_disp_at))) } else { next + sx32(rd32(code, i + insn.branch_at)) }
+                if let s = rsi_idx {
+                    if c.strs[s].1 > 0 and contains(id_fns, target) {
+                        c.ids.push((c.strs[s].0, c.strs[s].1, next - u64(insn.len)))
+                    }
+                }
+                rsi_idx = none
+                lea_reg = NONE
+            } else if insn.rip_disp_at > 0 {
+                let t = next + sx32(rd32(code, i + insn.rip_disp_at))
+                if t >= ro.start and t < ro.end and insn.map == 0 and insn.opcode == 0x8D {
+                    let reg = u8.wrap((u32(insn.modrm) >> 3) & 7) | (if (rex & 4) != 0 { 8 } else { 0 })
+                    var len: u64 = 0
+                    let p = pair_of(reg)
+                    if p != NONE and k - imm_at[usize(p)] <= 3 {
+                        len = imm_val[usize(p)]
+                    }
+                    c.strs.push((t, len, f.start))
+                    lea_reg = reg
+                    lea_at = k
+                    lea_idx = c.strs.len() - 1
+                    if reg == RSI {
+                        rsi_idx = some(lea_idx)
+                    }
+                } else if t >= rel.start and t < rel.end and contains(slots, t) {
+                    c.locs.push((f.start, t))
+                }
+            } else if insn.map == 0 and insn.opcode >= 0xB8 and insn.opcode <= 0xBF and not insn.rex_w {
+                let r = (insn.opcode - 0xB8) | (if (rex & 1) != 0 { 8 } else { 0 })
+                let imm = u64(rd32(code, i + insn.opcode_at + 1))
+                imm_val[usize(r)] = imm
+                imm_at[usize(r)] = k
+                if lea_reg != NONE and k - lea_at <= 3 and r == pair_of(lea_reg) and c.strs[lea_idx].1 == 0 {
+                    c.strs[lea_idx].1 = imm
+                }
+            } else if insn.map == 0 and insn.opcode == 0xC7 and insn.has_modrm and insn.len >= 6 {
+                // `mov r/m64, imm32`: a length into a register, or the length
+                // half of a `&str` stored next to its pointer.
+                let imm = u64(rd32(code, i + insn.len - 4))
+                if (u32(insn.modrm) >> 6) == 3 {
+                    let r = (insn.modrm & 7) | (if (rex & 1) != 0 { 8 } else { 0 })
+                    imm_val[usize(r)] = imm
+                    imm_at[usize(r)] = k
+                    if lea_reg != NONE and k - lea_at <= 3 and r == pair_of(lea_reg) and c.strs[lea_idx].1 == 0 {
+                        c.strs[lea_idx].1 = imm
+                    }
+                } else if lea_reg != NONE and k - lea_at <= 3 and c.strs[lea_idx].1 == 0 {
+                    c.strs[lea_idx].1 = imm
+                }
+            }
+            i += insn.len
+            c.bytes += u64(insn.len)
+        }
+    }
+}
+
+/// Whether `b` reads as text: UTF-8 with no control bytes but tab and newline.
+fn texty(b: List<u8>) -> bool {
+    if b.is_empty() {
+        return false
+    }
+    for x in b {
+        if (x < 32 and x != 9 and x != 10) or x == 127 {
+            return false
+        }
+    }
+    if let _s = String.from_utf8(b.copy()) {
+        return true
+    }
+    return false
+}
+
+fn find_index(sorted: List<u64>, x: u64) -> usize? {
+    var lo: usize = 0
+    var hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < x {
+            lo = mid + 1
+        } else if sorted[mid] > x {
+            hi = mid
+        } else {
+            return some(mid)
+        }
+    }
+    return none
+}
+
+/// Reads one binary: Locations, crates, which crate each function belongs to,
+/// string literals and element ids.
+fn survey(image: Image, name: String, id_fns: List<u64>) -> Found {
+    let t0 = unsafe { Instant.now() }
+    let found_locs = locations(image)
+    let locs = found_locs.0
+    var crates = found_locs.1
+    var slots: List<u64> = []
+    for l in locs {
+        slots.push(l.slot)
+    }
+    let ro = if let s = image.section(".rodata") { Range { start: s.addr, end: s.addr + s.size } } else { Range { start: 0, end: 0 } }
+    let rel = if let s = image.section(".data.rel.ro") { Range { start: s.addr, end: s.addr + s.size } } else { Range { start: 0, end: 0 } }
+    eprintln("{name}: {locs.len()} locations in {crates.len()} crates ({ms(t0)} ms)")
+    let t1 = unsafe { Instant.now() }
+    var chunks: List<Chunk> = []
+    let total = image.starts.len()
+    let per: usize = 2048
+    var at: usize = 0
+    while at < total {
+        let end = if at + per < total { at + per } else { total }
+        chunks.push(Chunk { first: at, end: end, locs: [], strs: [], ids: [], bytes: 0, stopped: 0 })
+        at = end
+    }
+    if image.arch == "x86_64" {
+        parallel for c in mut chunks {
+            scan(image, mut c, slots, ro, rel, id_fns)
+        }
+    }
+    var raw: List<(u64, u64)> = []
+    var strs: List<(u64, u64, u64)> = []
+    var ids: List<(u64, u64, u64)> = []
+    var bytes: u64 = 0
+    var stopped: u64 = 0
+    for c in chunks {
+        raw.extend(c.locs)
+        strs.extend(c.strs)
+        ids.extend(c.ids)
+        bytes += c.bytes
+        stopped += c.stopped
+    }
+    eprintln("{name}: decoded {total} functions ({bytes} bytes, {stopped} stopped early) in {ms(t1)} ms: {raw.len()} location refs, {strs.len()} rodata refs, {ids.len()} element ids")
+    var refs: List<(u64, usize)> = []
+    for r in raw {
+        if let li = find_index(slots, r.1) {
+            refs.push((r.0, li))
+        }
+    }
+    refs.sort()
+    // Each function's crate: the most specific code it holds (an app crate
+    // over Mana and Leyline, those over vendored GPUI, those over libraries,
+    // since generic library code is inlined everywhere), then the crate it
+    // names most.
+    var ranks: List<u32> = []
+    for c in crates {
+        ranks.push(rank_of(c))
+    }
+    var owners: List<(u64, usize)> = []
+    var j: usize = 0
+    while j < refs.len() {
+        let f = refs[j].0
+        var counts = Map<usize, u32>()
+        while j < refs.len() and refs[j].0 == f {
+            let ci = locs[refs[j].1].crate_index
+            if let n = mut counts.find(ci) {
+                n += 1
+            } else {
+                counts.insert(ci, 1)
+            }
+            j += 1
+        }
+        var best: usize = 0
+        var best_n: u32 = 0
+        for (ci, n) in counts {
+            let better = if ranks[ci] != ranks[best] { ranks[ci] > ranks[best] } else { n > best_n or (n == best_n and ci < best) }
+            if best_n == 0 or better {
+                best = ci
+                best_n = n
+            }
+        }
+        if best_n > 0 {
+            owners.push((f, best))
+            crates[best].functions += 1
+        }
+    }
+    // Every address code or data points at in .rodata starts something, so
+    // a literal whose paired length runs past one was paired wrong: cut it.
+    var starts: List<u64> = []
+    for s in strs {
+        starts.push(s.0)
+    }
+    for p in image.pointers_into(ro.start, ro.end) {
+        starts.push(p.0)
+    }
+    starts.sort()
+    var good: List<(u64, u64, u64)> = []
+    for s in strs {
+        let len = cut_at_start(starts, s.0, s.1)
+        if len > 0 and len < 4096 and texty(image.slice_at(s.0, usize.wrap(len))) {
+            good.push((s.0, len, s.2))
+        }
+    }
+    var good_ids: List<(u64, u64, u64)> = []
+    for d in ids {
+        let len = cut_at_start(starts, d.0, d.1)
+        if len > 0 and len < 200 and texty(image.slice_at(d.0, usize.wrap(len))) {
+            good_ids.push((d.0, len, d.2))
+        }
+    }
+    return Found {
+        name: name.copy(),
+        build_id: image.build_id.copy(),
+        functions: total,
+        locs: locs,
+        crates: crates,
+        refs: refs,
+        owners: owners,
+        strs: good,
+        ids: good_ids,
+        starts: starts,
+    }
+}
+
+/// How specific a crate's code is: 3 Discord's app crates, 2 Mana and
+/// Leyline, 1 vendored code, 0 libraries.
+fn rank_of(c: Crate) -> u32 {
+    if not c.owned {
+        return 0
+    }
+    if c.key.contains("/vendor/") {
+        return 1
+    }
+    let last = last_part(c.key)
+    if last.starts_with("mana") or last.starts_with("leyline") or last.contains("gpui") {
+        return 2
+    }
+    return 3
+}
+
+/// `len`, shortened to end at the first known start after `at`.
+fn cut_at_start(starts: List<u64>, at: u64, len: u64) -> u64 {
+    var lo: usize = 0
+    var hi = starts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= at {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < starts.len() and starts[lo] < at + len {
+        return starts[lo] - at
+    }
+    return len
+}
+
+/// The crate index owning function `f`, if any.
+fn owner_of(owners: List<(u64, usize)>, f: u64) -> usize? {
+    var lo: usize = 0
+    var hi = owners.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if owners[mid].0 < f {
+            lo = mid + 1
+        } else if owners[mid].0 > f {
+            hi = mid
+        } else {
+            return some(owners[mid].1)
+        }
+    }
+    return none
+}
+
+/// File names for the crates' pages: the crate's last path part, with its
+/// parent added where two crates share it.
+fn name_files(crates: mut List<Crate>) {
+    var seen = Map<String, u32>()
+    for c in crates {
+        let last = last_part(c.key)
+        if let n = mut seen.find(last) {
+            n += 1
+        } else {
+            seen.insert(last, 1)
+        }
+    }
+    for c in mut crates {
+        let last = last_part(c.key)
+        c.file = if seen[last] > 1 { c.key.replace("/", "-") } else { last }
+    }
+}
+
+fn last_part(key: String) -> String {
+    if let cut = key.find_last("/") {
+        return key[cut + 1..].copy()
+    }
+    return key.copy()
+}
+
+/// Text made safe for one line of a code block.
+fn one_line(s: String) -> String {
+    return s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t").replace("```", "`\\``")
+}
+
+/// The source path from the crate's `src/` on.
+fn short_path(path: String) -> String {
+    if let cut = path.find("/src/") {
+        return path[cut + 1..].copy()
+    }
+    return path.copy()
+}
+
+/// One function on a crate page.
+struct Entry {
+    start: u64
+    /// The file most of its panic locations are in, and its first line there.
+    file: String
+    first_line: u32
+    /// `line:col` in `file`, sorted, then `other.rs:line` for inlined code.
+    lines: List<String>
+    strings: List<String>
+}
+
+/// One page per own crate: each source file, the functions from it with the
+/// lines they name, and the string literals each function loads.
+fn write_crate_pages(image: Image, found: mut Found, dir: String) ! String {
+    try put_dir(dir.copy())
+    // Each owned function's panic locations in its own crate, keyed by start address.
+    var spots = Map<u64, List<(String, u32, u32)>>()
+    for r in found.refs {
+        let li = r.1
+        let ci = owner_of(found.owners, r.0) else continue
+        if ci != found.locs[li].crate_index or not found.crates[ci].owned {
+            continue
+        }
+        let spot = (short_path(found.locs[li].path), found.locs[li].line, found.locs[li].col)
+        if let l = mut spots.find(r.0) {
+            if not l.contains(spot) {
+                l.push(spot)
+            }
+        } else {
+            spots.insert(r.0, [spot])
+        }
+    }
+    var entries = Map<u64, Entry>()
+    for (f, l) in spots {
+        var per_file = Map<String, u32>()
+        for s in l {
+            if let n = mut per_file.find(s.0) {
+                n += 1
+            } else {
+                per_file.insert(s.0.copy(), 1)
+            }
+        }
+        var home = String()
+        var home_n: u32 = 0
+        for (file, n) in per_file {
+            if n > home_n or (n == home_n and file < home) {
+                home = file.copy()
+                home_n = n
+            }
+        }
+        var mine: List<(u32, u32)> = []
+        var others: List<String> = []
+        for s in l {
+            if s.0 == home {
+                mine.push((s.1, s.2))
+            } else {
+                let short = if let cut = s.0.find_last("/") { s.0[cut + 1..].copy() } else { s.0.copy() }
+                let o = "{short}:{s.1}"
+                if not others.contains(o) {
+                    others.push(o)
+                }
+            }
+        }
+        mine.sort()
+        var lines: List<String> = []
+        for m in mine {
+            lines.push("{m.0}:{m.1}")
+        }
+        if not others.is_empty() {
+            lines.push("+ {others.join(" ")}")
+        }
+        let first = if mine.is_empty() { 0u32 } else { mine[0].0 }
+        entries.insert(f, Entry { start: f, file: home, first_line: first, lines: lines, strings: [] })
+    }
+    for s in found.strs {
+        if let e = mut entries.find(s.2) {
+            let text = one_line(image.text_at(s.0, usize.wrap(s.1)))
+            if not e.strings.contains(text) {
+                e.strings.push(text)
+            }
+        }
+    }
+    // Group the entries by crate.
+    var by_crate = Map<usize, List<u64>>()
+    for (f, _e) in entries {
+        let ci = owner_of(found.owners, f) else continue
+        if let l = mut by_crate.find(ci) {
+            l.push(f)
+        } else {
+            by_crate.insert(ci, [f])
+        }
+    }
+    for (ci, fs) in by_crate {
+        var rows: List<(String, u32, u64)> = []
+        for f in fs {
+            if let e = entries.find(f) {
+                rows.push((e.file.copy(), e.first_line, f))
+                found.crates[ci].strings += e.strings.len()
+            }
+        }
+        rows.sort()
+        let c = found.crates[ci].copy()
+        var text = "# {c.key}\n\n{found.name}, build `{found.build_id}`. For each source file: its functions (address, then the `line:col` of each panic location they hold, then `+` lines inlined from other files), and the string literals each one loads. Generic functions copied for several types are listed once, with the number of copies.\n"
+        // Each file's rows, with identical rows (generic copies) folded: (row text, first address, copies).
+        var current = String()
+        var folded: List<(String, u64, u32)> = []
+        var seen = Map<String, usize>()
+        for row in rows {
+            if row.0 != current {
+                flush_rows(mut text, mut folded)
+                seen.clear()
+                current = row.0.copy()
+                text.push_str("\n## {current}\n\n```\n")
+            }
+            let e = entries.find(row.2) else continue
+            var body = "  {e.lines.join(" ")}\n"
+            for s in e.strings {
+                body.push_str("    {s}\n")
+            }
+            if let k = seen.get(body) {
+                folded[k].2 += 1
+            } else {
+                seen.insert(body.copy(), folded.len())
+                folded.push((body, e.start, 1))
+            }
+        }
+        flush_rows(mut text, mut folded)
+        try put("{dir}/{c.file}.md", text)
+    }
+}
+
+fn flush_rows(text: mut String, rows: mut List<(String, u64, u32)>) {
+    if rows.is_empty() {
+        return
+    }
+    for r in rows {
+        let copies = if r.2 > 1 { " ({r.2} copies)" } else { "" }
+        text.push_str("{hexu(r.1)}{copies}{r.0}")
+    }
+    text.push_str("```\n")
+    rows.clear()
+}
+
+fn write_crates(found: Found, path: String, pages: bool) ! String {
+    var order: List<usize> = []
+    for i in 0..found.crates.len() {
+        order.push(i)
+    }
+    order.sort_by(|a, b| found.crates[a].key.cmp(found.crates[b].key))
+    var files = Map<usize, Set<String>>()
+    for l in found.locs {
+        if let s = mut files.find(l.crate_index) {
+            s.insert(l.path.copy())
+        } else {
+            var s = Set<String>()
+            s.insert(l.path.copy())
+            files.insert(l.crate_index, s)
+        }
+    }
+    var text = "# Crates in {found.name}\n\nBuild `{found.build_id}`, {found.functions} functions. \"Own\" crates are Discord's code; the rest are libraries.\n\n"
+    text.push_str("| Crate | Own | Files | Functions | Strings |\n| --- | --- | --- | --- | --- |\n")
+    for own_pass in [true, false] {
+        for i in order {
+            let c = found.crates[i].copy()
+            if c.owned != own_pass {
+                continue
+            }
+            let nfiles = if let s = files.find(i) { s.len() } else { 0 }
+            let name = if c.owned and pages { "[{c.key}](crates/{c.file}.md)" } else { c.key.copy() }
+            let mark = if c.owned { "yes" } else { "" }
+            text.push_str("| {name} | {mark} | {nfiles} | {c.functions} | {c.strings} |\n")
+        }
+    }
+    try put(path, text)
+}
+
+/// Own crate prefixes: Discord's crates, its GPUI fork and Mana.
+fn own_prefix(b: List<u8>, at: usize) -> bool {
+    let c = b[at]
+    if c != 0x64 and c != 0x6C and c != 0x6D and c != 0x67 and c != 0x70 {
+        return false
+    }
+    for p in ["discord_", "libdiscord", "mana_", "leyline", "gpui", "phoenix"] {
+        let pb = p.to_bytes()
+        if at + pb.len() <= b.len() and b[at..at + pb.len()] == pb {
+            return true
+        }
+    }
+    return false
+}
+
+fn ident_byte(c: u8) -> bool {
+    return (c >= 0x61 and c <= 0x7A) or (c >= 0x30 and c <= 0x39) or c == 0x5F
+}
+
+/// The length of a crate name at `at` that is followed by `::`, or 0.
+fn crate_at(b: List<u8>, at: usize) -> usize {
+    if not own_prefix(b, at) {
+        return 0
+    }
+    var e = at
+    while e < b.len() and ident_byte(b[e]) {
+        e += 1
+    }
+    if e + 2 < b.len() and b[e] == 0x3A and b[e + 1] == 0x3A {
+        return e - at
+    }
+    return 0
+}
+
+fn path_byte(c: u8) -> bool {
+    if (c >= 0x61 and c <= 0x7A) or (c >= 0x41 and c <= 0x5A) or (c >= 0x30 and c <= 0x39) {
+        return true
+    }
+    // _ : < > , space & ' ( ) [ ] { } * ;
+    return c == 0x5F or c == 0x3A or c == 0x3C or c == 0x3E or c == 0x2C or c == 0x20 or c == 0x26 or c == 0x27 or c == 0x28 or c == 0x29 or c == 0x5B or c == 0x5D or c == 0x7B or c == 0x7D or c == 0x2A or c == 0x3B
+}
+
+/// Rust type paths of Discord's crates, from the `type_name` strings in
+/// .rodata. Those strings sit back to back without separators, so a path
+/// ends where code or data points at the next string, or where another
+/// crate path starts right after a letter.
+fn type_names(image: Image, starts: List<u64>) -> List<String> {
+    var out = Set<String>()
+    let ro = image.section(".rodata") else return []
+    let b = image.slice_at(ro.addr, usize.wrap(ro.size))
+    var i: usize = 0
+    while i < b.len() {
+        if crate_at(b, i) == 0 {
+            i += 1
+            continue
+        }
+        let start = i
+        var depth: i32 = 0
+        var j = i
+        while j < b.len() and j - start < 600 {
+            let c = b[j]
+            if not path_byte(c) {
+                break
+            }
+            if j > start and ((ident_byte(b[j - 1]) and crate_at(b, j) > 0) or contains(starts, ro.addr + u64(j))) {
+                break
+            }
+            if c == 0x3C {
+                depth += 1
+            } else if c == 0x3E {
+                depth -= 1
+                if depth < 0 {
+                    break
+                }
+            }
+            j += 1
+        }
+        // Trim a trailing partial segment separator or space.
+        var end = j
+        while end > start and (b[end - 1] == 0x3A or b[end - 1] == 0x20 or b[end - 1] == 0x2C) {
+            end -= 1
+        }
+        if depth == 0 and end - start > 4 {
+            if let s = String.from_utf8(b[start..end]) {
+                if s.contains("::") {
+                    out.insert(s)
+                }
+            }
+        }
+        i = if j > i { j } else { i + 1 }
+    }
+    var sorted: List<String> = []
+    for s in out {
+        sorted.push(s.copy())
+    }
+    sorted.sort()
+    return sorted
+}
+
+/// A type path without its closure and generic suffixes: the item it names.
+fn item_of(path: String) -> String {
+    var p = path.copy()
+    if let cut = p.find("::\{\{") {
+        p = p[0..cut].copy()
+    }
+    return p
+}
+
+/// One page per crate of type paths: the types, functions and methods the
+/// binary still names, with closures folded into the item they belong to.
+fn write_types(types: List<String>, dir: String) ! String {
+    try put_dir(dir.copy())
+    var by_crate = Map<String, Set<String>>()
+    for t in types {
+        if t.contains("<") {
+            continue
+        }
+        let item = item_of(t)
+        let cut = item.find("::") else continue
+        let krate = item[0..cut].copy()
+        if let s = mut by_crate.find(krate) {
+            s.insert(item)
+        } else {
+            var s = Set<String>()
+            s.insert(item)
+            by_crate.insert(krate, s)
+        }
+    }
+    var index = String("# Types\n\nRust paths of types, functions and methods in Discord's crates that the binary names (from `type_name` strings: GPUI entities, closures, tasks, actions). One page per crate. Closures are folded into the function they are in.\n\n| Crate | Paths |\n| --- | --- |\n")
+    var names: List<String> = []
+    for (k, _v) in by_crate {
+        names.push(k.copy())
+    }
+    names.sort()
+    for k in names {
+        let s = by_crate.find(k) else continue
+        var items: List<String> = []
+        for x in s {
+            items.push(x.copy())
+        }
+        items.sort()
+        index.push_str("| [{k}]({k}.md) | {items.len()} |\n")
+        var text = "# {k}\n\n```\n"
+        for x in items {
+            text.push_str("{x}\n")
+        }
+        text.push_str("```\n")
+        try put("{dir}/{k}.md", text)
+    }
+    try put("{dir}/README.md", index)
+}
+
+/// The entity type inside `Entity<...>`, `WeakEntity<...>` or `View<...>`.
+fn entity_in(t: String) -> String? {
+    for head in ["::Entity<", "::WeakEntity<", "::View<", "::WeakView<"] {
+        if let at = t.find(head) {
+            let rest = t[at + head.len()..].copy()
+            var depth: i32 = 0
+            var end: usize = 0
+            for k in 0..rest.len() {
+                let c = rest.byte_at(k)
+                if c == 0x3C {
+                    depth += 1
+                } else if c == 0x3E {
+                    if depth == 0 {
+                        end = k
+                        break
+                    }
+                    depth -= 1
+                }
+            }
+            if end > 0 {
+                let inner = rest[0..end].copy()
+                if not inner.contains("<") and not inner.contains(" ") {
+                    return some(inner)
+                }
+            }
+        }
+    }
+    return none
+}
+
+fn write_views(image: Image, found: Found, types: List<String>, path: String) ! String {
+    var entities = Set<String>()
+    for t in types {
+        if let e = entity_in(t) {
+            if e.starts_with("discord") or e.starts_with("libdiscord") or e.starts_with("mana") or e.starts_with("leyline") {
+                entities.insert(e)
+            }
+        }
+    }
+    var list_e: List<String> = []
+    for e in entities {
+        list_e.push(e.copy())
+    }
+    list_e.sort()
+    var text = "# Views and element ids\n\n{found.name}, build `{found.build_id}`.\n\n## Entities\n\nGPUI entity types (`Entity<T>`) in Discord's crates: the views and models a plugin can wrap or read. Phoenix's frame log names views by the last part of the path (`view FriendsPage prepaint`). Methods of each type are in [types/](types/README.md).\n\n```\n"
+    for e in list_e {
+        text.push_str("{e}\n")
+    }
+    text.push_str("```\n\n## Element ids\n\nIds passed to GPUI's `ElementId` constructor, with the call site and the crate and file of the function that makes the call. Ids built other ways (inlined, formatted at run time) aren't listed; search the crate pages for them.\n\n```\n")
+    var rows: List<(String, String, u64)> = []
+    for d in found.ids {
+        let id = one_line(image.text_at(d.0, usize.wrap(d.1)))
+        var place = String("?")
+        if let f = image.function(d.2) {
+            if let ci = owner_of(found.owners, f.start) {
+                place = found.crates[ci].key.copy()
+                if let file = file_of(found, f.start, ci) {
+                    place = "{place} {file}"
+                }
+            }
+        }
+        rows.push((id, place, d.2))
+    }
+    rows.sort()
+    for r in rows {
+        text.push_str("{r.0}  {hexu(r.2)}  {r.1}\n")
+    }
+    text.push_str("```\n")
+    try put(path, text)
+}
+
+/// The source file of function `f`'s first Location in crate `ci`.
+fn file_of(found: Found, f: u64, ci: usize) -> String? {
+    var lo: usize = 0
+    var hi = found.refs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if found.refs[mid].0 < f {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    var i = lo
+    while i < found.refs.len() and found.refs[i].0 == f {
+        let li = found.refs[i].1
+        if found.locs[li].crate_index == ci {
+            return some("{short_path(found.locs[li].path)}:{found.locs[li].line}")
+        }
+        i += 1
+    }
+    return none
+}
+
+fn write_functions(image: Image, found: Found, lines: List<(String, u64)>, problems: List<String>, path: String) ! String {
+    var text = "# Functions Cinder locates\n\n{found.name}, build `{found.build_id}`. What Cinder's plan (native/plan.calx) finds in this build, with the crate and source line of each function. Small values are struct offsets, sizes and indexes.\n\n```\n"
+    let tx = image.section(".text")
+    for l in lines {
+        if l.1 == 0 {
+            if l.0.starts_with("[") {
+                text.push_str("\n{l.0}\n")
+            }
+            continue
+        }
+        var note = String()
+        if let s = tx {
+            if l.1 >= s.addr and l.1 < s.addr + s.size {
+                if let f = image.function(l.1) {
+                    let off = if l.1 > f.start { " +{hexu(l.1 - f.start)}" } else { "" }
+                    if let ci = owner_of(found.owners, f.start) {
+                        let file = file_of(found, f.start, ci) ?? ""
+                        note = "  fn {hexu(f.start)}{off}  {found.crates[ci].key} {file}"
+                    } else {
+                        note = "  fn {hexu(f.start)}{off}"
+                    }
+                }
+            }
+        }
+        text.push_str("{l.0} = {hexu(l.1)}{note}\n")
+    }
+    text.push_str("```\n")
+    if not problems.is_empty() {
+        text.push_str("\n## Not found in this build\n\n")
+        for p in problems {
+            text.push_str("- {p}\n")
+        }
+    }
+    try put(path, text)
+}
+
+fn write_readme(binary: String, found: Found, libs: List<(String, String, usize, usize)>, types: usize, path: String) ! String {
+    var mine: usize = 0
+    for c in found.crates {
+        if c.owned {
+            mine += 1
+        }
+    }
+    // From the version folder on, so the page doesn't carry the home folder it was made in.
+    let shown = match binary.find_last("/phoenix-") {
+        some(at) => binary[at + 1..].copy(),
+        none => last_part(binary.copy()),
+    }
+    var text = "# Phoenix atlas\n\nA searchable map of one Phoenix build, for finding what to hook. Generated by `make atlas` from `{shown}`.\n\n"
+    text.push_str("| | |\n| --- | --- |\n| Build id | `{found.build_id}` |\n| Functions | {found.functions} |\n| Panic locations | {found.locs.len()} |\n| Crates | {found.crates.len()} ({mine} Discord's own) |\n| String literals | {found.strs.len()} |\n| Type paths | {types} |\n| Element ids | {found.ids.len()} |\n\n")
+    text.push_str("## Files\n\n")
+    text.push_str("- [crates.md](crates.md): every crate and library, with counts. Discord's own crates link to their page.\n")
+    text.push_str("- [crates/](crates/): one page per Discord crate. Each source file, its functions (address and the `line:col` of the panic locations they hold) and the string literals each function loads.\n")
+    text.push_str("- [types/](types/README.md): Rust paths of Discord's types, functions and methods, one page per crate.\n")
+    text.push_str("- [views.md](views.md): GPUI entity types (views and models) and element ids.\n")
+    text.push_str("- [functions.md](functions.md): what Cinder's plan locates in this build.\n")
+    text.push_str("- libs/: the same crate pages for the libraries and helpers next to the binary.\n\n")
+    if not libs.is_empty() {
+        text.push_str("| Library | Build id | Locations | Crates |\n| --- | --- | --- | --- |\n")
+        for l in libs {
+            text.push_str("| [{l.0}](libs/{l.0}/crates.md) | `{l.1}` | {l.2} | {l.3} |\n")
+        }
+        text.push_str("\n")
+    }
+    text.push_str("## Searching\n\n```sh\nrg -n 'Send Friend Request' docs/plugins/atlas/crates   # the crate, file and function that use a string\nrg -n 'FriendsPage' docs/plugins/atlas/types            # a view's methods\nrg -n 'voice' docs/plugins/atlas/crates.md              # the crates for an area\n```\n\n")
+    text.push_str("Then look closer with the `phx` tool (`make build/phx`, then `build/phx BINARY COMMAND`):\n\n")
+    text.push_str("| Command | Shows |\n| --- | --- |\n| `dis ADDR` | the function's disassembly, with strings and source locations named |\n| `at PATH` | the functions holding locations in a source file (`discord-desktop-friends/src/nav/friends.rs`) |\n| `loc TEXT` | the Location slots naming a path, and the code that loads them |\n| `str TEXT` | where a string is in .rodata |\n| `xref ADDR` | the code that loads an address |\n| `callers ADDR` | the calls and tail jumps to a function |\n| `fields ADDR` | the fields a `Debug::fmt` names, with offsets |\n\n")
+    text.push_str("Addresses are this build's link-time addresses (base 0). Phoenix updates often, so locators match on strings and source paths, never on addresses.\n\n")
+    text.push_str("## What it can't see\n\n- Functions that never panic hold no Location, so they have no crate here; their strings are left out of the crate pages.\n- String literals are found where code loads one and its length next to each other. Strings in tables and ones built at run time are missing.\n- Inlined code shows up in the function it was inlined into.\n")
+    try put(path, text)
+}
+
+pub fn run(image: Image, binary: String, out: String) ! String {
+    let t0 = unsafe { Instant.now() }
+    // A second back, so a file system that keeps whole seconds still counts this run's pages as new.
+    let started_ms = unsafe { Timestamp.now() }.unix_ms - 1000
+    // Cinder's plan names the functions it located, the element id constructor among them.
+    let planned = plan(image)
+    var id_fns: List<u64> = []
+    var plan_lines: List<(String, u64)> = []
+    for line in planned.0.lines() {
+        if let parts = line.split_once(" = ") {
+            if parts.1.starts_with("0x") {
+                let v = u64.parse_radix(parts.1[2..].copy(), 16) ?? 0
+                plan_lines.push((parts.0.copy(), v))
+                if parts.0 == "element_id" {
+                    id_fns.push(v)
+                }
+                continue
+            }
+        }
+        plan_lines.push((line.copy(), 0))
+    }
+    id_fns.sort()
+    eprintln("plan located in {ms(t0)} ms")
+    var main = survey(image, last_part(binary), id_fns)
+    name_files(mut main.crates)
+    try put_dir(out.copy())
+    try write_crate_pages(image, mut main, "{out}/crates")
+    try write_crates(main, "{out}/crates.md", true)
+    let types = type_names(image, main.starts)
+    eprintln("{types.len()} type paths")
+    try write_types(types, "{out}/types")
+    try write_views(image, main, types, "{out}/views.md")
+    try write_functions(image, main, plan_lines, planned.1, "{out}/functions.md")
+    // The shared libraries and helpers next to the binary.
+    var libs: List<(String, String, usize, usize)> = []
+    if let cut = binary.find_last("/bin/") {
+        let lib_dir = "{binary[0..cut]}/lib/discord-phoenix"
+        let names: List<String> = match list(lib_dir.copy()) {
+            ok(v) => v,
+            err(_) => [],
+        }
+        for n in names {
+            let path = "{lib_dir}/{n}"
+            if n.ends_with(".kef") or not is_file(path.copy()) {
+                continue
+            }
+            let lib = match Image.open(path.copy()) {
+                ok(i) => i,
+                err(_) => continue,
+            }
+            var found = survey(lib, n.copy(), [])
+            name_files(mut found.crates)
+            let dir = "{out}/libs/{n}"
+            try put_dir(dir.copy())
+            try write_crate_pages(lib, mut found, "{dir}/crates")
+            try write_crates(found, "{dir}/crates.md", true)
+            libs.push((n.copy(), lib.build_id.copy(), found.locs.len(), found.crates.len()))
+        }
+    }
+    try write_readme(binary, main, libs, types.len(), "{out}/README.md")
+    try prune(out.copy(), started_ms)
+    eprintln("atlas written to {out} in {ms(t0)} ms")
+}

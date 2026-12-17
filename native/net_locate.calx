@@ -1,0 +1,298 @@
+module native.net_locate
+
+// Finds Phoenix's network functions (docs/plugins/network.md):
+//
+// - the gateway's payload handler, which gets each frame's JSON after
+//   decompression and before parsing. The frame handler is the one function
+//   that loads "gateway: zstd-stream failed; ...", and of its callees the
+//   payload handler is the one that loads "READY_SUPPLEMENT".
+// - the gateway's encoder, which takes each outgoing payload as a String.
+//   It loads "/d/token" (it redacts the token when capturing traffic) and
+//   reads the String's pointer and length from its third argument at once.
+// - the request seam every HTTP request passes, REST and CDN: the poll of the
+//   future in net-seam's context.rs that loads "a host file body needs ...".
+// - the body reader that gives each REST response its whole body: the poll
+//   in http's transport.rs that the hedged GET calls.
+// - Rust's allocator and bytes' shared vtable, so Cinder can hand Phoenix
+//   buffers and `Bytes` that Phoenix frees as its own. bytes' shared clone
+//   has one shape every build: it bumps the count at +0x10 and stores the
+//   vtable it belongs to.
+
+import native.elf.{Image, Range}
+import native.locate.{CALL, JUMP, LEA_RIP, LOAD, LOAD8, MOV_IMM, RDX, RSI, Found, Step, function_loading, functions_at, hexs, steps_in, steps_wide}
+
+const ZSTD_TEXT: str = "gateway: zstd-stream failed; reconnecting with zlib-stream"
+const SEAM_TEXT: str = "a host file body needs the host"
+const SEAM_PATH: str = "libdiscord/crates/net-seam/src/context.rs"
+const HEDGED_TEXT: str = "http: a hedged GET answered first past a stalled connection"
+const TRANSPORT_PATH: str = "libdiscord/crates/http/src/transport.rs"
+
+// Layouts of the http crate's types as Phoenix builds them. They come with
+// the plan so a new build changes them in one place; every hook also checks
+// what it reads before it trusts it.
+const LAYOUT: str = "request_entries = 0x18\nrequest_body_tag = 0x78\nrequest_body = 0x80\nrequest_url = 0xb0\nrequest_method = 0xf8\nresponse_state_url = 0x1a0\nresponse_body = 0x60\nresponse_status = 0x78"
+
+/// Writes the `[net]` lines and the network hooks. Each part is found on its
+/// own, so a build where one moved still gets the others.
+pub fn locate_net(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    var any = false
+    match locate_memory(image) {
+        ok(m) => {
+            found.lines.push("alloc = {hexs(m.0)}")
+            found.lines.push("dealloc = {hexs(m.1)}")
+            found.lines.push("bytes_vtable = {hexs(m.2)}")
+        },
+        err(e) => found.problems.push("net: {e}"),
+    }
+    for l in String(LAYOUT).split("\n") {
+        found.lines.push(l.copy())
+    }
+    match gateway_receive(image) {
+        ok(f) => {
+            hooks.push(hook("net.gateway_receive", "net_gateway_receive", f))
+            any = true
+        },
+        err(e) => found.problems.push("net: {e}"),
+    }
+    match gateway_send(image) {
+        ok(f) => {
+            hooks.push(hook("net.gateway_send", "net_gateway_send", f))
+            any = true
+        },
+        err(e) => found.problems.push("net: {e}"),
+    }
+    match seams(image) {
+        ok(fs) => {
+            // Two builds of the same poll: one polls the future in place,
+            // one through the box holding it.
+            for f in fs {
+                found.lines.push("seam_state_{f.0:x} = {hexs(f.1)}")
+                found.lines.push("seam_boxed_{f.0:x} = {if f.2 { 1 } else { 0 }}")
+                hooks.push(hook("net.http_request", "net_http_request", f.0))
+            }
+            any = true
+        },
+        err(e) => found.problems.push("net: {e}"),
+    }
+    match body_reader(image) {
+        ok(f) => {
+            found.lines.push("reader_state = {hexs(f.1)}")
+            hooks.push(hook("net.http_response", "net_http_response", f.0))
+            any = true
+        },
+        err(e) => found.problems.push("net: {e}"),
+    }
+    return any
+}
+
+fn hook(name: String, role: String, at: u64) -> String {
+    return "[[hook]]\nname = \"{name}\"\nrole = \"{role}\"\noffset = {hexs(at)}\nstack_args = 0\nprobe = 0\n"
+}
+
+/// `(alloc, dealloc, shared vtable)`.
+pub fn locate_memory(image: Image) -> (u64, u64, u64) ! String {
+    let head: List<u8> = [0x48, 0x8b, 0x06, 0xf0, 0x48, 0xff, 0x40, 0x10, 0x7e]
+    let tail: List<u8> = [0x48, 0x89, 0x57, 0x08, 0x48, 0x89, 0x4f, 0x10, 0x48, 0x89, 0x47, 0x18, 0x48, 0x8d, 0x05]
+    var vtable: u64 = 0
+    for h in image.find_bytes(".text", head) {
+        if image.slice_at(h + 10, tail.len()) != tail or image.slice_at(h + 29, 3) != [0x48u8, 0x89, 0x07] {
+            continue
+        }
+        let vt = h + 29 + u64.wrap(i64(image.i32_at(h + 25)))
+        if image.u64_at(vt) == h and image.is_function_start(image.u64_at(vt + 32)) {
+            vtable = vt
+            break
+        }
+    }
+    if vtable == 0 {
+        fail "bytes' shared vtable not found"
+    }
+    // Its drop releases the shared buffer and frees the 0x18-byte header
+    // with dealloc(ptr, 0x18, 8).
+    var drop = image.u64_at(vtable + 32)
+    let first = steps(image, drop)
+    if first.len() > 0 and first[0].kind == JUMP and first[0].at == drop {
+        drop = first[0].target
+    }
+    let ss = steps(image, drop)
+    var dealloc: u64 = 0
+    for k in 0..ss.len() {
+        if (ss[k].kind == CALL or ss[k].kind == JUMP) and k >= 2 and imm(ss, k, RSI) == some(0x18u64) and imm(ss, k, RDX) == some(8u64) {
+            dealloc = ss[k].target
+            break
+        }
+    }
+    if dealloc == 0 or not image.is_function_start(dealloc) {
+        fail "dealloc not found"
+    }
+    // alloc is the shim right before dealloc, and both pass the same
+    // allocator object.
+    let before = image.function(dealloc - 1) else fail "alloc not found"
+    if before.end != dealloc {
+        fail "alloc not found"
+    }
+    let alloc_refs = lea_targets(steps_in(image, before))
+    let dealloc_refs = lea_targets(steps(image, dealloc))
+    if dealloc_refs.is_empty() or not alloc_refs.contains(dealloc_refs[0]) {
+        fail "alloc and dealloc don't share an allocator"
+    }
+    return (before.start, dealloc, vtable)
+}
+
+fn steps(image: Image, addr: u64) -> List<Step> {
+    let r = image.function(addr) else return []
+    return steps_in(image, r)
+}
+
+fn lea_targets(ss: List<Step>) -> List<u64> {
+    var out: List<u64> = []
+    for s in ss {
+        if s.kind == LEA_RIP {
+            out.push(s.target)
+        }
+    }
+    return out
+}
+
+/// The immediate moved into `reg` in the few steps before step `k`.
+fn imm(ss: List<Step>, k: usize, reg: u8) -> u64? {
+    var j = k
+    while j > 0 and k - j < 6 {
+        j -= 1
+        if ss[j].kind == MOV_IMM and ss[j].reg == reg {
+            return some(ss[j].disp)
+        }
+    }
+    return none
+}
+
+fn callees(image: Image, range: Range) -> List<u64> {
+    var out: List<u64> = []
+    for s in steps_in(image, range) {
+        if s.kind == CALL and not out.contains(s.target) {
+            out.push(s.target)
+        }
+    }
+    return out
+}
+
+pub fn gateway_receive(image: Image) -> u64 ! String {
+    let frame = function_loading(image, ZSTD_TEXT) else fail "gateway frame handler not found"
+    // The handler is long, so look its string's loads up rather than decode it.
+    var loaders: List<u64> = []
+    for h in image.find_bytes(".rodata", String("READY_SUPPLEMENT").to_bytes()) {
+        for r in image.rip_refs([h]) {
+            if let f = image.function(r.1) {
+                loaders.push(f.start)
+            }
+        }
+    }
+    var found: List<u64> = []
+    for c in callees(image, frame) {
+        if loaders.contains(c) {
+            found.push(c)
+        }
+    }
+    if found.len() != 1 {
+        fail "gateway payload handler not found ({found.len()} candidates)"
+    }
+    return found[0]
+}
+
+pub fn gateway_send(image: Image) -> u64 ! String {
+    var found: List<u64> = []
+    for h in image.find_bytes(".rodata", String("/d/token").to_bytes()) {
+        for r in image.rip_refs([h]) {
+            let f = image.function(r.1) else continue
+            if found.contains(f.start) {
+                continue
+            }
+            // The encoder reads the String it was given (rdx) right away.
+            let ss = steps_wide(image, f)
+            var ptr = false
+            var len = false
+            for s in ss[..ss.len().min(16)] {
+                if s.kind == LOAD and s.base == RDX and s.disp == 8 {
+                    ptr = true
+                }
+                if s.kind == LOAD and s.base == RDX and s.disp == 16 {
+                    len = true
+                }
+            }
+            if ptr and len {
+                found.push(f.start)
+            }
+        }
+    }
+    if found.len() != 1 {
+        fail "gateway encoder not found ({found.len()} candidates)"
+    }
+    return found[0]
+}
+
+/// The future's state byte, the first byte load in a poll function, and
+/// whether the poll reaches the future through the box `self` points to.
+fn state_offset(image: Image, f: Range) -> (u64, bool)? {
+    var boxed_in: u8 = 255
+    for s in steps_wide(image, f) {
+        if s.kind == LOAD and s.base == RSI and s.disp == 0 {
+            boxed_in = s.reg
+        }
+        if s.kind == LOAD8 {
+            if s.base == RSI {
+                return some((s.disp, false))
+            }
+            if s.base == boxed_in {
+                return some((s.disp, true))
+            }
+            return none
+        }
+    }
+    return none
+}
+
+/// Each `(seam poll, its state byte's offset, boxed)`.
+pub fn seams(image: Image) -> List<(u64, u64, bool)> ! String {
+    let at = functions_at(image, SEAM_PATH)
+    var found: List<Range> = []
+    for h in image.find_bytes(".rodata", String(SEAM_TEXT).to_bytes()) {
+        for r in image.rip_refs([h]) {
+            let f = image.function(r.1) else continue
+            if at.any(|g| g.start == f.start) and not found.any(|g| g.start == f.start) {
+                found.push(f)
+            }
+        }
+    }
+    var out: List<(u64, u64, bool)> = []
+    for f in found {
+        if let st = state_offset(image, f) {
+            out.push((f.start, st.0, st.1))
+        }
+    }
+    if out.is_empty() {
+        fail "request seam not found ({found.len()} candidates)"
+    }
+    return out
+}
+
+/// `(body reader poll, its state byte's offset)`.
+pub fn body_reader(image: Image) -> (u64, u64) ! String {
+    let hedged = function_loading(image, HEDGED_TEXT) else fail "hedged GET not found"
+    let at = functions_at(image, TRANSPORT_PATH)
+    var found: List<Range> = []
+    for c in callees(image, hedged) {
+        for g in at {
+            if g.start == c and c != hedged.start {
+                found.push(g)
+            }
+        }
+    }
+    if found.len() != 1 {
+        fail "body reader not found ({found.len()} candidates)"
+    }
+    let state = state_offset(image, found[0]) else fail "body reader's state not found"
+    if state.1 {
+        fail "body reader's state not found"
+    }
+    return (found[0].start, state.0)
+}

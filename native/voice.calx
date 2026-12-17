@@ -1,0 +1,238 @@
+module native.voice
+
+// Voice messages on the plugin bus (docs/plugins/voice.md): recording from
+// the microphone, previewing, and sending the clip as a Discord voice
+// message. The recorder runs on its own thread (native/voice_record.calx),
+// so these capabilities only pass requests to it and wait a moment for the
+// answer. Sending goes through media's `files.upload`, which owns Discord's
+// upload flow.
+
+import native.bus
+import native.bus.{Call, Reply}
+import native.voice_encode.{Clip}
+import native.voice_record.{CANCEL, DISCARD, Devices, PREVIEW, PREVIEW_STOP, START, STATUS, STOP, TAKE, request, start_service}
+import std.bytes.{base64}
+import std.json.{Json, parse}
+
+/// Discord's message flag for a voice message.
+pub const VOICE_MESSAGE_FLAG: u64 = 8192
+/// The file name Discord's own clients give voice messages.
+pub const FILE_NAME: str = "voice-message.ogg"
+
+/// The recorder's capabilities: name and the request each passes on.
+fn recorder_capabilities() -> List<(String, u8)> {
+    return [
+        (String("voice.recorder.start"), START),
+        (String("voice.recorder.stop"), STOP),
+        (String("voice.recorder.cancel"), CANCEL),
+        (String("voice.recorder.status"), STATUS),
+        (String("voice.recorder.preview"), PREVIEW),
+        (String("voice.recorder.preview_stop"), PREVIEW_STOP),
+        (String("voice.recorder.discard"), DISCARD),
+    ]
+}
+
+/// Offers voice's point and capabilities and starts the recorder's thread,
+/// which waits without using the microphone until a plugin starts a
+/// recording. Called once from Cinder's start-up.
+pub fn start_voice() {
+    start_voice_with(Devices.System)
+}
+
+/// `start_voice` with test devices in place of the microphone and speaker.
+pub fn start_voice_with(devices: Devices) {
+    _ = bus.offer("voice.recording", "voice.record")
+    for c in recorder_capabilities() {
+        _ = bus.provide(c.0.copy(), "voice.record", recorder)
+    }
+    _ = bus.provide("voice.message.send", "voice.send", send_message)
+    start_service(notify, still_running, devices)
+}
+
+/// The recorder's status as it changes, every 100 ms while recording.
+fn notify(json: String) {
+    if bus.wants("voice.recording") {
+        bus.emit("voice.recording", json.copy())
+    }
+}
+
+/// Whether `plugin` is still running. The recorder drops what a plugin
+/// that stopped or crashed left, so its microphone doesn't stay on.
+fn still_running(plugin: String) -> bool {
+    return bus.running().contains(plugin)
+}
+
+fn kind_of(name: String) -> u8 {
+    for c in recorder_capabilities() {
+        if c.0 == name {
+            return c.1
+        }
+    }
+    return 0
+}
+
+fn recorder(c: Call) -> Reply {
+    let kind = kind_of(c.name)
+    if kind == 0 {
+        return Reply.Failed("no such recorder request")
+    }
+    let out = request(kind, c.plugin, c.json.copy())
+    return if out.ok { Reply.Done(out.json) } else { Reply.Failed(out.json) }
+}
+
+fn snowflake(s: String) -> bool {
+    if s.is_empty() or s.len() > 20 {
+        return false
+    }
+    for b in s.to_bytes() {
+        if b < 0x30 or b > 0x39 {
+            return false
+        }
+    }
+    return true
+}
+
+/// What `voice.message.send` gives `files.upload`: the clip as the one
+/// file, with its length and waveform, and the voice message flag. A voice
+/// message has no text.
+pub fn upload_body(clip: Clip, channel: String, reply_to: String?) -> String {
+    var body = "\{\"channel_id\":{Json.Str(channel.copy())},\"files\":[\{\"data\":\"{base64(clip.ogg)}\",\"filename\":\"{FILE_NAME}\",\"content_type\":\"audio/ogg\",\"duration_secs\":{clip.duration_secs},\"waveform\":\"{clip.waveform_base64()}\"\}],\"flags\":{VOICE_MESSAGE_FLAG},\"content\":\"\""
+    if let r = reply_to {
+        body.push_str(",\"reply_to\":{Json.Str(r.copy())}")
+    }
+    body.push_str("\}")
+    return body
+}
+
+/// Sends the calling plugin's finished recording to a channel:
+/// `{"channel_id": "...", "reply_to": "..."}`, reply_to optional. Gives
+/// what `files.upload` gives. The clip is dropped once it's sent, and kept
+/// if sending fails, so the plugin can try again.
+fn send_message(c: Call) -> Reply {
+    return match send(c.plugin, c.json) {
+        ok(out) => Reply.Done(out),
+        err(e) => Reply.Failed(e),
+    }
+}
+
+fn send(plugin: String, args_text: String) -> String ! String {
+    let args = match parse(args_text) {
+        ok(j) => j,
+        err(_) => fail "the argument isn't JSON",
+    }
+    let channel = (args.get("channel_id") ?? Json.Null).as_str() ?? String()
+    if not snowflake(channel) {
+        fail "channel_id is missing or isn't an id"
+    }
+    var reply_to: String? = none
+    if let r = args.get("reply_to") {
+        let id = r.as_str() ?? String()
+        if not snowflake(id) {
+            fail "reply_to isn't a message id"
+        }
+        reply_to = some(id)
+    }
+    let took = request(TAKE, plugin, String())
+    if not took.ok {
+        fail took.json
+    }
+    let clip = took.clip else fail "nothing recorded"
+    let out = try bus.call("files.upload", upload_body(clip, channel, reply_to))
+    _ = request(DISCARD, plugin, String())
+    return out
+}
+
+// ---------------------------------------------------------------------------
+
+import native.voice_encode.{Encoding, FRAME}
+import native.voice_record.{stop_service}
+import std.bytes.{from_base64}
+import std.thread
+
+fn quiet(_json: String) {}
+
+fn everyone(_plugin: String) -> bool {
+    return true
+}
+
+fn echo_upload(c: Call) -> Reply {
+    return Reply.Done(c.json.copy())
+}
+
+fn refuse_upload(_c: Call) -> Reply {
+    return Reply.Failed("upload failed: cancelled by a plugin")
+}
+
+fn send_error(plugin: String, args_text: String) -> String {
+    return match send(plugin, args_text) {
+        ok(_o) => String(),
+        err(e) => e,
+    }
+}
+
+fn wait_for_clip(plugin: String) {
+    for _i in 0..400 {
+        let s = parse(request(STATUS, plugin, String()).json)!
+        if s.get("has_clip")!.as_bool()! {
+            return
+        }
+        unsafe { thread.sleep(5000000) }
+    }
+    panic("the recording never finished")
+}
+
+@test
+fn body_is_a_voice_message() {
+    var e = Encoding.new()
+    var pcm: List<i16> = []
+    for _i in 0..(FRAME * 50) {
+        pcm.push(1000)
+    }
+    e.push(pcm)
+    let clip = e.finish()
+    let body = parse(upload_body(clip.copy(), "123", some(String("456"))))!
+    assert(body.get("channel_id")!.as_str()! == "123")
+    assert(body.get("reply_to")!.as_str()! == "456")
+    assert(body.get("flags")!.as_u64()! == 8192)
+    assert(body.get("content")!.as_str()! == "")
+    let f = body.get("files")!.at(0)!
+    assert(f.get("filename")!.as_str()! == "voice-message.ogg")
+    assert(f.get("content_type")!.as_str()! == "audio/ogg")
+    assert(f.get("duration_secs")!.as_f64()! == clip.duration_secs)
+    assert(from_base64(f.get("waveform")!.as_str()!)! == clip.waveform)
+    assert(from_base64(f.get("data")!.as_str()!)! == clip.ogg)
+    let none_reply = parse(upload_body(clip, "123", none))!
+    assert(none_reply.get("reply_to") == none)
+}
+
+@test
+fn sends_through_files_upload_and_keeps_a_clip_that_failed() {
+    start_service(quiet, everyone, Devices.Fake)
+    // files.upload answers with what it was given, so nothing leaves.
+    assert(bus.provide("files.upload", "files.upload", echo_upload))
+    let started = request(START, "p", "\{\"max_secs\": 1\}")
+    assert(started.ok)
+    assert(send_error("p", "\{\"channel_id\":\"1\"\}") == "still recording")
+    wait_for_clip("p")
+    assert(send_error("p", "\{\"channel_id\":\"x\"\}") == "channel_id is missing or isn't an id")
+    assert(send_error("p", "\{\"channel_id\":\"1\",\"reply_to\":\"y\"\}") == "reply_to isn't a message id")
+    // Another plugin can't send this one's clip.
+    assert(send_error("q", "\{\"channel_id\":\"1\"\}") == "another plugin is using the recorder")
+
+    assert(bus.provide("files.upload", "files.upload", refuse_upload))
+    assert(send_error("p", "\{\"channel_id\":\"1\"\}") == "upload failed: cancelled by a plugin")
+    assert(request(TAKE, "p", String()).ok)
+
+    assert(bus.provide("files.upload", "files.upload", echo_upload))
+    let sent = parse(send("p", "\{\"channel_id\":\"77\",\"reply_to\":\"88\"\}")!)!
+    assert(sent.get("flags")!.as_u64()! == 8192)
+    assert(sent.get("channel_id")!.as_str()! == "77")
+    let f = sent.get("files")!.at(0)!
+    assert(f.get("duration_secs")!.as_f64()! == 1.0)
+    let ogg = from_base64(f.get("data")!.as_str()!)!
+    assert(ogg[0..4] == [0x4F, 0x67, 0x67, 0x53])
+    // Sent, so it's gone.
+    assert(not request(TAKE, "p", String()).ok)
+    stop_service()
+    bus.reset()
+}

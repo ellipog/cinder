@@ -1,0 +1,235 @@
+// The install commands in a terminal: `cinder` with no arguments, `install`,
+// `uninstall`, `update`, `status`, `version` and `help`. They run the steps
+// in setup.calx with progress lines on standard output.
+import gui.{run_window}
+import platform.{notify}
+import setup.{Installed, Opened, Question, Step, Ui, check_update, install, open_discord, status, uninstall, update, version}
+import std.env.{variable}
+import std.io.{Lines, flush, is_terminal}
+import std.path.{parent_dir}
+import std.term.{cooked, raw}
+
+const HELP: str = #"
+    usage: cinder [COMMAND]
+
+      cinder                      install Cinder, or open its window when started without a terminal
+      cinder install [--yes]      install, repair or update in place; --yes closes Phoenix without asking
+      cinder update [--yes]       download and install the latest release
+      cinder update --check       print whether there's a newer release, as TOML
+      cinder uninstall [--purge]  remove Cinder; --purge also removes your config, plugins and cache
+      cinder status               show what's installed and whether Phoenix was found
+      cinder launch [--after PID] start Discord with Cinder; --after waits for process PID to end first
+      cinder version              print the version
+      cinder locate EXE OUT       write the plan for a Phoenix executable
+
+      cinder --list               list plugins as JSON, with each ABI 3 plugin's permissions
+      cinder --enable NAME        turn a plugin on; a native plugin or one with permissions asks first
+        --trust-native            turn a native plugin on without asking
+        --grant-permissions       turn a WebAssembly plugin on with its permissions, without asking
+      cinder --disable NAME       turn a plugin off
+      cinder --plugins            run the accent plugins and print their colors as JSON
+
+      cinder store refresh        fetch the store's index
+      cinder store list           list the store's plugins, as TOML
+      cinder store install NAME   install a plugin from the store, turned off
+      cinder store update [NAME]  update a plugin from the store, or all of them
+      cinder store remove NAME    remove a plugin installed from the store
+      cinder publish [DIR]        send the plugin's source in DIR, or the current folder, to the store
+      cinder dev add DIR          add a folder to build a plugin from
+      cinder dev remove DIR       remove that folder and the plugin built from it
+      cinder dev list             list those folders, as TOML
+      cinder dev build DIR        build the plugin in DIR and install it
+      cinder admin                list the store admin's commands
+    "#
+
+/// Whether standard input is a terminal someone can answer in.
+fn stdin_terminal() -> bool {
+    if raw() {
+        cooked()
+        return true
+    }
+    return false
+}
+
+fn home_dir() -> String {
+    return variable("HOME") ?? String()
+}
+
+/// `text` with the home folder written as `~`.
+fn short(text: String) -> String {
+    let home = home_dir()
+    if home.len() > 1 {
+        return text.replace("{home}/", "~/")
+    }
+    return text.copy()
+}
+
+/// Progress lines on standard output, and questions on standard input.
+struct Terminal {
+    /// Answer yes without asking.
+    yes: bool
+    /// Ask on standard input when it's a terminal. Without it, the answer is no.
+    prompt: bool
+}
+
+impl Ui for Terminal {
+    fn step(self, step: Step, detail: String) {
+        let d = short(detail)
+        let line = match step {
+            Step.Checking => "Installing Cinder {version()} from {d}",
+            Step.Copying => "Copying Cinder to {d}",
+            Step.Unpacking => "Unpacking {d}",
+            Step.Verifying => "Checking {d}",
+            Step.Linking => "Adding {d}",
+            Step.Closing => String("Closing Phoenix"),
+            Step.Reading => "Reading {d}",
+            Step.Migrating => "Removing the old install at {d}",
+            Step.Removing => "Removing {d}",
+            Step.Downloading => "Downloading {d}",
+            Step.Opening => String("Opening Discord with Cinder"),
+        }
+        println(line)
+    }
+
+    fn ask(self, question: Question) -> bool {
+        let text = match question {
+            Question.ClosePhoenix => "Phoenix is open. Close it now so it loads Cinder when it starts again?",
+        }
+        if self.yes {
+            return true
+        }
+        if not self.prompt or not stdin_terminal() {
+            return false
+        }
+        print("{text} [y/N] ")
+        flush()
+        var input = Lines()
+        let answer = (input.next() ?? String()).trim().to_lower_root()
+        return answer == "y" or answer == "yes"
+    }
+
+    fn note(self, text: String) {
+        println(text)
+    }
+}
+
+/// No output, and no to every question, for a start without a terminal.
+struct Quiet {}
+
+impl Ui for Quiet {
+    fn step(self, step: Step, detail: String) {}
+
+    fn ask(self, question: Question) -> bool {
+        return false
+    }
+
+    fn note(self, text: String) {
+        eprintln(text)
+    }
+}
+
+/// The flags in `argv` after the command, each one of `allowed`.
+fn flags(argv: List<String>, allowed: List<String>) -> List<String> ! Error {
+    var found = List<String>()
+    for arg in argv[1..] {
+        if not allowed.contains(arg) or found.contains(arg) {
+            fail "Unknown option for `cinder {argv[0]}`: {arg}. Run `cinder help`."
+        }
+        found.push(arg.copy())
+    }
+    return found
+}
+
+fn report(done: Installed) {
+    if done.changed {
+        println("Cinder {done.version} is installed.")
+    } else {
+        println("Cinder {done.version} is already installed.")
+    }
+    let command = done.command.copy() ?? String()
+    if not command.is_empty() and not done.on_path {
+        println("Add {short(parent_dir(command) ?? String())} to PATH to run `cinder` from a terminal.")
+    }
+    if done.phoenix_open {
+        println("Discord is open without this Cinder. Quit it from the tray, then open Discord again.")
+        return
+    }
+    let run = if not command.is_empty() and done.on_path { String("cinder launch") } else { "{short(done.program)} launch" }
+    println("Discord opens with Cinder from your app launcher, or with `{run}`.")
+}
+
+fn without_terminal() ! Error {
+    if run_window() {
+        return
+    }
+    let ui = Quiet {}
+    if let err(reason) = install(ui) {
+        notify("Cinder couldn't install. {reason}")
+        fail reason
+    }
+    match open_discord(ui) {
+        ok(Opened.LeftOpen) => notify("Cinder is installed. Quit Discord from the tray, then open Discord again."),
+        ok(_) => {},
+        err(reason) => {
+            notify("Cinder couldn't open Discord. {reason}")
+            fail reason
+        },
+    }
+}
+
+/// Runs an install command. Gives false, doing nothing, for arguments that
+/// aren't one, so the caller handles them.
+pub fn handle(argv: List<String>) -> bool ! Error {
+    if argv.is_empty() {
+        if is_terminal() {
+            report(try install(Terminal { yes: false, prompt: false }))
+        } else {
+            try without_terminal()
+        }
+        return true
+    }
+    let command = argv[0].copy()
+    if command == "install" {
+        let found = try flags(argv, ["--yes"])
+        report(try install(Terminal { yes: found.contains("--yes"), prompt: true }))
+    } else if command == "update" {
+        let found = try flags(argv, ["--yes", "--check"])
+        if found.contains("--check") {
+            if found.len() > 1 {
+                fail "`cinder update --check` takes no other option."
+            }
+            print((try check_update()).to_toml_text())
+            return true
+        }
+        _ = try update(Terminal { yes: found.contains("--yes"), prompt: true }, found.contains("--yes"))
+    } else if command == "uninstall" {
+        let found = try flags(argv, ["--purge"])
+        let purge = found.contains("--purge")
+        if try uninstall(Terminal { yes: false, prompt: false }, purge) {
+            println("Cinder is uninstalled.")
+            if not purge {
+                println("Your config and plugins are still there. `cinder uninstall --purge` removes them.")
+            }
+        } else if not purge {
+            println("Cinder isn't installed.")
+        }
+    } else if command == "status" {
+        _ = try flags(argv, [])
+        var width: usize = 0
+        let lines = status()
+        for line in lines {
+            width = if line.0.len() > width { line.0.len() } else { width }
+        }
+        for line in lines {
+            println("{line.0}:{" ".repeat(width - line.0.len() + 1)}{short(line.1)}")
+        }
+    } else if command == "version" or command == "--version" {
+        _ = try flags(argv, [])
+        println("cinder {version()}")
+    } else if command == "help" or command == "--help" or command == "-h" {
+        print(HELP)
+    } else {
+        return false
+    }
+    return true
+}

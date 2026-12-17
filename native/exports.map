@@ -1,0 +1,16 @@
+{
+    global:
+        posix_spawn;
+        posix_spawnp;
+        execvp;
+        execve;
+        cinder_native_ptr;
+        cinder_native_patch;
+        cinder_ptr;
+        cinder_audio_add_filter;
+        cinder_audio_remove_filter;
+        cinder_audio_set_gain;
+        cinder_audio_gain;
+        cinder_audio_level;
+    local: *;
+};

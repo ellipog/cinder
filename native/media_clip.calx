@@ -1,0 +1,427 @@
+module native.media_clip
+
+// The system clipboard, through the system's own tools: Calx has no
+// clipboard module yet (CLX-764), and a Wayland or X11 client of our own
+// inside Discord would compete with gpui's. Linux uses wl-clipboard on
+// Wayland and xclip on X11. Windows (PowerShell) and macOS (pbcopy,
+// pbpaste, osascript) are written but untested. Bytes go through temporary
+// files there, never through script text.
+
+import std.env.{os, variable}
+import std.fs.{read, remove_dir_all, temp_dir, write}
+import std.process.{Command, Output, Stdio}
+import std.text.utf8.{decode_lossy}
+
+/// How long a clipboard tool may take.
+const CLIP_MS: u64 = 10000
+
+/// What's on the clipboard as one type.
+pub struct Clip {
+    /// Its type, such as `text/plain` or `image/png`.
+    pub content_type: String
+    pub data: List<u8>
+}
+
+/// The types on the clipboard, such as `text/plain` and `image/png`. Empty
+/// when it's empty.
+pub fn clip_types() -> List<String> ! String {
+    return match os() {
+        "linux" => {
+            if wayland() {
+                let out = try run(Command.new("wl-paste").args(["--list-types"]), "wl-paste")
+                if not out.status.success() {
+                    return []
+                }
+                lines(out.text())
+            } else {
+                try x_targets()
+            }
+        },
+        "windows" => {
+            let found = try windows("types", [])
+            match found {
+                some(c) => windows_types(decode_lossy(c.data, 0, c.data.len())),
+                none => [],
+            }
+        },
+        "macos" => {
+            let out = try run(Command.new("osascript").args(["-e", String(MAC_TYPES)]), "osascript")
+            mac_types(out.text())
+        },
+        _ => fail "no clipboard on {os()}",
+    }
+}
+
+/// The clipboard's text, or none when it holds none.
+pub fn clip_text() -> String? ! String {
+    let data: List<u8>? = match os() {
+        "linux" => {
+            if wayland() {
+                let out = try run(Command.new("wl-paste").args(["--no-newline", "--type", "text"]), "wl-paste")
+                if out.status.success() { some(out.stdout) } else { none }
+            } else {
+                let out = try run(Command.new("xclip").args(["-selection", "clipboard", "-o", "-t", "UTF8_STRING"]), "xclip")
+                if out.status.success() { some(out.stdout) } else { none }
+            }
+        },
+        "windows" => {
+            let found = try windows("read_text", [])
+            match found {
+                some(c) => some(c.data),
+                none => none,
+            }
+        },
+        "macos" => {
+            let out = try run(Command.new("pbpaste").env("LANG", "en_US.UTF-8"), "pbpaste")
+            if out.status.success() and not out.stdout.is_empty() { some(out.stdout) } else { none }
+        },
+        _ => fail "no clipboard on {os()}",
+    }
+    let bytes = data else return none
+    return some(decode_lossy(bytes, 0, bytes.len()))
+}
+
+/// The clipboard's image, as PNG when it has one, else as the first image
+/// type it has. None when it holds no image.
+pub fn clip_image() -> Clip? ! String {
+    return match os() {
+        "linux" => {
+            let types = try clip_types()
+            let kind = image_type(types) else return none
+            let out = if wayland() {
+                try run(Command.new("wl-paste").args(["--type", kind.copy()]), "wl-paste")
+            } else {
+                try run(Command.new("xclip").args(["-selection", "clipboard", "-o", "-t", kind.copy()]), "xclip")
+            }
+            if not out.status.success() or out.stdout.is_empty() {
+                return none
+            }
+            some(Clip { content_type: kind, data: out.stdout })
+        },
+        "windows" => try windows("read_image", []),
+        "macos" => try mac_image(),
+        _ => fail "no clipboard on {os()}",
+    }
+}
+
+/// Puts `text` on the clipboard.
+pub fn set_clip_text(text: String) ! String {
+    let bytes = text.to_bytes()
+    match os() {
+        "linux" => {
+            let out = if wayland() {
+                try run(Command.new("wl-copy").args(["--type", "text/plain;charset=utf-8"]).input(bytes).stdout(Stdio.Null), "wl-copy")
+            } else {
+                try run(Command.new("xclip").args(["-selection", "clipboard", "-i", "-t", "UTF8_STRING"]).input(bytes).stdout(Stdio.Null), "xclip")
+            }
+            try succeeded(out, "copying")
+        },
+        "windows" => {
+            _ = try windows("write_text", bytes)
+        },
+        "macos" => {
+            let out = try run(Command.new("pbcopy").env("LANG", "en_US.UTF-8").input(bytes), "pbcopy")
+            try succeeded(out, "copying")
+        },
+        _ => fail "no clipboard on {os()}",
+    }
+}
+
+/// Puts an image on the clipboard. `content_type` is its type; Windows and
+/// macOS take only `image/png`.
+pub fn set_clip_image(content_type: String, data: List<u8>) ! String {
+    if not content_type.starts_with("image/") {
+        fail "{content_type} isn't an image type"
+    }
+    match os() {
+        "linux" => {
+            let out = if wayland() {
+                try run(Command.new("wl-copy").args(["--type", content_type.copy()]).input(data).stdout(Stdio.Null), "wl-copy")
+            } else {
+                try run(Command.new("xclip").args(["-selection", "clipboard", "-i", "-t", content_type.copy()]).input(data).stdout(Stdio.Null), "xclip")
+            }
+            try succeeded(out, "copying")
+        },
+        "windows" => {
+            if content_type != "image/png" {
+                fail "Windows takes only image/png here"
+            }
+            _ = try windows("write_image", data)
+        },
+        "macos" => {
+            if content_type != "image/png" {
+                fail "macOS takes only image/png here"
+            }
+            try mac_set_image(data)
+        },
+        _ => fail "no clipboard on {os()}",
+    }
+}
+
+/// The best image type of `types`: PNG, else the first image type.
+pub fn image_type(types: List<String>) -> String? {
+    if types.contains("image/png") {
+        return some(String("image/png"))
+    }
+    for t in types {
+        if t.starts_with("image/") {
+            return some(t.copy())
+        }
+    }
+    return none
+}
+
+fn wayland() -> bool {
+    let display = variable("WAYLAND_DISPLAY") else return false
+    return not display.is_empty()
+}
+
+fn run(cmd: own Command, tool: String) -> Output ! String {
+    return match cmd.timeout(CLIP_MS).output() {
+        ok(o) => o,
+        err(e) => fail "can't run {tool}, which the clipboard needs: {e}",
+    }
+}
+
+fn succeeded(out: Output, what: String) ! String {
+    if not out.status.success() {
+        fail "{what} failed: {out.error_text().trim()}"
+    }
+}
+
+fn lines(text: String) -> List<String> {
+    var out = List<String>()
+    for l in text.lines() {
+        let t = l.trim()
+        if not t.is_empty() {
+            out.push(t.copy())
+        }
+    }
+    return out
+}
+
+// --- X11 ---------------------------------------------------------------------
+
+fn x_targets() -> List<String> ! String {
+    let out = try run(Command.new("xclip").args(["-selection", "clipboard", "-o", "-t", "TARGETS"]), "xclip")
+    if not out.status.success() {
+        return []
+    }
+    var types = List<String>()
+    for t in lines(out.text()) {
+        // X11 names text by atoms; say it the way the other systems do.
+        if t == "UTF8_STRING" {
+            if not types.contains("text/plain") {
+                types.push(String("text/plain"))
+            }
+        } else if t.contains("/") {
+            types.push(t.copy())
+        }
+    }
+    return types
+}
+
+// --- Windows: WinForms through PowerShell (untested) --------------------------
+
+const WINDOWS_CLIP: str = #"
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    $file = $env:CINDER_CLIP_FILE
+    $utf8 = New-Object Text.UTF8Encoding $false
+    switch ($env:CINDER_CLIP_KIND) {
+      'types' {
+        $d = [Windows.Forms.Clipboard]::GetDataObject()
+        if ($d -ne $null) { [IO.File]::WriteAllText($file, ($d.GetFormats() -join "`n"), $utf8); [Console]::Out.Write('1') }
+      }
+      'read_text' {
+        if ([Windows.Forms.Clipboard]::ContainsText()) { [IO.File]::WriteAllText($file, [Windows.Forms.Clipboard]::GetText(), $utf8); [Console]::Out.Write('1') }
+      }
+      'read_image' {
+        $d = [Windows.Forms.Clipboard]::GetDataObject()
+        if ($d -ne $null -and $d.GetDataPresent('PNG')) {
+          $s = $d.GetData('PNG'); $f = [IO.File]::Create($file); $s.CopyTo($f); $f.Close(); [Console]::Out.Write('1')
+        } else {
+          $img = [Windows.Forms.Clipboard]::GetImage()
+          if ($img -ne $null) { $img.Save($file, [Drawing.Imaging.ImageFormat]::Png); [Console]::Out.Write('1') }
+        }
+      }
+      'write_text' {
+        $t = [IO.File]::ReadAllText($file, $utf8)
+        if ($t.Length -eq 0) { [Windows.Forms.Clipboard]::Clear() } else { [Windows.Forms.Clipboard]::SetText($t) }
+      }
+      'write_image' {
+        $bytes = [IO.File]::ReadAllBytes($file)
+        $img = [Drawing.Image]::FromStream((New-Object IO.MemoryStream(,$bytes)))
+        $data = New-Object Windows.Forms.DataObject
+        $data.SetImage($img)
+        $data.SetData('PNG', $false, (New-Object IO.MemoryStream(,$bytes)))
+        [Windows.Forms.Clipboard]::SetDataObject($data, $true)
+      }
+    }
+    "#
+
+/// Runs one clipboard job. `data` goes to it in a file; what it gives back
+/// comes in the same file, typed as text for `types`/`read_text` and PNG
+/// for `read_image`.
+fn windows(kind: String, data: List<u8>) -> Clip? ! String {
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => fail "no temporary folder: {e}",
+    }
+    let file = "{dir}\\clip"
+    let result: Clip? = match windows_in(kind, data, file) {
+        ok(r) => r,
+        err(e) => {
+            clean(dir)
+            fail e
+        },
+    }
+    clean(dir)
+    return result
+}
+
+fn windows_in(kind: String, data: List<u8>, file: String) -> Clip? ! String {
+    if let err(e) = write(file, data) {
+        fail "can't write a temporary file: {e}"
+    }
+    let cmd = Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-STA", "-Command", String(WINDOWS_CLIP)]).env("CINDER_CLIP_KIND", kind.copy()).env("CINDER_CLIP_FILE", file.copy())
+    let out = try run(cmd, "PowerShell")
+    try succeeded(out, "the clipboard")
+    if out.text().trim() != "1" {
+        return none
+    }
+    let bytes = match read(file) {
+        ok(b) => b,
+        err(e) => fail "can't read a temporary file: {e}",
+    }
+    let content_type = if kind == "read_image" { "image/png" } else { "text/plain" }
+    return some(Clip { content_type: String(content_type), data: bytes })
+}
+
+fn windows_types(formats: String) -> List<String> {
+    var out = List<String>()
+    for f in lines(formats) {
+        let t = match f {
+            "UnicodeText" => "text/plain",
+            "PNG" => "image/png",
+            "Bitmap" => "image/bmp",
+            "HTML Format" => "text/html",
+            _ => "",
+        }
+        if not t.is_empty() and not out.contains(t) {
+            out.push(String(t))
+        }
+    }
+    return out
+}
+
+// --- macOS: AppleScript (untested) ---------------------------------------------
+
+const MAC_TYPES: str = #"
+    set out to ""
+    repeat with i in (clipboard info)
+      set out to out & ((item 1 of i) as text) & linefeed
+    end repeat
+    return out
+    "#
+
+const MAC_READ_IMAGE: str = #"
+    try
+      set png to the clipboard as «class PNGf»
+    on error
+      return "none"
+    end try
+    set fh to open for access (POSIX file (system attribute "CINDER_CLIP_FILE")) with write permission
+    set eof fh to 0
+    write png to fh
+    close access fh
+    return "1"
+    "#
+
+const MAC_WRITE_IMAGE: str = #"
+    set the clipboard to (read (POSIX file (system attribute "CINDER_CLIP_FILE")) as «class PNGf»)
+    "#
+
+fn mac_types(info: String) -> List<String> {
+    var out = List<String>()
+    for l in lines(info) {
+        let t = if l.contains("PNGf") {
+            "image/png"
+        } else if l.contains("TIFF") {
+            "image/tiff"
+        } else if l.contains("utf8") or l.contains("Unicode text") or l == "string" {
+            "text/plain"
+        } else {
+            ""
+        }
+        if not t.is_empty() and not out.contains(t) {
+            out.push(String(t))
+        }
+    }
+    return out
+}
+
+fn mac_image() -> Clip? ! String {
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => fail "no temporary folder: {e}",
+    }
+    let file = "{dir}/clip.png"
+    let out = match run(Command.new("osascript").args(["-e", String(MAC_READ_IMAGE)]).env("CINDER_CLIP_FILE", file.copy()), "osascript") {
+        ok(o) => o,
+        err(e) => {
+            clean(dir)
+            fail e
+        },
+    }
+    let bytes: List<u8>? = match read(file) {
+        ok(b) => some(b),
+        err(_) => none,
+    }
+    clean(dir)
+    try succeeded(out, "reading the clipboard")
+    if out.text().trim() != "1" {
+        return none
+    }
+    let png = bytes else fail "can't read a temporary file"
+    return some(Clip { content_type: String("image/png"), data: png })
+}
+
+fn mac_set_image(data: List<u8>) ! String {
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => fail "no temporary folder: {e}",
+    }
+    let file = "{dir}/clip.png"
+    if let err(e) = write(file, data) {
+        clean(dir)
+        fail "can't write a temporary file: {e}"
+    }
+    let out = match run(Command.new("osascript").args(["-e", String(MAC_WRITE_IMAGE)]).env("CINDER_CLIP_FILE", file.copy()), "osascript") {
+        ok(o) => o,
+        err(e) => {
+            clean(dir)
+            fail e
+        },
+    }
+    clean(dir)
+    try succeeded(out, "copying")
+}
+
+/// Removes a temporary folder this module made.
+fn clean(dir: String) {
+    if let err(_) = remove_dir_all(dir) {
+        // Left behind in the system's temporary folder, which it clears.
+    }
+}
+
+@test
+fn picks_types() {
+    assert(image_type([String("text/plain"), String("image/jpeg"), String("image/png")]) == some(String("image/png")))
+    assert(image_type([String("text/plain"), String("image/jpeg")]) == some(String("image/jpeg")))
+    assert(image_type([String("text/plain")]) == none)
+    assert(windows_types("UnicodeText\nText\nPNG\nBitmap") == [String("text/plain"), String("image/png"), String("image/bmp")])
+    assert(mac_types("«class PNGf»\nTIFF picture\n«class utf8»\nstring\n") == [String("image/png"), String("image/tiff"), String("text/plain")])
+}

@@ -1,0 +1,7 @@
+@import_module("host")
+extern "C" fn ungranted() -> i32
+
+@export_c("cinder_v1_accent")
+fn imports(appearance: i32) -> i32 {
+    return unsafe { ungranted() } + appearance
+}

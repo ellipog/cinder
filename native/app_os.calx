@@ -1,0 +1,59 @@
+module native.app_os
+
+// What the app area does through the system rather than through Discord:
+// desktop notifications, one command per system. The title and text reach
+// the command in its environment, so no shell or script reads them as code.
+
+import std.process.{Command, Output}
+
+/// How long a notification command may take before it's stopped.
+const NOTIFY_MS: u64 = 5000
+
+const WINDOWS_TOAST: str = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $x = $t.GetElementsByTagName('text'); $null = $x.Item(0).AppendChild($t.CreateTextNode($env:CINDER_NOTIFY_TITLE)); $null = $x.Item(1).AppendChild($t.CreateTextNode($env:CINDER_NOTIFY_BODY)); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7\}\\WindowsPowerShell\\v1.0\\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($t))"
+
+const MAC_NOTIFY: str = "display notification (system attribute \"CINDER_NOTIFY_BODY\") with title (system attribute \"CINDER_NOTIFY_TITLE\")"
+
+/// The command that shows a desktop notification on `system` (std.env's
+/// `os()`): libnotify's notify-send on Linux and the BSDs, a toast through
+/// PowerShell on Windows, osascript on macOS. `bus` sends a Linux one to
+/// another D-Bus session, for tests.
+pub fn notify_command(system: String, title: String, body: String, bus: String?) -> Command ! String {
+    let cmd = if system == "windows" {
+        Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", String(WINDOWS_TOAST)])
+    } else if system == "macos" {
+        Command.new("osascript").args(["-e", String(MAC_NOTIFY)])
+    } else if system == "linux" or system == "freebsd" or system == "openbsd" {
+        Command.new("notify-send").args(["--app-name=Discord", "--", title.copy(), body.copy()])
+    } else {
+        fail "no desktop notifications on {system}"
+    }
+    var full = cmd.env("CINDER_NOTIFY_TITLE", title.copy()).env("CINDER_NOTIFY_BODY", body.copy()).timeout(NOTIFY_MS)
+    if let b = bus {
+        full = full.env("DBUS_SESSION_BUS_ADDRESS", b.copy())
+    }
+    return full
+}
+
+/// Runs a notification command and says why it failed, if it did.
+pub fn run_notify(cmd: own Command) ! String {
+    let out: Output = match cmd.output() {
+        ok(o) => o,
+        err(e) => fail "can't show it: {e}",
+    }
+    if not out.status.success() {
+        fail "the system didn't show it: {out.error_text().trim()}"
+    }
+}
+
+@test
+fn builds_notify_commands() {
+    assert(builds("linux") and builds("windows") and builds("macos"))
+    assert(not builds("plan9"))
+}
+
+fn builds(system: str) -> bool {
+    return match notify_command(String(system), "a", "b", none) {
+        ok(_) => true,
+        err(_) => false,
+    }
+}

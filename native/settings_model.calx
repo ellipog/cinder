@@ -1,0 +1,938 @@
+module native.settings_model
+
+// What the settings pages show, made from what Cinder's tool printed and
+// the plugins found on disk: the Plugins page's cards and review queue, and
+// the small facts the Cinder page shows. Nothing here reads files or runs
+// anything, so it's all tested here.
+import manifest.{Setting}
+import native.host_perms
+import native.host_perms.{Permission, Risk}
+import native.settings_kit.{PRIMARY, SECONDARY}
+import native.settings_pages.{Asks, Btn, Card, Detail, Review}
+import std.toml.{Toml, parse}
+
+/// The longest error shown.
+const ERROR_CHARS: usize = 300
+
+/// A plugin as `store list` gives it.
+pub struct Listed {
+    pub name: String
+    /// Its manifest's title, or empty.
+    pub title: String
+    pub version: String
+    pub description: String
+    pub authors: List<String>
+    /// The version installed from the store, or empty.
+    pub installed: String
+    pub update: bool
+    /// Still in the store's index.
+    pub available: bool
+    pub native: bool
+    /// The store has a build for this system: false for a native plugin
+    /// built only for other systems.
+    pub offered: bool
+    pub permissions: List<String>
+    pub hosts: List<String>
+    /// The systems a native plugin has builds for, as linux-x86_64.
+    pub platforms: List<String>
+}
+
+/// What `store list` gives: the plugins, the store's address and whether
+/// the admin key is on this machine.
+pub struct Listing {
+    pub plugins: List<Listed>
+    pub url: String
+    pub admin: bool
+}
+
+/// A submission as `admin pending` gives it.
+pub struct Submission {
+    pub id: i64
+    pub name: String
+    pub title: String
+    pub version: String
+    pub status: String
+    pub update_from: String
+    pub authors: List<String>
+    pub author_key: String
+    pub permissions: List<String>
+    pub menus: List<String>
+    pub wasm_size: i64
+    pub source_size: i64
+    /// `native` for a native plugin, built for `platform`.
+    pub trust: String
+    pub platform: String
+    pub hosts: List<String>
+}
+
+/// A development folder as `dev list` gives it.
+pub struct Folder {
+    pub path: String
+    pub name: String
+    pub version: String
+    /// The version built from it and installed, or empty.
+    pub installed: String
+    pub on: bool
+    pub problem: String
+}
+
+/// An installed plugin.
+pub struct Local {
+    pub name: String
+    /// Its manifest's title, or empty.
+    pub title: String
+    pub version: String
+    pub description: String
+    pub authors: List<String>
+    pub native: bool
+    pub on: bool
+    /// It has a settings page.
+    pub settings: bool
+    /// A line about its state, or empty.
+    pub note: String
+    /// What's wrong with its manifest, or empty.
+    pub problem: String
+    /// What it asks for (host_perms.asked), `native.code` first for a
+    /// native one, and the hosts `network.fetch` may reach.
+    pub asks: List<Permission>
+    pub hosts: List<String>
+    /// The settings its manifest declares.
+    pub schema: List<Setting>
+}
+
+/// What `update --check` gives.
+pub struct Checked {
+    pub current: String
+    pub latest: String
+    pub update: bool
+    pub notes: List<String>
+}
+
+// Reading what the tool printed.
+
+fn field(t: Toml, key: str) -> String {
+    let v = t.get(String(key)) else return String()
+    return v.as_str() ?? String()
+}
+
+fn flag(t: Toml, key: str) -> bool {
+    let v = t.get(String(key)) else return false
+    return v.as_bool() ?? false
+}
+
+fn number(t: Toml, key: str) -> i64 {
+    let v = t.get(String(key)) else return 0
+    return v.as_i64() ?? 0
+}
+
+fn strings(t: Toml, key: str) -> List<String> {
+    var out: List<String> = []
+    let v = t.get(String(key)) else return out
+    for i in 0..v.len() {
+        if let s = (v.at(i) ?? Toml.Bool(false)).as_str() {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+fn document(text: String) -> Toml ! String {
+    return match parse(text) {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+}
+
+/// The tables of array `key`.
+fn tables(doc: Toml, key: str) -> List<Toml> {
+    var out: List<Toml> = []
+    let items = doc.get(String(key)) else return out
+    for i in 0..items.len() {
+        out.push(items.at(i) ?? Toml.Bool(false))
+    }
+    return out
+}
+
+pub fn read_listing(text: String) -> Listing ! String {
+    let doc = try document(text)
+    var plugins: List<Listed> = []
+    for t in tables(doc, "plugin") {
+        plugins.push(Listed {
+            name: field(t, "name"),
+            title: field(t, "title"),
+            version: field(t, "version"),
+            description: field(t, "description"),
+            authors: strings(t, "authors"),
+            installed: field(t, "installed"),
+            update: flag(t, "update"),
+            available: flag(t, "available"),
+            native: flag(t, "native"),
+            // A tool from before native plugins in the store offers all.
+            offered: (t.get("offered") ?? Toml.Bool(true)).as_bool() ?? true,
+            permissions: strings(t, "permissions"),
+            hosts: strings(t, "hosts"),
+            platforms: strings(t, "platforms"),
+        })
+    }
+    return Listing { plugins: plugins, url: field(doc, "url"), admin: flag(doc, "admin") }
+}
+
+pub fn read_pending(text: String) -> List<Submission> ! String {
+    let doc = try document(text)
+    var out: List<Submission> = []
+    for t in tables(doc, "submission") {
+        var menus: List<String> = []
+        for m in tables(t, "menus") {
+            let target = field(m, "target")
+            if not target.is_empty() and not menus.contains(target) {
+                menus.push(target)
+            }
+        }
+        out.push(Submission {
+            id: number(t, "id"),
+            name: field(t, "name"),
+            title: field(t, "title"),
+            version: field(t, "version"),
+            status: field(t, "status"),
+            update_from: field(t, "update_from"),
+            authors: strings(t, "authors"),
+            author_key: field(t, "author_key"),
+            permissions: strings(t, "permissions"),
+            menus: menus,
+            wasm_size: number(t, "wasm_size"),
+            source_size: number(t, "source_size"),
+            trust: field(t, "trust"),
+            platform: field(t, "platform"),
+            hosts: strings(t, "hosts"),
+        })
+    }
+    return out
+}
+
+pub fn read_folders(text: String) -> List<Folder> ! String {
+    let doc = try document(text)
+    var out: List<Folder> = []
+    for t in tables(doc, "folder") {
+        out.push(Folder {
+            path: field(t, "path"),
+            name: field(t, "name"),
+            version: field(t, "version"),
+            installed: field(t, "installed"),
+            on: flag(t, "on"),
+            problem: field(t, "problem"),
+        })
+    }
+    return out
+}
+
+pub fn read_check(text: String) -> Checked ! String {
+    let doc = try document(text)
+    return Checked { current: field(doc, "current"), latest: field(doc, "latest"), update: flag(doc, "update"), notes: strings(doc, "notes") }
+}
+
+/// The version `cinder version` printed.
+pub fn read_version(text: String) -> String {
+    let t = text.trim()
+    return t.trim_prefix("cinder ").copy()
+}
+
+/// The error a failed command printed, on one line.
+pub fn short(printed: String) -> String {
+    var t = printed.trim().copy()
+    if let at = t.find_last("cinder-core: ") {
+        t = t[at + 13..].copy()
+    }
+    if let at = t.find_last("cinder: ") {
+        t = t[at + 8..].copy()
+    }
+    t = t.replace("\n", " ")
+    if t.is_empty() {
+        return "it failed without saying why"
+    }
+    if t.len() > ERROR_CHARS {
+        var cut = ERROR_CHARS
+        // Back to the start of a character.
+        while cut > 0 and (t.byte_at(cut) & 0xC0) == 0x80 {
+            cut -= 1
+        }
+        t = "{t[..cut]}..."
+    }
+    return t
+}
+
+// Small facts.
+
+/// Phoenix's version, from the path of its executable, or "".
+pub fn phoenix_build(exe: String) -> String {
+    for part in exe.split("/") {
+        if part.starts_with("phoenix-") and part.len() > 8 {
+            return part[8..].copy()
+        }
+    }
+    return String()
+}
+
+/// The counts in the experiments page's summary, "12 on" or "12 on, 2
+/// overridden", or none when it has none.
+pub fn experiment_counts(summary: String) -> (u64, u64)? {
+    var on: u64? = none
+    var over: u64 = 0
+    for part in summary.split(", ") {
+        let (n, what) = part.trim().split_once(" ") else return none
+        let count = u64.parse(n) else return none
+        if what == "on" {
+            on = some(count)
+        } else if what == "overridden" {
+            over = count
+        } else {
+            return none
+        }
+    }
+    let n = on else return none
+    return some((n, over))
+}
+
+/// `path` with the home folder written as `~`.
+pub fn tilde(path: String, home: String) -> String {
+    if home.len() > 1 and path.starts_with(home) and (path.len() == home.len() or path.byte_at(home.len()) == 0x2F) {
+        return "~{path[home.len()..]}"
+    }
+    return path.copy()
+}
+
+/// The installed Cinder that starts Discord after a restart, when Cinder's
+/// tool is `{data}/releases/{release}/cinder`: `{data}/current/cinder`.
+/// Anywhere else, such as a build Cinder is tested from, there's none.
+pub fn restart_tool(tool: String) -> String? {
+    let parts = tool.split("/")
+    let n = parts.len()
+    if n < 4 or parts[n - 1] != "cinder" or parts[n - 3] != "releases" or parts[n - 2].is_empty() or parts[n - 2] == ".." or not tool.starts_with("/") {
+        return none
+    }
+    let data = parts[..n - 3].join("/")
+    return some("{data}/current/cinder")
+}
+
+/// "by A, B", or "" without authors.
+fn by_line(authors: List<String>) -> String {
+    return if authors.is_empty() { String() } else { "by {authors.join(", ")}" }
+}
+
+fn find(listed: List<Listed>, name: String) -> Listed? {
+    for p in listed {
+        if p.name == name {
+            return some(p.copy())
+        }
+    }
+    return none
+}
+
+/// The name people see: `title`, or the id `name` when there's none.
+fn seen_name(title: own String, name: own String) -> String {
+    return if title.is_empty() { name } else { title }
+}
+
+/// An installed plugin's name for people: its own title, else the store's
+/// (it may have been installed before titles), else its id.
+fn title_of(p: Local, listed: List<Listed>) -> String {
+    if p.title.is_empty() {
+        if let s = find(listed, p.name.copy()) {
+            return seen_name(s.title.copy(), p.name.copy())
+        }
+    }
+    return seen_name(p.title.copy(), p.name.copy())
+}
+
+/// How many installed plugins have an update in the store.
+pub fn update_count(listed: List<Listed>) -> u64 {
+    var n: u64 = 0
+    for p in listed {
+        if p.update and not p.installed.is_empty() {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn button(label: own String, cmd: own String, busy: own String, variant: u8) -> Btn {
+    return Btn { label: label, cmd: cmd, busy: busy, variant: variant }
+}
+
+// The Plugins page's rows and dialog.
+
+/// Whether turning `p` on asks first: it's native, or it has a high-risk
+/// permission.
+pub fn asks_first(p: Local) -> bool {
+    return p.native or p.asks.any(|a| a.risk == Risk.High)
+}
+
+/// What `p` may do, the high-risk ones marked.
+fn detail_asks(p: Local) -> List<Asks> {
+    var out: List<Asks> = []
+    for a in p.asks {
+        out.push(Asks { text: host_perms.text(a, p.hosts), high: a.risk == Risk.High })
+    }
+    return out
+}
+
+/// What the confirm step lists before `p` goes on: its high-risk permissions.
+fn confirm_lines(p: Local) -> List<String> {
+    var out: List<String> = []
+    for a in p.asks {
+        if a.risk == Risk.High {
+            out.push(host_perms.text(a, p.hosts))
+        }
+    }
+    return out
+}
+
+/// The store's update for installed plugin `name`, as a button, if there's one.
+fn update_button(listed: List<Listed>, name: String) -> Btn? {
+    let s = find(listed, name.copy()) else return none
+    if s.installed.is_empty() or not s.update {
+        return none
+    }
+    return some(button("Update to {s.version}", "store update {name}", "Updating {seen_name(s.title.copy(), name.copy())} to {s.version}", PRIMARY))
+}
+
+/// The installed plugins' rows. A row opens the plugin's dialog; its
+/// switch turns it on and off, and its cog opens its settings.
+pub fn installed_cards(locals: List<Local>, listed: List<Listed>) -> List<Card> {
+    var out: List<Card> = []
+    for p in locals {
+        var buttons: List<Btn> = []
+        if let b = update_button(listed, p.name.copy()) {
+            buttons.push(b)
+        }
+        let sound = p.problem.is_empty()
+        out.push(Card {
+            key: "i-{p.name}",
+            name: p.name.copy(),
+            title: title_of(p.copy(), listed.copy()),
+            by: by_line(p.authors.copy()),
+            body: if sound { p.description.copy() } else { p.problem.copy() },
+            mono: false,
+            version: p.version.copy(),
+            off: not p.on,
+            toggle: if sound { "toggle {p.name}" } else { String() },
+            on: p.on,
+            native: p.native,
+            note: p.note.copy(),
+            buttons: buttons,
+            open: "show {p.name}",
+            installed: true,
+        })
+    }
+    return out
+}
+
+/// The store's plugins, each with Install, or marked installed.
+pub fn discover_cards(listed: List<Listed>, locals: List<Local>) -> List<Card> {
+    var out: List<Card> = []
+    for p in listed {
+        if not p.available {
+            continue
+        }
+        let installed = not p.installed.is_empty() or locals.any(|l| l.name == p.name)
+        out.push(Card {
+            key: "d-{p.name}",
+            name: p.name.copy(),
+            title: seen_name(p.title.copy(), p.name.copy()),
+            by: by_line(p.authors.copy()),
+            body: p.description.copy(),
+            mono: false,
+            version: p.version.copy(),
+            off: false,
+            toggle: String(),
+            on: false,
+            native: p.native,
+            note: if p.offered { String() } else { only_for(p.platforms.copy()) },
+            buttons: if installed { [] } else { [install_button(p)] },
+            open: "show {p.name}",
+            installed: installed,
+        })
+    }
+    return out
+}
+
+/// Install for `p`, or Install greyed out when it has no build for this
+/// system: a button with no command draws as one that can't be clicked.
+fn install_button(p: Listed) -> Btn {
+    if not p.offered {
+        return button(String("Install"), String(), String(), SECONDARY)
+    }
+    return button(String("Install"), "store install {p.name}", "Installing {seen_name(p.title.copy(), p.name.copy())}", PRIMARY)
+}
+
+/// Which systems a plugin is for, from the platforms it has builds for.
+pub fn only_for(platforms: List<String>) -> String {
+    let known = [("linux-x86_64", "Linux"), ("linux-aarch64", "Linux on ARM"), ("windows-x86_64", "Windows"), ("windows-aarch64", "Windows on ARM"), ("macos-aarch64", "macOS on Apple silicon"), ("macos-x86_64", "macOS on Intel")]
+    var names: List<String> = []
+    for p in platforms {
+        var name = p.copy()
+        for (id, shown) in known {
+            if p == id {
+                name = String(shown)
+            }
+        }
+        if not names.contains(name) {
+            names.push(name)
+        }
+    }
+    if names.is_empty() {
+        return String("Not available on this system")
+    }
+    if names.len() == 1 {
+        return "Only for {names[0]}"
+    }
+    let last = names.pop() ?? String()
+    return "Only for {names.join(", ")} and {last}"
+}
+
+/// What plugin `name`'s dialog shows: the installed plugin, or else the
+/// store's. `confirm` names the plugin waiting for a yes to go on.
+pub fn detail_of(name: String, locals: List<Local>, listed: List<Listed>, confirm: String) -> Detail? {
+    for p in locals {
+        if p.name != name {
+            continue
+        }
+        let sound = p.problem.is_empty()
+        var buttons: List<Btn> = []
+        var remove = String()
+        if let s = find(listed, p.name.copy()) {
+            if not s.installed.is_empty() {
+                remove = "store remove {p.name}"
+            }
+        }
+        if let b = update_button(listed, p.name.copy()) {
+            buttons.push(b)
+        }
+        return some(Detail {
+            name: p.name.copy(),
+            title: title_of(p.copy(), listed.copy()),
+            version: p.version.copy(),
+            by: by_line(p.authors.copy()),
+            description: p.description.copy(),
+            native: p.native,
+            installed: true,
+            on: p.on,
+            toggle: if sound { "toggle {p.name}" } else { String() },
+            note: p.note.copy(),
+            problem: p.problem.copy(),
+            asks: if sound { detail_asks(p) } else { [] },
+            confirm: if sound and confirm == p.name { confirm_lines(p) } else { [] },
+            buttons: buttons,
+            remove: remove,
+            settings: if sound { p.schema.copy() } else { [] },
+            has_settings: p.settings and sound,
+        })
+    }
+    let s = find(listed, name.copy()) else return none
+    var asks: List<Asks> = []
+    for a in host_perms.asked(s.permissions.copy(), s.native, []) {
+        asks.push(Asks { text: host_perms.text(a, s.hosts.copy()), high: a.risk == Risk.High })
+    }
+    return some(Detail {
+        name: s.name.copy(),
+        title: seen_name(s.title.copy(), s.name.copy()),
+        version: s.version.copy(),
+        by: by_line(s.authors.copy()),
+        description: s.description.copy(),
+        native: s.native,
+        installed: false,
+        on: false,
+        toggle: String(),
+        note: if not s.available { String("No longer in the store") } else if not s.offered { only_for(s.platforms.copy()) } else { String() },
+        problem: String(),
+        asks: asks,
+        confirm: [],
+        buttons: if s.available { [install_button(s.copy())] } else { [] },
+        remove: String(),
+        settings: [],
+        has_settings: false,
+    })
+}
+
+/// Dialog `d` with a Share button first, which copies the plugin's link
+/// (cinder.moe/p/NAME), when the store has it. A plugin built on this
+/// computer has none, even with a store plugin's name. `copied` says the
+/// link was just copied.
+pub fn with_share(d: own Detail, listed: List<Listed>, copied: bool) -> Detail {
+    var out = d
+    let s = find(listed, out.name.copy()) else return out
+    if not s.available or (out.installed and s.installed.is_empty()) {
+        return out
+    }
+    var buttons: List<Btn> = [button(if copied { String("Link copied") } else { String("Share") }, "share {out.name}", String(), SECONDARY)]
+    buttons.extend(out.buttons.copy())
+    out.buttons = buttons
+    return out
+}
+
+/// The store's plugins that aren't installed, for the Plugins tab's
+/// Discover list.
+pub fn store_cards(listed: List<Listed>, locals: List<Local>) -> List<Card> {
+    var out: List<Card> = []
+    for c in discover_cards(listed, locals) {
+        if not c.installed {
+            out.push(c.copy())
+        }
+    }
+    return out
+}
+
+/// The cards with `q` in their name, authors or description, in any case.
+pub fn search_cards(cards: List<Card>, q: String) -> List<Card> {
+    let want = q.trim().to_lower_root()
+    if want.is_empty() {
+        return cards.copy()
+    }
+    var out: List<Card> = []
+    for c in cards {
+        if "{c.title}\n{c.name}\n{c.by}\n{c.body}".to_lower_root().contains(want) {
+            out.push(c.copy())
+        }
+    }
+    return out
+}
+
+/// The submissions whose name, state or details hold `q`, ignoring case.
+pub fn search_reviews(queue: List<Review>, q: String) -> List<Review> {
+    let want = q.trim().to_lower_root()
+    if want.is_empty() {
+        return queue.copy()
+    }
+    var out: List<Review> = []
+    for r in queue {
+        if "{r.title}\n{r.state}\n{r.meta}".to_lower_root().contains(want) {
+            out.push(r.copy())
+        }
+    }
+    return out
+}
+
+fn size(n: i64) -> String {
+    if n < 1024 {
+        return "{n} B"
+    }
+    return "{(n + 512) / 1024} KB"
+}
+
+/// The Review tab's queue.
+pub fn review_queue(subs: List<Submission>) -> List<Review> {
+    var out: List<Review> = []
+    for s in subs {
+        let key = if s.author_key.len() > 8 { s.author_key[..8].copy() } else { s.author_key.copy() }
+        var meta: List<String> = []
+        meta.push(if s.authors.is_empty() { "key {key}" } else { "by {s.authors.join(", ")} (key {key})" })
+        meta.push(size(s.wasm_size + s.source_size))
+        if s.trust == "native" {
+            meta.push("native, built for {s.platform}")
+        }
+        if s.permissions.is_empty() {
+            meta.push(String("no permissions"))
+        }
+        for p in s.permissions {
+            meta.push(host_perms.line(p))
+        }
+        if not s.hosts.is_empty() {
+            meta.push("hosts {s.hosts.join(", ")}")
+        }
+        if not s.menus.is_empty() {
+            meta.push("{s.menus.join(", ")} menu")
+        }
+        out.push(Review {
+            key: "{s.id}",
+            title: if s.update_from.is_empty() { "{seen_name(s.title.copy(), s.name.copy())} {s.version}" } else { "{seen_name(s.title.copy(), s.name.copy())} {s.update_from} to {s.version}" },
+            built: s.status == "built",
+            state: match s.status.copy() {
+                "built" => String("Built"),
+                "failed" => String("Build failed"),
+                "building" => String("Building"),
+                "queued" => String("Waiting"),
+                _ => s.status.copy(),
+            },
+            meta: meta.join(", "),
+            source: "admin source {s.id} --open",
+            approve: "admin approve {s.id}",
+            reject: "admin reject {s.id}",
+        })
+    }
+    return out
+}
+
+/// The last part of `path`.
+fn base_name(path: String) -> String {
+    let at = path.find_last("/") else return path.copy()
+    return path[at + 1..].copy()
+}
+
+/// The Development tab: a card for each folder plugins are built from. A
+/// built one opens its dialog, as on the Plugins tab.
+pub fn dev_cards(folders: List<Folder>, listed: List<Listed>, home: String) -> List<Card> {
+    var out: List<Card> = []
+    for (k, f) in folders.enumerate() {
+        let name = if f.name.is_empty() { base_name(f.path.copy()) } else { f.name.copy() }
+        var by = String()
+        if not f.version.is_empty() {
+            var published = false
+            if let s = find(listed, name.copy()) {
+                published = s.version == f.version
+            }
+            by = if published { "{f.version}, published" } else { "{f.version}, not published" }
+        }
+        let built = not f.installed.is_empty()
+        var buttons: List<Btn> = [button(String(if built { "Reload" } else { "Build" }), "dev build {f.path}", "Building {name}", SECONDARY)]
+        if f.problem.is_empty() {
+            buttons.push(button(String("Publish"), "publish {f.path}", "Publishing {name}", PRIMARY))
+        }
+        out.push(Card {
+            key: "dev-{k}",
+            name: name.copy(),
+            title: name.copy(),
+            by: by,
+            body: tilde(f.path.copy(), home.copy()),
+            mono: true,
+            version: String(),
+            off: false,
+            toggle: if built { "toggle {name}" } else { String() },
+            on: f.on,
+            native: false,
+            note: f.problem.copy(),
+            buttons: buttons,
+            open: if built { "show {name}" } else { String() },
+            installed: false,
+        })
+    }
+    return out
+}
+
+/// The words of a command a button runs, as Cinder's tool takes them. A
+/// folder's path is one word, spaces and all.
+pub fn command_words(cmd: String) -> List<String> {
+    for lead in ["dev build ", "dev add ", "dev remove ", "publish "] {
+        if cmd.starts_with(lead) {
+            var out: List<String> = []
+            for w in lead.trim().split(" ") {
+                out.push(w.copy())
+            }
+            out.push(cmd[lead.len()..].copy())
+            return out
+        }
+    }
+    var out: List<String> = []
+    for w in cmd.split(" ") {
+        if not w.is_empty() {
+            out.push(w.copy())
+        }
+    }
+    return out
+}
+
+@test
+fn reads_the_tools_output() ! String {
+    let listing = try read_listing("seq = 3\nurl = \"https://store.test\"\nadmin = true\n\n[[plugin]]\nname = \"Translate\"\nversion = \"1.5.0\"\ndescription = \"Adds a translate button.\"\nauthors = [\"sana\"]\ninstalled = \"1.4.2\"\nupdate = true\non = true\navailable = true\n")
+    assert(listing.admin and listing.url == "https://store.test" and listing.plugins.len() == 1)
+    assert(listing.plugins[0].installed == "1.4.2" and listing.plugins[0].update and listing.plugins[0].authors == [String("sana")])
+    let subs = try read_pending("[[submission]]\nid = 7\nname = \"Translate\"\nversion = \"1.5.0\"\nstatus = \"built\"\nupdate_from = \"\"\nauthors = [\"sana\"]\nauthor_key = \"0123456789abcdef\"\npermissions = []\nmenus = [\{ target = \"message\" \}, \{ target = \"message\" \}]\nwasm_size = 60000\nsource_size = 2000\n")
+    assert(subs.len() == 1 and subs[0].id == 7 and subs[0].menus == [String("message")])
+    let folders = try read_folders("[[folder]]\npath = \"/home/a/my plugin\"\nname = \"my_plugin\"\nversion = \"0.1.0\"\ninstalled = \"\"\non = false\nproblem = \"\"\n")
+    assert(folders.len() == 1 and folders[0].path == "/home/a/my plugin")
+    let check = try read_check("current = \"0.1.0\"\nlatest = \"0.2.0\"\nupdate = true\nnotes = [\"a\"]\n")
+    assert(check.update and check.latest == "0.2.0" and check.notes == [String("a")])
+    assert(read_version("cinder 0.1.0\n") == "0.1.0")
+    if let ok(_) = read_listing("not toml = = 1") {
+        fail "read bad TOML"
+    }
+}
+
+@test
+fn small_facts() {
+    assert(short("warning\ncinder-core: cannot reach https://x/v1/keys: timeout\n") == "cannot reach https://x/v1/keys: timeout")
+    assert(short("warning\ncinder: cannot reach https://x/v1/keys: timeout\n") == "cannot reach https://x/v1/keys: timeout")
+    assert(short("") == "it failed without saying why")
+    assert(short("x".repeat(400)).len() == ERROR_CHARS + 3)
+    assert(phoenix_build("/home/a/.config/discord/phoenix-2.0.101652/bin/discord-phoenix") == "2.0.101652")
+    assert(phoenix_build("/usr/bin/other") == "")
+    assert(experiment_counts("12 on") == some((12u64, 0u64)))
+    assert(experiment_counts("12 on, 2 overridden") == some((12u64, 2u64)))
+    assert(experiment_counts("") == none)
+    assert(experiment_counts("many on") == none)
+    assert(tilde("/home/a/code/x", "/home/a") == "~/code/x")
+    assert(tilde("/home/ab/x", "/home/a") == "/home/ab/x")
+    assert(restart_tool("/home/a/.local/share/cinder/releases/0.1.0-0123456789ab/cinder") == some(String("/home/a/.local/share/cinder/current/cinder")))
+    assert(restart_tool("/tmp/build/cinder") == none)
+    assert(restart_tool("/x/releases/../cinder") == none)
+    assert(restart_tool("releases/a/cinder") == none)
+    assert(command_words("dev build /home/a/my plugin") == [String("dev"), String("build"), String("/home/a/my plugin")])
+    assert(command_words("store install Translate") == [String("store"), String("install"), String("Translate")])
+    assert(command_words("publish /x y") == [String("publish"), String("/x y")])
+}
+
+fn local(name: str, on: bool, native: bool, settings: bool) -> Local {
+    return Local { name: String(name), title: String(), version: String("1.0.0"), description: String("Does a thing."), authors: [String("mira")], native: native, on: on, settings: settings, note: String(), problem: String(), asks: host_perms.asked([], native, []), hosts: [], schema: [] }
+}
+
+fn in_store(name: str, version: str, installed: str, update: bool) -> Listed {
+    return Listed { name: String(name), title: String(), version: String(version), description: String("From the store."), authors: [String("sana")], installed: String(installed), update: update, available: true, native: false, offered: true, permissions: [], hosts: [], platforms: [] }
+}
+
+@test
+fn native_in_the_store() ! String {
+    let listing = try read_listing("seq = 4\n\n[[plugin]]\nname = \"media_codecs\"\ntitle = \"Media Codecs\"\nversion = \"1.0.0\"\ndescription = \"Codecs.\"\nauthors = [\"Cinder\"]\ninstalled = \"\"\nupdate = false\non = false\navailable = true\nabi = 3\nnative = true\noffered = true\npermissions = []\nhosts = []\n\n[[plugin]]\nname = \"elsewhere\"\nversion = \"1.0.0\"\ndescription = \"Other systems.\"\nauthors = [\"Cinder\"]\ninstalled = \"\"\nupdate = false\non = false\navailable = true\nabi = 3\nnative = true\noffered = false\npermissions = []\nhosts = []\nplatforms = [\"windows-x86_64\", \"macos-aarch64\", \"macos-x86_64\"]\n")
+    let store = listing.plugins
+    assert(store[0].native and store[0].offered and store[1].native and not store[1].offered)
+    // A tool from before native plugins in the store offers everything.
+    let old = try read_listing("[[plugin]]\nname = \"x\"\nversion = \"1.0.0\"\navailable = true\n")
+    assert(old.plugins[0].offered and not old.plugins[0].native)
+    let found = discover_cards(store.copy(), [])
+    // Every plugin shows; one with no build for this system has Install greyed
+    // out and says which systems it is for.
+    assert(found.len() == 2 and found[0].native and found[0].name == "media_codecs" and found[0].note.is_empty())
+    assert(found[1].buttons.len() == 1 and found[1].buttons[0].cmd.is_empty() and found[1].note == "Only for Windows, macOS on Apple silicon and macOS on Intel")
+    let d = detail_of(String("media_codecs"), [], store.copy(), String()) ?? panic("no media_codecs")
+    let run_code = "Run outside the sandbox, with Discord's full access to your account and computer"
+    assert(d.native and not d.installed and d.buttons[0].cmd == "store install media_codecs")
+    assert(d.asks.len() == 1 and d.asks[0].text == run_code and d.asks[0].high)
+    let e = detail_of(String("elsewhere"), [], store.copy(), String()) ?? panic("no elsewhere")
+    assert(e.buttons.len() == 1 and e.buttons[0].label == "Install" and e.buttons[0].cmd.is_empty() and e.note == found[1].note)
+    assert(only_for([String("linux-x86_64")]) == "Only for Linux" and only_for([]) == "Not available on this system")
+    // Installed, it asks before it goes on, with the same line.
+    let p = detail_of(String("media_codecs"), [local("media_codecs", false, true, false)], store.copy(), String("media_codecs")) ?? panic("no media_codecs")
+    assert(p.installed and p.confirm == [String(run_code)])
+    // The title is the name people see; the id stays in the commands. One
+    // installed before titles takes the store's.
+    assert(found[0].title == "Media Codecs" and found[1].title == "elsewhere" and found[0].buttons[0].busy == "Installing Media Codecs")
+    assert(d.title == "Media Codecs" and p.title == "Media Codecs" and p.name == "media_codecs")
+    let mine = installed_cards([local("media_codecs", true, true, false)], store.copy())
+    assert(mine[0].title == "Media Codecs" and mine[0].toggle == "toggle media_codecs")
+    assert(search_cards(found.copy(), String("media codecs")).len() == 1)
+}
+
+@test
+fn plugin_cards() {
+    let locals: List<Local> = [local("Translate", true, false, true), local("Probe", false, true, false)]
+    let store: List<Listed> = [in_store("Translate", "1.5.0", "1.4.2", true), in_store("Read All", "1.0.3", "", false)]
+    let cards = installed_cards(locals.copy(), store.copy())
+    assert(cards.len() == 2)
+    assert(cards[0].by == "by mira" and cards[0].toggle == "toggle Translate" and cards[0].open == "show Translate")
+    assert(cards[0].buttons.len() == 1 and cards[0].buttons[0].label == "Update to 1.5.0")
+    assert(cards[1].off and cards[1].native and cards[1].buttons.is_empty())
+    assert(not asks_first(locals[0]) and asks_first(locals[1]))
+    assert(update_count(store.copy()) == 1)
+    let found = discover_cards(store.copy(), locals.copy())
+    assert(found.len() == 2 and found[0].installed and found[0].buttons.is_empty())
+    assert(found[1].buttons[0].cmd == "store install Read All" and not found[1].installed and found[1].open == "show Read All")
+    let new = store_cards(store.copy(), locals.copy())
+    assert(new.len() == 1 and new[0].name == "Read All")
+    // Search: name, authors and description, any case; spaces around it don't count.
+    assert(search_cards(cards.copy(), String()).len() == 2)
+    assert(search_cards(cards.copy(), String("  prOBe ")).len() == 1)
+    assert(search_cards(cards.copy(), String("MIRA")).len() == 2)
+    assert(search_cards(new.copy(), String("from the store")).len() == 1)
+    assert(search_cards(cards.copy(), String("nothing like it")).is_empty())
+    var broken = local("Bad", false, false, true)
+    broken.problem = String("its manifest has no version")
+    let bad = installed_cards([broken], [])
+    assert(bad[0].toggle.is_empty() and bad[0].body == "its manifest has no version")
+}
+
+@test
+fn searches_the_review_queue() {
+    let queue: List<Review> = [
+        Review { key: String("1"), title: String("media_codecs 1.0.0"), built: true, state: String("Built"), meta: String("by Cinder, native, built for linux-x86_64"), source: String(), approve: String(), reject: String() },
+        Review { key: String("2"), title: String("Translate 1.5.0"), built: false, state: String("Queued"), meta: String("by mira"), source: String(), approve: String(), reject: String() },
+    ]
+    assert(search_reviews(queue.copy(), String(" ")).len() == 2)
+    assert(search_reviews(queue.copy(), String("CODECS"))[0].key == "1")
+    assert(search_reviews(queue.copy(), String("queued"))[0].key == "2")
+    assert(search_reviews(queue.copy(), String("linux")).len() == 1)
+    assert(search_reviews(queue.copy(), String("nothing like it")).is_empty())
+}
+
+@test
+fn plugin_dialogs() {
+    let locals: List<Local> = [local("Translate", true, false, true), local("Probe", false, true, false)]
+    let store: List<Listed> = [in_store("Translate", "1.5.0", "1.4.2", true), in_store("Read All", "1.0.3", "", false)]
+    let t = detail_of(String("Translate"), locals.copy(), store.copy(), String()) ?? panic("no Translate")
+    assert(t.installed and t.on and t.remove == "store remove Translate" and t.has_settings)
+    assert(t.buttons.len() == 1 and t.buttons[0].cmd == "store update Translate" and t.confirm.is_empty())
+    let run_code = "Run outside the sandbox, with Discord's full access to your account and computer"
+    let p = detail_of(String("Probe"), locals.copy(), store.copy(), String("Probe")) ?? panic("no Probe")
+    assert(p.remove.is_empty() and p.native and not p.has_settings)
+    assert(p.asks.len() == 1 and p.asks[0].text == run_code and p.asks[0].high)
+    assert(p.confirm == [String(run_code)])
+    let r = detail_of(String("Read All"), locals.copy(), store.copy(), String()) ?? panic("no Read All")
+    assert(not r.installed and r.toggle.is_empty() and r.buttons[0].cmd == "store install Read All")
+    assert(detail_of(String("Gone"), locals.copy(), store.copy(), String()) == none)
+}
+
+@test
+fn share_buttons() {
+    let locals: List<Local> = [local("Translate", true, false, true), local("Probe", false, true, false), local("Read All", true, false, false)]
+    var gone = in_store("Old", "1.0.0", "1.0.0", false)
+    gone.available = false
+    let store: List<Listed> = [in_store("Translate", "1.5.0", "1.4.2", true), in_store("Read All", "1.0.3", "", false), in_store("New", "2.0.0", "", false), gone]
+    // Installed from the store: Share first, then Update.
+    let t = with_share(detail_of(String("Translate"), locals.copy(), store.copy(), String()) ?? panic("no Translate"), store.copy(), false)
+    assert(t.buttons.len() == 2 and t.buttons[0].label == "Share" and t.buttons[0].cmd == "share Translate" and t.buttons[0].variant == SECONDARY)
+    assert(t.buttons[1].cmd == "store update Translate")
+    let n = with_share(detail_of(String("New"), locals.copy(), store.copy(), String()) ?? panic("no New"), store.copy(), true)
+    assert(n.buttons.len() == 2 and n.buttons[0].label == "Link copied" and n.buttons[1].cmd == "store install New")
+    // Only on this computer, a dev build with a store plugin's name, or no
+    // longer in the store: no Share.
+    let p = with_share(detail_of(String("Probe"), locals.copy(), store.copy(), String()) ?? panic("no Probe"), store.copy(), false)
+    assert(not p.buttons.any(|b| b.cmd.starts_with("share ")))
+    let r = with_share(detail_of(String("Read All"), locals.copy(), store.copy(), String()) ?? panic("no Read All"), store.copy(), false)
+    assert(not r.buttons.any(|b| b.cmd.starts_with("share ")))
+    let o = with_share(detail_of(String("Old"), locals.copy(), store.copy(), String()) ?? panic("no Old"), store.copy(), false)
+    assert(o.buttons.is_empty())
+}
+
+@test
+fn permissions_in_dialogs() {
+    var fetcher = local("Fetcher", false, false, false)
+    fetcher.asks = host_perms.asked(["ui.mount", "network.fetch", "discord.request"], false, [])
+    fetcher.hosts = [String("api.example.com")]
+    var tide = local("Tide", false, false, false)
+    tide.asks = host_perms.asked(["theme.change"], false, [])
+    assert(asks_first(fetcher) and not asks_first(tide))
+    let shown = detail_of(String("Fetcher"), [fetcher.copy(), tide.copy()], [], String()) ?? panic("no Fetcher")
+    assert(shown.asks.len() == 3 and shown.confirm.is_empty())
+    assert(shown.asks[0].text == "Add buttons, menu items and panels to Discord" and not shown.asks[0].high)
+    assert(shown.asks[1].text == "Connect to the websites its manifest lists: api.example.com" and shown.asks[1].high)
+    assert(shown.asks[2].text == "Make requests to Discord as you, such as sending messages" and shown.asks[2].high)
+    let calm = detail_of(String("Tide"), [fetcher.copy(), tide.copy()], [], String("Fetcher")) ?? panic("no Tide")
+    assert(calm.asks.len() == 1 and calm.asks[0].text == "Change Discord's colors and fonts" and calm.confirm.is_empty())
+    // The confirm step lists only the high-risk ones, in the dialog it's for.
+    let asking = detail_of(String("Fetcher"), [fetcher.copy(), tide.copy()], [], String("Fetcher")) ?? panic("no Fetcher")
+    assert(asking.confirm == [String("Connect to the websites its manifest lists: api.example.com"), String("Make requests to Discord as you, such as sending messages")])
+    // A plugin whose manifest is broken shows its problem, not a list.
+    fetcher.problem = String("hosts lists a URL")
+    let broken = detail_of(String("Fetcher"), [fetcher.copy()], [], String("Fetcher")) ?? panic("no Fetcher")
+    assert(broken.asks.is_empty() and broken.toggle.is_empty() and broken.confirm.is_empty() and broken.problem == "hosts lists a URL")
+}
+
+@test
+fn review_and_dev() {
+    let sub = Submission { id: 7, name: String("Translate"), version: String("1.5.0"), status: String("queued"), update_from: String("1.4.2"), authors: [String("sana")], author_key: String("0123456789abcdef"), permissions: [], menus: [String("message")], wasm_size: 60000, source_size: 2000, trust: String("wasm"), platform: String("wasm32"), hosts: [], title: String() }
+    let q = review_queue([sub.copy()])
+    assert(q[0].title == "Translate 1.4.2 to 1.5.0" and q[0].state == "Waiting" and not q[0].built)
+    assert(q[0].meta == "by sana (key 01234567), 61 KB, no permissions, message menu")
+    var v3 = sub.copy()
+    v3.menus = []
+    v3.permissions = [String("network.fetch")]
+    v3.hosts = [String("api.example.com")]
+    assert(review_queue([v3])[0].meta == "by sana (key 01234567), 61 KB, Connect to the websites its manifest lists (network.fetch, high risk), hosts api.example.com")
+    var codecs = sub.copy()
+    codecs.menus = []
+    codecs.trust = String("native")
+    codecs.platform = String("linux-x86_64")
+    assert(review_queue([codecs])[0].meta == "by sana (key 01234567), 61 KB, native, built for linux-x86_64, no permissions")
+    assert(q[0].approve == "admin approve 7" and q[0].source == "admin source 7 --open")
+    let f = Folder { path: String("/home/a/code/my_plugin"), name: String("my_plugin"), version: String("0.1.0"), installed: String("0.1.0"), on: true, problem: String() }
+    let d = dev_cards([f], [], String("/home/a"))
+    assert(d[0].by == "0.1.0, not published" and d[0].body == "~/code/my_plugin" and d[0].mono and d[0].toggle == "toggle my_plugin")
+    assert(d[0].buttons.len() == 2 and d[0].buttons[0].label == "Reload" and d[0].buttons[1].cmd == "publish /home/a/code/my_plugin")
+    assert(d[0].open == "show my_plugin")
+}

@@ -1,0 +1,1182 @@
+import std.fs
+import std.fs.{read_part}
+import std.json.{Json}
+import std.toml.{Toml, parse, toml}
+
+@toml
+struct Manifest {
+    abi: u32
+    permissions: List<String>
+}
+
+/// One item an ABI 2 plugin adds to a Discord context menu.
+@toml
+pub struct MenuEntry {
+    /// `message`, `user`, `channel`, `server`, or `composer` for Cinder's
+    /// composer menu, whose items insert the text at the caret.
+    pub target: String
+    pub label: String
+    /// The WebAssembly function Cinder calls when the item is clicked.
+    pub export: String
+}
+
+/// An ABI 2 plugin in Cinder's plugins folder and the menu items it declares.
+pub struct Plugin {
+    pub name: String
+    pub menus: List<MenuEntry>
+}
+
+@toml
+struct MenuManifest {
+    abi: u32
+    permissions: List<String>
+    menu: List<MenuEntry>
+}
+
+pub const MANIFEST_LIMIT: usize = 16384
+pub const MODULE_LIMIT: usize = 4 * 1024 * 1024
+pub const MAX_MENUS: usize = 8
+/// The most ABI 2 plugins `native_plugins` lists.
+pub const MAX_NATIVE_PLUGINS: usize = 32
+
+/// ABI 1: an accent plugin's manifest.
+pub fn validate(text: String) ! Error {
+    let manifest = try Manifest.from_toml_text(text)
+    if manifest.abi != 1 {
+        fail "unsupported plugin ABI"
+    }
+    if manifest.permissions != ["appearance.read"] {
+        fail "accent plugins must request only appearance.read"
+    }
+}
+
+pub fn bounded_read(path: String, limit: usize) -> List<u8> ! Error {
+    let data = try read_part(path, 0, limit + 1)
+    if data.is_empty() or data.len() > limit {
+        fail "expected 1 to {limit} bytes in {path}"
+    }
+    return data
+}
+
+pub fn check_manifest(path: String) ! Error {
+    let text = String.from_utf8(try bounded_read(path, MANIFEST_LIMIT)) else fail "invalid UTF-8 manifest"
+    try validate(text)
+}
+
+/// Whether `name` is a plugin name: a letter or digit, then up to 31 ASCII
+/// letters, digits, underscores or hyphens.
+pub fn valid_name(name: String) -> bool {
+    if name.is_empty() or name.len() > 32 {
+        return false
+    }
+    for (i, r) in name.runes().enumerate() {
+        if not alnum(r) and (i == 0 or (r != '_' and r != '-')) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `name` can be a menu export: a C identifier of up to 48 bytes.
+pub fn valid_export(name: String) -> bool {
+    if name.is_empty() or name.len() > 48 {
+        return false
+    }
+    for (i, r) in name.runes().enumerate() {
+        if (not alnum(r) and r != '_') or (i == 0 and r >= '0' and r <= '9') {
+            return false
+        }
+    }
+    return true
+}
+
+fn alnum(r: rune) -> bool {
+    return (r >= '0' and r <= '9') or (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z')
+}
+
+fn known_target(target: String) -> bool {
+    return target == "message" or target == "user" or target == "channel" or target == "server" or target == "composer"
+}
+
+fn valid_label(label: String) -> bool {
+    var count: usize = 0
+    for r in label.runes() {
+        let code = u32(r)
+        if code < 0x20 or (code >= 0x7F and code <= 0x9F) {
+            return false
+        }
+        count += 1
+    }
+    return count >= 1 and count <= 64 and label.trim() == label
+}
+
+fn only_keys(table: Toml, allowed: List<String>, what: String) ! Error {
+    for key in table.keys() {
+        if not allowed.contains(key) {
+            fail "unknown key {key} in {what}"
+        }
+    }
+}
+
+/// The `abi` a manifest asks for.
+pub fn abi(text: String) -> u32 ! Error {
+    let doc = try parse(text)
+    let value = doc.get("abi") else fail "manifest has no abi"
+    let n = value.as_i64() else fail "abi must be an integer"
+    if n < 1 or n > 3 {
+        fail "unsupported plugin ABI"
+    }
+    return u32.wrap(n)
+}
+
+/// ABI 2: the menu items a manifest declares, after checking all of it.
+pub fn menu_entries(text: String) -> List<MenuEntry> ! Error {
+    let doc = try parse(text)
+    try only_keys(doc, ["abi", "permissions", "menu"], "manifest")
+    if let items = doc.get("menu") {
+        for i in 0..items.len() {
+            let item = items.at(i) else fail "menu must be an array of tables"
+            try only_keys(item, ["target", "label", "export"], "menu {i + 1}")
+        }
+    }
+    let manifest = try MenuManifest.from_toml(doc)
+    if manifest.abi != 2 {
+        fail "unsupported plugin ABI"
+    }
+    if not manifest.permissions.is_empty() {
+        fail "menu plugins must request no permissions"
+    }
+    if manifest.menu.is_empty() or manifest.menu.len() > MAX_MENUS {
+        fail "expected 1 to {MAX_MENUS} menu items"
+    }
+    for (i, entry) in manifest.menu.enumerate() {
+        if not known_target(entry.target) {
+            fail "menu {i + 1}: target must be message, user, channel, server or composer"
+        }
+        if not valid_label(entry.label) {
+            fail "menu {i + 1}: label must be 1 to 64 characters without control characters or outer spaces"
+        }
+        if not valid_export(entry.export) {
+            fail "menu {i + 1}: export must be a C identifier of up to 48 characters"
+        }
+        for earlier in manifest.menu[..i] {
+            if earlier.target == entry.target and (earlier.label == entry.label or earlier.export == entry.export) {
+                fail "menu {i + 1}: repeats a label or export for {entry.target}"
+            }
+        }
+    }
+    return manifest.menu
+}
+
+/// Reads at most `limit` bytes of a regular file, refusing anything bigger.
+fn small_file(path: String, limit: usize) -> List<u8> ! Error {
+    let info = try fs.metadata(path)
+    if info.kind != fs.Kind.File or info.size == 0 or info.size > u64(limit) {
+        fail "expected a file of 1 to {limit} bytes at {path}"
+    }
+    return try bounded_read(path, limit)
+}
+
+/// ABI 2 plugin `name` from `{config_dir}/plugins`. Fails unless its manifest
+/// is valid and its module is a regular file of at most 4 MiB.
+pub fn load_plugin(config_dir: String, name: String) -> Plugin ! Error {
+    if not valid_name(name) or name == "Cinder" {
+        fail "invalid plugin name"
+    }
+    let base = "{config_dir}/plugins/{name}"
+    let text = String.from_utf8(try small_file("{base}.toml", MANIFEST_LIMIT)) else fail "invalid UTF-8 manifest"
+    let menus = try menu_entries(text)
+    let wasm = try fs.metadata("{base}.wasm")
+    if wasm.kind != fs.Kind.File or wasm.size == 0 or wasm.size > u64(MODULE_LIMIT) {
+        fail "expected a module of 1 to {MODULE_LIMIT} bytes at {base}.wasm"
+    }
+    return Plugin { name: name.copy(), menus: menus }
+}
+
+/// The valid ABI 2 plugins in `{config_dir}/plugins`, sorted by name. Never
+/// runs plugin code and never fails: a broken plugin is left out.
+pub fn native_plugins(config_dir: String) -> List<Plugin> {
+    var found = List<Plugin>()
+    let files = match fs.list("{config_dir}/plugins") {
+        ok(names) => names,
+        err(_) => return found,
+    }
+    for file in files {
+        if found.len() == MAX_NATIVE_PLUGINS {
+            break
+        }
+        if file.ends_with(".toml") {
+            if let ok(plugin) = load_plugin(config_dir, file[..file.len() - 5].copy()) {
+                found.push(plugin)
+            }
+        }
+    }
+    return found
+}
+
+/// A Discord ID given as canonical decimal text, as the i64 plugins get.
+/// `0` is accepted only when `zero` is set.
+pub fn snowflake(text: String, zero: bool) -> i64 ! Error {
+    let id = u64.parse(text) else fail "invalid Discord ID"
+    if "{id}" != text or id > 0x7FFFFFFFFFFFFFFF or (id == 0 and not zero) {
+        fail "invalid Discord ID"
+    }
+    return i64.wrap(id)
+}
+
+@test
+fn menu_manifests() ! Error {
+    let good = try menu_entries(##"
+        abi = 2
+        permissions = []
+        [[menu]]
+        target = "message"
+        label = "Copy relative time"
+        export = "relative_time"
+        [[menu]]
+        target = "user"
+        label = "Copy relative time"
+        export = "relative_time"
+        "##)
+    assert(good.len() == 2 and good[1].target == "user" and good[0].export == "relative_time")
+    let entry = "[[menu]]\ntarget = 'server'\nlabel = 'x'\nexport = 'f'\n"
+    let head = "abi = 2\npermissions = []\n"
+    let long = "x".repeat(64)
+    assert((try menu_entries("{head}[[menu]]\ntarget = 'channel'\nlabel = '{long}'\nexport = '_{"a".repeat(47)}'\n")).len() == 1)
+    assert((try menu_entries("{head}[[menu]]\ntarget = 'user'\nlabel = 'Zeit äöü'\nexport = 'f'\n")).len() == 1)
+    let composer = try menu_entries("{head}[[menu]]\ntarget = 'composer'\nlabel = 'Insert shrug'\nexport = 'shrug'\n{entry}")
+    assert(composer.len() == 2 and composer[0].target == "composer" and composer[0].export == "shrug")
+    for text in [
+        "abi = 1\npermissions = []\n{entry}",
+        "abi = 2\npermissions = ['appearance.read']\n{entry}",
+        "abi = 2\n{entry}",
+        "abi = 2\npermissions = []\n",
+        "abi = 2\npermissions = []\nmenu = []\n",
+        "abi = 2\npermissions = []\nextra = 1\n{entry}",
+        "{head}[[menu]]\ntarget = 'guild'\nlabel = 'x'\nexport = 'f'\n",
+        "{head}[[menu]]\ntarget = 'Composer'\nlabel = 'x'\nexport = 'f'\n",
+        "{head}[[menu]]\ntarget = 'composer'\nlabel = 'x'\nexport = 'f'\n[[menu]]\ntarget = 'composer'\nlabel = 'x'\nexport = 'g'\n",
+        "{head}[[menu]]\ntarget = 'user'\nlabel = ''\nexport = 'f'\n",
+        "{head}[[menu]]\ntarget = 'user'\nlabel = ' x'\nexport = 'f'\n",
+        "{head}[[menu]]\ntarget = 'user'\nlabel = \"a\\nb\"\nexport = 'f'\n",
+        "{head}[[menu]]\ntarget = 'user'\nlabel = \"a\\u0085b\"\nexport = 'f'\n",
+        "{head}[[menu]]\ntarget = 'user'\nlabel = '{long}x'\nexport = 'f'\n",
+        "{head}[[menu]]\ntarget = 'user'\nlabel = 'x'\nexport = '1f'\n",
+        "{head}[[menu]]\ntarget = 'user'\nlabel = 'x'\nexport = 'a-b'\n",
+        "{head}[[menu]]\ntarget = 'user'\nlabel = 'x'\nexport = '{"a".repeat(49)}'\n",
+        "{head}[[menu]]\ntarget = 'user'\nlabel = 'x'\nexport = 'f'\nicon = 'y'\n",
+        "{head}[[menu]]\ntarget = 'user'\nlabel = 'x'\n",
+        "{head}{entry}{entry}",
+        "{head}{entry}{entry.replace("'x'", "'y'")}",
+    ] {
+        if let ok(_) = menu_entries(text) {
+            fail "accepted invalid manifest: {text}"
+        }
+    }
+    var items = String(head)
+    for i in 0..9 {
+        if i == 8 {
+            assert((try menu_entries(items)).len() == 8)
+        }
+        items.push_str("[[menu]]\ntarget = 'user'\nlabel = 'x{i}'\nexport = 'f{i}'\n")
+    }
+    if let ok(_) = menu_entries(items) {
+        fail "accepted nine menu items"
+    }
+    assert(try abi("abi = 2") == 2 and try abi("abi = 1\npermissions = ['appearance.read']") == 1 and try abi("abi = 3") == 3)
+    if let ok = validate("abi = 2\npermissions = []\n{entry}") {
+        fail "accepted a menu plugin as an accent plugin"
+    }
+}
+
+@test
+fn names_and_ids() ! Error {
+    for name in [String("a"), "Z9", "relative_time", "x-y", "a".repeat(32)] {
+        assert(valid_name(name))
+    }
+    for name in [String(""), "_a", "-a", "a.b", "../x", "a b", "a".repeat(33), "ä"] {
+        assert(not valid_name(name))
+    }
+    assert(try snowflake("1593540240998400005", false) == 1593540240998400005)
+    assert(try snowflake("0", true) == 0)
+    for text in ["", "0", "01", "+1", "-1", " 1", "9223372036854775808", "x"] {
+        if let ok(_) = snowflake(text, false) {
+            fail "accepted Discord ID {text}"
+        }
+    }
+}
+
+@test
+fn lists_valid_menu_plugins() ! Error {
+    let dir = try fs.temp_dir()
+    let folder = "{dir}/plugins"
+    assert(native_plugins(dir).is_empty())
+    try fs.make_dir(folder)
+    let manifest = "abi = 2\npermissions = []\n[[menu]]\ntarget = 'user'\nlabel = 'Copy'\nexport = 'copy'\n"
+    for name in ["Zeta", "Alpha", "Cinder", "NoModule", "Bad", "Accent", "bad.name"] {
+        try fs.write_text("{folder}/{name}.toml", manifest)
+        if name != "NoModule" {
+            try fs.write("{folder}/{name}.wasm", [0u8, 97, 115, 109])
+        }
+    }
+    try fs.write_text("{folder}/Bad.toml", "abi = 2\npermissions = []\n")
+    try fs.write_text("{folder}/Accent.toml", "abi = 1\npermissions = ['appearance.read']\n")
+    try fs.write_text("{folder}/Empty.toml", manifest)
+    try fs.write("{folder}/Empty.wasm", [])
+    try fs.make_dir("{folder}/Dir.toml")
+    try fs.write("{folder}/Dir.wasm", [1u8])
+    try fs.write_text("{folder}/Huge.toml", "{manifest}#{"x".repeat(MANIFEST_LIMIT)}\n")
+    try fs.write("{folder}/Huge.wasm", [1u8])
+    let found = native_plugins(dir)
+    assert(found.len() == 2)
+    assert(found[0].name == "Alpha" and found[1].name == "Zeta")
+    assert(found[0].menus.len() == 1 and found[0].menus[0].label == "Copy")
+    if let ok(_) = load_plugin(dir, "../plugins/Alpha") {
+        fail "loaded a plugin outside the folder"
+    }
+    try fs.remove_dir_all(dir)
+}
+
+// ---------------------------------------------------------------------------
+// ABI 3 (docs/plugins/host.md): WebAssembly plugins the host runs inside
+// Discord, and trusted native plugins. `{config_dir}/plugins/<Name>.toml`
+// is the manifest; the module beside it is `<Name>.wasm`, or for a native
+// plugin the shared library the native plugin loader names.
+
+/// One choice of a `select` setting.
+pub struct Choice {
+    pub value: String
+    pub label: String
+}
+
+/// A setting a plugin declares. Cinder draws the plugin's settings page from
+/// these and keeps the values; the plugin reads them with `settings.get`.
+pub struct Setting {
+    /// What the plugin reads it by; empty for a `section`.
+    pub key: String
+    /// `switch`, `text`, `number`, `select`, `color`, `keybind`, `list` or
+    /// `section`.
+    pub kind: String
+    pub label: String
+    pub description: String
+    /// The value until the user changes it, JSON of the setting's kind.
+    pub default: Json
+    /// `select`: what can be picked.
+    pub options: List<Choice>
+    /// `select`: whether several can be picked, making the value a list.
+    pub multiple: bool
+    /// `number`: the range and step, when given.
+    pub min: f64?
+    pub max: f64?
+    pub step: f64?
+    /// `text`, `list`: shown in an empty field.
+    pub placeholder: String
+    /// `text`: the most characters; `list`: the most characters an item has.
+    pub max_length: i64
+    /// `text`: a text area rather than one line.
+    pub multiline: bool
+    /// `list`: the most items.
+    pub max_items: i64
+}
+
+/// An ABI 3 manifest, validated.
+pub struct PluginManifest {
+    pub name: String
+    /// The name people see, such as "Media Codecs". Empty shows `name`.
+    pub title: String
+    pub version: String
+    pub authors: List<String>
+    pub description: String
+    pub abi: u32
+    /// `wasm` (sandboxed, the default) or `native` (trusted, full access).
+    pub trust: String
+    pub permissions: List<String>
+    /// Points it may subscribe to; `<prefix>.*` covers a prefix.
+    pub points: List<String>
+    /// Hosts `network.fetch` may reach: `example.com` or `*.example.com`.
+    pub hosts: List<String>
+    /// Capabilities it provides other plugins, each `<Name>.<what>`.
+    pub provides: List<String>
+    pub settings: List<Setting>
+    /// Plugins it loads after when they're installed too (native plugins).
+    pub after: List<String>
+    /// The most linear memory its instance may have, in MiB.
+    pub memory_mb: i64
+    /// How the store builds a native plugin's C code, from `[build]`.
+    pub build: NativeBuild?
+}
+
+/// A native plugin's `[build]` table: the C files the store compiles, with
+/// the flags of `pkg_config`'s packages, into `lib<link>.a` for the plugin's
+/// `@link("<link>")`.
+pub struct NativeBuild {
+    /// Paths from the plugin's folder, each ending in `.c`.
+    pub c: List<String>
+    pub link: String
+    pub pkg_config: List<String>
+}
+
+/// The biggest ABI 3 WebAssembly module the host loads.
+pub const MODULE_LIMIT_V3: usize = 16 * 1024 * 1024
+/// Linear memory for a plugin whose manifest doesn't say.
+pub const MEMORY_DEFAULT_MB: i64 = 64
+pub const MEMORY_MAX_MB: i64 = 512
+pub const MAX_SETTINGS: usize = 64
+
+/// Names no ABI 3 plugin may have, in any case: Cinder's own and the areas
+/// its points, capabilities and permissions start with. A plugin's own
+/// capabilities and points are named `<Plugin>.<name>`, so a plugin with
+/// one of these names could pose as that part of Cinder.
+pub const RESERVED_NAMES: [str; 35] = [
+    "app", "audio", "cinder", "clipboard", "devtools", "discord", "element", "experiments", "files", "gateway", "host", "http",
+    "keys", "links", "log", "media", "menu", "messages", "native", "nav", "net", "network", "notify", "plugins", "search",
+    "settings", "state", "storage", "theme", "ui", "video", "view", "views", "voice", "window",
+]
+
+/// Whether `name` is one of `RESERVED_NAMES`, compared without case.
+pub fn reserved_name(name: String) -> bool {
+    let lower = name.to_lower_root()
+    for r in RESERVED_NAMES {
+        if lower == r {
+            return true
+        }
+    }
+    return false
+}
+
+fn plain_line(text: String, most: usize) -> bool {
+    var count: usize = 0
+    for r in text.runes() {
+        let code = u32(r)
+        if code < 0x20 or (code >= 0x7F and code <= 0x9F) {
+            return false
+        }
+        count += 1
+    }
+    return count <= most and text.trim() == text
+}
+
+/// `<area>.<rest>` as native/bus.calx's valid_name reads it. Kept here so
+/// tools that check manifests don't link the bus.
+pub fn valid_point(name: String) -> bool {
+    let n = name.len()
+    if n < 3 or n > 128 {
+        return false
+    }
+    var dot = false
+    var last = ' '
+    for (i, r) in name.runes().enumerate() {
+        let letter = (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z')
+        if i == 0 and not letter {
+            return false
+        }
+        if r == '.' {
+            if i + 1 == n or last == '.' {
+                return false
+            }
+            dot = true
+        } else if dot and (r == ':' or r == '/') {
+            // Element ids have these after the area.
+        } else if not alnum(r) and r != '_' and r != '-' {
+            return false
+        }
+        last = r
+    }
+    return dot
+}
+
+/// A host `network.fetch` may reach: lower-case DNS labels, optionally
+/// after `*.` for every subdomain.
+pub fn valid_host(host: String) -> bool {
+    let bare = if host.starts_with("*.") { host[2..].copy() } else { host.copy() }
+    if bare.is_empty() or bare.len() > 253 or (not bare.contains(".") and bare != "localhost") {
+        return false
+    }
+    for label in bare.split(".") {
+        if label.is_empty() or label.len() > 63 or label.starts_with("-") or label.ends_with("-") {
+            return false
+        }
+        for r in label.runes() {
+            if not ((r >= 'a' and r <= 'z') or (r >= '0' and r <= '9') or r == '-') {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// Whether `host` is one `allowed` lists.
+pub fn host_allowed(allowed: List<String>, host: String) -> bool {
+    let h = host.to_lower_root()
+    for a in allowed {
+        if a == h {
+            return true
+        }
+        if a.starts_with("*.") and h.ends_with(a[1..].copy()) {
+            return true
+        }
+    }
+    return false
+}
+
+fn valid_version(v: String) -> bool {
+    if v.is_empty() or v.len() > 32 {
+        return false
+    }
+    for (i, r) in v.runes().enumerate() {
+        if i == 0 and not (r >= '0' and r <= '9') {
+            return false
+        }
+        if not alnum(r) and r != '.' and r != '-' and r != '+' {
+            return false
+        }
+    }
+    return true
+}
+
+fn valid_key(key: String) -> bool {
+    if key.is_empty() or key.len() > 64 {
+        return false
+    }
+    for (i, r) in key.runes().enumerate() {
+        let lower = r >= 'a' and r <= 'z'
+        if (i == 0 and not lower) or (not lower and not (r >= '0' and r <= '9') and r != '_') {
+            return false
+        }
+    }
+    return true
+}
+
+fn string_list(doc: Toml, key: String, most: usize) -> List<String> ! Error {
+    var out = List<String>()
+    let value = doc.get(key) else return out
+    let Toml.Array(items) = value else fail "{key} must be a list of strings"
+    if items.len() > most {
+        fail "{key} has more than {most} entries"
+    }
+    for item in items {
+        let s = item.as_str() else fail "{key} must be a list of strings"
+        if out.contains(s) {
+            fail "{key} lists {s} twice"
+        }
+        out.push(s)
+    }
+    return out
+}
+
+fn text_of(doc: Toml, key: String, fallback: String) -> String ! Error {
+    let value = doc.get(key) else return fallback.copy()
+    let s = value.as_str() else fail "{key} must be a string"
+    return s
+}
+
+fn number_of(doc: Toml, key: String) -> f64? ! Error {
+    let value = doc.get(key) else return none
+    let n = value.as_f64() else fail "{key} must be a number"
+    return some(n)
+}
+
+fn int_of(doc: Toml, key: String, fallback: i64, lo: i64, hi: i64) -> i64 ! Error {
+    let value = doc.get(key) else return fallback
+    let n = value.as_i64() else fail "{key} must be an integer"
+    if n < lo or n > hi {
+        fail "{key} must be from {lo} to {hi}"
+    }
+    return n
+}
+
+fn bool_of(doc: Toml, key: String) -> bool ! Error {
+    let value = doc.get(key) else return false
+    let b = value.as_bool() else fail "{key} must be true or false"
+    return b
+}
+
+/// TOML to JSON, for a setting's default.
+fn json_of(value: Toml) -> Json {
+    return match value {
+        Str(s) => Json.Str(s.copy()),
+        Int(n) => Json.Int(n),
+        Float(f) => Json.Float(f),
+        Bool(b) => Json.Bool(b),
+        Array(items) => Json.Array(items.map(|v| json_of(v))),
+        Table(members) => {
+            var out = LinkedMap<String, Json>()
+            for (k, v) in members {
+                out.insert(k.copy(), json_of(v))
+            }
+            Json.Object(out)
+        },
+        _ => Json.Str("{value}"),
+    }
+}
+
+fn setting_of(table: Toml, at: usize) -> Setting ! Error {
+    let what = "settings[{at}]"
+    try only_keys(table, ["key", "type", "label", "description", "default", "options", "multiple", "min", "max", "step", "placeholder", "max_length", "multiline", "max_items"], what)
+    let kind = try text_of(table, "type", "")
+    var s = Setting { key: try text_of(table, "key", ""), kind: kind.copy(), label: try text_of(table, "label", ""), description: try text_of(table, "description", ""), default: Json.Null, options: [], multiple: try bool_of(table, "multiple"), min: try number_of(table, "min"), max: try number_of(table, "max"), step: try number_of(table, "step"), placeholder: try text_of(table, "placeholder", ""), max_length: try int_of(table, "max_length", 1000, 1, 100000), multiline: try bool_of(table, "multiline"), max_items: try int_of(table, "max_items", 50, 1, 1000) }
+    if not plain_line(s.label, 80) or s.label.is_empty() {
+        fail "{what}: label must be 1 to 80 characters on one line"
+    }
+    if not plain_line(s.description, 300) or not plain_line(s.placeholder, 80) {
+        fail "{what}: description and placeholder must be one line"
+    }
+    if kind == "section" {
+        if not s.key.is_empty() or table.get("default") != none {
+            fail "{what}: a section has no key or default"
+        }
+        return s
+    }
+    if not valid_key(s.key) {
+        fail "{what}: key must be 1 to 64 of a-z, 0-9 and _, starting with a letter"
+    }
+    if kind == "select" {
+        let Toml.Array(items) = table.get("options") ?? Toml.Array([]) else fail "{what}: options must be a list"
+        if items.is_empty() or items.len() > 100 {
+            fail "{what}: a select needs 1 to 100 options"
+        }
+        for item in items {
+            var choice = Choice { value: String(), label: String() }
+            if let v = item.as_str() {
+                choice = Choice { value: v.copy(), label: v }
+            } else {
+                choice = Choice { value: try text_of(item, "value", ""), label: try text_of(item, "label", "") }
+            }
+            if choice.value.is_empty() or not plain_line(choice.label, 80) or choice.label.is_empty() or s.options.any(|c| c.value == choice.value) {
+                fail "{what}: each option needs a value of its own and a label"
+            }
+            s.options.push(choice)
+        }
+    } else if table.get("options") != none {
+        fail "{what}: only a select has options"
+    }
+    let given = table.get("default")
+    s.default = match given {
+        some(v) => json_of(v),
+        none => match kind {
+            "switch" => Json.Bool(false),
+            "number" => Json.Int(0),
+            "list" => Json.Array([]),
+            "select" => if s.multiple { Json.Array([]) } else { Json.Str(s.options[0].value.copy()) },
+            "color" => Json.Str("#5865f2"),
+            "text" | "keybind" => Json.Str(""),
+            _ => fail "{what}: unknown type {kind}",
+        },
+    }
+    let checked = try setting_value(s, s.default)
+    s.default = checked
+    return s
+}
+
+fn chars(t: String) -> i64 {
+    var n: i64 = 0
+    for _ in t.runes() {
+        n += 1
+    }
+    return n
+}
+
+fn hex(t: String) -> bool {
+    for r in t.runes() {
+        if not ((r >= '0' and r <= '9') or (r >= 'a' and r <= 'f') or (r >= 'A' and r <= 'F')) {
+            return false
+        }
+    }
+    return true
+}
+
+/// `value` as setting `s` keeps it, or why it can't be one. Numbers are
+/// kept within `min` and `max`.
+pub fn setting_value(s: Setting, value: Json) -> Json ! Error {
+    let bad = "{s.key} must be"
+    match s.kind {
+        "switch" => {
+            if value.as_bool() == none {
+                fail "{bad} true or false"
+            }
+            return value.copy()
+        },
+        "number" => {
+            var n = value.as_f64() else fail "{bad} a number"
+            if let lo = s.min {
+                if n < lo {
+                    n = lo
+                }
+            }
+            if let hi = s.max {
+                if n > hi {
+                    n = hi
+                }
+            }
+            if value.as_i64() != none and n == (value.as_f64() ?? 0.0) {
+                return value.copy()
+            }
+            return Json.Float(n)
+        },
+        "text" => {
+            let t = value.as_str() else fail "{bad} text"
+            if chars(t) > s.max_length or (not s.multiline and t.contains("\n")) {
+                fail "{bad} at most {s.max_length} characters{if s.multiline { "" } else { " on one line" }}"
+            }
+            return value.copy()
+        },
+        "keybind" => {
+            let t = value.as_str() else fail "{bad} a keybind"
+            if not plain_line(t, 64) {
+                fail "{bad} a keybind such as Ctrl+Shift+K"
+            }
+            return value.copy()
+        },
+        "color" => {
+            let t = value.as_str() else fail "{bad} a color"
+            if t.len() != 7 or not t.starts_with("#") or not hex(t[1..].copy()) {
+                fail "{bad} a color such as #5865f2"
+            }
+            return Json.Str(t.to_lower_root())
+        },
+        "select" => {
+            if s.multiple {
+                let Json.Array(items) = value else fail "{bad} a list of choices"
+                for item in items {
+                    let v = item.as_str() else fail "{bad} a list of choices"
+                    if not s.options.any(|c| c.value == v) {
+                        fail "{bad} one of the choices"
+                    }
+                }
+                return value.copy()
+            }
+            let v = value.as_str() else fail "{bad} one of the choices"
+            if not s.options.any(|c| c.value == v) {
+                fail "{bad} one of the choices"
+            }
+            return value.copy()
+        },
+        "list" => {
+            let Json.Array(items) = value else fail "{bad} a list"
+            if i64.wrap(items.len()) > s.max_items {
+                fail "{bad} at most {s.max_items} items"
+            }
+            for item in items {
+                let t = item.as_str() else fail "{bad} a list of text"
+                if chars(t) > s.max_length or t.contains("\n") {
+                    fail "{bad} a list of one-line text"
+                }
+            }
+            return value.copy()
+        },
+        _ => fail "{s.key} isn't a setting with a value",
+    }
+}
+
+/// Setting `s` as JSON, for the settings page (docs/plugins/host.md).
+pub fn setting_json(s: Setting) -> Json {
+    var o = LinkedMap<String, Json>()
+    o.insert("type", Json.Str(s.kind.copy()))
+    o.insert("label", Json.Str(s.label.copy()))
+    if not s.description.is_empty() {
+        o.insert("description", Json.Str(s.description.copy()))
+    }
+    if s.kind == "section" {
+        return Json.Object(o)
+    }
+    o.insert("key", Json.Str(s.key.copy()))
+    o.insert("default", s.default.copy())
+    if s.kind == "select" {
+        var choices = List<Json>()
+        for c in s.options {
+            var one = LinkedMap<String, Json>()
+            one.insert("value", Json.Str(c.value.copy()))
+            one.insert("label", Json.Str(c.label.copy()))
+            choices.push(Json.Object(one))
+        }
+        o.insert("options", Json.Array(choices))
+        o.insert("multiple", Json.Bool(s.multiple))
+    }
+    if s.kind == "number" {
+        if let v = s.min {
+            o.insert("min", Json.Float(v))
+        }
+        if let v = s.max {
+            o.insert("max", Json.Float(v))
+        }
+        if let v = s.step {
+            o.insert("step", Json.Float(v))
+        }
+    }
+    if s.kind == "text" or s.kind == "list" {
+        if not s.placeholder.is_empty() {
+            o.insert("placeholder", Json.Str(s.placeholder.copy()))
+        }
+        o.insert("max_length", Json.Int(s.max_length))
+    }
+    if s.kind == "text" {
+        o.insert("multiline", Json.Bool(s.multiline))
+    }
+    if s.kind == "list" {
+        o.insert("max_items", Json.Int(s.max_items))
+    }
+    return Json.Object(o)
+}
+
+/// Reads and validates an ABI 3 manifest.
+pub fn plugin_manifest(text: String) -> PluginManifest ! Error {
+    let doc = try parse(text)
+    try only_keys(doc, ["name", "title", "version", "authors", "description", "abi", "trust", "permissions", "points", "hosts", "provides", "settings", "memory", "after", "build"], "the manifest")
+    let n = (doc.get("abi") ?? Toml.Int(0)).as_i64() ?? 0
+    if n != 3 {
+        fail "abi must be 3"
+    }
+    var m = PluginManifest { name: try text_of(doc, "name", ""), title: try text_of(doc, "title", ""), version: try text_of(doc, "version", ""), authors: try string_list(doc, "authors", 10), description: try text_of(doc, "description", ""), abi: 3, trust: try text_of(doc, "trust", "wasm"), permissions: try string_list(doc, "permissions", 32), points: try string_list(doc, "points", 64), hosts: try string_list(doc, "hosts", 16), provides: try string_list(doc, "provides", 32), settings: [], after: try string_list(doc, "after", 16), memory_mb: try int_of(doc, "memory", MEMORY_DEFAULT_MB, 1, MEMORY_MAX_MB), build: none }
+    if not valid_name(m.name) {
+        fail "name must be 1 to 32 letters, digits, _ and -, starting with a letter or digit"
+    }
+    if reserved_name(m.name) {
+        fail "the name {m.name} is Cinder's own"
+    }
+    if m.title != m.title.trim() or not plain_line(m.title, 48) {
+        fail "title must be one line of at most 48 characters, without spaces at either end"
+    }
+    if not valid_version(m.version) {
+        fail "version must be like 1.0.0"
+    }
+    if m.authors.is_empty() or not m.authors.all(|a| not a.is_empty() and plain_line(a, 64)) {
+        fail "authors must list 1 to 10 names"
+    }
+    if not plain_line(m.description, 300) {
+        fail "description must be one line of at most 300 characters"
+    }
+    if m.trust != "wasm" and m.trust != "native" {
+        fail "trust must be wasm or native"
+    }
+    for p in m.permissions {
+        if not valid_point(p) or p.contains(":") or p.contains("/") {
+            fail "permission {p} isn't <area>.<name>"
+        }
+        if p == "plugins.{m.name}" {
+            fail "a plugin doesn't need a permission for itself"
+        }
+        // It only describes what trust = "native" gives, so listing it
+        // would make a sandboxed plugin look riskier for nothing.
+        if p == "native.code" {
+            fail "native.code comes with trust = \"native\", so don't list it"
+        }
+    }
+    for p in m.points {
+        let base = if p.ends_with(".*") { "{p[..p.len() - 2]}.x" } else { p.copy() }
+        if not valid_point(base) {
+            fail "point {p} isn't <area>.<name> or <area>.*"
+        }
+    }
+    for h in m.hosts {
+        if not valid_host(h) {
+            fail "host {h} isn't a host name such as api.example.com or *.example.com"
+        }
+    }
+    if m.hosts.is_empty() == m.permissions.contains("network.fetch") {
+        fail "network.fetch and hosts go together"
+    }
+    for c in m.provides {
+        if not valid_point(c) or not c.starts_with("{m.name}.") {
+            fail "provided capability {c} must be named {m.name}.<what>"
+        }
+    }
+    for a in m.after {
+        if not valid_name(a) or a == m.name {
+            fail "after must list other plugins' names"
+        }
+    }
+    if let value = doc.get("settings") {
+        let Toml.Array(tables) = value else fail "settings must be [[settings]] tables"
+        if tables.len() > MAX_SETTINGS {
+            fail "more than {MAX_SETTINGS} settings"
+        }
+        for (i, t) in tables.enumerate() {
+            let s = try setting_of(t, i)
+            if not s.key.is_empty() and m.settings.any(|o| o.key == s.key) {
+                fail "setting {s.key} is declared twice"
+            }
+            m.settings.push(s)
+        }
+    }
+    if let value = doc.get("build") {
+        if m.trust != "native" {
+            fail "build is only for plugins with trust = \"native\""
+        }
+        m.build = some(try build_of(value))
+    }
+    return m
+}
+
+fn build_of(table: Toml) -> NativeBuild ! Error {
+    let Toml.Table(_) = table else fail "build must be a table"
+    try only_keys(table, ["c", "link", "pkg_config"], "build")
+    let b = NativeBuild { c: try string_list(table, "c", 32), link: try text_of(table, "link", ""), pkg_config: try string_list(table, "pkg_config", 8) }
+    if b.c.is_empty() {
+        fail "build.c must list the plugin's C files"
+    }
+    for f in b.c {
+        if not c_file(f) {
+            fail "build.c: {f} isn't a .c file in the plugin's folder"
+        }
+    }
+    if not link_name(b.link) {
+        fail "build.link must be the name in the plugin's @link(\"...\"): a letter, then up to 31 letters, digits and _"
+    }
+    for p in b.pkg_config {
+        if not package_name(p) {
+            fail "build.pkg_config: {p} isn't a pkg-config package name"
+        }
+    }
+    return b
+}
+
+/// A relative path of 1 to 4 parts, each 1 to 64 letters, digits, `.`, `_`
+/// or `-` that doesn't start with `.`, ending in `.c`.
+fn c_file(path: String) -> bool {
+    if not path.ends_with(".c") or path.len() > 200 {
+        return false
+    }
+    let parts = path.split("/")
+    if parts.len() > 4 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() or part.len() > 64 or part.starts_with(".") {
+            return false
+        }
+        for r in part.runes() {
+            if not alnum(r) and r != '.' and r != '_' and r != '-' {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn link_name(name: String) -> bool {
+    if name.is_empty() or name.len() > 32 {
+        return false
+    }
+    for (i, r) in name.runes().enumerate() {
+        let letter = (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z')
+        if (i == 0 and not letter) or (not alnum(r) and r != '_') {
+            return false
+        }
+    }
+    return true
+}
+
+fn package_name(name: String) -> bool {
+    if name.is_empty() or name.len() > 64 {
+        return false
+    }
+    for (i, r) in name.runes().enumerate() {
+        if (i == 0 and not alnum(r)) or (not alnum(r) and r != '.' and r != '_' and r != '+' and r != '-') {
+            return false
+        }
+    }
+    return true
+}
+
+/// The ABI 3 plugin `name` in `{config_dir}/plugins`: its manifest, checked.
+pub fn load_v3(config_dir: String, name: String) -> PluginManifest ! Error {
+    if not valid_name(name) or reserved_name(name) {
+        fail "invalid plugin name"
+    }
+    let text = String.from_utf8(try small_file("{config_dir}/plugins/{name}.toml", MANIFEST_LIMIT)) else fail "invalid UTF-8 manifest"
+    let m = try plugin_manifest(text)
+    if m.name != name {
+        fail "the manifest's name is {m.name}, not {name}"
+    }
+    return m
+}
+
+/// An ABI 3 plugin in the plugins folder, valid or not.
+pub struct Found {
+    pub name: String
+    /// None when the manifest isn't valid.
+    pub manifest: PluginManifest?
+    /// Why it isn't valid, or empty.
+    pub problem: String
+}
+
+/// The ABI 3 plugins in `{config_dir}/plugins`, sorted by name, each with
+/// its manifest or what's wrong with it. Never runs plugin code.
+pub fn plugins_v3(config_dir: String) -> List<Found> {
+    var found = List<Found>()
+    let files = match fs.list("{config_dir}/plugins") {
+        ok(names) => names,
+        err(_) => return found,
+    }
+    for file in files {
+        if not file.ends_with(".toml") {
+            continue
+        }
+        let name = file[..file.len() - 5].copy()
+        let text = match bounded_read("{config_dir}/plugins/{file}", MANIFEST_LIMIT) {
+            ok(b) => String.from_utf8(b) ?? "",
+            err(_) => String(),
+        }
+        let doc = match parse(text) {
+            ok(d) => d,
+            err(_) => continue,
+        }
+        if (doc.get("abi") ?? Toml.Int(0)).as_i64() != some(3) {
+            continue
+        }
+        match load_v3(config_dir, name) {
+            ok(m) => found.push(Found { name: name.copy(), manifest: some(m), problem: String() }),
+            err(e) => found.push(Found { name: name.copy(), manifest: none, problem: "{e}" }),
+        }
+    }
+    return found
+}
+
+@test
+fn v3_manifests() ! Error {
+    let good = try plugin_manifest(##"
+        name = "Translate"
+        version = "1.2.0"
+        authors = ["Ada"]
+        description = "Translates messages"
+        abi = 3
+        permissions = ["network.fetch", "ui.mount"]
+        points = ["gateway.message_create", "view.*"]
+        hosts = ["api.example.com", "*.deepl.com"]
+        provides = ["Translate.text"]
+        memory = 32
+
+        [[settings]]
+        type = "section"
+        label = "Language"
+
+        [[settings]]
+        key = "target"
+        type = "select"
+        label = "Translate to"
+        options = ["en", { value = "nb", label = "Norsk" }]
+        default = "nb"
+
+        [[settings]]
+        key = "volume"
+        type = "number"
+        label = "Volume"
+        min = 0
+        max = 10
+        default = 4
+
+        [[settings]]
+        key = "words"
+        type = "list"
+        label = "Skip words"
+        "##)
+    assert(good.trust == "wasm" and good.memory_mb == 32 and good.settings.len() == 4)
+    assert(good.settings[1].default == Json.Str("nb") and good.settings[3].default == Json.Array([]))
+    assert(good.settings[1].options[1].label == "Norsk")
+    assert(host_allowed(good.hosts, "api.example.com") and host_allowed(good.hosts, "X.deepl.com"))
+    assert(not host_allowed(good.hosts, "deepl.com.evil.io") and not host_allowed(good.hosts, "example.com") and not host_allowed(good.hosts, "deepl.com"))
+    let head = "name = 'A'\nversion = '1.0.0'\nauthors = ['x']\nabi = 3\n"
+    assert((try plugin_manifest(head)).memory_mb == MEMORY_DEFAULT_MB)
+    assert((try plugin_manifest(head)).title == "")
+    assert((try plugin_manifest("{head}title = 'Media Codecs'\n")).title == "Media Codecs")
+    for bad in ["{head}title = ' Media'\n", "{head}title = \"a\\nb\"\n", "{head}title = '{"x".repeat(49)}'\n", "{head}title = 3\n"] {
+        if let ok(_) = plugin_manifest(bad.copy()) {
+            fail "took a bad title: {bad}"
+        }
+    }
+    assert((try plugin_manifest("{head}after = ['Base', 'Other']\n")).after == ["Base", "Other"])
+    assert((try plugin_manifest("{head}trust = 'native'\npoints = ['element.modal.brand:root/2']\n")).trust == "native")
+    let native = "{head}trust = 'native'\n"
+    let built = try plugin_manifest("{native}[build]\nc = ['codec.c', 'src/more.c']\nlink = 'media_codecs'\npkg_config = ['gstreamer-audio-1.0', 'glib-2.0']\n")
+    let b = built.build else fail "the build table went missing"
+    assert(b.c == ["codec.c", "src/more.c"] and b.link == "media_codecs" and b.pkg_config.len() == 2)
+    assert((try plugin_manifest("{native}[build]\nc = ['x.c']\nlink = 'x'\n")).build != none)
+    assert((try plugin_manifest(native.copy())).build == none)
+    for bad in [
+        "{head}[build]\nc = ['x.c']\nlink = 'x'\n",
+        "{native}[build]\nlink = 'x'\n",
+        "{native}[build]\nc = ['x.c']\n",
+        "{native}[build]\nc = ['x.c']\nlink = 'x'\nflags = ['-O3']\n",
+        "{native}[build]\nc = ['../x.c']\nlink = 'x'\n",
+        "{native}[build]\nc = ['/x.c']\nlink = 'x'\n",
+        "{native}[build]\nc = ['x.h']\nlink = 'x'\n",
+        "{native}[build]\nc = ['.x.c']\nlink = 'x'\n",
+        "{native}[build]\nc = ['x.c']\nlink = 'lib x'\n",
+        "{native}[build]\nc = ['x.c']\nlink = '1x'\n",
+        "{native}[build]\nc = ['x.c']\nlink = 'x'\npkg_config = ['$(rm)']\n",
+        "{native}[build]\nc = ['x.c']\nlink = 'x'\npkg_config = ['-x']\n",
+        "{native}build = 'x.c'\n",
+    ] {
+        if let ok(_) = plugin_manifest(bad) {
+            fail "accepted invalid build table: {bad}"
+        }
+    }
+    for text in [
+        "{head}extra = 1\n",
+        "name = 'A'\nversion = '1.0.0'\nauthors = ['x']\nabi = 2\n",
+        "{head}trust = 'root'\n",
+        "{head}permissions = ['network.fetch']\n",
+        "{head}hosts = ['example.com']\n",
+        "{head}permissions = ['network.fetch']\nhosts = ['https://example.com']\n",
+        "{head}permissions = ['network.fetch']\nhosts = ['Example.com']\n",
+        "{head}permissions = ['bad']\n",
+        "{head}permissions = ['ui.mount', 'ui.mount']\n",
+        "{head}permissions = ['plugins.A']\n",
+        "{head}permissions = ['native.code']\n",
+        "{head}trust = 'native'\npermissions = ['native.code']\n",
+        "{head}points = ['*']\n",
+        "{head}provides = ['B.x']\n",
+        "{head}memory = 4096\n",
+        "{head}after = ['A']\n",
+        "{head}after = ['b.c']\n",
+        "{head}[[settings]]\nkey = 'a'\ntype = 'switch'\nlabel = 'A'\ndefault = 3\n",
+        "{head}[[settings]]\nkey = 'A'\ntype = 'switch'\nlabel = 'A'\n",
+        "{head}[[settings]]\nkey = 'a'\ntype = 'dial'\nlabel = 'A'\n",
+        "{head}[[settings]]\nkey = 'a'\ntype = 'select'\nlabel = 'A'\n",
+        "{head}[[settings]]\nkey = 'a'\ntype = 'switch'\nlabel = 'A'\noptions = ['x']\n",
+        "{head}[[settings]]\nkey = 'a'\ntype = 'color'\nlabel = 'A'\ndefault = 'red'\n",
+        "{head}[[settings]]\nkey = 'a'\ntype = 'text'\nlabel = 'A'\ndefault = \"a\\nb\"\n",
+        "{head}[[settings]]\nkey = 'a'\ntype = 'switch'\nlabel = ''\n",
+        "{head}[[settings]]\nkey = 'a'\ntype = 'switch'\nlabel = 'A'\n[[settings]]\nkey = 'a'\ntype = 'text'\nlabel = 'B'\n",
+        "{head}[[settings]]\ntype = 'section'\nlabel = 'S'\nkey = 's'\n",
+        "name = 'Cinder'\nversion = '1.0.0'\nauthors = ['x']\nabi = 3\n",
+        "name = 'A'\nversion = 'one'\nauthors = ['x']\nabi = 3\n",
+        "name = 'A'\nversion = '1.0.0'\nauthors = []\nabi = 3\n",
+        "name = 'a.b'\nversion = '1.0.0'\nauthors = ['x']\nabi = 3\n",
+        "name = 'settings'\nversion = '1.0.0'\nauthors = ['x']\nabi = 3\nprovides = ['settings.set']\n",
+        "name = 'Discord'\nversion = '1.0.0'\nauthors = ['x']\nabi = 3\n",
+        "name = 'FILES'\nversion = '1.0.0'\nauthors = ['x']\nabi = 3\n",
+        "name = 'cinder'\nversion = '1.0.0'\nauthors = ['x']\nabi = 3\n",
+    ] {
+        if let ok(_) = plugin_manifest(text) {
+            fail "accepted invalid manifest: {text}"
+        }
+    }
+    for name in RESERVED_NAMES {
+        assert(reserved_name(String(name)) and reserved_name(name.to_upper_root()))
+    }
+    assert(not reserved_name("Settingsx") and not reserved_name("translate") and not reserved_name("message_logger"))
+    let volume = good.settings[2].copy()
+    assert(try setting_value(volume, Json.Int(50)) == Json.Float(10.0))
+    assert(try setting_value(volume, Json.Int(3)) == Json.Int(3))
+    if let ok(_) = setting_value(volume, Json.Str("x")) {
+        fail "accepted text for a number"
+    }
+    let color = try plugin_manifest("{head}[[settings]]\nkey = 'c'\ntype = 'color'\nlabel = 'C'\ndefault = '#AABBCC'\n")
+    assert(color.settings[0].default == Json.Str("#aabbcc"))
+    let schema = setting_json(volume)
+    assert(schema.get("max") == some(Json.Float(10.0)) and schema.get("key") == some(Json.Str("volume")))
+}
+
+@test
+fn lists_v3_plugins() ! Error {
+    let dir = try fs.temp_dir()
+    try fs.make_dir("{dir}/plugins")
+    try fs.write_text("{dir}/plugins/Good.toml", "name = 'Good'\nversion = '1.0.0'\nauthors = ['x']\nabi = 3\n")
+    try fs.write_text("{dir}/plugins/Other.toml", "name = 'Good'\nversion = '1.0.0'\nauthors = ['x']\nabi = 3\n")
+    try fs.write_text("{dir}/plugins/Menu.toml", "abi = 2\npermissions = []\n")
+    let found = plugins_v3(dir)
+    assert(found.len() == 2 and found[0].name == "Good" and found[0].manifest != none)
+    assert(found[1].name == "Other" and found[1].manifest == none and found[1].problem.contains("not Other"))
+    try fs.remove_dir_all(dir)
+}

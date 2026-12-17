@@ -1,0 +1,85 @@
+module tests.menu_cases
+
+// ABI 2 exports that misbehave, for the runner's and cinder-core's tests.
+import sdk.{FAILED, TEXT_LIMIT, reply}
+
+fn leak(bytes: own List<u8>, n: usize) -> i64 {
+    unsafe {
+        let held = Box(bytes)
+        let at = held.value.as_ptr().addr()
+        _ = held.into_ptr()
+        return (i64.wrap(at) << 32) | i64.wrap(n)
+    }
+}
+
+@export_c("echo")
+fn echo(id: i64, extra: i64) -> i64 {
+    return reply("{id} {extra}")
+}
+
+@export_c("empty")
+fn empty(_id: i64, _extra: i64) -> i64 {
+    return reply(String())
+}
+
+// 4,096 bytes of two-byte runes, doubled rather than repeated to stay
+// inside the fuel budget.
+@export_c("longest")
+fn longest(_id: i64, _extra: i64) -> i64 {
+    var text = String("é")
+    while text.len() < TEXT_LIMIT {
+        text = "{text}{text}"
+    }
+    return reply(text)
+}
+
+@export_c("too_long")
+fn too_long(_id: i64, _extra: i64) -> i64 {
+    let bytes = "x".repeat(TEXT_LIMIT + 1).to_bytes()
+    return leak(bytes, TEXT_LIMIT + 1)
+}
+
+@export_c("invalid_utf8")
+fn invalid_utf8(_id: i64, _extra: i64) -> i64 {
+    let bytes: List<u8> = [104, 105, 255]
+    return leak(bytes, 3)
+}
+
+@export_c("out_of_bounds")
+fn out_of_bounds(_id: i64, _extra: i64) -> i64 {
+    return (i64(0x7FFFFF00) << 32) | 16
+}
+
+@export_c("refuses")
+fn refuses(_id: i64, _extra: i64) -> i64 {
+    return FAILED
+}
+
+@export_c("traps")
+fn traps(id: i64, _extra: i64) -> i64 {
+    if id > 0 {
+        panic("test trap")
+    }
+    return 0
+}
+
+@export_c("spins")
+fn spins(id: i64, _extra: i64) -> i64 {
+    var value = id
+    while value > 0 {
+        value = 1 + value % 2
+    }
+    return value
+}
+
+@export_c("hoards")
+fn hoards(_id: i64, _extra: i64) -> i64 {
+    var data: List<u8> = []
+    data.reserve(32 * 1024 * 1024)
+    return i64.wrap(data.capacity())
+}
+
+@export_c("narrow")
+fn narrow(id: i32) -> i32 {
+    return id
+}

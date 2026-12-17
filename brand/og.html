@@ -1,0 +1,142 @@
+<!doctype html>
+<!-- Source for site/og.png, brand/github-social.png and the site icons: `make og`. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cinder card</title>
+<style>
+@font-face {
+  font-family: "Cinder Cut";
+  src: url("CinderCut.woff2") format("woff2");
+  font-display: block;
+}
+
+html, body {
+  margin: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+}
+
+body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6vh;
+  background: #15100e;
+  color: #ffffff;
+  font-family: system-ui, sans-serif;
+}
+
+.mark {
+  position: relative;
+  width: 46vh;
+  aspect-ratio: 1;
+  margin-left: -3vh;
+}
+
+.halo {
+  position: absolute;
+  inset: -34%;
+  background: radial-gradient(closest-side at 48% 50%, rgb(255 92 16 / 0.5) 30%, rgb(190 30 12 / 0.14) 66%, transparent 100%);
+}
+
+svg {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.sparks {
+  position: absolute;
+  inset: 0;
+  filter: drop-shadow(0 0 0.5vh #ff6416);
+}
+
+.sparks span {
+  position: absolute;
+  left: var(--x);
+  top: var(--y);
+  width: var(--s);
+  height: var(--s);
+  opacity: var(--o);
+  transform: rotate(var(--r));
+  background: linear-gradient(#ffb12e, #ff6416);
+  clip-path: polygon(50% 0, 100% 45%, 55% 100%, 0 60%);
+}
+
+.name {
+  display: flex;
+  flex-direction: column;
+  gap: 4.5vh;
+}
+
+h1 {
+  margin: 0 0 0 -0.04em;
+  font: 400 24vh/0.86 "Cinder Cut", sans-serif;
+}
+
+/* As wide as the wordmark, whatever the text. */
+p {
+  width: 0;
+  min-width: calc(100% - 0.4vh);
+  margin: 0 0 0 0.4vh;
+  color: #c9bbb5;
+  font-size: 4.6vh;
+  line-height: 1.38;
+  text-wrap: balance;
+}
+
+/* og.html#icon: the mark alone, for square icons. */
+html:has(#icon:target) .name { display: none; }
+html:has(#icon:target) .mark { width: 76vh; margin: 0; }
+html:has(#icon:target) .sparks { display: none; }
+</style>
+</head>
+<body>
+<i id="icon" hidden></i>
+<div class="mark">
+  <div class="halo"></div>
+  <svg viewBox="0 0 200 200" aria-hidden="true">
+    <defs>
+      <radialGradient id="core" cx="96" cy="100" r="58" gradientUnits="userSpaceOnUse">
+        <stop offset="0" stop-color="#fff3c4"/>
+        <stop offset=".28" stop-color="#ffc23a"/>
+        <stop offset=".62" stop-color="#ff6416"/>
+        <stop offset="1" stop-color="#b81b0e"/>
+      </radialGradient>
+      <radialGradient id="core-hot" cx="96" cy="100" r="58" gradientUnits="userSpaceOnUse">
+        <stop offset="0" stop-color="#ffffff"/>
+        <stop offset=".4" stop-color="#ffe27a"/>
+        <stop offset=".8" stop-color="#ff8a1f"/>
+        <stop offset="1" stop-color="#e2380f"/>
+      </radialGradient>
+      <radialGradient id="spill" cx="96" cy="100" r="96" gradientUnits="userSpaceOnUse">
+        <stop offset=".2" stop-color="#ff6a14" stop-opacity=".6"/>
+        <stop offset=".5" stop-color="#ff5a12" stop-opacity=".2"/>
+        <stop offset=".85" stop-color="#ff4a10" stop-opacity="0"/>
+      </radialGradient>
+      <path id="star" d="M110 45L91 82L79 90L48 93L83 110L91 121L93 154L111 114L124 107L145 105L117 90L108 78Z"/>
+      <path id="body" fill-rule="evenodd" d="M18 100L12 81L29 60L43 58L42 39L61 22L88 26L95 37L110 17L139 23L149 43L145 61L161 55L183 76L177 97L161 109L180 122L170 151L145 161L130 153L119 179L88 185L71 169L68 152L42 162L23 150L20 128L37 111ZM110 45L91 82L79 90L48 93L83 110L91 121L93 154L111 114L124 107L145 105L117 90L108 78Z"/>
+    </defs>
+    <use href="#star" fill="url(#core)" stroke="url(#core)" stroke-width="4"/>
+    <use href="#star" fill="url(#core-hot)" stroke="url(#core-hot)" stroke-width="4" opacity=".55"/>
+    <use href="#body" fill="currentColor"/>
+    <use href="#body" fill="url(#spill)" opacity=".6"/>
+  </svg>
+  <div class="sparks">
+    <span style="--x:44%;--y:2%;--s:1.4vh;--o:.85;--r:40deg"></span>
+    <span style="--x:63%;--y:-9%;--s:1vh;--o:.6;--r:120deg"></span>
+    <span style="--x:31%;--y:-4%;--s:1.2vh;--o:.5;--r:200deg"></span>
+    <span style="--x:73%;--y:8%;--s:0.9vh;--o:.75;--r:80deg"></span>
+    <span style="--x:54%;--y:-17%;--s:0.8vh;--o:.35;--r:160deg"></span>
+  </div>
+</div>
+<div class="name">
+  <h1>Cinder</h1>
+  <p>Open-source client modification framework for Discord’s native desktop client.</p>
+</div>
+</body>
+</html>

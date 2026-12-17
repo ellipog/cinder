@@ -1,0 +1,1853 @@
+module native.host
+
+// The plugin host. It runs every enabled ABI 3 WebAssembly plugin inside
+// Discord as one long-lived Wasmtime instance on a worker thread of its own,
+// connects it to the bus, and gives it Cinder's built-in capabilities:
+// storage, a files folder, timers, logging, settings and network.fetch.
+// docs/plugins/host.md describes it for plugin authors.
+//
+// Each worker owns its plugin's `Plugin` record. Wasmtime calls the host
+// imports on that same worker, inside a call the worker made, so the record
+// is reached through its address (Calx has no globals) and only ever by one
+// thread. The worker never holds it as a Box across a call into the plugin.
+
+import std.bytes as bin
+import std.crypto.{random_bytes}
+import std.env.{variable}
+import std.fs
+import std.http
+import std.http.{Header}
+import std.json
+import std.json.{Json}
+import std.thread
+import std.thread.{Task}
+import std.time.{Timestamp}
+import manifest.{PluginManifest, Setting, MODULE_LIMIT_V3, bounded_read, host_allowed, load_v3, plugin_manifest, plugins_v3, setting_json, setting_value}
+import native.bus
+import native.bus.{Answer, Call, Job, Reply}
+import native.config.{config_dir, plugin_on, set_plugin}
+import native.host_perms
+import native.host_wasm
+import native.inspect_dev
+import native.inspect_dev.{DevPlugin}
+import native.native_plugins
+import native.theme_file.{theme_only}
+
+@link("cinder_host")
+extern "C" {
+    fn cinder_bus_set_current(slot: i32)
+    fn cinder_host_now_ns() -> u64
+    fn cinder_host_ptr(addr: u64) -> *u8
+    fn cinder_host_cell(i: i32) -> u64
+    fn cinder_host_set_cell(i: i32, v: u64)
+}
+
+/// The C core's cell that holds dev mode's `DevState`.
+const CELL_DEV: i32 = 0
+
+/// How long a plugin's `cinder_init` may run, of its own time.
+pub const INIT_MS: u64 = 10000
+/// How long an event or timer handler may run.
+pub const EVENT_MS: u64 = 5000
+/// Timeouts in a row that turn a plugin off.
+pub const STRIKES: i32 = 5
+/// `state_get` and `state_set` slots each plugin has.
+pub const STATE_SLOTS: usize = 64
+pub const MAX_TIMERS: usize = 64
+/// The most text a plugin passes in one import, 4 MiB.
+pub const TEXT_LIMIT: i64 = 4194304
+pub const STORAGE_LIMIT: usize = 8 * 1024 * 1024
+pub const FILE_LIMIT: usize = 16 * 1024 * 1024
+pub const FETCH_LIMIT: usize = 8 * 1024 * 1024
+/// Calls a plugin may have running at once with `host.start`, cancelled
+/// ones included until they end.
+pub const MAX_CALLS: usize = 16
+/// What `host.start` won't run apart: the plugin's own things, which answer
+/// at once.
+const AT_ONCE: [str; 14] = ["storage.get", "storage.set", "storage.delete", "storage.keys", "files.read", "files.write", "files.list", "files.delete", "settings.get", "settings.set", "settings.schema", "log.write", "host.start", "host.cancel"]
+const LOG_LIMIT: u64 = 1024 * 1024
+const NO_TIMER: u64 = 0xFFFFFFFFFFFFFFFF
+/// `handle`'s status for a job that expired before the plugin got it.
+const SKIPPED: i32 = -1
+
+/// How the host starts.
+pub struct Options {
+    /// libwasmtime's path, or empty for the one an installed Cinder keeps
+    /// beside libcinder.
+    pub wasmtime: String
+    /// The folder plugin logs go in, one `<Name>.log` each.
+    pub logs: String
+    /// Whether a plugin turned off for misbehaving is also switched off in
+    /// native.toml, so it stays off until the user turns it on.
+    pub persist: bool
+    /// Start only these plugins, on or not; empty for every plugin that's on.
+    pub only: List<String>
+    /// Whether to run plugins that cinder-dev stages (docs/plugins/devtools.md).
+    pub dev: bool
+}
+
+/// The running host, from `start`.
+pub struct Host {
+    /// The plugins whose workers started, in load order.
+    pub started: List<String>
+    /// Plugins that are on but couldn't start, each with why.
+    pub problems: List<(String, String)>
+    workers: List<Thread>
+    ticker: Thread?
+    stop_ticker: Sender<bool>?
+}
+
+/// A plugin's record, which its worker and the host imports share.
+struct Plugin {
+    name: String
+    slot: i32
+    /// `<config>/data/<Name>`: settings.json, storage.json and files/.
+    data: String
+    log: String
+    permissions: List<String>
+    hosts: List<String>
+    provides: List<String>
+    settings: List<Setting>
+    /// What the running handler reads with `input`.
+    inputs: List<String>
+    /// What it gave with `reply`.
+    answer: String?
+    /// What `result` copies out: a capability's answer or a stored value.
+    result: String
+    state: List<i64>
+    storage: Map<String, String>
+    storage_loaded: bool
+    timers: List<Timer>
+    next_timer: i64
+    /// Why the last import trapped the plugin, or empty.
+    refused: String
+    /// Whether it runs from cinder-dev's folder, which traces its calls.
+    dev: bool
+    /// The calls it started with `host.start` that haven't ended.
+    calls: List<Running>
+    next_call: i64
+    /// Another receiving end of its own queue, for the senders a started
+    /// call's answer goes back through. A receiving end, so that the
+    /// worker's `wait` still ends once every sender is gone.
+    inbox: Receiver<Job>
+}
+
+/// A call started with `host.start`, running on a thread of its own.
+struct Running {
+    id: i64
+    name: String
+    /// Its argument, for cinder-dev's trace.
+    args: String
+    began: u64
+    /// Its answer is dropped when it comes.
+    cancelled: bool
+}
+
+struct Timer {
+    id: i64
+    due: u64
+    /// Nanoseconds between runs, or 0 for once.
+    every: u64
+}
+
+/// Where a plugin's linear memory is during an import.
+struct Memory {
+    base: u64
+    size: u64
+}
+
+fn now_ns() -> u64 {
+    return unsafe { cinder_host_now_ns() }
+}
+
+fn take(ctx: u64) -> Box<Plugin> {
+    return unsafe { cinder_host_ptr(ctx).cast<Plugin>().to_box() }
+}
+
+fn give(plugin: own Box<Plugin>) {
+    unsafe {
+        _ = plugin.into_ptr()
+    }
+}
+
+fn parse_or_null(text: String) -> Json {
+    return match json.parse(text) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn clamp(v: i64, lo: i64, hi: i64) -> i64 {
+    return if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn empty() -> String {
+    return "\{\}"
+}
+
+fn text_json(s: String) -> String {
+    return "{Json.Str(s.copy())}"
+}
+
+// ---------------------------------------------------------------------------
+// Starting and stopping.
+
+/// Starts every enabled ABI 3 WebAssembly plugin, each on its own worker,
+/// after registering the host's points and capabilities. Call it once, after
+/// every area's start function. It doesn't wait for plugins' `cinder_init`.
+pub fn start(options: Options) -> Host {
+    var host = Host { started: [], problems: [], workers: [], ticker: none, stop_ticker: none }
+    register()
+    let dir = config_dir()
+    var wanted = List<PluginManifest>()
+    for found in plugins_v3(dir) {
+        let on = if options.only.is_empty() { plugin_on(found.name) } else { options.only.contains(found.name) }
+        if not on {
+            continue
+        }
+        if let m = found.manifest {
+            // A theme plugin has no module: native/theme.calx applies it.
+            if m.trust == "wasm" and not theme_only(dir.copy(), m.name.copy()) {
+                wanted.push(m.copy())
+            }
+        } else {
+            host.problems.push((found.name.copy(), found.problem.copy()))
+        }
+    }
+    var engine: u64 = 0
+    if not wanted.is_empty() {
+        engine = open_engine(options.wasmtime)
+    }
+    if engine == 0 {
+        for m in wanted {
+            host.problems.push((m.name.copy(), "Wasmtime couldn't be loaded"))
+        }
+    } else {
+        let halt = Receiver<bool>()
+        host.stop_ticker = some(halt.sender())
+        host.ticker = some(unsafe { Thread.spawn(Ticker { engine: engine, halt: halt }) })
+        for m in wanted {
+            match launch(m, "{dir}/plugins/{m.name}.wasm", engine, "{options.logs}/{m.name}.log", native_log(options.logs), options.persist, false) {
+                ok(t) => {
+                    host.started.push(m.name.copy())
+                    host.workers.push(t)
+                },
+                err(why) => host.problems.push((m.name.copy(), why)),
+            }
+        }
+    }
+    if options.dev {
+        watch_dev(options.wasmtime, engine, native_log(options.logs))
+    }
+    return host
+}
+
+/// Cinder's own log, where the host also says when it skips a plugin for
+/// being slow: CINDER_LOG, else native.log beside the plugin logs' folder,
+/// where inject.calx keeps it.
+fn native_log(logs: String) -> String {
+    if let path = variable("CINDER_LOG") {
+        return path
+    }
+    let at = logs.find_last("/") else return "{logs}/native.log"
+    return "{logs[..at]}/native.log"
+}
+
+fn open_engine(wasmtime: String) -> u64 {
+    if host_wasm.open(wasmtime) {
+        return host_wasm.new_engine()
+    }
+    return 0
+}
+
+/// Attaches plugin `m` to the bus and starts its worker, which runs the
+/// module at `module_path`. Gives the worker's thread. `notes` is Cinder's
+/// own log.
+fn launch(m: PluginManifest, module_path: String, engine: u64, log: String, notes: String, persist: bool, dev: bool) -> Thread ! String {
+    let jobs = Receiver<Job>()
+    // A dev plugin's jobs pass through cinder-dev's trace on their way in.
+    let front = if dev { inspect_dev.wrap(m.name, jobs.sender()) } else { jobs.sender() }
+    let traced: Sender<Job>? = if dev { some(front.copy()) } else { none }
+    let slot = bus.attach(m.name, m.permissions, m.points, front)
+    if slot < 0 {
+        fail "it's already running, or too many plugins are"
+    }
+    let worker = Worker { manifest: m.copy(), module_path: module_path.copy(), slot: slot, jobs: jobs, traced: traced, engine: engine, log: log.copy(), notes: notes.copy(), persist: persist, dev: dev }
+    return unsafe { Thread.spawn(worker) }
+}
+
+/// Stops every plugin and waits for the workers and the ticker to end.
+pub fn stop(host: own Host) {
+    for name in host.started {
+        _ = bus.stop(name)
+    }
+    var workers = host.workers
+    while let t = workers.pop() {
+        t.join()
+    }
+    if let s = host.stop_ticker {
+        var to = s.copy()
+        to.send(true)
+    }
+    let ticker = host.ticker
+    match ticker {
+        some(t) => t.join(),
+        none => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dev mode: cinder-dev stages a plugin in a folder of its own and raises its
+// generation on each build (native/inspect_dev.calx). The watcher's callback
+// is a plain function, so what it keeps between calls lives in a `DevState`
+// whose address the C core holds. Only the watcher's thread uses it.
+
+struct DevState {
+    wasmtime: String
+    engine: u64
+    /// Keeps the ticker dev mode started running.
+    halt: Sender<bool>?
+    /// Dev plugins' workers, by name.
+    workers: Map<String, Thread>
+    /// Dev plugins that run as native plugins.
+    native: List<String>
+    /// Cinder's own log.
+    notes: String
+}
+
+fn watch_dev(wasmtime: String, engine: u64, notes: String) {
+    if unsafe { cinder_host_cell(CELL_DEV) } != 0 {
+        return
+    }
+    let state = DevState { wasmtime: wasmtime.copy(), engine: engine, halt: none, workers: Map(), native: [], notes: notes.copy() }
+    let addr = unsafe { u64(Box(state).into_ptr().addr()) }
+    unsafe { cinder_host_set_cell(CELL_DEV, addr) }
+    if not inspect_dev.watch(dev_changed) {
+        unsafe { cinder_host_set_cell(CELL_DEV, 0) }
+        _ = unsafe { cinder_host_ptr(addr).cast<DevState>().to_box() }
+    }
+}
+
+fn dev_changed(p: DevPlugin) {
+    let addr = unsafe { cinder_host_cell(CELL_DEV) }
+    if addr == 0 {
+        return
+    }
+    var state = unsafe { cinder_host_ptr(addr).cast<DevState>().to_box() }
+    dev_apply(mut state.value, p)
+    unsafe {
+        _ = state.into_ptr()
+    }
+}
+
+/// Starts, restarts or stops dev plugin `p` from its folder: manifest.toml
+/// and plugin.wasm, or a native library for `trust = "native"`. Dev plugins
+/// start whether they're installed or switched on, with no prompt, and log
+/// to `log` in their folder, which cinder-dev shows.
+fn dev_apply(s: mut DevState, p: DevPlugin) {
+    let log = "{p.dir}/log"
+    stop_running(mut s, p.name)
+    if s.native.contains(p.name) {
+        s.native = s.native.filter(|n| n != p.name)
+        if p.generation == 0 {
+            write_log(log, "info", "native: {native_plugins.native_dev(p.dir, p.name, 0)}")
+        }
+    }
+    if p.generation == 0 {
+        write_log(log, "info", "stopped: cinder-dev stopped")
+        return
+    }
+    let text = match fs.read_text("{p.dir}/manifest.toml") {
+        ok(some(t)) => t,
+        _ => {
+            write_log(log, "error", "no manifest.toml in {p.dir}")
+            return
+        },
+    }
+    let m = match plugin_manifest(text) {
+        ok(got) => got,
+        err(e) => {
+            write_log(log, "error", "manifest.toml: {e}")
+            return
+        },
+    }
+    if m.name != p.name {
+        write_log(log, "error", "manifest.toml names {m.name}, not {p.name}")
+        return
+    }
+    if m.trust == "native" {
+        s.native.push(p.name.copy())
+        write_log(log, "info", "native: {native_plugins.native_dev(p.dir, p.name, p.generation)}")
+        return
+    }
+    if s.engine == 0 {
+        s.engine = open_engine(s.wasmtime)
+        if s.engine == 0 {
+            write_log(log, "error", "Wasmtime couldn't be loaded")
+            return
+        }
+        let halt = Receiver<bool>()
+        s.halt = some(halt.sender())
+        _ = unsafe { Thread.spawn(Ticker { engine: s.engine, halt: halt }) }
+    }
+    match launch(m, "{p.dir}/plugin.wasm", s.engine, log, s.notes, false, true) {
+        ok(t) => {
+            s.workers.insert(p.name.copy(), t)
+            write_log(log, "info", "build {p.generation} starting")
+        },
+        err(why) => write_log(log, "error", "didn't start: {why}"),
+    }
+}
+
+/// Stops WebAssembly plugin `name` if it runs, installed or dev, and waits
+/// for its worker to let go of its slot, at most as long as an init may run.
+fn stop_running(s: mut DevState, name: String) {
+    if bus.running().contains(name) {
+        _ = bus.stop(name)
+        let until = now_ns() + (INIT_MS + 1000) * 1000000
+        while bus.running().contains(name) and now_ns() < until {
+            unsafe { thread.sleep(10000000) }
+        }
+    }
+    if bus.running().contains(name) {
+        return
+    }
+    if let t = s.workers.remove(name) {
+        t.join()
+    }
+}
+
+/// Moves the shared engine's epoch on every `TICK_MS`, which is what makes
+/// deadlines expire.
+struct Ticker {
+    engine: u64
+    halt: Receiver<bool>
+}
+
+impl Task for Ticker {
+    fn run(own self) {
+        var halt = self.halt
+        while not unsafe { thread.stopping() } {
+            if halt.next() != none {
+                return
+            }
+            host_wasm.tick(self.engine)
+            unsafe { thread.sleep(host_wasm.TICK_MS * 1000000) }
+        }
+    }
+}
+
+struct Worker {
+    manifest: PluginManifest
+    module_path: String
+    slot: i32
+    jobs: Receiver<Job>
+    /// A dev plugin's way in through cinder-dev's trace, for its timers.
+    traced: Sender<Job>?
+    engine: u64
+    log: String
+    /// Cinder's own log, for what the bus says about the plugin's time.
+    notes: String
+    persist: bool
+    dev: bool
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        work(self)
+    }
+}
+
+fn work(w: own Worker) {
+    unsafe { cinder_bus_set_current(w.slot) }
+    let m = w.manifest
+    let data = "{config_dir()}/data/{m.name}"
+    _ = made(data)
+    if let at = w.log.find_last("/") {
+        _ = made(w.log[..at].copy())
+    }
+    let record = Plugin { name: m.name.copy(), slot: w.slot, data: data, log: w.log.copy(), permissions: m.permissions.copy(), hosts: m.hosts.copy(), provides: m.provides.copy(), settings: m.settings.copy(), inputs: [], answer: none, result: String(), state: zeros(STATE_SLOTS), storage: Map(), storage_loaded: false, timers: [], next_timer: 1, refused: String(), dev: w.dev, calls: [], next_call: 1, inbox: w.jobs.share() }
+    let log = record.log.copy()
+    let ctx = unsafe { u64(Box(record).into_ptr().addr()) }
+    var jobs = w.jobs
+    let traced = w.traced
+    var code: u64 = 0
+    var instance: u64 = 0
+    // Its init may subscribe and then go on for a while; filters skip it
+    // until it's done rather than wait.
+    bus.working(w.slot, true)
+    let started = begin(m, w.module_path, w.engine, ctx, mut code, mut instance)
+    bus.working(w.slot, false)
+    if started.is_empty() {
+        write_log(log, "info", "started")
+        serve(mut jobs, traced, instance, ctx, Names { plugin: m.name.copy(), slot: w.slot, log: log.copy(), notes: w.notes.copy() }, w.persist)
+    } else {
+        turn_off(m.name, log, started, false)
+    }
+    bus.detach(w.slot)
+    if instance != 0 {
+        host_wasm.drop_instance(instance)
+    }
+    if code != 0 {
+        host_wasm.drop_module(code)
+    }
+    _ = take(ctx)
+    unsafe { cinder_bus_set_current(-1) }
+}
+
+/// Compiles and instantiates the plugin and runs its `cinder_init`. Gives
+/// why it can't run, or "".
+fn begin(m: PluginManifest, module_path: String, engine: u64, ctx: u64, code: mut u64, instance: mut u64) -> String {
+    let raw = match bounded_read(module_path, MODULE_LIMIT_V3) {
+        ok(b) => b,
+        err(_) => return "its module is missing or over 16 MiB",
+    }
+    code = match host_wasm.compile(engine, raw) {
+        ok(got) => got,
+        err(why) => return why,
+    }
+    instance = match host_wasm.instantiate(engine, code, m.memory_mb, INIT_MS, ctx) {
+        ok(got) => got,
+        err(status) => return failure(status, ctx),
+    }
+    if not host_wasm.has(instance, "cinder_init") {
+        return ""
+    }
+    let outcome = run(instance, ctx, "cinder_init", [], INIT_MS)
+    if outcome.status != host_wasm.OK {
+        return failure(outcome.status, ctx)
+    }
+    if outcome.value != 0 {
+        return "its cinder_init gave {outcome.value}"
+    }
+    return ""
+}
+
+/// Why a call that gave `status` failed, in a few words for the notice.
+fn failure(status: i32, ctx: u64) -> String {
+    if status == host_wasm.REFUSED {
+        var c = take(ctx)
+        let why = c.value.refused.copy()
+        c.value.refused = String()
+        give(c)
+        return "it broke a rule: {why}"
+    }
+    if status == host_wasm.TRAPPED {
+        return "it crashed"
+    }
+    if status == host_wasm.TIMED_OUT {
+        return "it took too long"
+    }
+    if status == host_wasm.CANT_INSTANTIATE {
+        return "it needs imports or memory Cinder doesn't give"
+    }
+    if status == host_wasm.MISSING {
+        return "it doesn't export what ABI 3 needs"
+    }
+    return "Wasmtime failed ({status})"
+}
+
+fn made(path: String) -> bool {
+    return match fs.make_dir_all(path) {
+        ok => true,
+        err(_) => false,
+    }
+}
+
+fn zeros(n: usize) -> List<i64> {
+    var out = List<i64>()
+    for _ in 0..n {
+        out.push(0)
+    }
+    return out
+}
+
+/// Calls `export` with `inputs` as the handler's inputs and their lengths as
+/// its arguments.
+fn run(instance: u64, ctx: u64, export: String, inputs: own List<String>, ms: u64) -> host_wasm.Outcome {
+    var lens = List<i64>()
+    var params = String()
+    for s in inputs {
+        lens.push(i64.wrap(s.len()))
+        params.push_str("i")
+    }
+    var c = take(ctx)
+    c.value.inputs = inputs
+    c.value.answer = none
+    c.value.refused = String()
+    give(c)
+    return host_wasm.call(instance, export, params, lens, ms)
+}
+
+/// The handler's answer, taken out of the record.
+fn answer(ctx: u64) -> String? {
+    var c = take(ctx)
+    var out: String? = none
+    if let a = c.value.answer {
+        out = some(a.copy())
+    }
+    c.value.answer = none
+    c.value.inputs = []
+    give(c)
+    return out
+}
+
+/// Who a worker serves, and where it writes.
+struct Names {
+    plugin: String
+    slot: i32
+    /// The plugin's log.
+    log: String
+    /// Cinder's own log.
+    notes: String
+}
+
+/// The worker's loop: jobs from the bus and the plugin's timers, until it's
+/// stopped or turned off. A dev plugin's timers go out through `traced` and
+/// come back as jobs, so cinder-dev's trace shows them; others run here.
+fn serve(jobs: mut Receiver<Job>, traced: Sender<Job>?, instance: u64, ctx: u64, who: Names, persist: bool) {
+    var strikes: i32 = 0
+    loop {
+        let wait = timer_wait(ctx)
+        var got: Job? = none
+        if wait == NO_TIMER {
+            got = jobs.wait()
+            if got == none {
+                return
+            }
+        } else if wait > 0 {
+            got = unsafe { jobs.wait_for(wait) }
+        }
+        // From here until the next wait, the plugin can't take a filter.
+        bus.working(who.slot, true)
+        var statuses = List<i32>()
+        if let job = got {
+            // The bus counted what it sent; a dev timer and a started
+            // call's answer it didn't send.
+            if job.kind != bus.JOB_TIMER and job.kind != bus.JOB_DONE {
+                bus.taken(who.slot)
+            }
+            if job.kind == bus.JOB_STOP {
+                write_log(who.log, "info", "stopped")
+                return
+            }
+            if job.kind == bus.JOB_NOTE {
+                write_log(who.log, job.name, job.json)
+                log_line(who.notes, "plugin {who.plugin}: {job.json}")
+            } else if job.kind == bus.JOB_DONE {
+                statuses.push(deliver(instance, ctx, job))
+            } else {
+                statuses.push(handle(instance, ctx, job))
+            }
+        }
+        for id in due_timers(ctx) {
+            let payload = "\{\"id\":{id}\}"
+            if let t = traced {
+                var to = t.copy()
+                to.send(Job { kind: bus.JOB_TIMER, name: "timer", json: payload, caller: String(), reply: none, expires: 0, deadline: 0, id: 0 })
+            } else if host_wasm.has(instance, "cinder_event") {
+                let outcome = run(instance, ctx, "cinder_event", ["timer", payload], EVENT_MS)
+                _ = answer(ctx)
+                statuses.push(outcome.status)
+            }
+        }
+        bus.working(who.slot, false)
+        for status in statuses {
+            if status == host_wasm.TIMED_OUT {
+                strikes += 1
+                write_log(who.log, "warn", "a handler took too long ({strikes} in a row)")
+                if strikes >= STRIKES {
+                    turn_off(who.plugin, who.log, "it kept taking too long", persist)
+                    return
+                }
+            } else if status == host_wasm.TRAPPED or status == host_wasm.REFUSED {
+                turn_off(who.plugin, who.log, failure(status, ctx), persist)
+                return
+            } else if status == host_wasm.OK {
+                strikes = 0
+            }
+        }
+    }
+}
+
+/// Runs one job and answers whoever waits. Gives the call's status.
+fn handle(instance: u64, ctx: u64, job: own Job) -> i32 {
+    let now = now_ns()
+    if job.expires != 0 and now >= job.expires {
+        // Whoever asked has stopped waiting. It says nothing about the
+        // plugin, so it neither counts as a timeout nor clears the count.
+        return SKIPPED
+    }
+    // A filter the bus stopped waiting for early still runs to the plugin's
+    // own deadline, so a plugin isn't cut off for others' slowness.
+    let until = if job.deadline > job.expires { job.deadline } else { job.expires }
+    let ms = if until != 0 { (until - now) / 1000000 + 1 } else { EVENT_MS }
+    var export = "cinder_event"
+    var inputs: List<String> = [job.name.copy(), job.json.copy()]
+    if job.kind == bus.JOB_FILTER or job.kind == bus.JOB_RENDER {
+        export = "cinder_filter"
+    } else if job.kind == bus.JOB_UI {
+        export = "cinder_ui"
+    } else if job.kind == bus.JOB_CAPABILITY {
+        export = "cinder_capability"
+        inputs.push(job.caller.copy())
+    }
+    var reply = Answer { status: bus.KEEP, json: String() }
+    var status = host_wasm.OK
+    if host_wasm.has(instance, export) {
+        let outcome = run(instance, ctx, export, inputs, ms)
+        let given = answer(ctx)
+        status = outcome.status
+        if outcome.status == host_wasm.TIMED_OUT {
+            reply = Answer { status: bus.TIMEOUT, json: String() }
+        } else if outcome.status != host_wasm.OK {
+            reply = Answer { status: bus.FAILED, json: "the plugin failed" }
+        } else if job.kind == bus.JOB_CAPABILITY {
+            if outcome.value == 1 {
+                reply = Answer { status: bus.REPLACE, json: given ?? "null" }
+            } else {
+                reply = Answer { status: bus.FAILED, json: given ?? "the plugin gave no answer" }
+            }
+        } else if outcome.value == 1 {
+            if let text = given {
+                reply = Answer { status: bus.REPLACE, json: text }
+            }
+        } else if outcome.value == 2 and job.kind == bus.JOB_FILTER {
+            reply = Answer { status: bus.DROP, json: String() }
+        }
+    } else if job.kind == bus.JOB_CAPABILITY {
+        reply = Answer { status: bus.FAILED, json: "the plugin has no cinder_capability" }
+    }
+    if let to = job.reply {
+        var back = to.copy()
+        back.send(reply)
+    }
+    return status
+}
+
+/// Gives the plugin the answer of a call it started, as the event
+/// `host.done`, unless it cancelled the call. Gives the handler's status.
+fn deliver(instance: u64, ctx: u64, job: own Job) -> i32 {
+    var c = take(ctx)
+    var found: Running? = none
+    for r in c.value.calls {
+        if r.id == job.id {
+            found = some(r.copy())
+        }
+    }
+    c.value.calls = c.value.calls.filter(|r| r.id != job.id)
+    let dev = c.value.dev
+    let plugin = c.value.name.copy()
+    give(c)
+    let call = found else return SKIPPED
+    if call.cancelled {
+        return SKIPPED
+    }
+    if dev {
+        let went_wrong = parse_or_null(job.json.copy()).get("error") != none
+        inspect_dev.called(plugin, call.name, call.args, job.json, went_wrong, (now_ns() - call.began) / 1000000)
+    }
+    if not host_wasm.has(instance, "cinder_event") {
+        return SKIPPED
+    }
+    let outcome = run(instance, ctx, "cinder_event", [job.name.copy(), job.json.copy()], EVENT_MS)
+    _ = answer(ctx)
+    return outcome.status
+}
+
+/// Turns a plugin off: logs why, tells Cinder and the user, and with
+/// `persist` switches it off in native.toml.
+fn turn_off(name: String, log: String, reason: String, persist: bool) {
+    write_log(log, "error", "turned off: {reason}")
+    var o = LinkedMap<String, Json>()
+    o.insert("plugin", Json.Str(name.copy()))
+    o.insert("reason", Json.Str(reason.copy()))
+    bus.emit("host.plugin_off", "{Json.Object(o)}")
+    if persist {
+        if let err(why) = set_plugin(name, false) {
+            write_log(log, "warn", "couldn't switch it off in native.toml: {why}")
+        }
+    }
+    if let err(why) = bus.call("ui.toast", #"{"text":#{text_json("#{name} was turned off: #{reason}")},"kind":"error"}"#) {
+        write_log(log, "debug", "no notice shown: {why}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timers.
+
+/// Nanoseconds until the plugin's next timer, 0 if one is due, or NO_TIMER.
+fn timer_wait(ctx: u64) -> u64 {
+    let c = take(ctx)
+    var next = NO_TIMER
+    for t in c.value.timers {
+        if t.due < next {
+            next = t.due
+        }
+    }
+    give(c)
+    if next == NO_TIMER {
+        return NO_TIMER
+    }
+    let now = now_ns()
+    return if next > now { next - now } else { 0 }
+}
+
+/// The timers that are due, rescheduling the ones that repeat.
+fn due_timers(ctx: u64) -> List<i64> {
+    var c = take(ctx)
+    let now = now_ns()
+    var fired = List<i64>()
+    var kept = List<Timer>()
+    for t in c.value.timers {
+        if t.due > now {
+            kept.push(t)
+            continue
+        }
+        fired.push(t.id)
+        if t.every > 0 {
+            kept.push(Timer { id: t.id, due: now + t.every, every: t.every })
+        }
+    }
+    c.value.timers = kept
+    give(c)
+    return fired
+}
+
+// ---------------------------------------------------------------------------
+// Host imports. The bridge calls `cinder_wasm_import` for every import a
+// plugin makes, with the import's index in its table (wasmtime_bridge.c).
+
+const OP_INPUT: i32 = 0
+const OP_REPLY: i32 = 1
+const OP_SUBSCRIBE: i32 = 2
+const OP_UNSUBSCRIBE: i32 = 3
+const OP_EMIT: i32 = 4
+const OP_CALL: i32 = 5
+const OP_RESULT: i32 = 6
+const OP_LOG: i32 = 7
+const OP_STORAGE_GET: i32 = 8
+const OP_STORAGE_SET: i32 = 9
+const OP_STORAGE_DELETE: i32 = 10
+const OP_TIMER: i32 = 11
+const OP_CANCEL: i32 = 12
+const OP_NOW_MS: i32 = 13
+const OP_RANDOM: i32 = 14
+const OP_STATE_GET: i32 = 15
+const OP_STATE_SET: i32 = 16
+const OP_PROVIDE: i32 = 17
+const OP_MONOTONIC_NS: i32 = 18
+
+@export_c("cinder_wasm_import", on_panic: 0)
+fn wasm_import(ctx: u64, op: i32, args: *const i64, nargs: usize, memory: u64, size: u64, refused_out: *i32) -> i64 {
+    var a = List<i64>()
+    for i in 0..nargs {
+        a.push(unsafe { args.add(i).read() })
+    }
+    while a.len() < 4 {
+        a.push(0)
+    }
+    var c = take(ctx)
+    let out = import_call(mut c.value, op, a, Memory { base: memory, size: size })
+    let refused = not c.value.refused.is_empty()
+    give(c)
+    if refused {
+        unsafe { refused_out.write(1) }
+    }
+    return out
+}
+
+fn deny(c: mut Plugin, why: String) -> i64 {
+    c.refused = why.copy()
+    return 0
+}
+
+/// Plugin memory `[ptr, ptr + len)` as UTF-8, or none if it's out of bounds,
+/// over `TEXT_LIMIT` or not UTF-8.
+fn read_text(m: Memory, ptr: i64, len: i64) -> String? {
+    if ptr < 0 or len < 0 or len > TEXT_LIMIT or u64.wrap(ptr) + u64.wrap(len) > m.size {
+        return none
+    }
+    var raw = List<u8>()
+    raw.reserve(usize.wrap(len))
+    unsafe {
+        let p = cinder_host_ptr(m.base + u64.wrap(ptr))
+        for i in 0..usize.wrap(len) {
+            raw.push(p.add(i).read())
+        }
+    }
+    return String.from_utf8(raw)
+}
+
+unsafe fn write_bytes(m: Memory, ptr: i64, src: *const u8, n: usize) -> bool {
+    if ptr < 0 or u64.wrap(ptr) + u64(n) > m.size {
+        return false
+    }
+    unsafe {
+        let dst = cinder_host_ptr(m.base + u64.wrap(ptr))
+        for i in 0..n {
+            dst.add(i).write(src.add(i).read())
+        }
+    }
+    return true
+}
+
+fn write_text(m: Memory, ptr: i64, text: String) -> bool {
+    return unsafe { write_bytes(m, ptr, text.as_ptr(), text.len()) }
+}
+
+fn import_call(c: mut Plugin, op: i32, a: List<i64>, m: Memory) -> i64 {
+    if op == OP_INPUT {
+        if a[0] < 0 or a[0] >= i64.wrap(c.inputs.len()) {
+            return -1
+        }
+        let text = c.inputs[usize.wrap(a[0])].copy()
+        if not write_text(m, a[1], text) {
+            return deny(mut c, "input wrote outside its memory")
+        }
+        return i64.wrap(text.len())
+    }
+    if op == OP_RESULT {
+        if not write_text(m, a[0], c.result) {
+            return deny(mut c, "result wrote outside its memory")
+        }
+        return i64.wrap(c.result.len())
+    }
+    if op == OP_NOW_MS {
+        return unsafe { Timestamp.now() }.unix_ms
+    }
+    if op == OP_MONOTONIC_NS {
+        return i64.wrap(now_ns())
+    }
+    if op == OP_STATE_GET {
+        if a[0] < 0 or a[0] >= i64.wrap(STATE_SLOTS) {
+            return 0
+        }
+        return c.state[usize.wrap(a[0])]
+    }
+    if op == OP_STATE_SET {
+        if a[0] < 0 or a[0] >= i64.wrap(STATE_SLOTS) {
+            return 1
+        }
+        c.state[usize.wrap(a[0])] = a[1]
+        return 0
+    }
+    if op == OP_TIMER {
+        return add_timer(mut c, a[0], a[1] != 0)
+    }
+    if op == OP_CANCEL {
+        let before = c.timers.len()
+        c.timers = c.timers.filter(|t| t.id != a[0])
+        return if c.timers.len() < before { 0 } else { 1 }
+    }
+    if op == OP_RANDOM {
+        if a[1] < 0 or a[1] > 65536 {
+            return 1
+        }
+        let noise = random_bytes(usize.wrap(a[1]))
+        if not unsafe { write_bytes(m, a[0], noise.as_ptr(), noise.len()) } {
+            return deny(mut c, "random wrote outside its memory")
+        }
+        return 0
+    }
+    // The rest take text.
+    let first = read_text(m, a[0], a[1]) else return deny(mut c, "an import got text outside its memory or not UTF-8")
+    if op == OP_REPLY {
+        c.answer = some(first)
+        return 0
+    }
+    if op == OP_LOG {
+        let level = match a[2] {
+            0 => "debug",
+            1 => "info",
+            2 => "warn",
+            _ => "error",
+        }
+        write_log(c.log, level, first[..first.len().min(4096)].copy())
+        return 0
+    }
+    if op == OP_SUBSCRIBE {
+        return match bus.subscribe(c.slot, first) {
+            ok => 0,
+            err(why) => failed(mut c, why),
+        }
+    }
+    if op == OP_UNSUBSCRIBE {
+        bus.unsubscribe(c.slot, first)
+        return 0
+    }
+    if op == OP_PROVIDE {
+        if not c.provides.contains(first) {
+            return failed(mut c, "the manifest's provides doesn't list {first}")
+        }
+        return match bus.provide_plugin(c.slot, first) {
+            ok => 0,
+            err(why) => failed(mut c, why),
+        }
+    }
+    if op == OP_STORAGE_GET {
+        load_storage(mut c)
+        var got: String? = none
+        if let value = c.storage.find(first) {
+            got = some(value.copy())
+        }
+        let value = got else return -1
+        c.result = value.copy()
+        return i64.wrap(c.result.len())
+    }
+    if op == OP_STORAGE_DELETE {
+        load_storage(mut c)
+        _ = c.storage.remove(first)
+        return if save_storage(c) { 0 } else { 1 }
+    }
+    let second = read_text(m, a[2], a[3]) else return deny(mut c, "an import got text outside its memory or not UTF-8")
+    if op == OP_EMIT {
+        if not first.starts_with("{c.name}.") or not bus.valid_name(first) {
+            let why = "a plugin emits only its own points, {c.name}.<name>"
+            return failed(mut c, why)
+        }
+        if let err(_) = json.parse(second.copy()) {
+            return failed(mut c, "what it emits must be JSON")
+        }
+        bus.emit(first, second)
+        return 0
+    }
+    if op == OP_CALL {
+        let began = now_ns()
+        var refused_call = false
+        match capability(mut c, first, second) {
+            Done(out) => c.result = out,
+            Failed(why) => {
+                c.result = why
+                refused_call = true
+            },
+        }
+        if c.dev {
+            inspect_dev.called(c.name, first, second, c.result, refused_call, (now_ns() - began) / 1000000)
+        }
+        let n = i64.wrap(c.result.len())
+        return if refused_call { -1 - n } else { n }
+    }
+    if op == OP_STORAGE_SET {
+        return match storage_put(mut c, first, second) {
+            ok => 0,
+            err(why) => failed(mut c, why),
+        }
+    }
+    return deny(mut c, "unknown import {op}")
+}
+
+/// A refusal the plugin hears about: 1 + the length of `why`, which `result`
+/// copies out.
+fn failed(c: mut Plugin, why: String) -> i64 {
+    c.result = why.copy()
+    write_log(c.log, "warn", why)
+    return 1 + i64.wrap(why.len())
+}
+
+fn add_timer(c: mut Plugin, ms: i64, repeat: bool) -> i64 {
+    if c.timers.len() >= MAX_TIMERS or ms < 0 {
+        return -1
+    }
+    var wait = clamp(ms, 1, 86400000)
+    if repeat and wait < 10 {
+        wait = 10
+    }
+    let ns = u64.wrap(wait) * 1000000
+    let id = c.next_timer
+    c.next_timer += 1
+    c.timers.push(Timer { id: id, due: now_ns() + ns, every: if repeat { ns } else { 0 } })
+    return id
+}
+
+/// Adds a line to Cinder's own log, as inject.calx writes it.
+fn log_line(path: String, text: String) {
+    if let err(_) = fs.append_text(path, "{text.replace("\n", " ")}\n") {
+        return
+    }
+}
+
+fn write_log(path: String, level: String, text: String) {
+    if let ok(info) = fs.metadata(path) {
+        if info.size > LOG_LIMIT {
+            if let err(_) = fs.rename(path, "{path}.1") {
+                return
+            }
+        }
+    }
+    let at = unsafe { Timestamp.now() }.date_time(0).iso()
+    if let err(_) = fs.append_text(path, "{at}Z {level} {text.replace("\n", " ")}\n") {
+        return
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage: string values by key, kept in `<data>/storage.json`.
+
+fn load_storage(c: mut Plugin) {
+    if c.storage_loaded {
+        return
+    }
+    c.storage_loaded = true
+    let text = match fs.read_text("{c.data}/storage.json") {
+        ok(t) => t ?? "",
+        err(_) => return,
+    }
+    if let ok(Json.Object(members)) = json.parse(text) {
+        for (k, v) in members {
+            if let s = v.as_str() {
+                c.storage.insert(k.copy(), s)
+            }
+        }
+    }
+}
+
+fn storage_size(c: Plugin) -> usize {
+    var n: usize = 0
+    for (k, v) in c.storage {
+        n += k.len() + v.len()
+    }
+    return n
+}
+
+fn save_storage(c: Plugin) -> bool {
+    var o = LinkedMap<String, Json>()
+    var keys = List<String>()
+    for (k, _) in c.storage {
+        keys.push(k.copy())
+    }
+    keys.sort()
+    for k in keys {
+        if let v = c.storage.find(k) {
+            o.insert(k.copy(), Json.Str(v.copy()))
+        }
+    }
+    return save_file("{c.data}/storage.json", "{Json.Object(o)}")
+}
+
+/// Writes a file whole or not at all.
+fn save_file(path: String, text: String) -> bool {
+    if let err(_) = fs.write_text("{path}.new", text) {
+        return false
+    }
+    return match fs.rename("{path}.new", path) {
+        ok => true,
+        err(_) => false,
+    }
+}
+
+fn storage_put(c: mut Plugin, key: String, value: String) ! String {
+    if key.is_empty() or key.len() > 256 {
+        fail "a storage key is 1 to 256 bytes"
+    }
+    load_storage(mut c)
+    var old: usize = 0
+    if let v = c.storage.find(key) {
+        old = v.len()
+    }
+    if storage_size(c) - old + key.len() + value.len() > STORAGE_LIMIT {
+        fail "storage is full (8 MiB)"
+    }
+    c.storage.insert(key.copy(), value.copy())
+    if not save_storage(c) {
+        fail "storage couldn't be saved"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities. A plugin's own storage, files, settings and log are handled
+// here, with its record; everything else goes through the bus.
+
+fn capability(c: mut Plugin, name: String, args: String) -> Reply {
+    let parsed = parse_or_null(args.copy())
+    // Exact names: other areas provide capabilities under the same prefixes
+    // (files.save, files.open).
+    if name == "storage.get" or name == "storage.set" or name == "storage.delete" or name == "storage.keys" {
+        return storage_capability(mut c, name, parsed)
+    }
+    if name == "files.read" or name == "files.write" or name == "files.list" or name == "files.delete" {
+        return files_capability(c, name, parsed)
+    }
+    if name == "settings.get" {
+        return settings_get(c.data, c.settings, parsed)
+    }
+    if name == "settings.set" {
+        return settings_set(c.data, c.settings, parsed)
+    }
+    if name == "settings.schema" {
+        return Reply.Done(schema_json(c.settings))
+    }
+    if name == "log.write" {
+        let text = (parsed.get("text") ?? Json.Null).as_str() else return Reply.Failed("log.write needs text")
+        let level = (parsed.get("level") ?? Json.Str("info")).as_str() ?? "info"
+        write_log(c.log, level[..level.len().min(8)].copy(), text[..text.len().min(4096)].copy())
+        return Reply.Done(empty())
+    }
+    if name == "network.fetch" {
+        return fetch(c, parsed)
+    }
+    if name == "host.start" {
+        return start_call(mut c, parsed)
+    }
+    if name == "host.cancel" {
+        return cancel_call(mut c, parsed)
+    }
+    return bus.invoke(c.slot, name, args.copy())
+}
+
+// ---------------------------------------------------------------------------
+// Calls that don't wait: host.start runs a capability on a thread of its
+// own and gives the plugin the answer later, as the event `host.done`. The
+// worker keeps the list of what's running, so only it touches the record.
+
+/// Whether `name` is one of the plugin's own things, which answer at once.
+fn at_once(name: String) -> bool {
+    for n in AT_ONCE {
+        if name == n {
+            return true
+        }
+    }
+    return false
+}
+
+/// host.start `{ name, args }`: checks the call as the blocking one would,
+/// starts it, and gives `{ id }` at once.
+fn start_call(c: mut Plugin, args: Json) -> Reply {
+    let name = (args.get("name") ?? Json.Null).as_str() else return Reply.Failed("host.start needs the capability's name")
+    let given = args.get("args") ?? Json.Object(LinkedMap())
+    if at_once(name) {
+        return Reply.Failed("{name} answers at once; call it with call")
+    }
+    if c.calls.len() >= MAX_CALLS {
+        return Reply.Failed("{MAX_CALLS} calls are running already")
+    }
+    var planned: Fetch? = none
+    var caller = c.name.copy()
+    if name == "network.fetch" {
+        match plan_fetch(c.permissions, c.hosts, given) {
+            ok(f) => planned = some(f),
+            err(why) => return Reply.Failed(why),
+        }
+    } else {
+        match bus.may_call(c.slot, name) {
+            ok(who) => caller = who,
+            err(why) => return Reply.Failed(why),
+        }
+    }
+    let id = c.next_call
+    c.next_call += 1
+    let text = "{given}"
+    c.calls.push(Running { id: id, name: name.copy(), args: text.copy(), began: now_ns(), cancelled: false })
+    let task = Started { slot: c.slot, caller: caller, id: id, name: name.copy(), args: text, fetch: planned, to: c.inbox.sender() }
+    _ = unsafe { Thread.spawn(task) }
+    return Reply.Done("\{\"id\":{id}\}")
+}
+
+/// host.cancel `{ id }`: drops the call's answer when it comes. Gives
+/// `{ cancelled }`, false if no such call is running.
+fn cancel_call(c: mut Plugin, args: Json) -> Reply {
+    let id = (args.get("id") ?? Json.Null).as_i64() else return Reply.Failed("host.cancel needs the call's id")
+    var found = false
+    for i in 0..c.calls.len() {
+        if c.calls[i].id == id and not c.calls[i].cancelled {
+            c.calls[i].cancelled = true
+            found = true
+        }
+    }
+    return Reply.Done("\{\"cancelled\":{found}\}")
+}
+
+/// A call host.start runs apart from the plugin's worker.
+struct Started {
+    slot: i32
+    /// Who calls, as the bus knows the plugin.
+    caller: String
+    id: i64
+    name: String
+    args: String
+    /// A network.fetch, checked already.
+    fetch: Fetch?
+    /// The plugin's queue. Once the plugin stops, what's sent is dropped.
+    to: Sender<Job>
+}
+
+impl Task for Started {
+    fn run(own self) {
+        // As on the plugin's worker: what the call filters skips the
+        // plugin's own filters (discord.request's http.request).
+        unsafe { cinder_bus_set_current(self.slot) }
+        var event = String()
+        if let f = self.fetch {
+            event = done_json(self.id, self.name, send_fetch(f), true)
+        } else {
+            event = done_json(self.id, self.name, bus.call_as(self.slot, self.caller, self.name, self.args.copy()), false)
+        }
+        unsafe { cinder_bus_set_current(-1) }
+        var to = self.to
+        to.send(Job { kind: bus.JOB_DONE, name: "host.done", json: event, caller: String(), reply: none, expires: 0, deadline: 0, id: self.id })
+    }
+}
+
+/// The `host.done` event for call `id`: `{ id, name, value }`, or
+/// `{ id, name, error }` when it failed. A capability's answer that isn't
+/// `trusted` to be JSON is checked.
+fn done_json(id: i64, name: String, reply: Reply, trusted: bool) -> String {
+    let head = "\{\"id\":{id},\"name\":{text_json(name)}"
+    return match reply {
+        Done(out) => {
+            if not trusted {
+                if let err(_) = json.parse(out.copy()) {
+                    return "{head},\"error\":{text_json("{name} gave an answer that isn't JSON")}\}"
+                }
+            }
+            "{head},\"value\":{out}\}"
+        },
+        Failed(why) => "{head},\"error\":{text_json(if why.is_empty() { "{name} failed" } else { why.copy() })}\}",
+    }
+}
+
+fn storage_capability(c: mut Plugin, name: String, args: Json) -> Reply {
+    load_storage(mut c)
+    if name == "storage.keys" {
+        var keys = List<Json>()
+        for (k, _) in c.storage {
+            keys.push(Json.Str(k.copy()))
+        }
+        return Reply.Done("{Json.Array(keys)}")
+    }
+    let key = (args.get("key") ?? Json.Null).as_str() else return Reply.Failed("{name} needs a key")
+    if name == "storage.get" {
+        if let v = c.storage.find(key) {
+            return Reply.Done(#"{"value":#{text_json(v)}}"#)
+        }
+        return Reply.Done(#"{"value":null}"#)
+    }
+    if name == "storage.set" {
+        let value = (args.get("value") ?? Json.Null).as_str() else return Reply.Failed("storage.set needs a key and a text value")
+        return match storage_put(mut c, key, value) {
+            ok => Reply.Done(empty()),
+            err(why) => Reply.Failed(why),
+        }
+    }
+    if name == "storage.delete" {
+        _ = c.storage.remove(key)
+        return if save_storage(c) { Reply.Done(empty()) } else { Reply.Failed("storage couldn't be saved") }
+    }
+    return Reply.Failed("no capability {name}")
+}
+
+/// Whether `path` stays inside the files folder: names of letters, digits,
+/// `.`, `_` and `-`, joined by `/`, none of them `.` or `..`.
+pub fn safe_path(path: String) -> bool {
+    if path.is_empty() or path.len() > 200 {
+        return false
+    }
+    for part in path.split("/") {
+        if part.is_empty() or part == "." or part == ".." {
+            return false
+        }
+        for r in part.runes() {
+            let allowed = (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') or (r >= '0' and r <= '9') or r == '.' or r == '_' or r == '-'
+            if not allowed {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// A file's bytes when it holds at most `limit`. Unlike bounded_read, an
+/// empty file is fine: files.write can make one.
+fn file_bytes(path: String, limit: usize) -> List<u8> ! Error {
+    let data = try fs.read_part(path, 0, limit + 1)
+    if data.len() > limit {
+        fail "{path} is over {limit} bytes"
+    }
+    return data
+}
+
+fn files_capability(c: Plugin, name: String, args: Json) -> Reply {
+    let root = "{c.data}/files"
+    _ = made(root)
+    let path = (args.get("path") ?? Json.Str(String())).as_str() ?? String()
+    let base64 = (args.get("base64") ?? Json.Bool(false)).as_bool() ?? false
+    if name == "files.list" {
+        let dir = if path.is_empty() { root.copy() } else { "{root}/{path}" }
+        if not path.is_empty() and not safe_path(path) {
+            return Reply.Failed("files.list takes a path inside the plugin's folder")
+        }
+        let names = match fs.list(dir) {
+            ok(found) => found,
+            err(_) => List<String>(),
+        }
+        return Reply.Done("{Json.Array(names.map(|n| Json.Str(n.copy())))}")
+    }
+    if not safe_path(path) {
+        return Reply.Failed("{name} needs a path inside the plugin's folder, such as a/b.txt")
+    }
+    let full = "{root}/{path}"
+    if name == "files.read" {
+        let data = match file_bytes(full, FILE_LIMIT) {
+            ok(b) => b,
+            err(_) => return Reply.Failed("no file {path}"),
+        }
+        if base64 {
+            return Reply.Done(#"{"data":#{text_json(bin.base64(data))}}"#)
+        }
+        let text = String.from_utf8(data) else return Reply.Failed("{path} isn't text; read it with \"base64\": true")
+        return Reply.Done(#"{"data":#{text_json(text)}}"#)
+    }
+    if name == "files.write" {
+        let given = (args.get("data") ?? Json.Null).as_str() else return Reply.Failed("files.write needs a path and data")
+        var data = List<u8>()
+        if base64 {
+            let decoded = bin.from_base64(given) else return Reply.Failed("data isn't base64")
+            data = decoded
+        } else {
+            data = given.to_bytes()
+        }
+        if data.len() > FILE_LIMIT {
+            return Reply.Failed("a file is at most 16 MiB")
+        }
+        if let at = path.find_last("/") {
+            _ = made("{root}/{path[..at]}")
+        }
+        return match fs.write(full, data) {
+            ok => Reply.Done(empty()),
+            err(e) => Reply.Failed("{path} couldn't be written: {e}"),
+        }
+    }
+    if name == "files.delete" {
+        if fs.is_dir(full.copy()) {
+            return match fs.remove_dir(full) {
+                ok => Reply.Done(empty()),
+                err(_) => Reply.Failed("{path} isn't empty"),
+            }
+        }
+        return match fs.remove_file(full) {
+            ok => Reply.Done(empty()),
+            err(_) => Reply.Failed("no file {path}"),
+        }
+    }
+    return Reply.Failed("no capability {name}")
+}
+
+// ---------------------------------------------------------------------------
+// Settings: the manifest declares them, Cinder's settings page changes them,
+// and they're kept in `<data>/settings.json`.
+
+/// Every setting's value: what's saved if it's still valid, else the default.
+fn setting_values(data: String, settings: List<Setting>) -> LinkedMap<String, Json> {
+    let saved = match fs.read_text("{data}/settings.json") {
+        ok(t) => parse_or_null(t ?? ""),
+        err(_) => Json.Null,
+    }
+    var out = LinkedMap<String, Json>()
+    for s in settings {
+        if s.key.is_empty() {
+            continue
+        }
+        var value = s.default.copy()
+        if let v = saved.get(s.key) {
+            if let ok(checked) = setting_value(s, v) {
+                value = checked
+            }
+        }
+        out.insert(s.key.copy(), value)
+    }
+    return out
+}
+
+fn settings_get(data: String, settings: List<Setting>, args: Json) -> Reply {
+    let values = setting_values(data, settings)
+    if let key = (args.get("key") ?? Json.Null).as_str() {
+        let v = values.find(key) else return Reply.Failed("no setting {key}")
+        return Reply.Done("{v}")
+    }
+    return Reply.Done("{Json.Object(values)}")
+}
+
+fn settings_set(data: String, settings: List<Setting>, args: Json) -> Reply {
+    let key = (args.get("key") ?? Json.Null).as_str() else return Reply.Failed("settings.set needs a key and a value")
+    let value = args.get("value") ?? Json.Null
+    var found = false
+    var checked = Json.Null
+    for s in settings {
+        if s.key == key and not key.is_empty() {
+            found = true
+            checked = match setting_value(s, value) {
+                ok(v) => v,
+                err(e) => return Reply.Failed("{e}"),
+            }
+        }
+    }
+    if not found {
+        return Reply.Failed("no setting {key}")
+    }
+    var values = setting_values(data, settings)
+    values.insert(key.copy(), checked.copy())
+    _ = made(data)
+    if not save_file("{data}/settings.json", "{Json.Object(values)}") {
+        return Reply.Failed("settings couldn't be saved")
+    }
+    return Reply.Done(#"{"key":#{text_json(key)},"value":#{checked}}"#)
+}
+
+fn schema_json(settings: List<Setting>) -> String {
+    return "{Json.Array(settings.map(|s| setting_json(s)))}"
+}
+
+// ---------------------------------------------------------------------------
+// network.fetch: HTTP to the hosts the manifest lists, nowhere else.
+
+/// The host of an `http://` or `https://` URL, lower case, or none.
+pub fn url_host(url: String) -> String? {
+    var rest = String()
+    if url.starts_with("https://") {
+        rest = url[8..].copy()
+    } else if url.starts_with("http://") {
+        rest = url[7..].copy()
+    } else {
+        return none
+    }
+    var end = rest.len()
+    for (i, r) in rest.runes().enumerate() {
+        if r == '/' or r == '?' or r == '#' {
+            end = i
+            break
+        }
+    }
+    let authority = rest[..end].copy()
+    if authority.contains("@") or authority.contains("[") or authority.is_empty() {
+        return none
+    }
+    var host = authority.copy()
+    if let at = authority.find(":") {
+        host = authority[..at].copy()
+        let port = authority[at + 1..].copy()
+        if port.is_empty() or u16.parse(port) == none {
+            return none
+        }
+    }
+    return some(host.to_lower_root())
+}
+
+fn fetch(c: Plugin, args: Json) -> Reply {
+    return match plan_fetch(c.permissions, c.hosts, args) {
+        ok(f) => send_fetch(f),
+        err(why) => Reply.Failed(why),
+    }
+}
+
+/// A network.fetch, checked and ready to send.
+pub struct Fetch {
+    pub method: String
+    pub url: String
+    pub headers: List<Header>
+    pub body: List<u8>
+    pub timeout_ms: i64
+    /// To localhost, which only a local address can be.
+    pub local: bool
+}
+
+/// Whether `b` may be in a header's name: a token byte (RFC 9110).
+fn token_byte(b: u8) -> bool {
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) {
+        return true
+    }
+    let marks = "!#$%&'*+-.^_`|~"
+    for i in 0..marks.len() {
+        if marks.byte_at(i) == b {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether a plugin may send the header `name: value`. std.http sets Host,
+/// Content-Length, Transfer-Encoding and Connection itself and stops
+/// (panics) on any of them or on a malformed one, so they're refused here.
+fn header_ok(name: String, value: String) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        if not token_byte(name.byte_at(i)) {
+            return false
+        }
+    }
+    let lower = name.to_lower_root()
+    if lower == "host" or lower == "cookie" or lower == "content-length" or lower == "transfer-encoding" or lower == "connection" {
+        return false
+    }
+    for i in 0..value.len() {
+        let b = value.byte_at(i)
+        if b == 13 or b == 10 or b == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Checks a network.fetch call `args` for a plugin with `permissions` and
+/// `hosts`, so that whatever is wrong fails here and not in std.http.
+pub fn plan_fetch(granted: List<String>, hosts: List<String>, args: Json) -> Fetch ! String {
+    if not granted.contains("network.fetch") {
+        fail "network.fetch needs the permission network.fetch"
+    }
+    let url = (args.get("url") ?? Json.Null).as_str() else fail "network.fetch needs an http or https url"
+    let host = url_host(url) else fail "{url} isn't an http or https URL"
+    for i in 0..url.len() {
+        if url.byte_at(i) <= 32 or url.byte_at(i) == 127 {
+            fail "a URL can't have spaces or control characters"
+        }
+    }
+    if not host_allowed(hosts, host) {
+        fail "{host} isn't one of the manifest's hosts"
+    }
+    let method = ((args.get("method") ?? Json.Str("GET")).as_str() ?? "GET").to_upper_root()
+    if method != "GET" and method != "POST" and method != "PUT" and method != "PATCH" and method != "DELETE" and method != "HEAD" {
+        fail "network.fetch can't send {method}"
+    }
+    var headers = List<Header>()
+    if let Json.Object(given) = args.get("headers") ?? Json.Null {
+        for (k, v) in given {
+            let value = v.as_str() else fail "header values are text"
+            if not header_ok(k, value) {
+                fail "network.fetch can't set the header {Json.Str(k.copy())}"
+            }
+            headers.push(Header { name: k.copy(), value: value })
+        }
+    }
+    var body = List<u8>()
+    if let text = (args.get("body") ?? Json.Null).as_str() {
+        body = text.to_bytes()
+    }
+    if (method == "GET" or method == "HEAD") and not body.is_empty() {
+        fail "a {method} request has no body"
+    }
+    let timeout = clamp((args.get("timeout_ms") ?? Json.Int(30000)).as_i64() ?? 30000, 100, 60000)
+    return Fetch { method: method, url: url, headers: headers, body: body, timeout_ms: timeout, local: host == "localhost" or host == "127.0.0.1" }
+}
+
+/// Sends a checked network.fetch and waits for its answer.
+fn send_fetch(f: Fetch) -> Reply {
+    var request = http.request(f.method, f.url, f.headers, f.body, u32.wrap(f.timeout_ms), FETCH_LIMIT, redirects: 0, public_only: not f.local)
+    let response = match request.wait() {
+        ok(r) => r,
+        err(e) => return Reply.Failed("the request failed: {e}"),
+    }
+    var out = LinkedMap<String, Json>()
+    out.insert("status", Json.Int(i64(response.status)))
+    var hs = LinkedMap<String, Json>()
+    for h in response.headers {
+        let lower = h.name.to_lower_root()
+        if lower != "set-cookie" {
+            hs.insert(lower, Json.Str(h.value.copy()))
+        }
+    }
+    out.insert("headers", Json.Object(hs))
+    match String.from_utf8(response.body.copy()) {
+        some(text) => out.insert("body", Json.Str(text)),
+        none => out.insert("body_base64", Json.Str(bin.base64(response.body))),
+    }
+    return Reply.Done("{Json.Object(out)}")
+}
+
+// ---------------------------------------------------------------------------
+// What Cinder itself asks: points and capabilities the host registers.
+
+fn register() {
+    _ = bus.offer("host.plugin_off", "host.plugins")
+    for name in ["storage.get", "storage.set", "storage.delete", "storage.keys", "files.read", "files.write", "files.list", "files.delete", "log.write"] {
+        _ = bus.provide(name, "", only_plugins)
+    }
+    _ = bus.provide("network.fetch", "network.fetch", only_plugins)
+    _ = bus.provide("host.start", "", only_plugins)
+    _ = bus.provide("host.cancel", "", only_plugins)
+    _ = bus.provide("settings.schema", "", cinder_settings_schema)
+    _ = bus.provide("settings.get", "", cinder_settings_get)
+    _ = bus.provide("settings.set", "", cinder_settings_set)
+    _ = bus.provide("host.plugins", "host.plugins", host_plugins)
+    _ = bus.provide("host.permissions", "", host_permissions)
+}
+
+/// What a plugin's own capabilities give Cinder, which has none of its own.
+fn only_plugins(c: Call) -> Reply {
+    return Reply.Failed("{c.name} is for plugins; each has its own")
+}
+
+/// The plugin a Cinder-side settings call is about, and its manifest.
+fn settings_target(c: Call) -> (String, PluginManifest) ! String {
+    let args = parse_or_null(c.json.copy())
+    let name = (args.get("plugin") ?? Json.Null).as_str() else fail "{c.name} needs the plugin's name"
+    let m = match load_v3(config_dir(), name) {
+        ok(m) => m,
+        err(e) => fail "{name}: {e}",
+    }
+    return ("{config_dir()}/data/{name}", m)
+}
+
+/// settings.schema `{ plugin }`: the plugin's settings, for its settings page.
+fn cinder_settings_schema(c: Call) -> Reply {
+    return match settings_target(c) {
+        ok((_, m)) => Reply.Done(schema_json(m.settings)),
+        err(why) => Reply.Failed(why),
+    }
+}
+
+/// settings.get `{ plugin, key? }`: every value, or one.
+fn cinder_settings_get(c: Call) -> Reply {
+    let (data, m) = match settings_target(c) {
+        ok(found) => found,
+        err(why) => return Reply.Failed(why),
+    }
+    return settings_get(data, m.settings, parse_or_null(c.json.copy()))
+}
+
+/// settings.set `{ plugin, key, value }`: saves it, and tells the plugin
+/// with a `settings.changed` event `{ key, value }`.
+fn cinder_settings_set(c: Call) -> Reply {
+    let (data, m) = match settings_target(c) {
+        ok(found) => found,
+        err(why) => return Reply.Failed(why),
+    }
+    let reply = settings_set(data, m.settings, parse_or_null(c.json.copy()))
+    if let Done(changed) = reply {
+        _ = bus.tell(m.name, "settings.changed", changed.copy())
+        return Reply.Done(changed)
+    }
+    return reply
+}
+
+fn risk_name(r: host_perms.Risk) -> String {
+    return match r {
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+    }
+}
+
+fn permission_json(name: String) -> Json {
+    var o = LinkedMap<String, Json>()
+    o.insert("name", Json.Str(name.copy()))
+    var described: host_perms.Permission? = host_perms.describe(name)
+    for p in bus.added_permissions() {
+        if p.name == name {
+            described = some(p.copy())
+        }
+    }
+    if let p = described {
+        o.insert("description", Json.Str(p.description.copy()))
+        o.insert("risk", Json.Str(risk_name(p.risk)))
+    } else {
+        o.insert("description", Json.Str("Unknown permission"))
+        o.insert("risk", Json.Str("high"))
+    }
+    return Json.Object(o)
+}
+
+/// Every permission Cinder knows: the catalog and what native plugins added.
+pub fn permissions() -> List<host_perms.Permission> {
+    var out = host_perms.catalog()
+    for p in bus.added_permissions() {
+        if not out.any(|q| q.name == p.name) {
+            out.push(p.copy())
+        }
+    }
+    return out
+}
+
+/// host.permissions: the catalog, for the installer and the Plugins page.
+fn host_permissions(c: Call) -> Reply {
+    _ = c
+    return Reply.Done("{Json.Array(permissions().map(|p| permission_json(p.name)))}")
+}
+
+/// host.plugins: every ABI 3 plugin installed, with what it asks for.
+fn host_plugins(c: Call) -> Reply {
+    _ = c
+    let running = bus.running()
+    var out = List<Json>()
+    for found in plugins_v3(config_dir()) {
+        var o = LinkedMap<String, Json>()
+        o.insert("name", Json.Str(found.name.copy()))
+        o.insert("on", Json.Bool(plugin_on(found.name)))
+        o.insert("running", Json.Bool(running.contains(found.name)))
+        if let m = found.manifest {
+            o.insert("version", Json.Str(m.version.copy()))
+            o.insert("description", Json.Str(m.description.copy()))
+            o.insert("authors", Json.Array(m.authors.map(|a| Json.Str(a.copy()))))
+            o.insert("trust", Json.Str(m.trust.copy()))
+            o.insert("permissions", Json.Array(m.permissions.map(|p| permission_json(p))))
+            o.insert("hosts", Json.Array(m.hosts.map(|h| Json.Str(h.copy()))))
+            o.insert("settings", Json.Bool(not m.settings.is_empty()))
+        } else {
+            o.insert("problem", Json.Str(found.problem.copy()))
+        }
+        out.push(Json.Object(o))
+    }
+    return Reply.Done("{Json.Array(out)}")
+}
+
+@test
+fn paths_and_urls() {
+    for good in ["a.txt", "cache/x-1_2.json", "A/B/C"] {
+        assert(safe_path(good))
+    }
+    for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/", "a b", "a\\b", "~/x"] {
+        assert(not safe_path(bad))
+    }
+    assert(url_host("https://API.example.com/v1?q=1") == some(String("api.example.com")))
+    assert(url_host("http://localhost:8080/x") == some(String("localhost")))
+    assert(url_host("https://user@evil.com/") == none and url_host("ftp://x.com") == none)
+    assert(url_host("https://example.com:99999/") == none and url_host("https:///x") == none)
+}
+
+@test
+fn fetch_checks() ! Error {
+    let perms: List<String> = ["network.fetch"]
+    let hosts: List<String> = ["api.example.com", "127.0.0.1"]
+    let good = try json.parse(#"{"url":"https://api.example.com/v1","method":"post","headers":{"Content-Type":"application/json","X-Key":"a b"},"body":"{}","timeout_ms":5}"#)
+    let f = match plan_fetch(perms, hosts, good) {
+        ok(got) => got,
+        err(why) => panic(why),
+    }
+    assert(f.method == "POST" and f.headers.len() == 2 and f.body.len() == 2 and f.timeout_ms == 100 and not f.local)
+    let local = try json.parse(#"{"url":"http://127.0.0.1:9/x"}"#)
+    if let ok(l) = plan_fetch(perms, hosts, local) {
+        assert(l.local and l.method == "GET")
+    } else {
+        panic("refused a local GET")
+    }
+    if let ok(_) = plan_fetch([], hosts, good) {
+        panic("fetched without the permission")
+    }
+    // Each would have made std.http stop Cinder, or isn't allowed at all.
+    for bad in [#"{"url":"https://other.example.com/"}"#, #"{"url":"https://api.example.com/a b"}"#, #"{"url":"https://api.example.com/\r\nX: y"}"#, #"{"url":"https://api.example.com/","method":"CONNECT"}"#, #"{"url":"https://api.example.com/","method":"G T"}"#, #"{"url":"https://api.example.com/","body":"x"}"#, #"{"url":"https://api.example.com/","method":"HEAD","body":"x"}"#, #"{"url":"https://api.example.com/","headers":{"Connection":"close"}}"#, #"{"url":"https://api.example.com/","headers":{"content-length":"1"}}"#, #"{"url":"https://api.example.com/","headers":{"Transfer-Encoding":"chunked"}}"#, #"{"url":"https://api.example.com/","headers":{"Host":"x"}}"#, #"{"url":"https://api.example.com/","headers":{"Cookie":"a=b"}}"#, #"{"url":"https://api.example.com/","headers":{"":"x"}}"#, #"{"url":"https://api.example.com/","headers":{"A B":"x"}}"#, #"{"url":"https://api.example.com/","headers":{"X":"a\nb"}}"#, #"{"url":"https://api.example.com/","headers":{"X":"a\u0000b"}}"#, #"{"url":"https://api.example.com/","headers":{"X":1}}"#] {
+        if let ok(_) = plan_fetch(perms, hosts, try json.parse(bad)) {
+            panic("allowed {bad}")
+        }
+    }
+    let event = done_json(3, "x.y", Reply.Done("[1]"), false)
+    assert(event == #"{"id":3,"name":"x.y","value":[1]}"#)
+    assert(done_json(4, "x.y", Reply.Done("nope"), false).contains("\"error\""))
+    assert(done_json(5, "x.y", Reply.Failed("no"), false) == #"{"id":5,"name":"x.y","error":"no"}"#)
+    assert(at_once("storage.get") and at_once("host.start") and not at_once("network.fetch"))
+}
+
+@test
+fn reads_empty_files() ! Error {
+    let dir = try fs.temp_dir()
+    try fs.write_text("{dir}/empty", "")
+    try fs.write_text("{dir}/four", "four")
+    assert((try file_bytes("{dir}/empty", 4)).is_empty())
+    assert((try file_bytes("{dir}/four", 4)).len() == 4)
+    if let ok(_) = file_bytes("{dir}/four", 3) {
+        panic("read a file over the limit")
+    }
+    if let ok(_) = file_bytes("{dir}/missing", 4) {
+        panic("read a missing file")
+    }
+    try fs.remove_dir_all(dir)
+}

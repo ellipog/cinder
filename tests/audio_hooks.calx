@@ -1,0 +1,237 @@
+module tests.audio_hooks
+
+// Installs Cinder's audio hooks (native/audio.calx) with the real hook
+// installer (native/hook.calx) on functions shaped like the Phoenix
+// functions they go on in Discord (tests/audio_fakes/fake_setters.c), then
+// calls through them: the engine's device and volume setters, and the
+// per-user volume setter, whose volume a plugin boosts.
+//
+//     calx run -L <folder with libcinder_audio.a and libcinder_host.a> tests/audio_hooks.calx -- /tmp/some-empty-folder
+//
+// Run it from the repository. It builds the stand-ins with cc into that
+// folder.
+
+import std.c.{CLibrary}
+import std.env.{args}
+import std.fs
+import std.json.{Json, parse}
+import std.process.{Command, exit}
+import native.audio.{audio_handlers, start_audio}
+import native.bus
+import native.hook.{CodeArena, Statics, install_hook}
+
+type SetDevice = extern "C" fn(u64, *const u8, u64) -> u64
+type SetVolume = extern "C" fn(u64, f32) -> u64
+type SetUserVolume = extern "C" fn(u64, u64, u64, u32, u32, u8, f32, u64) -> u64
+type Device = extern "C" fn(i32) -> *const u8
+type Volume = extern "C" fn(i32) -> f32
+type Word = extern "C" fn() -> u64
+
+struct Checks {
+    failed: i32,
+}
+
+impl Checks {
+    fn check(mut self, passed: bool, what: String, got: String) {
+        if passed {
+            println("ok    {what}")
+        } else {
+            println("FAIL  {what}: got {got}")
+            self.failed += 1
+        }
+    }
+}
+
+unsafe fn c_text(p: *const u8) -> String {
+    var out = List<u8>()
+    var i: usize = 0
+    while i < 64 {
+        let b = unsafe { p.add(i).read() }
+        if b == 0 {
+            break
+        }
+        out.push(b)
+        i += 1
+    }
+    return String.from_utf8(out) ?? "?"
+}
+
+fn build(dir: String) -> bool {
+    let out = match Command.new("cc").args(["-std=c11", "-O0", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared", "-o", "{dir}/libfake_setters.so", "tests/audio_fakes/fake_setters.c"]).output() {
+        ok(o) => o,
+        err(why) => {
+            eprintln("cc: {why}")
+            return false
+        },
+    }
+    if not out.status.success() {
+        eprintln("cc failed: {out.error_text()}")
+        return false
+    }
+    return true
+}
+
+fn text_of(j: Json, key: String) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? ""
+}
+
+fn number(j: Json, key: String) -> f64 {
+    return (j.get(key) ?? Json.Null).as_f64() ?? -1.0
+}
+
+/// The state `audio.state` gives.
+fn state() -> Json {
+    return match bus.call("audio.state", "\{\}") {
+        ok(t) => match parse(t) {
+            ok(j) => j,
+            err(_) => Json.Null,
+        },
+        err(_) => Json.Null,
+    }
+}
+
+/// The next `audio.*` event a stand-in plugin got, or "".
+fn next_event(jobs: mut Receiver<bus.Job>, slot: i32) -> String {
+    let job = unsafe { jobs.wait_for(1000000000) } else return String()
+    bus.taken(slot)
+    return "{job.name} {job.json}"
+}
+
+fn run(dir: String) -> i32 {
+    var c = Checks { failed: 0 }
+    let lib = match unsafe { CLibrary.open("{dir}/libfake_setters.so") } {
+        ok(l) => l,
+        err(why) => {
+            eprintln("{why}")
+            return 1
+        },
+    }
+    let names = ["fake_set_input_device", "fake_set_output_device", "fake_set_input_volume", "fake_set_output_volume", "fake_set_user_volume"]
+    let roles = ["audio_input_device", "audio_output_device", "audio_input_volume", "audio_output_volume", "user_volume"]
+    var at: List<u64> = []
+    for n in names {
+        at.push(unsafe { u64(lib.symbol(n).addr()) })
+    }
+
+    start_audio("{dir}/audio.log")
+    // A plugin subscribed to what the hooks tell.
+    var jobs = Receiver<bus.Job>()
+    let slot = bus.attach("Listener", [String("audio.devices"), String("audio.volume")], [String("audio.device"), String("audio.volume"), String("audio.user_volume")], jobs.sender())
+    for p in ["audio.device", "audio.volume", "audio.user_volume"] {
+        if let err(why) = bus.subscribe(slot, p) {
+            c.check(false, "subscribes to {p}", why)
+        }
+    }
+
+    // The hooks, as start_hooks installs them from a plan.
+    var arena = match CodeArena.near(at[0] & ~(0xFFFF), 0x100000, 0x10000) {
+        ok(a) => a,
+        err(why) => {
+            eprintln("{why}")
+            return 1
+        },
+    }
+    var statics = match Statics.new(0x1000) {
+        ok(s) => s,
+        err(why) => {
+            eprintln("{why}")
+            return 1
+        },
+    }
+    for i in 0..names.len() {
+        let h = audio_handlers(roles[i], mut statics) else {
+            c.check(false, "has handlers for {roles[i]}", "none")
+            continue
+        }
+        let stack_args: u32 = if roles[i] == "user_volume" { 1 } else { 0 }
+        match install_hook(mut arena, at[i], u64(i), h.0, h.1, h.2, stack_args, false) {
+            ok(_t) => c.check(true, "hooks {names[i]}", String()),
+            err(why) => c.check(false, "hooks {names[i]}", why),
+        }
+    }
+    c.check(audio_handlers("video_engine", mut statics) == none, "leaves other roles alone", "handlers")
+    if let err(why) = arena.seal() {
+        eprintln("{why}")
+        return 1
+    }
+
+    let device = unsafe { lib.symbol("fake_device").to_fn<Device>() }
+    let volume = unsafe { lib.symbol("fake_volume").to_fn<Volume>() }
+    let user = unsafe { lib.symbol("fake_user").to_fn<Word>() }
+    let stack = unsafe { lib.symbol("fake_stack").to_fn<Word>() }
+
+    // Devices: the call goes through unchanged, and the state and event say which.
+    let set_in = unsafe { lib.symbol("fake_set_input_device").to_fn<SetDevice>() }
+    let set_out = unsafe { lib.symbol("fake_set_output_device").to_fn<SetDevice>() }
+    let mic = String("alsa_input.usb-Blue_Yeti").to_bytes()
+    let r = unsafe { set_in(1000, mic.as_ptr(), u64(mic.len())) }
+    c.check(r == 1000 + u64(mic.len()), "the input device call returns as it did", "{r}")
+    let kept_in = unsafe { c_text(device(0)) }
+    c.check(kept_in == "alsa_input.usb-Blue_Yeti", "the input device reaches the engine", kept_in)
+    let ev = next_event(mut jobs, slot)
+    c.check(ev == #"audio.device {"direction":"input","id":"alsa_input.usb-Blue_Yeti"}"#, "tells audio.device", ev)
+    let speakers = String("default").to_bytes()
+    _ = unsafe { set_out(1, speakers.as_ptr(), u64(speakers.len())) }
+    _ = next_event(mut jobs, slot)
+
+    // Volumes.
+    let set_in_vol = unsafe { lib.symbol("fake_set_input_volume").to_fn<SetVolume>() }
+    let set_out_vol = unsafe { lib.symbol("fake_set_output_volume").to_fn<SetVolume>() }
+    _ = unsafe { set_in_vol(1, 85.0) }
+    _ = unsafe { set_out_vol(1, 150.0) }
+    let vin = unsafe { volume(0) }
+    let vout = unsafe { volume(1) }
+    c.check(vin == 85.0 and vout == 150.0, "volumes reach the engine unchanged", "{vin} {vout}")
+    let ev_in = next_event(mut jobs, slot)
+    c.check(ev_in == #"audio.volume {"direction":"input","volume":85.0}"#, "tells audio.volume", ev_in)
+    _ = next_event(mut jobs, slot)
+    let s = state()
+    let input = s.get("input") ?? Json.Null
+    let output = s.get("output") ?? Json.Null
+    c.check(text_of(input, "device") == "alsa_input.usb-Blue_Yeti" and text_of(output, "device") == "default", "audio.state has the devices", "{s}")
+    c.check(number(input, "volume") == 85.0 and number(output, "volume") == 150.0, "audio.state has the volumes", "{s}")
+
+    // Per-user volume: unchanged until a plugin boosts that user.
+    let set_user = unsafe { lib.symbol("fake_set_user_volume").to_fn<SetUserVolume>() }
+    let r2 = unsafe { set_user(1, 2, 42, 3, 4, 5, 50.0, 77) }
+    c.check(r2 == 15, "the user volume call returns as it did", "{r2}")
+    let got = unsafe { volume(2) }
+    c.check(got == 50.0 and unsafe { user() } == 42 and unsafe { stack() } == 77, "an unboosted user's volume reaches the engine", "{got}")
+    let ev_u = next_event(mut jobs, slot)
+    c.check(ev_u == #"audio.user_volume {"user_id":"42","volume":50.0,"applied":50.0}"#, "tells audio.user_volume", ev_u)
+    if let err(why) = bus.call("audio.user_volume.boost", #"{"user_id":"42","factor":3}"#) {
+        c.check(false, "boosts user 42", why)
+    }
+    _ = unsafe { set_user(1, 2, 42, 3, 4, 5, 50.0, 78) }
+    let boosted = unsafe { volume(2) }
+    c.check(boosted == 150.0 and unsafe { stack() } == 78, "a boosted user's volume is multiplied, with the stack argument intact", "{boosted}")
+    let ev_b = next_event(mut jobs, slot)
+    c.check(ev_b == #"audio.user_volume {"user_id":"42","volume":50.0,"applied":150.0}"#, "tells what it applied", ev_b)
+    _ = unsafe { set_user(1, 2, 43, 3, 4, 5, 50.0, 79) }
+    let other = unsafe { volume(2) }
+    c.check(other == 50.0, "other users stay as Discord set them", "{other}")
+    _ = next_event(mut jobs, slot)
+
+    bus.detach(slot)
+    return c.failed
+}
+
+fn main() {
+    let a = args()
+    if a.len() < 1 {
+        eprintln("usage: audio_hooks <empty folder>")
+        exit(2)
+    }
+    let dir = a[0].copy()
+    fs.make_dir_all(dir.copy())!
+    if not build(dir.copy()) {
+        exit(1)
+    }
+    let failed = run(dir)
+    if failed > 0 {
+        println("{failed} failed")
+        exit(1)
+    }
+    println("ok")
+    exit(0)
+}

@@ -1,0 +1,974 @@
+// Installs, updates and removes Cinder. The terminal (cli.calx) and the
+// installer window drive the same steps through `Ui`.
+//
+// The release binary carries its payload after the program itself: an
+// xz-compressed tar of libcinder.so, the plugin worker, Wasmtime and the
+// bundled example, a JSON manifest with each file's SHA-256, and a 32-byte
+// trailer (tools/pack.calx writes it). An install is a folder per release in
+// the data folder, `releases/VERSION-HASH`, with `current` linking to the
+// active one, so a running Discord keeps the files it started with.
+import migration.{bundled, old_core, remove_old_core, retire}
+import native.elf.{file_build_id}
+import native.plan.{PLAN_VERSION}
+import platform.{add_command, add_discord_entry, add_launcher, asset, check_supported, close_phoenix, discord_backup, discord_entry, loaded_release, path_separator, paths, phoenix_copies, phoenix_exe, phoenix_version, prepare_phoenix, remove_command, remove_discord_entry, remove_launcher, remove_phoenix_copies, running_phoenix, target}
+import platform.paths.{Paths, Placed}
+import std.bytes.{hex, u64_le}
+import std.env.{is_elevated, os, variable}
+import std.fs
+import std.hash.{Algorithm, file_digest, sha256}
+import std.http.{Header, get, get_to_file}
+import std.json.{json}
+import std.path.{parent_dir}
+import std.process.{Command, Process, Stdio, current_exe}
+import std.tar.{Tar}
+import std.toml.{toml}
+import std.uuid.{Uuid}
+
+/// Where `update` downloads releases from. CINDER_RELEASE_BASE replaces it,
+/// for tests and mirrors.
+pub const RELEASES: str = "https://github.com/ellipog/cinder/releases/latest/download"
+
+const MAGIC: str = "cinder-payload-1"
+const TRAILER: u64 = 32
+const RECORD: str = "install.toml"
+
+/// What the installer is doing, for a progress line or a window's status.
+pub enum Step {
+    /// Looking at what's installed. The detail is this program's path.
+    Checking
+    /// Copying this program into its release folder, the detail.
+    Copying
+    /// Unpacking the files the detail names.
+    Unpacking
+    /// Checking the unpacked files, or the bundled plugin.
+    Verifying
+    /// Added the command or launcher entry at the detail, or brought it up to
+    /// date. Reported only when it changed.
+    Linking
+    /// Asking Phoenix to quit and waiting for it.
+    Closing
+    /// Finding Discord's UI in the Phoenix executable at the detail, which
+    /// Discord's next start would otherwise wait for.
+    Reading
+    /// Removing an older install, at the detail.
+    Migrating
+    /// Removing what install made, at the detail.
+    Removing
+    /// Downloading the detail, a URL.
+    Downloading
+    /// Starting Discord with Cinder.
+    Opening
+}
+
+/// A yes or no question for the user.
+pub enum Question {
+    /// Phoenix is open without this Cinder. Close it now, so the next start loads Cinder?
+    ClosePhoenix
+}
+
+/// Whoever runs the installer: the terminal, or the installer window.
+pub interface Ui {
+    /// A step has started.
+    fn step(self, step: Step, detail: String)
+    /// The answer to a question. False is no.
+    fn ask(self, question: Question) -> bool
+    /// Something the user should know: what was left in place, and why.
+    fn note(self, text: String)
+}
+
+@json
+struct Packed {
+    name: String
+    sha256: String
+    mode: u32
+}
+
+@json
+struct Manifest {
+    version: String
+    archive: String
+    files: List<Packed>
+}
+
+/// What a release binary carries.
+pub struct Payload {
+    pub version: String
+    manifest: Manifest
+    exe: String
+    from: u64
+    len: u64
+}
+
+/// The payload at the end of the program at `exe`, or `none` for a build
+/// without one, such as a debug build.
+pub fn payload(exe: String) -> Payload? ! Error {
+    let size = (try fs.metadata(exe)).size
+    if size < TRAILER {
+        return none
+    }
+    let tail = try fs.read_part(exe, size - TRAILER, 32)
+    if tail.len() != 32 or String.from_utf8(tail[..16]) != some(String(MAGIC)) {
+        return none
+    }
+    let len = u64_le(tail, 16)
+    let manifest_len = u64_le(tail, 24)
+    if len > size or manifest_len > size - len or len + manifest_len > size - TRAILER {
+        fail "This program's payload is damaged. Download Cinder again."
+    }
+    let manifest_from = size - TRAILER - manifest_len
+    let text = String.from_utf8(try fs.read_part(exe, manifest_from, usize.wrap(manifest_len))) else fail "This program's payload is damaged. Download Cinder again."
+    let manifest = try Manifest.from_json_text(text)
+    return some(Payload { version: manifest.version.copy(), manifest: manifest, exe: exe.copy(), from: manifest_from - len, len: len })
+}
+
+/// This program's version: its payload's, or `dev` for a build without one.
+pub fn version() -> String {
+    return match payload(current_exe()) {
+        ok(found) => if let p = found { p.version } else { String("dev") },
+        err(_) => String("dev"),
+    }
+}
+
+fn digest(path: String) -> String ! Error {
+    return hex(try file_digest(Algorithm.Sha256, path))
+}
+
+fn release_id(release: String, exe_hash: String) -> String ! Error {
+    var valid = not release.is_empty() and release.len() <= 64 and release != "." and release != ".."
+    for c in release.chars() {
+        let letter = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')
+        if not (letter or c == '.' or c == '-' or c == '+' or c == '_') {
+            valid = false
+        }
+    }
+    if not valid {
+        fail "Invalid version in the payload: {release}"
+    }
+    return "{release}-{exe_hash[..12]}"
+}
+
+@toml
+struct Record {
+    version: String
+    release: String
+    command: String?
+    launcher: String?
+}
+
+fn read_record(data: String) -> Record? ! Error {
+    let path = "{data}/{RECORD}"
+    if (try fs.kind(path)) != some(fs.Kind.File) {
+        return none
+    }
+    let text = try fs.read_text(path) else return none
+    return match Record.from_toml_text(text) {
+        ok(record) => some(record),
+        err(_) => none,
+    }
+}
+
+fn write_record(data: String, record: Record) ! Error {
+    let pending = "{data}/.{RECORD}.{Uuid.random()}"
+    try fs.write_text(pending, record.to_toml_text())
+    if let err(reason) = fs.rename(pending, "{data}/{RECORD}") {
+        try fs.remove_file(pending)
+        fail reason
+    }
+}
+
+/// The release `current` links to.
+fn current_release(data: String) -> String? {
+    let link = match fs.read_link("{data}/current") {
+        ok(found) => found,
+        err(_) => return none,
+    }
+    let entry = link else return none
+    if not entry.target.starts_with("releases/") {
+        return none
+    }
+    return some(entry.target.trim_prefix("releases/").copy())
+}
+
+/// The installed version, or `none` when Cinder isn't installed, for the
+/// installer window's first screen.
+pub fn installed_version() -> String? {
+    let p = match paths() {
+        ok(found) => found,
+        err(_) => return none,
+    }
+    return match read_record(p.data) {
+        ok(found) => if let r = found { some(r.version) } else { none },
+        err(_) => none,
+    }
+}
+
+/// Whether the release folder holds this program and every payload file, unchanged.
+fn intact(dir: String, pack: Payload, exe_hash: String) -> bool ! Error {
+    if (try fs.kind(dir)) != some(fs.Kind.Dir) {
+        return false
+    }
+    let program = "{dir}/cinder"
+    if (try fs.kind(program)) != some(fs.Kind.File) or (try digest(program)) != exe_hash {
+        return false
+    }
+    for file in pack.manifest.files {
+        let path = "{dir}/{file.name}"
+        if (try fs.kind(path)) != some(fs.Kind.File) {
+            return false
+        }
+        if (try fs.metadata(path)).mode & 0o777 != file.mode or (try digest(path)) != file.sha256 {
+            return false
+        }
+    }
+    return true
+}
+
+fn names(pack: Payload) -> String {
+    var shown = List<String>()
+    for file in pack.manifest.files {
+        let name = file.name.split("/")
+        shown.push(name[name.len() - 1].copy())
+    }
+    return shown.join(", ")
+}
+
+/// Runs the bundled accent plugin from the release in `dir` with an empty
+/// profile, never the user's grants.
+fn check_plugin(dir: String) ! Error {
+    // Next to the release, not in TMPDIR: prune removes it if this stops halfway.
+    let releases = parent_dir(dir) else fail "Invalid release folder."
+    let profile = "{releases}/.check.{Uuid.random()}"
+    try fs.make_dir(profile)
+    let cmd = Command.new("{dir}/cinder").env_clear().env("HOME", profile).env("PATH", "/usr/bin:/bin")
+    let result = match cmd.arg("--plugins").stdin(Stdio.Null).timeout(10000).output() {
+        ok(output) => output,
+        err(reason) => {
+            try fs.remove_dir_all(profile)
+            fail reason
+        },
+    }
+    try fs.remove_dir_all(profile)
+    if not result.status.success() {
+        fail "The bundled plugin couldn't run. Check that prlimit is installed. {result.error_text().trim()}"
+    }
+}
+
+fn unpack<U: Ui>(ui: U, dir: String, pack: Payload, exe_hash: String) ! Error {
+    try fs.copy(pack.exe, "{dir}/cinder")
+    try fs.set_mode("{dir}/cinder", 0o755)
+    ui.step(Step.Unpacking, names(pack))
+    let bytes = try fs.read_part(pack.exe, pack.from, usize.wrap(pack.len))
+    if u64(bytes.len()) != pack.len or hex(sha256(bytes)) != pack.manifest.archive {
+        fail "This program's payload is damaged. Download Cinder again."
+    }
+    let archive = try Tar.open(bytes)
+    for file in pack.manifest.files {
+        if file.name.starts_with("/") or file.name.contains("..") or file.name == "cinder" {
+            fail "Invalid file in the payload: {file.name}"
+        }
+        let content = try archive.read_named(file.name)
+        if hex(sha256(content)) != file.sha256 {
+            fail "{file.name} in the payload is damaged. Download Cinder again."
+        }
+        let path = "{dir}/{file.name}"
+        let folder = parent_dir(path) else fail "Invalid file in the payload: {file.name}"
+        try fs.make_dir_all(folder)
+        try fs.write(path, content)
+        try fs.set_mode(path, file.mode)
+    }
+    ui.step(Step.Verifying, "files")
+    if not (try intact(dir, pack, exe_hash)) {
+        fail "The unpacked files don't match the payload. Check that there's room on the disk."
+    }
+    ui.step(Step.Verifying, "the bundled plugin")
+    try check_plugin(dir)
+}
+
+/// Makes the release folder `releases/ID` from this program and its payload,
+/// replacing a damaged one.
+fn make_release<U: Ui>(ui: U, data: String, id: String, pack: Payload, exe_hash: String) ! Error {
+    let releases = "{data}/releases"
+    let release = "{releases}/{id}"
+    let staging = "{releases}/.{id}.{Uuid.random()}"
+    ui.step(Step.Copying, release)
+    try fs.make_dir(staging)
+    if let err(reason) = unpack(ui, staging, pack, exe_hash) {
+        try fs.remove_dir_all(staging)
+        fail reason
+    }
+    if (try fs.kind(release)) == none {
+        try fs.rename(staging, release)
+        return
+    }
+    let damaged = "{releases}/.{id}.old.{Uuid.random()}"
+    try fs.rename(release, damaged)
+    try fs.rename(staging, release)
+    try fs.remove_dir_all(damaged)
+}
+
+/// Points `current` at `releases/ID` in one step.
+fn activate(data: String, id: String) ! Error {
+    let pending = "{data}/.current.{Uuid.random()}"
+    try fs.make_link("releases/{id}", pending)
+    if let err(reason) = fs.rename(pending, "{data}/current") {
+        try fs.remove_file(pending)
+        fail reason
+    }
+}
+
+/// Removes release folders other than those in `keep`, and what failed
+/// installs left.
+fn prune(data: String, keep: List<String>) ! Error {
+    let releases = "{data}/releases"
+    for name in try fs.list(releases) {
+        if keep.contains(name) or name.is_empty() {
+            continue
+        }
+        let path = "{releases}/{name}"
+        if (try fs.kind(path)) == some(fs.Kind.Dir) {
+            try fs.remove_dir_all(path)
+        }
+    }
+}
+
+/// Whether `dir` is one of the folders in PATH.
+fn on_path(dir: String) -> bool {
+    let path = variable("PATH") ?? String()
+    return path.split(path_separator()).any(|entry| entry == dir or entry == "{dir}/")
+}
+
+/// What `install` did.
+pub struct Installed {
+    pub version: String
+    /// The release folder.
+    pub release: String
+    /// The installed program, through `current`, for `launch`.
+    pub program: String
+    /// False when this release was installed and intact already.
+    pub changed: bool
+    /// The `cinder` command, if install put it in place.
+    pub command: String?
+    /// Whether the command's folder is in PATH.
+    pub on_path: bool
+    /// The launcher entry, if install put it in place.
+    pub launcher: String?
+    /// Phoenix is still open without this release, so it loads Cinder only after a restart.
+    pub phoenix_open: bool
+}
+
+fn phoenix_client<U: Ui>(ui: U, home: String) -> Process? {
+    return match running_phoenix(home) {
+        ok(client) => client,
+        err(reason) => {
+            ui.note("{reason}")
+            none
+        },
+    }
+}
+
+/// Tells `ui` what adding the entry at `path` did, and gives whether it's
+/// Cinder's now.
+fn placed<U: Ui>(ui: U, path: String, result: Placed) -> bool {
+    match result {
+        Placed.Added => ui.step(Step.Linking, path),
+        Placed.Kept => {},
+        Placed.Blocked => {
+            ui.note("Left {path} in place: Cinder didn't make it.")
+            return false
+        },
+    }
+    return true
+}
+
+/// Writes the plan for the installed Phoenix, as Discord's first start with
+/// this release would, so that start doesn't wait for it. A plan that can't
+/// be written here is left to that start.
+fn prepare_plan<U: Ui>(ui: U, p: Paths, release: String) {
+    let exe = phoenix_exe(p.home) else return
+    let build = match file_build_id(exe.copy()) {
+        ok(b) => b,
+        err(_) => return,
+    }
+    let dir = "{p.cache}/plans"
+    let out = "{dir}/{build}.v{PLAN_VERSION}.toml"
+    if fs.exists(out.copy()) {
+        return
+    }
+    ui.step(Step.Reading, exe.copy())
+    if let err(_) = fs.make_dir_all(dir) {
+        return
+    }
+    let cmd = Command.new("{release}/cinder").args(["locate", exe, out]).timeout(60000)
+    if let err(_) = cmd.stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).status() {
+        return
+    }
+}
+
+fn install_locked<U: Ui>(ui: U, p: Paths, pack: Payload) -> Installed ! Error {
+    let exe_hash = try digest(pack.exe)
+    let id = try release_id(pack.version, exe_hash)
+    let release = "{p.data}/releases/{id}"
+    let previous = current_release(p.data)
+    let base = parent_dir(p.data) else fail "Invalid data folder."
+    let ready = try intact(release, pack, exe_hash)
+    let sunbird = if os() != "linux" {
+        false
+    } else {
+        match bundled(base) {
+            ok(found) => found,
+            err(reason) => {
+                ui.note("{reason}")
+                false
+            },
+        }
+    }
+    // Ask first, then close Phoenix once the new files are in place.
+    var close: Process? = none
+    var found: Process? = none
+    // When it can't tell which Phoenix is open, it leaves every file an open
+    // Discord may be using.
+    var unsure = false
+    match running_phoenix(p.home) {
+        ok(client) => {
+            found = client
+        },
+        err(reason) => {
+            ui.note("{reason}")
+            unsure = true
+        },
+    }
+    var open = unsure
+    var in_use: String? = none
+    if let client = found {
+        let loaded = loaded_release(client.id())
+        if loaded != some(release.copy()) or sunbird {
+            if ui.ask(Question.ClosePhoenix) {
+                close = some(client)
+            } else {
+                open = true
+                in_use = loaded
+            }
+        }
+    }
+    if not ready {
+        try make_release(ui, p.data, id, pack, exe_hash)
+    }
+    if let client = close {
+        ui.step(Step.Closing, "")
+        try close_phoenix(p.home, client)
+    }
+    try activate(p.data, id)
+    prepare_plan(ui, p, release.copy())
+    // Older installers' files, before the launcher entry they may share a name with.
+    if sunbird {
+        let host = "{base}/cinder/sunbird-0.8.4"
+        if open {
+            ui.note("Left the old Sunbird-based install at {host} while Phoenix is open. Quit Discord and run `cinder install` again to remove it.")
+        } else {
+            ui.step(Step.Migrating, host)
+            try retire(p.home, base)
+        }
+    }
+    if os() == "linux" {
+        let old = try old_core(p.home, base)
+        if let dir = old.releases.copy() ?? old.command.copy() {
+            if unsure or (in_use.copy() ?? String()).starts_with("{base}/cinder/core/") {
+                ui.note("Left the old install at {base}/cinder/core while Discord may be using it. Quit Discord and run `cinder install` again to remove it.")
+            } else {
+                ui.step(Step.Migrating, dir)
+                try remove_old_core(old)
+            }
+        }
+    }
+    let launcher = placed(ui, p.launcher, try add_launcher(p))
+    let entry = discord_entry(p)
+    if not entry.is_empty() {
+        let added = try add_discord_entry(p)
+        if added.1 {
+            ui.note("Moved your {entry} to {discord_backup(p)}. `cinder uninstall` puts it back.")
+        }
+        _ = placed(ui, entry, added.0)
+    }
+    let command = placed(ui, p.command, try add_command(p))
+    let record = Record {
+        version: pack.version.copy(),
+        release: id.copy(),
+        command: if command { some(p.command.copy()) } else { none },
+        launcher: if launcher { some(p.launcher.copy()) } else { none },
+    }
+    try write_record(p.data, record)
+    let changed = not ready or previous != some(id.copy())
+    var keep: List<String> = [id.copy()]
+    if let old = previous {
+        keep.push(old)
+    }
+    if let dir = in_use {
+        if dir.starts_with("{p.data}/releases/") {
+            keep.push(dir.trim_prefix("{p.data}/releases/").copy())
+        }
+    }
+    if not unsure {
+        try prune(p.data, keep)
+    }
+    if let text = prepare_phoenix(p) {
+        ui.note(text)
+    }
+    let bin = parent_dir(p.command) ?? String()
+    return Installed {
+        version: pack.version.copy(),
+        release: release,
+        program: "{p.data}/current/cinder",
+        changed: changed,
+        command: if command { some(p.command.copy()) } else { none },
+        on_path: on_path(bin),
+        launcher: if launcher { some(p.launcher.copy()) } else { none },
+        phoenix_open: open,
+    }
+}
+
+fn check_user() ! Error {
+    try check_supported()
+    if is_elevated() {
+        fail "Run Cinder as your own user, not as root."
+    }
+}
+
+/// Installs this program and its payload, or repairs and updates an install
+/// in place. Running it again with the same program changes nothing.
+pub fn install<U: Ui>(ui: U) -> Installed ! Error {
+    try check_user()
+    let p = try paths()
+    let exe = current_exe()
+    ui.step(Step.Checking, exe.copy())
+    let pack = try payload(exe) else fail "This build of Cinder has nothing to install. Use a release, or build one with `make dist`."
+    try fs.make_dir_all("{p.data}/releases")
+    let lock = try fs.try_lock("{p.data}/install.lock", []) else fail "Another Cinder install is running."
+    let done = match install_locked(ui, p, pack) {
+        ok(result) => result,
+        err(reason) => {
+            try lock.release()
+            fail reason
+        },
+    }
+    try lock.release()
+    return done
+}
+
+fn remove_if(path: String, kind: fs.Kind) ! Error {
+    if (try fs.kind(path)) == some(kind) {
+        if kind == fs.Kind.Dir {
+            try fs.remove_dir_all(path)
+        } else {
+            try fs.remove_file(path)
+        }
+    }
+}
+
+/// The config folder Cinder uses when CINDER_CONFIG doesn't name another.
+fn default_config(home: String) -> String {
+    let base = variable("XDG_CONFIG_HOME") ?? String()
+    return if base.starts_with("/") { "{base}/cinder" } else { "{home}/.config/cinder" }
+}
+
+fn purge<U: Ui>(ui: U, p: Paths) ! Error {
+    let config = default_config(p.home)
+    if p.config != config {
+        ui.note("Left {p.config} in place: CINDER_CONFIG names it.")
+    }
+    for dir in [config, p.cache.copy()] {
+        let kind = try fs.kind(dir) else continue
+        if kind != fs.Kind.Dir {
+            ui.note("Left {dir} in place: it isn't a folder.")
+            continue
+        }
+        ui.step(Step.Removing, dir.copy())
+        try fs.remove_dir_all(dir)
+    }
+}
+
+/// Removes what `install` made. With `purge`, also the user's config,
+/// plugins and Cinder's cache.
+pub fn uninstall<U: Ui>(ui: U, purge_all: bool) -> bool ! Error {
+    try check_user()
+    let p = try paths()
+    let record = try read_record(p.data)
+    let found = record != none or (try fs.kind("{p.data}/current")) != none or (try fs.kind("{p.data}/releases")) != none
+    if found {
+        let lock = try fs.try_lock("{p.data}/install.lock", []) else fail "A Cinder install is running."
+        if let err(reason) = remove_install(ui, p) {
+            try lock.release()
+            fail reason
+        }
+        try lock.release()
+        try remove_if("{p.data}/install.lock", fs.Kind.File)
+        // An older installer's empty lock is all that can be left.
+        let lock_file = "{p.data}/setup.lock"
+        if (try fs.kind(lock_file)) == some(fs.Kind.File) and (try fs.metadata(lock_file)).size == 0 {
+            try fs.remove_file(lock_file)
+        }
+        if (try fs.list(p.data)).is_empty() {
+            try fs.remove_dir(p.data)
+        } else {
+            ui.note("Left {p.data} in place: it has files Cinder's installer didn't make.")
+        }
+    }
+    if purge_all {
+        try purge(ui, p)
+    }
+    return found
+}
+
+fn remove_install<U: Ui>(ui: U, p: Paths) ! Error {
+    if let dir = phoenix_copies(p) {
+        ui.step(Step.Removing, dir.copy())
+        try remove_phoenix_copies(p)
+    }
+    if let client = phoenix_client(ui, p.home) {
+        if let dir = loaded_release(client.id()) {
+            if dir.starts_with("{p.data}/") {
+                ui.note("Discord keeps Cinder loaded until it restarts.")
+            }
+        }
+    }
+    if (try fs.kind(p.launcher)) != none {
+        ui.step(Step.Removing, p.launcher)
+        if not (try remove_launcher(p)) {
+            ui.note("Left {p.launcher} in place: Cinder didn't make it.")
+        }
+    }
+    let entry = discord_entry(p)
+    if not entry.is_empty() and (try remove_discord_entry(p)) {
+        ui.step(Step.Removing, entry)
+    }
+    if (try fs.kind(p.command)) != none {
+        ui.step(Step.Removing, p.command)
+        if not (try remove_command(p)) {
+            ui.note("Left {p.command} in place: Cinder didn't make it.")
+        }
+    }
+    ui.step(Step.Removing, p.data)
+    try remove_if("{p.data}/current", fs.Kind.Link)
+    try remove_if("{p.data}/releases", fs.Kind.Dir)
+    try remove_if("{p.data}/downloads", fs.Kind.Dir)
+    try remove_if("{p.data}/{RECORD}", fs.Kind.File)
+}
+
+/// Lines for `cinder status`: what each thing is, and its state.
+pub fn status() -> List<(String, String)> {
+    var lines = List<(String, String)>()
+    let exe = current_exe()
+    lines.push((String("Cinder"), "{version()} ({exe})"))
+    if let err(reason) = check_supported() {
+        lines.push((String("Installed"), "{reason}"))
+        return lines
+    }
+    let p = match paths() {
+        ok(found) => found,
+        err(reason) => {
+            lines.push((String("Installed"), "{reason}"))
+            return lines
+        },
+    }
+    let record = match read_record(p.data) {
+        ok(found) => found,
+        err(_) => none,
+    }
+    if let r = record {
+        let release = "{p.data}/releases/{r.release}"
+        let state = if current_release(p.data) == some(r.release.copy()) and fs.is_file("{release}/cinder") { "" } else { ", but its files are missing: run `cinder install`" }
+        lines.push((String("Installed"), "{r.version} in {release}{state}"))
+        lines.push((String("Command"), r.command ?? String("not added")))
+        lines.push((String("Launcher entry"), r.launcher ?? String("not added")))
+        let entry = discord_entry(p)
+        if not entry.is_empty() {
+            let text = match fs.read_text(entry) {
+                ok(t) => t ?? String(),
+                err(_) => String(),
+            }
+            let owner = if text.contains("\nX-Cinder=true\n") { entry.copy() } else { String("Discord's own, so Discord opens without Cinder") }
+            lines.push((String("Discord entry"), owner))
+        }
+    } else {
+        lines.push((String("Installed"), String("no")))
+    }
+    let phoenix = match phoenix_version(p.home) {
+        ok(found) => found,
+        err(reason) => "not found: {reason}",
+    }
+    lines.push((String("Phoenix"), phoenix))
+    let running = match running_phoenix(p.home) {
+        ok(client) => if let c = client {
+            if let dir = loaded_release(c.id()) { "yes, with Cinder from {dir}" } else { String("yes, without Cinder") }
+        } else {
+            String("no")
+        },
+        err(reason) => "{reason}",
+    }
+    lines.push((String("Phoenix running"), running))
+    return lines
+}
+
+fn release_base() -> String {
+    let base = variable("CINDER_RELEASE_BASE") ?? String(RELEASES)
+    return base.trim_suffix("/").copy()
+}
+
+const AGENT: str = "cinder-installer"
+
+/// The SHA-256 SHA256SUMS lists for `name`.
+fn listed(sums: String, name: String) -> String? {
+    for line in sums.lines() {
+        let parts = line.trim().split_whitespace()
+        if parts.len() == 2 and parts[1].trim_prefix("*") == name and parts[0].len() == 64 {
+            return some(parts[0].to_lower_root())
+        }
+    }
+    return none
+}
+
+fn not_available() -> String {
+    return "Cinder isn't available for {target()} yet."
+}
+
+/// Downloads the latest release for this system, checks it against the
+/// release's SHA256SUMS, and installs it with `cinder install`. A copy of
+/// Cinder outside its install is replaced too. Gives false when this program
+/// is the latest release already.
+pub fn update<U: Ui>(ui: U, yes: bool) -> bool ! Error {
+    try check_user()
+    let p = try paths()
+    let base = release_base()
+    let name = asset()
+    let headers: List<Header> = [Header { name: "User-Agent", value: AGENT }]
+    ui.step(Step.Downloading, "{base}/SHA256SUMS")
+    var sums_request = get("{base}/SHA256SUMS", headers.copy(), 60000, 1048576)
+    let sums_response = try sums_request.wait()
+    if sums_response.status == 404 {
+        fail "No Cinder release found at {base}."
+    }
+    if sums_response.status != 200 {
+        fail "Couldn't download {base}/SHA256SUMS: HTTP {sums_response.status}."
+    }
+    let sums = String.from_utf8(sums_response.body) else fail "SHA256SUMS isn't text."
+    let want = listed(sums, name) else fail not_available()
+    let exe = current_exe()
+    if want == (try digest(exe)) and (try read_record(p.data)) != none {
+        ui.note("Cinder {version()} is the latest release.")
+        return false
+    }
+    let downloads = "{p.data}/downloads"
+    let dir = "{downloads}/{Uuid.random()}"
+    try fs.make_dir_all(dir)
+    let failure: String? = match fetch_and_install(ui, base, name, want, dir, headers, yes) {
+        ok => none,
+        err(reason) => some("{reason}"),
+    }
+    try fs.remove_dir_all(dir)
+    if (try fs.list(downloads)).is_empty() {
+        try fs.remove_dir(downloads)
+    }
+    if let reason = failure {
+        fail reason
+    }
+    return true
+}
+
+/// What `cinder update --check` finds.
+@toml
+pub struct Check {
+    /// This program's version, and the latest release's, or "" when only
+    /// GitHub's description of the release says it.
+    pub current: String
+    pub latest: String
+    /// Whether the latest release for this system isn't this program.
+    pub update: bool
+    /// What's new in the latest release, a line each.
+    pub notes: List<String>
+}
+
+/// GitHub's description of a release.
+@json
+struct Described {
+    tag_name: String
+    body: String?
+}
+
+/// Where GitHub describes the latest release.
+const LATEST: str = "https://api.github.com/repos/ellipog/cinder/releases/latest"
+/// The most lines of notes kept.
+const NOTES: usize = 6
+
+/// Whether the latest release for this system is newer than this program,
+/// from its SHA256SUMS, without downloading it. Its version and notes come
+/// from GitHub, when the releases are GitHub's.
+pub fn check_update() -> Check ! Error {
+    let base = release_base()
+    let headers: List<Header> = [Header { name: "User-Agent", value: AGENT }]
+    var sums_request = get("{base}/SHA256SUMS", headers.copy(), 60000, 1048576)
+    let sums_response = try sums_request.wait()
+    if sums_response.status == 404 {
+        fail "No Cinder release found at {base}."
+    }
+    if sums_response.status != 200 {
+        fail "Couldn't download {base}/SHA256SUMS: HTTP {sums_response.status}."
+    }
+    let sums = String.from_utf8(sums_response.body) else fail "SHA256SUMS isn't text."
+    let want = listed(sums, asset()) else fail not_available()
+    var check = Check { current: version(), latest: String(), update: want != (try digest(current_exe())), notes: [] }
+    if base != RELEASES {
+        return check
+    }
+    var api = headers.copy()
+    api.push(Header { name: "Accept", value: "application/vnd.github+json" })
+    var request = get(String(LATEST), api, 30000, 1048576)
+    let response = match request.wait() {
+        ok(r) => r,
+        err(_) => return check,
+    }
+    if response.status != 200 {
+        return check
+    }
+    let text = String.from_utf8(response.body) else return check
+    let described = match Described.from_json_text(text) {
+        ok(d) => d,
+        err(_) => return check,
+    }
+    check.latest = described.tag_name.trim_prefix("v").copy()
+    check.notes = note_lines(described.body ?? String())
+    // A build of the latest version made elsewhere isn't an update.
+    if check.latest == check.current {
+        check.update = false
+    }
+    return check
+}
+
+/// The points of a release's notes: its list items, or its lines when it
+/// has none, without headings, Markdown's marks or GitHub's credits.
+fn note_lines(body: String) -> List<String> {
+    var items: List<String> = []
+    var lines: List<String> = []
+    for raw in body.lines() {
+        let l = raw.trim().replace("**", "").replace("`", "")
+        if l.is_empty() or l.starts_with("#") or l.starts_with("Full Changelog") {
+            continue
+        }
+        if l.starts_with("- ") or l.starts_with("* ") {
+            var item = l[2..].trim().copy()
+            if let (said, _) = item.split_once(" by @") {
+                item = said
+            }
+            if items.len() < NOTES {
+                items.push(item)
+            }
+        } else if lines.len() < NOTES {
+            lines.push(l)
+        }
+    }
+    return if items.is_empty() { lines } else { items }
+}
+
+fn fetch_and_install<U: Ui>(ui: U, base: String, name: String, want: String, dir: String, headers: List<Header>, yes: bool) ! Error {
+    let file = "{dir}/{name}"
+    ui.step(Step.Downloading, "{base}/{name}")
+    var request = get_to_file("{base}/{name}", headers, file, 900000, read_timeout_ms: 60000)
+    let response = try request.wait()
+    if response.status == 404 {
+        fail not_available()
+    }
+    if response.status != 200 {
+        fail "Couldn't download {base}/{name}: HTTP {response.status}."
+    }
+    ui.step(Step.Verifying, "the download against SHA256SUMS")
+    if (try digest(file)) != want {
+        fail "The download doesn't match SHA256SUMS. Nothing was changed."
+    }
+    try fs.set_mode(file, 0o755)
+    let exe = current_exe()
+    let p = try paths()
+    if not exe.starts_with("{p.data}/") {
+        // A copy run from elsewhere, such as Downloads: replace it in one step.
+        let folder = parent_dir(exe) ?? String(".")
+        let pending = "{folder}/.cinder-update.{Uuid.random()}"
+        match fs.copy(file, pending) {
+            ok => {
+                if let err(reason) = fs.rename(pending, exe) {
+                    try fs.remove_file(pending)
+                    ui.note("Couldn't replace {exe}: {reason}")
+                }
+            },
+            err(reason) => ui.note("Couldn't replace {exe}: {reason}"),
+        }
+    }
+    var cmd = Command.new(file).arg("install")
+    if yes {
+        cmd = cmd.arg("--yes")
+    }
+    if not (try cmd.status()).success() {
+        fail "The new release didn't install. The installed Cinder hasn't changed."
+    }
+}
+
+/// What `open_discord` did.
+pub enum Opened {
+    /// Started Discord with Cinder.
+    Started
+    /// Discord was open with Cinder already.
+    AlreadyOpen
+    /// Discord is open without Cinder, and the user chose to keep it open.
+    LeftOpen
+}
+
+/// Starts Discord with the installed Cinder. A Phoenix that's open without
+/// Cinder closes first if the user agrees.
+pub fn open_discord<U: Ui>(ui: U) -> Opened ! Error {
+    try check_user()
+    let p = try paths()
+    if let client = try running_phoenix(p.home) {
+        if loaded_release(client.id()) != none {
+            return Opened.AlreadyOpen
+        }
+        if not ui.ask(Question.ClosePhoenix) {
+            return Opened.LeftOpen
+        }
+        ui.step(Step.Closing, "")
+        try close_phoenix(p.home, client)
+    }
+    ui.step(Step.Opening, "")
+    let exe = if os() == "windows" { "{p.data}\\current\\cinder.exe" } else { "{p.data}/current/cinder" }
+    let result = try Command.new(exe).arg("launch").stdin(Stdio.Null).timeout(10000).output()
+    if not result.status.success() {
+        fail "Couldn't start Discord. {result.error_text().trim()}"
+    }
+    return Opened.Started
+}
+
+@test
+fn reads_sha256sums() {
+    let sums = "AB{"0".repeat(62)}  cinder-linux-x86_64\n{"1".repeat(64)} *cinder-windows-x86_64.exe\nbad line\n"
+    assert(listed(sums, "cinder-linux-x86_64") == some("ab{"0".repeat(62)}"))
+    assert(listed(sums, "cinder-windows-x86_64.exe") == some("1".repeat(64)))
+    assert(listed(sums, "cinder-macos-arm64") == none)
+}
+
+@test
+fn reads_release_notes() ! Error {
+    let body = "## What's Changed\n* Add **Experiments** page by @someone in https://github.com/x/y/pull/3\n- Fix `update` on Windows\r\n\n**Full Changelog**: https://github.com/x/y/compare/v0.1.0...v0.2.0\n"
+    assert(note_lines(body) == [String("Add Experiments page"), String("Fix update on Windows")])
+    assert(note_lines("Plugins load faster.\n\nThemes work again.") == [String("Plugins load faster."), String("Themes work again.")])
+    assert(note_lines("").is_empty())
+    let d = try Described.from_json_text(#"{"tag_name": "v0.2.0", "body": null, "assets": []}"#)
+    assert(d.tag_name == "v0.2.0" and d.body == none)
+    let text = Check { current: "0.1.0", latest: "0.2.0", update: true, notes: [String("a \"b\"")] }.to_toml_text()
+    let back = try Check.from_toml_text(text)
+    assert(back.latest == "0.2.0" and back.update and back.notes == [String("a \"b\"")])
+}
+
+@test
+fn release_ids_are_folder_names() ! Error {
+    assert((try release_id("0.1.0", "0123456789abcdef")) == "0.1.0-0123456789ab")
+    for bad in ["", "../x", "a/b", "1 2"] {
+        if let ok(_) = release_id(bad, "0123456789abcdef") {
+            fail "accepted {bad}"
+        }
+    }
+}

@@ -1,0 +1,1307 @@
+module native.ui_mount
+
+// Plugin UI at its mount points: the state every hook reaches, the two
+// worker threads that ask plugins (trees and events), and the mount code
+// for menus, composer buttons and views. docs/plugins/ui.md is the contract.
+//
+// The state is a Box whose address sits behind a lock in native/ui_core.c.
+// The main thread only tries the lock, so a frame never waits on a worker;
+// workers hold it only to read or write the state, never across a bus call.
+
+import native.app.{current_channel}
+import native.bus
+import native.composer.{FROM_COMPOSER, PLUGIN_RC_DATA, PluginItem, PluginMenu, composer_close_items, composer_drop_weak, composer_insert, composer_menu_pane, composer_open_items, composer_plugin_rc}
+import native.discord.{ButtonSpec, Element, Gpui, Menu, PAYLOAD_WORDS, Scratch, Text, call3, call4}
+import native.dispatch.{MainPoster, main_poster}
+import native.hook.{Statics, peek}
+import native.media_target.{MediaOffsets, MenuTarget, menu_targets, read_media_offsets}
+import native.ui_render.{ID_STRIDE, Kit, MAGIC, paint_items, paint_layers}
+import native.ui_settings.{SETTINGS_PLUGIN, setting_change, settings_page_text}
+import native.ui_state.{Clicking, HANDLERS, Handler, Item, NEW, READY, Toast, Ui, answer, clicking, compose, event_value, fixture_items, fixture_reply, mount_key, new_ui, read_fixture}
+import native.ui_tree.{EV_CLICK, Kind, Node, event_json, read_contribution, read_value}
+import std.env.{variable}
+import std.fs.{append_text, read_text}
+import std.json.{Json, parse}
+import std.thread.{Task}
+import std.time.{Instant}
+import std.toml.{Toml}
+
+@link("cinder_ui")
+extern "C" {
+    fn cinder_ui_take() -> u64
+    fn cinder_ui_try_take() -> u64
+    fn cinder_ui_give(at: u64)
+    fn cinder_ui_start(at: u64)
+}
+
+extern "C" fn cinder_ptr(addr: u64) -> *u8
+
+/// Every point this area offers, all behind `ui.mount`.
+pub const POINTS: [str; 15] = [
+    "ui.message_accessory",
+    "ui.message_toolbar",
+    "ui.composer_button",
+    "ui.channel_header",
+    "ui.user_popout",
+    "ui.member_list",
+    "ui.chat_background",
+    "ui.settings",
+    "menu.message",
+    "menu.user",
+    "menu.channel",
+    "menu.server",
+    "menu.image",
+    "menu.link",
+    "menu.attachment",
+]
+
+/// The point drawn behind the chat's messages, for the channel shown.
+const CHAT_BACKGROUND: str = "ui.chat_background"
+
+/// How `draw` lays out a mount's nodes.
+const ROW: u8 = 0
+const COLUMN: u8 = 1
+const LAYERS: u8 = 2
+
+/// Discord's lottie icons a composer button can show, by the name a plugin
+/// gives as `icon`. Other names get Cinder's icon.
+const LOTTIE: [str; 12] = ["AppsIcon", "EndCall", "Gif", "Gift", "Headphones", "Microphone", "Screenshare", "Settings", "Soundboard", "Sticker", "Video", "Waveform"]
+
+/// How long a click waits on the main thread for the plugin's answer, so
+/// its toast and new tree show at once. Later answers still apply.
+const CLICK_WAIT_NS: u64 = 250000000
+
+/// Toast kind Discord's "Copied" toast uses.
+const TOAST_KIND: u32 = 1
+
+/// A plugin's settings page not drawn for this long asks again when it
+/// shows, so it never opens with old values.
+const SETTINGS_FRESH_NS: u64 = 1000000000
+
+/// Everything the plugin UI needs while Discord runs.
+struct Mounts {
+    log: String
+    kit: Kit
+    gpui: Gpui?
+    /// Discord's menu functions with Cinder's plugin UI item vtable.
+    menu: Menu?
+    ui: Ui
+    dispatch: u64
+    notify: u64
+    /// Discord's toast function, or 0.
+    toast: u64
+    poster: MainPoster?
+    fetch: Sender<Fetch>
+    events: Sender<Event>
+    /// Static copies of plugin text Discord may keep past a frame
+    /// (composer tooltips), by text.
+    labels: Map<String, (u64, u64)>
+    statics: Statics
+    /// Composer button icons: lottie name and its icon words.
+    lotties: List<(String, u64)>
+    /// Cinder's own icon words, or 0.
+    cinder_icon: u64
+    /// `HANDLERS` pinned `Rc`s for composer buttons, 32 bytes apart.
+    pinned: u64
+    composer_vtable: u64
+    /// Discord's menu icons by name.
+    icons: Map<String, u64>
+    media: MediaOffsets?
+    /// The image, attachment and link points the open message menu reaches.
+    targets: List<MenuTarget>
+    /// A chat pane's entity, redrawn so a toast can show from its render.
+    chat: u64
+    /// Where a chat pane keeps its channel id, from the plan's `[composer]`.
+    channel_at: u64
+    started: Instant
+    /// When each plugin's settings page was last drawn, in ns from `started`.
+    settings_seen: Map<String, u64>
+    /// Cinder's composer menu state (native/composer.calx), or 0. Plugin
+    /// composer buttons open their menus through it.
+    composer: u64
+    /// The vtable of plugin composer buttons' payloads, which hold their pane.
+    pane_vtable: u64
+    /// The composer click a plugin is answering now.
+    clicking: Clicking?
+}
+
+/// Where a click in a composer came from, so what the plugin asks of the
+/// composer while it answers can be done there.
+struct Pane {
+    /// Cinder's composer menu state.
+    addr: u64
+    /// A `WeakEntity<ChatPaneView>` that lives through the click.
+    weak: u64
+    /// The button's bounds, four f32, or 0 to keep the last menu's.
+    bounds: u64
+    /// A plugin composer button's handler slot plus 1, naming its menu.
+    owner: u64
+    /// Whether the click was on an item of the plugin's menu.
+    item: bool
+}
+
+/// A mount's trees to ask plugins for.
+struct Fetch {
+    key: String
+    point: String
+    instance: String
+    context: String
+}
+
+/// An element was used: tell its plugin.
+struct Event {
+    plugin: String
+    handler: String
+    json: String
+    point: String
+    instance: String
+    done: Sender<u8>
+}
+
+fn log_line(path: String, text: String) {
+    if let err(_) = append_text(path, "{text}\n") {
+        return
+    }
+}
+
+fn word(t: Toml, key: str) -> u64 {
+    let v = t.get(key) else return 0
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+/// A function's address, or 0 when the plan doesn't have it, so the
+/// painter falls back to a stand-in instead of calling the image base.
+fn address(base: u64, offset: u64) -> u64 {
+    return if offset == 0 { 0 } else { base + offset }
+}
+
+fn table(plan: Toml, name: str) -> Toml {
+    return plan.get(name) ?? Toml.Table(LinkedMap())
+}
+
+/// The state, held until `put_back`. None when another thread holds it
+/// and `wait` is false, or before start.
+fn hold(wait: bool) -> Box<Mounts>? {
+    let at = unsafe { if wait { cinder_ui_take() } else { cinder_ui_try_take() } }
+    if at == 0 {
+        return none
+    }
+    return some(unsafe { cinder_ptr(at).cast<Mounts>().to_box() })
+}
+
+fn put_back(b: own Box<Mounts>) {
+    unsafe {
+        let p = b.into_ptr()
+        cinder_ui_give(u64(p.addr()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Start-up
+
+/// Makes the plugin UI's state from the plan, with what inject.calx made:
+/// GPUI's functions, Discord's menu functions, the dispatch for posting to
+/// the main thread. Starts its workers. Gives what's missing, if anything.
+pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, composer: u64, log: String) ! String {
+    let g = table(plan, "gpui")
+    let st = table(plan, "settings")
+    let m = table(plan, "menu")
+    let u = table(plan, "ui")
+    let c = table(plan, "composer")
+    let need: List<(str, str)> = [("gpui", "div_new"), ("gpui", "flex"), ("gpui", "div_loc"), ("gpui", "push_any"), ("gpui", "div_into_any"), ("settings", "text_new"), ("settings", "text_any"), ("settings", "flex_col"), ("settings", "mana_button"), ("settings", "switch_new"), ("settings", "switch_div"), ("settings", "divider"), ("settings", "notify"), ("menu", "alloc"), ("menu", "smol_new"), ("ui", "text_loc"), ("ui", "style_padding")]
+    for n in need {
+        if word(table(plan, n.0), n.1) == 0 {
+            fail "the plan has no {n.1}"
+        }
+    }
+    var statics = try Statics.new(1024 * 1024)
+    // Element ids: "cinder-ui-N", one per handler slot.
+    var ids: List<u8> = []
+    for k in 0usize..HANDLERS {
+        var b = "cinder-ui-{k}".to_bytes()
+        while u64(b.len()) < ID_STRIDE {
+            b.push(0)
+        }
+        ids.extend(b)
+    }
+    let ids_at = try statics.put(ids)
+    let click_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = ui_click
+    let change_fn: extern "C" fn(u64, u8, u64, u64) -> i32 = ui_change
+    let item_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = ui_item
+    let noop_fn: extern "C" fn(u64) -> i32 = ui_noop
+    let fns = unsafe { [u64(click_fn.addr()), u64(change_fn.addr()), u64(item_fn.addr()), u64(noop_fn.addr())] }
+    // Discord frees each payload `Rc` with the size and alignment here and
+    // skips a null drop_in_place.
+    let click_vtable = try statics.words([0, 16, 8, fns[0], fns[0], fns[0]])
+    let change_vtable = try statics.words([0, 16, 8, fns[1], fns[1], fns[1]])
+    let item_vtable = try statics.words([0, PAYLOAD_WORDS * 8, 8, fns[2], fns[2], fns[2]])
+    let composer_vtable = try statics.words([fns[3], 8, 8, fns[0], fns[0], fns[0], fns[3]])
+    // Payloads of plugin composer buttons that hold their pane, which
+    // Discord frees with the frame.
+    let pane_click_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = ui_composer_click
+    let pane_drop_fn: extern "C" fn(u64) -> i32 = ui_composer_drop
+    let pane_fns = unsafe { [u64(pane_click_fn.addr()), u64(pane_drop_fn.addr())] }
+    let pane_vtable = try statics.words([pane_fns[1], PLUGIN_RC_DATA, 8, pane_fns[0], pane_fns[0], pane_fns[0], fns[3]])
+    // Composer buttons' click payloads, which Discord never frees.
+    var pins: List<u64> = []
+    let pinned_count: u64 = 1 << 60
+    for k in 0usize..HANDLERS {
+        pins.extend([pinned_count, pinned_count, MAGIC, u64(k)])
+    }
+    let pinned = try statics.words(pins)
+    let alloc = base + word(m, "alloc")
+    let kit = Kit {
+        div_new: base + word(g, "div_new"),
+        flex: base + word(g, "flex"),
+        div_loc: base + word(g, "div_loc"),
+        interactivity: word(g, "div_interactivity"),
+        style_box: word(g, "style_box"),
+        push_any: base + word(g, "push_any"),
+        div_into_any: base + word(g, "div_into_any"),
+        div_children: word(g, "div_children"),
+        align_items: word(g, "style_align_items"),
+        gap: word(g, "style_gap"),
+        flex_col: base + word(st, "flex_col"),
+        text_new: base + word(st, "text_new"),
+        text_any: base + word(st, "text_any"),
+        text_loc: base + word(u, "text_loc"),
+        text_color: word(u, "text_color"),
+        heading: base + word(st, "section_heading"),
+        mana_button: base + word(st, "mana_button"),
+        button_click: word(st, "button_click"),
+        child_button: base + word(st, "child_button"),
+        switch_new: base + word(st, "switch_new"),
+        switch_label: base + word(st, "switch_label"),
+        switch_desc: base + word(st, "switch_desc"),
+        switch_div: base + word(st, "switch_div"),
+        switch_change: word(st, "switch_change"),
+        switch_base: word(st, "switch_base"),
+        child_switch: base + word(st, "child_switch"),
+        divider: base + word(st, "divider"),
+        notify: base + word(st, "notify"),
+        alloc: alloc,
+        smol_new: base + word(m, "smol_new"),
+        padding: word(u, "style_padding"),
+        margin: word(u, "style_margin"),
+        size: word(u, "style_size"),
+        min_size: word(u, "style_min_size"),
+        max_size: word(u, "style_max_size"),
+        grow: word(u, "style_flex_grow"),
+        shrink: word(u, "style_flex_shrink"),
+        wrap: word(u, "style_flex_wrap"),
+        justify: word(u, "style_justify_content"),
+        align_self: word(u, "style_align_self"),
+        border_widths: word(u, "style_border_widths"),
+        radii: word(u, "style_corner_radii"),
+        border_color: word(u, "style_border_color"),
+        background: word(u, "style_background"),
+        opacity: word(u, "style_opacity"),
+        overflow: word(u, "style_overflow"),
+        element_id: address(base, word(g, "element_id")),
+        div_id: address(base, word(st, "div_id")),
+        clicks: word(st, "clicks"),
+        checkbox_new: address(base, word(u, "checkbox_new")),
+        checkbox_any: address(base, word(u, "checkbox_any")),
+        radio_new: address(base, word(u, "radio_new")),
+        radio_any: address(base, word(u, "radio_any")),
+        img_new: address(base, word(st, "img_new")),
+        img_any: address(base, word(st, "img_any")),
+        click_vtable: click_vtable,
+        change_vtable: change_vtable,
+        ids: ids_at,
+    }
+    // Composer button icons, as inject.calx's make_button makes Cinder's.
+    let segments = base + word(g, "icon_segments")
+    let segment_count = word(g, "icon_segment_count")
+    var lotties: List<(String, u64)> = []
+    for name in LOTTIE {
+        let path = "lottie/icons/{name}.json".to_bytes()
+        let p = try statics.put(path.copy())
+        lotties.push((String(name), try statics.words([p, u64(path.len()), segments, segment_count])))
+    }
+    var cinder_icon: u64 = 0
+    if word(table(plan, "assets"), "loader") != 0 {
+        let path = "cinder/icon.json".to_bytes()
+        let p = try statics.put(path.copy())
+        cinder_icon = try statics.words([p, u64(path.len()), segments, segment_count])
+    }
+    var icons = Map<String, u64>()
+    if let Toml.Table(all) = table(plan, "icons") {
+        for (k, v) in all {
+            icons.insert(k.copy(), u64.wrap(v.as_i64() ?? 0))
+        }
+    }
+    var item_menu: Menu? = none
+    if let mm = menu {
+        var mine = mm
+        mine.vtable = item_vtable
+        item_menu = some(mine)
+    }
+    let fixture = match variable("CINDER_UI_FIXTURE") {
+        some(path) => match read_text(path.copy()) {
+            ok(t) => read_fixture(t ?? ""),
+            err(_) => Json.Null,
+        },
+        none => Json.Null,
+    }
+    if fixture != Json.Null {
+        log_line(log.copy(), "ui: test fixture loaded")
+    }
+    let fetch_jobs = Receiver<Fetch>()
+    let event_jobs = Receiver<Event>()
+    let state = Mounts {
+        log: log.copy(),
+        kit: kit,
+        gpui: gpui,
+        menu: item_menu,
+        ui: new_ui(log.copy(), fixture),
+        dispatch: dispatch,
+        notify: base + word(st, "notify"),
+        toast: if word(c, "toast") == 0 { 0 } else { base + word(c, "toast") },
+        poster: none,
+        fetch: fetch_jobs.sender(),
+        events: event_jobs.sender(),
+        labels: Map(),
+        statics: statics,
+        lotties: lotties,
+        cinder_icon: cinder_icon,
+        pinned: pinned,
+        composer_vtable: composer_vtable,
+        icons: icons,
+        media: read_media_offsets(plan),
+        targets: [],
+        chat: 0,
+        channel_at: word(c, "channel"),
+        started: unsafe { Instant.now() },
+        settings_seen: Map(),
+        composer: composer,
+        pane_vtable: pane_vtable,
+        clicking: none,
+    }
+    unsafe {
+        let p = Box(state).into_ptr()
+        cinder_ui_start(u64(p.addr()))
+        _ = Thread.spawn(Fetcher { jobs: fetch_jobs, log: log.copy() })
+        _ = Thread.spawn(Teller { jobs: event_jobs, log: log.copy() })
+    }
+}
+
+/// Offers this area's points and capabilities on the bus. Quick and safe
+/// before Discord's main runs.
+pub fn start_ui() {
+    for p in POINTS {
+        _ = bus.offer(String(p), "ui.mount")
+    }
+    _ = bus.provide("ui.update", "ui.mount", ui_update)
+    _ = bus.provide("ui.toast", "ui.toast", ui_toast)
+    _ = bus.provide("composer.open_menu", "ui.mount", composer_call)
+    _ = bus.provide("composer.insert", "ui.mount", composer_call)
+}
+
+// ---------------------------------------------------------------------------
+// Workers
+
+/// A message accessory's context with the `channel_id` the state cache
+/// holds the message in, when views could give only the message's id.
+fn with_channel(point: String, context: own String) -> String {
+    if point != "ui.message_accessory" or context.contains(#""channel_id""#) {
+        return context
+    }
+    let v = match parse(context.copy()) {
+        ok(j) => j,
+        err(_) => return context,
+    }
+    let id = (v.get("message_id") ?? Json.Null).as_str() ?? String()
+    if id.is_empty() {
+        return context
+    }
+    let reply = match bus.call("state.messages", #"{"id": #{Json.Str(id.copy())}}"#) {
+        ok(t) => t,
+        err(_) => return context,
+    }
+    let found = match parse(reply) {
+        ok(j) => j,
+        err(_) => return context,
+    }
+    let channel = ((found.get("value") ?? Json.Null).get("channel_id") ?? Json.Null).as_str() ?? String()
+    if channel.is_empty() {
+        return context
+    }
+    let instance = (v.get("instance") ?? Json.Null).as_str() ?? id.copy()
+    return #"{"instance": #{Json.Str(instance)}, "message_id": #{Json.Str(id)}, "channel_id": #{Json.Str(channel)}}"#
+}
+
+/// Asks plugins for a mount's trees, then redraws the view that showed it.
+struct Fetcher {
+    jobs: Receiver<Fetch>
+    log: String
+}
+
+impl Task for Fetcher {
+    fn run(own self) {
+        while let job = self.jobs.wait() {
+            var items: List<Item> = []
+            var notes: List<String> = []
+            // The Plugins page draws a plugin's declared settings itself, so
+            // its settings page holds only what the plugin adds.
+            let page = job.point == "ui.settings"
+            for c in bus.contributions(job.point.copy(), with_channel(job.point.copy(), job.context.copy())) {
+                // A plugin's settings page has only that plugin's own part.
+                if page and c.plugin != job.instance {
+                    continue
+                }
+                match read_contribution(job.point.copy(), c.tree.copy()) {
+                    ok(nodes) => items.push(Item { plugin: c.plugin.copy(), nodes: nodes }),
+                    err(e) => notes.push("ui: {c.plugin} at {job.point}: {e}"),
+                }
+            }
+            var entity: u64 = 0
+            var poster: MainPoster? = none
+            if let b = hold(true) {
+                var m = b
+                for it in fixture_items(m.value.ui, job.point.copy(), mut notes) {
+                    items.push(it.copy())
+                }
+                entity = m.value.ui.answered(job.key.copy(), items)
+                poster = m.value.poster.copy()
+                put_back(m)
+            }
+            for n in notes {
+                log_line(self.log.copy(), n)
+            }
+            if entity != 0 {
+                if let p = poster {
+                    var pp = p
+                    _ = pp.refresh(entity)
+                }
+            }
+        }
+    }
+}
+
+/// Sends events to plugins, one at a time, and applies their answers.
+struct Teller {
+    jobs: Receiver<Event>
+    log: String
+}
+
+impl Task for Teller {
+    fn run(own self) {
+        while let ev = self.jobs.wait() {
+            if ev.plugin == SETTINGS_PLUGIN {
+                settings_event(ev, self.log.copy())
+                continue
+            }
+            var text = bus.ui_event(ev.plugin.copy(), ev.handler.copy(), ev.json.copy()) ?? String()
+            if text.is_empty() {
+                if let b = hold(true) {
+                    text = fixture_reply(b.value.ui, ev.handler.copy())
+                    put_back(b)
+                }
+                // Test fixtures only: shows the event a plugin would get.
+                if not text.is_empty() {
+                    log_line(self.log.copy(), "ui: fixture event {ev.json}")
+                }
+            }
+            var notes: List<String> = []
+            let reply = answer(ev.point.copy(), text, mut notes)
+            var redraw: List<u64> = []
+            var poster: MainPoster? = none
+            if let r = reply {
+                if let b = hold(true) {
+                    var m = b
+                    if r.has_render {
+                        let nodes: List<Node>? = if r.render.is_empty() { none } else { some(r.render.copy()) }
+                        redraw = m.value.ui.update(ev.plugin.copy(), ev.point.copy(), ev.instance.copy(), nodes)
+                    }
+                    if not r.toast.is_empty() {
+                        if let t = read_toast(r.toast.copy()) {
+                            m.value.ui.toasts.push(t)
+                            if redraw.is_empty() and m.value.chat != 0 {
+                                redraw.push(m.value.chat)
+                            }
+                        }
+                    }
+                    poster = m.value.poster.copy()
+                    put_back(m)
+                }
+            }
+            for n in notes {
+                log_line(self.log.copy(), "ui: {ev.plugin}: {n}")
+            }
+            if let p = poster {
+                var pp = p
+                for e in redraw {
+                    _ = pp.refresh(e)
+                }
+            }
+            var done = ev.done
+            done.send(1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings pages
+
+fn plugin_args(plugin: String) -> String {
+    var o = LinkedMap<String, Json>()
+    o.insert("plugin", Json.Str(plugin.copy()))
+    return "{Json.Object(o)}"
+}
+
+/// Cinder's controls for `plugin`'s settings page, from the settings its
+/// manifest declares, or none when it has none.
+fn settings_nodes(plugin: String, notes: mut List<String>) -> List<Node>? {
+    let schema = match bus.call("settings.schema", plugin_args(plugin)) {
+        ok(t) => t,
+        err(e) => {
+            notes.push("ui: settings page for {plugin}: {e}")
+            return none
+        },
+    }
+    let values = match bus.call("settings.get", plugin_args(plugin)) {
+        ok(t) => t,
+        err(e) => {
+            notes.push("ui: settings page for {plugin}: {e}")
+            return none
+        },
+    }
+    return match read_value("ui.settings", settings_page_text(schema, values)) {
+        ok(nodes) => if nodes.is_empty() { none } else { some(nodes) },
+        err(e) => {
+            notes.push("ui: settings page for {plugin}: {e}")
+            none
+        },
+    }
+}
+
+/// A control on a plugin's settings page changed: saves the value, then
+/// draws the page again with what was saved, or toasts why it wasn't.
+fn settings_event(ev: own Event, log: String) {
+    let j = match parse(ev.json.copy()) {
+        ok(v) => v,
+        err(_) => Json.Null,
+    }
+    let path = (j.get("key") ?? Json.Null).as_str() ?? String()
+    var notes: List<String> = []
+    var failed = String()
+    if let (key, value) = setting_change(ev.handler.copy(), path, j.get("value") ?? Json.Null) {
+        var o = LinkedMap<String, Json>()
+        o.insert("plugin", Json.Str(ev.instance.copy()))
+        o.insert("key", Json.Str(key))
+        o.insert("value", value)
+        if let err(why) = bus.call("settings.set", "{Json.Object(o)}") {
+            failed = why
+        }
+    }
+    let nodes = settings_nodes(ev.instance.copy(), mut notes)
+    var redraw: List<u64> = []
+    var poster: MainPoster? = none
+    if let b = hold(true) {
+        var m = b
+        redraw = m.value.ui.update(String(SETTINGS_PLUGIN), String("ui.settings"), ev.instance.copy(), nodes)
+        if not failed.is_empty() {
+            m.value.ui.toasts.push(Toast { text: failed.copy(), kind: 2 })
+        }
+        poster = m.value.poster.copy()
+        put_back(m)
+    }
+    for n in notes {
+        log_line(log.copy(), n)
+    }
+    if not failed.is_empty() {
+        log_line(log.copy(), "ui: settings page for {ev.instance}: {failed}")
+    }
+    if let p = poster {
+        var pp = p
+        for e in redraw {
+            _ = pp.refresh(e)
+        }
+    }
+    var done = ev.done
+    done.send(1)
+}
+
+/// A toast from its JSON: `{"text", "kind"}`.
+fn read_toast(text: String) -> Toast? {
+    let j = match parse(text) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let t = (j.get("text") ?? Json.Null).as_str() ?? String()
+    if t.is_empty() {
+        return none
+    }
+    let kind = (j.get("kind") ?? Json.Null).as_str() ?? String()
+    return some(Toast { text: t, kind: if kind == "success" { 1 } else if kind == "error" { 2 } else { 0 } })
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities
+
+fn ui_update(c: bus.Call) -> bus.Reply {
+    let j = match parse(c.json.copy()) {
+        ok(v) => v,
+        err(_) => return bus.Reply.Failed("ui.update takes an object")
+    }
+    let point = (j.get("point") ?? Json.Null).as_str() ?? String()
+    let instance = (j.get("instance") ?? Json.Null).as_str() ?? String()
+    if point.is_empty() or instance.is_empty() {
+        return bus.Reply.Failed("ui.update needs point and instance")
+    }
+    let tree = j.get("tree") ?? Json.Null
+    var nodes: List<Node>? = none
+    if tree != Json.Null {
+        match read_value(point.copy(), tree) {
+            ok(ns) => nodes = some(ns),
+            err(e) => return bus.Reply.Failed(e),
+        }
+    }
+    let b = hold(true) else return bus.Reply.Failed("Cinder's UI isn't running")
+    var m = b
+    let redraw = m.value.ui.update(c.plugin.copy(), point, instance, nodes)
+    let poster = m.value.poster.copy()
+    put_back(m)
+    if let p = poster {
+        var pp = p
+        for e in redraw {
+            _ = pp.refresh(e)
+        }
+    }
+    return bus.Reply.Done("\{\}")
+}
+
+fn ui_toast(c: bus.Call) -> bus.Reply {
+    let t = read_toast(c.json.copy()) else return bus.Reply.Failed("a toast needs text")
+    let b = hold(true) else return bus.Reply.Failed("Cinder's UI isn't running")
+    var m = b
+    m.value.ui.toasts.push(t)
+    let chat = m.value.chat
+    let poster = m.value.poster.copy()
+    put_back(m)
+    if let p = poster {
+        if chat != 0 {
+            var pp = p
+            _ = pp.refresh(chat)
+        }
+    }
+    return bus.Reply.Done("\{\}")
+}
+
+/// `composer.open_menu` and `composer.insert`: kept with the click the
+/// plugin is answering, and done in that composer once it has answered.
+fn composer_call(c: bus.Call) -> bus.Reply {
+    let b = hold(true) else return bus.Reply.Failed("Cinder's UI isn't running")
+    var m = b
+    if m.value.composer == 0 {
+        put_back(m)
+        return bus.Reply.Failed("Cinder can't reach Discord's composer on this build")
+    }
+    match compose(m.value.clicking.copy(), c.name.copy(), c.plugin.copy(), c.json.copy()) {
+        ok(now) => {
+            m.value.clicking = some(now)
+            put_back(m)
+            return bus.Reply.Done("\{\}")
+        },
+        err(e) => {
+            put_back(m)
+            return bus.Reply.Failed(e)
+        },
+    }
+}
+
+/// Does what the plugin asked of the composer while it answered the click
+/// from `p`: inserts its text, opens its menu. On the main thread, inside
+/// the click.
+fn compose_after(p: Pane, window: u64, app: u64) {
+    let b = hold(true) else return
+    var m = b
+    let cl = m.value.clicking.copy() else {
+        put_back(m)
+        return
+    }
+    m.value.clicking = none
+    var items: List<PluginItem> = []
+    let key = mount_key("ui.composer_button", cl.channel.copy())
+    for n in cl.menu {
+        if n.hidden {
+            continue
+        }
+        if n.kind == Kind.MenuSeparator {
+            items.push(PluginItem { label: String(), id: Text { ptr: 0, len: 0 }, icon: none, slot: 0, separator: true })
+            continue
+        }
+        var value = String()
+        if n.checked != 0 {
+            value = if n.checked == 2 { "false" } else { "true" }
+        }
+        // "menu/" keeps the items' slots apart from the buttons'.
+        let slot = m.value.ui.handler(Handler { mount: key.copy(), plugin: cl.plugin.copy(), handler: n.on_click.copy(), path: "menu/{n.path}", event: EV_CLICK, value: value, used: 0 })
+        var icon: u64? = none
+        if n.checked == 2 {
+            icon = m.value.icons.get("CheckmarkLarge")
+        } else if not n.icon.is_empty() {
+            icon = m.value.icons.get(n.icon.copy())
+        }
+        let id = Text { ptr: m.value.kit.ids + u64(slot) * ID_STRIDE, len: u64("cinder-ui-{slot}".len()) }
+        items.push(PluginItem { label: n.label.copy(), id: id, icon: icon, slot: u64(slot), separator: false })
+    }
+    let menu = m.value.menu
+    let log = m.value.log.copy()
+    put_back(m)
+    if not cl.insert.is_empty() {
+        if not composer_insert(p.addr, p.weak, window, app, cl.insert.to_bytes()) {
+            log_line(log.copy(), "ui: {cl.plugin}: the composer is gone, nothing inserted")
+        }
+    }
+    if cl.has_menu {
+        let mm = menu else return
+        let pm = PluginMenu { menu: mm, magic: MAGIC, items: items }
+        if not composer_open_items(p.addr, p.weak, p.bounds, window, app, pm, p.owner, not p.item) {
+            log_line(log, "ui: {cl.plugin}: its composer menu can't open here")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events from Discord
+
+/// Fires the handler in `slot` with Discord's `checked` (switches), on the
+/// main thread, and waits a moment for the answer.
+fn fire(slot: usize, checked: u8?, window: u64, app: u64, pane: Pane?) {
+    let b = hold(false) else return
+    var m = b
+    if m.value.poster == none {
+        m.value.poster = main_poster(m.value.dispatch, app, m.value.notify)
+    }
+    if slot >= m.value.ui.handlers.len() {
+        put_back(m)
+        return
+    }
+    let h = m.value.ui.handlers[slot].copy()
+    var point = String()
+    var instance = String()
+    var context = Json.Null
+    if let mount = m.value.ui.mounts.find(h.mount.copy()) {
+        point = mount.point.copy()
+        instance = mount.instance.copy()
+        context = match parse(with_channel(point.copy(), mount.context.copy())) {
+            ok(v) => v,
+            err(_) => Json.Null,
+        }
+    }
+    let json = event_json(point.copy(), instance.copy(), context, h.path.copy(), h.event, event_value(h, checked))
+    // A click in a composer: what the plugin asks of it while it answers
+    // is kept for after (`composer_call`). An answer that comes later
+    // can't ask any more.
+    var composing: Pane? = none
+    if let p = pane {
+        if point == "ui.composer_button" {
+            m.value.clicking = some(clicking(h.plugin.copy(), instance.copy()))
+            composing = some(p)
+        }
+    }
+    var events = m.value.events.copy()
+    let log = m.value.log.copy()
+    put_back(m)
+    var done = Receiver<u8>()
+    events.send(Event { plugin: h.plugin.copy(), handler: h.handler.copy(), json: json, point: point, instance: instance, done: done.sender() })
+    if unsafe { done.wait_for(CLICK_WAIT_NS) } == none {
+        log_line(log, "ui: {h.plugin} is still answering {h.handler}")
+    }
+    if let p = composing {
+        compose_after(p, window, app)
+    }
+    show_toasts(window, app)
+}
+
+/// Whether `data` is one of Cinder's plugin UI payloads; gives its slot.
+fn slot_of(data: u64) -> usize? {
+    if data == 0 or peek(data) != MAGIC {
+        return none
+    }
+    return some(usize.wrap(peek(data + 8)))
+}
+
+/// A plugin button was clicked (a Mana button or a composer button).
+@export_c("cinder_ui_click", on_panic: 0)
+fn ui_click(data: u64, event: u64, window: u64, app: u64) -> i32 {
+    _ = event
+    let slot = slot_of(data) else return 0
+    fire(slot, none, window, app, none)
+    return 0
+}
+
+/// A plugin's composer button was clicked. `data` holds its slot, the
+/// composer state and its pane (`composer_plugin_rc`); `event` starts with
+/// the button's bounds.
+@export_c("cinder_ui_composer_click", on_panic: 0)
+fn ui_composer_click(data: u64, event: u64, window: u64, app: u64) -> i32 {
+    let slot = slot_of(data) else return 0
+    fire(slot, none, window, app, some(Pane { addr: peek(data + 16), weak: data + 24, bounds: event, owner: u64(slot) + 1, item: false }))
+    return 0
+}
+
+/// Discord dropped a plugin composer button's payload: its pane handle goes.
+@export_c("cinder_ui_composer_drop", on_panic: 0)
+fn ui_composer_drop(data: u64) -> i32 {
+    composer_drop_weak(peek(data + 16), data + 24)
+    return 0
+}
+
+/// A plugin switch changed.
+@export_c("cinder_ui_change", on_panic: 0)
+fn ui_change(data: u64, checked: u8, window: u64, app: u64) -> i32 {
+    let slot = slot_of(data) else return 0
+    fire(slot, some(checked), window, app, none)
+    return 0
+}
+
+/// A plugin's menu item was clicked; `cx` starts with the App.
+@export_c("cinder_ui_item", on_panic: 0)
+fn ui_item(data: u64, event: u64, window: u64, cx: u64) -> i32 {
+    _ = event
+    let slot = slot_of(data) else return 0
+    if peek(data + 16) == FROM_COMPOSER {
+        composer_item(slot, window, peek(cx))
+        return 0
+    }
+    fire(slot, none, window, peek(cx), none)
+    return 0
+}
+
+/// An item of a plugin's composer menu was clicked: the menu closes, and
+/// the plugin can open another in its place or insert text.
+fn composer_item(slot: usize, window: u64, app: u64) {
+    var addr: u64 = 0
+    if let b = hold(false) {
+        addr = b.value.composer
+        put_back(b)
+    }
+    var weak = Scratch.new(0x20)
+    let owner: u64? = if addr == 0 { none } else { composer_menu_pane(addr, weak.at()) }
+    let o = owner else {
+        fire(slot, none, window, app, none)
+        return
+    }
+    _ = composer_close_items(addr, weak.at(), window, app)
+    fire(slot, none, window, app, some(Pane { addr: addr, weak: weak.at(), bounds: 0, owner: o, item: true }))
+    composer_drop_weak(addr, weak.at())
+}
+
+@export_c("cinder_ui_noop", on_panic: 0)
+fn ui_noop(data: u64) -> i32 {
+    _ = data
+    return 0
+}
+
+/// Shows the toasts waiting, from the main thread, inside an App update.
+pub fn show_toasts(window: u64, app: u64) {
+    if window == 0 or app == 0 {
+        return
+    }
+    let b = hold(false) else return
+    var m = b
+    if m.value.ui.toasts.is_empty() {
+        put_back(m)
+        return
+    }
+    let toasts = m.value.ui.toasts.copy()
+    m.value.ui.toasts = []
+    let menu = m.value.menu
+    let toast = m.value.toast
+    let log = m.value.log.copy()
+    put_back(m)
+    for t in toasts {
+        log_line(log.copy(), "ui: toast {t.text}")
+        let mm = menu else continue
+        if toast == 0 {
+            continue
+        }
+        let bytes = t.text.to_bytes()
+        var msg = Scratch.new(24)
+        var pair = Scratch.new(16)
+        unsafe {
+            _ = call3(mm.smol_new, msg.at(), u64(bytes.as_ptr().addr()), u64(bytes.len()))
+        }
+        _ = call4(mm.pair, mm.toasts, window, app, pair.at())
+        unsafe {
+            let f = cinder_ptr(toast).to_fn<extern "C" fn(u64, u64, u64, u64, u32) -> u64>()
+            _ = f(peek(pair.at()), peek(pair.at() + 8), app, msg.at(), TOAST_KIND)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Views
+
+/// Draws the plugin UI at `point` for `instance` into `out`, an AnyElement
+/// slot, as one flex Div holding every plugin's nodes in a row. For hooks
+/// inside a view's render, on the main thread. The first time an instance
+/// draws it asks plugins on a worker and gives false; when they answer,
+/// `entity` redraws. Gives false, with `out` untouched, when there's
+/// nothing to draw.
+pub fn draw_mount(point: String, instance: String, context: String, entity: u64, window: u64, cx: u64, out: u64) -> bool {
+    return draw(point, instance, context, entity, window, if cx == 0 { 0 } else { peek(cx) }, out, ROW)
+}
+
+/// As `draw_mount`, with the nodes stacked in a column.
+pub fn draw_mount_column(point: String, instance: String, context: String, entity: u64, window: u64, cx: u64, out: u64) -> bool {
+    return draw(point, instance, context, entity, window, if cx == 0 { 0 } else { peek(cx) }, out, COLUMN)
+}
+
+/// As `draw_mount`, with each node covering the whole Div, later ones over
+/// earlier ones, and nothing drawn outside it: for behind a view's content.
+pub fn draw_mount_layers(point: String, instance: String, context: String, entity: u64, window: u64, cx: u64, out: u64) -> bool {
+    return draw(point, instance, context, entity, window, if cx == 0 { 0 } else { peek(cx) }, out, LAYERS)
+}
+
+/// Draws what `plugin` adds to its settings at `ui.settings` into `out`,
+/// for under the fields the Plugins page draws for the settings its
+/// manifest declares. For the Plugins page's render, on the main thread, with
+/// the settings view's `entity` and the `app`. Gives false when there's
+/// nothing to show yet.
+pub fn draw_settings_page(plugin: String, entity: u64, app: u64, out: u64) -> bool {
+    if let b = hold(false) {
+        var m = b
+        let now = unsafe { Instant.now() }.nanos_since(m.value.started)
+        let last = m.value.settings_seen.get(plugin) ?? 0
+        if now - last > SETTINGS_FRESH_NS {
+            if let mount = mut m.value.ui.mounts.find(mount_key("ui.settings", plugin)) {
+                if mount.state == READY {
+                    mount.state = NEW
+                }
+            }
+        }
+        m.value.settings_seen.insert(plugin.copy(), now)
+        put_back(m)
+    }
+    var o = LinkedMap<String, Json>()
+    o.insert("instance", Json.Str(plugin.copy()))
+    o.insert("plugin", Json.Str(plugin.copy()))
+    // No window here: waiting toasts show at the next click instead.
+    return draw("ui.settings", plugin, "{Json.Object(o)}", entity, 0, app, out, COLUMN)
+}
+
+/// The instance and context a mount is drawn and asked for with: those of
+/// the place it's drawn at, except `ui.chat_background`, which is for the
+/// channel Discord shows. None when there's no channel yet.
+fn mount_spot(point: String, instance: String, context: String) -> (String, String)? {
+    if point != CHAT_BACKGROUND {
+        return some((instance.copy(), context.copy()))
+    }
+    let channel = current_channel()
+    if channel == 0 {
+        return none
+    }
+    return some(("{channel}", #"{"instance": "#{channel}", "channel_id": "#{channel}"}"#))
+}
+
+fn draw(point: String, place_instance: String, place_context: String, entity: u64, window: u64, app: u64, out: u64, layout: u8) -> bool {
+    // Before the lock: the channel comes from the app area's own lock.
+    let (instance, context) = mount_spot(point, place_instance, place_context) else return false
+    let b = hold(false) else return false
+    var m = b
+    if m.value.poster == none and app != 0 {
+        m.value.poster = main_poster(m.value.dispatch, app, m.value.notify)
+    }
+    m.value.ui.frame += 1
+    let key = mount_key(point, instance)
+    if m.value.ui.touch(point, instance, context, entity) {
+        var f = m.value.fetch.copy()
+        f.send(Fetch { key: key.copy(), point: point.copy(), instance: instance.copy(), context: context.copy() })
+    }
+    var drawn = false
+    var stand_ins: List<String> = []
+    var items: List<Item> = []
+    // While a mount is asked again, its last trees stay up.
+    if let mount = m.value.ui.mounts.find(key.copy()) {
+        items = mount.items.copy()
+    }
+    if not items.is_empty() {
+        let kit = m.value.kit
+        let r = if layout == LAYERS { paint_layers(kit, mut m.value.ui, key.copy(), items, out) } else { paint_items(kit, mut m.value.ui, key.copy(), items, layout == COLUMN, 8.0, out) }
+        drawn = r.0
+        stand_ins = r.1
+    }
+    for s in stand_ins {
+        if m.value.ui.first_time("stand-in {s}") {
+            log_line(m.value.log.copy(), "ui: {s} is drawn with a stand-in for now")
+        }
+    }
+    let has_toasts = not m.value.ui.toasts.is_empty()
+    put_back(m)
+    if has_toasts {
+        show_toasts(window, app)
+    }
+    return drawn
+}
+
+// ---------------------------------------------------------------------------
+// Context menus
+
+/// Before the message menu builds: reads which images, attachments and
+/// links it is for, while its input is still alive.
+pub fn menu_input(input: u64, message_id: u64, channel_id: u64) {
+    let b = hold(false) else return
+    var m = b
+    m.value.targets = []
+    if let offsets = m.value.media {
+        m.value.targets = menu_targets(input, offsets, message_id, channel_id)
+    }
+    put_back(m)
+}
+
+/// The point and context of one of inject.calx's menu hook roles.
+fn menu_point(role: String, id: u64, extra: u64) -> (String, String)? {
+    if role == "menu_message" {
+        return some(("menu.message", #"{"instance": "#{id}", "message_id": "#{id}", "channel_id": "#{extra}"}"#))
+    }
+    if role == "menu_user" {
+        return some(("menu.user", #"{"instance": "#{id}", "user_id": "#{id}"}"#))
+    }
+    if role == "menu_channel" {
+        return some(("menu.channel", #"{"instance": "#{id}", "channel_id": "#{id}"}"#))
+    }
+    if role == "menu_guild" {
+        return some(("menu.server", #"{"instance": "#{id}", "guild_id": "#{id}"}"#))
+    }
+    return none
+}
+
+/// After one of Discord's context menus built its items at `vec`: adds
+/// plugins' items for its point (and, for a message, the image, attachment
+/// and link points it reaches). `id` and `extra` are what inject.calx read.
+pub fn menu_built(role: String, vec: u64, id: u64, extra: u64) {
+    let target = menu_point(role, id, extra) else return
+    if id < (1 << 22) {
+        return
+    }
+    var asks: List<(String, String, String)> = [(target.0.copy(), "{id}", target.1.copy())]
+    var menu: Menu? = none
+    if let b = hold(false) {
+        var m = b
+        menu = m.value.menu
+        if role == "menu_message" {
+            for t in m.value.targets {
+                asks.push((t.point.copy(), "{id}", t.context.copy()))
+            }
+            m.value.targets = []
+        }
+        put_back(m)
+    }
+    let mm = menu else return
+    var first = true
+    for ask in asks {
+        if not bus.wants(ask.0.copy()) and not fixture_has(ask.0.copy()) {
+            continue
+        }
+        var items: List<Item> = []
+        var notes: List<String> = []
+        for c in bus.contributions(ask.0.copy(), ask.2.copy()) {
+            match read_contribution(ask.0.copy(), c.tree.copy()) {
+                ok(nodes) => items.push(Item { plugin: c.plugin.copy(), nodes: nodes }),
+                err(e) => notes.push("ui: {c.plugin} at {ask.0}: {e}"),
+            }
+        }
+        let b = hold(false) else return
+        var m = b
+        for it in fixture_items(m.value.ui, ask.0.copy(), mut notes) {
+            items.push(it.copy())
+        }
+        let key = mount_key(ask.0.copy(), ask.1.copy())
+        _ = m.value.ui.touch(ask.0.copy(), ask.1.copy(), ask.2.copy(), 0)
+        _ = m.value.ui.answered(key.copy(), items.copy())
+        for it in items {
+            for n in it.nodes {
+                if n.hidden {
+                    continue
+                }
+                if first {
+                    mm.push_separator(vec)
+                    first = false
+                }
+                if n.kind == Kind.MenuSeparator {
+                    mm.push_separator(vec)
+                    continue
+                }
+                var value = String()
+                if n.checked != 0 {
+                    value = if n.checked == 2 { "false" } else { "true" }
+                }
+                let slot = m.value.ui.handler(Handler { mount: key.copy(), plugin: it.plugin.copy(), handler: n.on_click.copy(), path: n.path.copy(), event: EV_CLICK, value: value, used: 0 })
+                let id_text = Text { ptr: m.value.kit.ids + u64(slot) * ID_STRIDE, len: u64("cinder-ui-{slot}".len()) }
+                let label = n.label.to_bytes()
+                var icon: u64? = none
+                if n.checked == 2 {
+                    icon = m.value.icons.get("CheckmarkLarge")
+                } else if not n.icon.is_empty() {
+                    icon = m.value.icons.get(n.icon.copy())
+                }
+                let pushed = unsafe { mm.push_action(vec, Text { ptr: u64(label.as_ptr().addr()), len: u64(label.len()) }, id_text, icon, [MAGIC, u64(slot), 0, 0]) }
+                if not pushed {
+                    notes.push("ui: Discord's allocator failed")
+                    break
+                }
+            }
+        }
+        let log = m.value.log.copy()
+        let said = m.value.ui.first_time("menu {ask.0}")
+        put_back(m)
+        for n in notes {
+            log_line(log.copy(), n)
+        }
+        if said {
+            log_line(log.copy(), "ui: {ask.0} items added")
+        }
+    }
+}
+
+/// Whether the test fixture has trees for `point`.
+fn fixture_has(point: String) -> bool {
+    let b = hold(false) else return false
+    let has = (b.value.ui.fixture.get("contributions") ?? Json.Null).get(point) != none
+    put_back(b)
+    return has
+}
+
+// ---------------------------------------------------------------------------
+// Composer buttons
+
+/// Static text for a composer tooltip: Discord keeps it as a `&'static str`.
+fn static_label(m: mut Mounts, text: String) -> (u64, u64) {
+    if let t = m.labels.find(text.copy()) {
+        return t
+    }
+    // A bound on what plugins can make Cinder keep forever.
+    if m.labels.len() >= 4096 {
+        return m.labels.get("Plugin") ?? (0, 0)
+    }
+    let bytes = text.to_bytes()
+    let at = match m.statics.put(bytes.copy()) {
+        ok(a) => a,
+        err(_) => return (0, 0),
+    }
+    let t = (at, u64(bytes.len()))
+    m.labels.insert(text.copy(), t)
+    return t
+}
+
+/// After a composer slot rendered into `out`: adds every plugin's composer
+/// buttons after it, with Discord's own button component. The slot's
+/// arguments: `pane` the chat pane, `props` what the slot's button was
+/// made with, `window`, and `cx` the chat pane's `Context`. Gives how many
+/// buttons it added.
+pub fn composer_buttons(out: u64, pane: u64, props: u64, window: u64, cx: u64) -> u64 {
+    if cx == 0 or pane == 0 {
+        return 0
+    }
+    let b = hold(false) else return 0
+    var m = b
+    if m.value.ui.first_time("composer args") {
+        log_line(m.value.log.copy(), "ui: composer slot args {out:x} {pane:x} {props:x} {window:x} {cx:x}")
+    }
+    // A pane showing a channel holds 1 and then the channel's id.
+    let channel = if m.value.channel_at != 0 and (peek(pane) & 0xFFFFFFFF) == 1 { peek(pane + m.value.channel_at) } else { 0 }
+    let gpui = m.value.gpui else {
+        put_back(m)
+        return 0
+    }
+    if channel < (1 << 22) {
+        put_back(m)
+        return 0
+    }
+    let entity = peek(cx + 8)
+    m.value.chat = entity
+    m.value.ui.frame += 1
+    let point = String("ui.composer_button")
+    let instance = "{channel}"
+    let context = #"{"instance": "#{channel}", "channel_id": "#{channel}"}"#
+    let key = mount_key(point, instance)
+    if bus.wants(point.copy()) or (m.value.ui.fixture.get("contributions") ?? Json.Null).get(point.copy()) != none {
+        if m.value.ui.touch(point, instance, context, entity) {
+            var f = m.value.fetch.copy()
+            f.send(Fetch { key: key.copy(), point: point.copy(), instance: instance.copy(), context: context.copy() })
+        }
+    }
+    var buttons: List<Element> = []
+    var items: List<Item> = []
+    if let mount = m.value.ui.mounts.find(key.copy()) {
+        if mount.state == READY {
+            items = mount.items.copy()
+        }
+    }
+    for it in items {
+        var count = 0
+        for n in it.nodes {
+            if n.hidden or n.kind != Kind.IconButton or count >= 8 {
+                continue
+            }
+            count += 1
+            let slot = m.value.ui.handler(Handler { mount: key.copy(), plugin: it.plugin.copy(), handler: n.on_click.copy(), path: n.path.copy(), event: EV_CLICK, value: String(), used: 0 })
+            let tip = static_label(mut m.value, if n.tooltip.is_empty() { n.label.copy() } else { n.tooltip.copy() })
+            var icon = m.value.cinder_icon
+            for l in m.value.lotties {
+                if l.0 == n.icon {
+                    icon = l.1
+                }
+            }
+            if icon == 0 {
+                icon = m.value.lotties[7].1
+            }
+            let id = Text { ptr: m.value.kit.ids + u64(slot) * ID_STRIDE, len: u64("cinder-ui-{slot}".len()) }
+            // With Cinder's composer menu the payload holds the pane too, so
+            // the click can open a menu there.
+            var rc = m.value.pinned + u64(slot) * 32
+            var vtable = m.value.composer_vtable
+            var held: u64 = 0
+            if m.value.composer != 0 {
+                held = composer_plugin_rc(m.value.composer, cx, MAGIC, u64(slot))
+                if held != 0 {
+                    rc = held
+                    vtable = m.value.pane_vtable
+                }
+            }
+            let spec = ButtonSpec { id: id, element_id: id, label: Text { ptr: tip.0, len: tip.1 }, icon: icon, rc: rc, vtable: vtable }
+            if let e = gpui.composer_button(spec, peek(props)) {
+                buttons.push(e)
+            } else if held != 0 {
+                composer_drop_weak(m.value.composer, held + 40)
+            }
+        }
+    }
+    let has_toasts = not m.value.ui.toasts.is_empty()
+    put_back(m)
+    // Toasts from answers that came after their click waited show here,
+    // since the worker redraws this pane for them.
+    if has_toasts {
+        show_toasts(window, peek(cx))
+    }
+    if buttons.is_empty() {
+        return 0
+    }
+    var all: List<Element> = []
+    if peek(out) != 0 {
+        all.push(Element.read(out))
+    }
+    let n = u64(buttons.len())
+    all.extend(buttons)
+    let row = gpui.row(all, gpui.button_gap())
+    row.write(out)
+    return n
+}
+
+@test
+fn names_menu_points() ! String {
+    let p = menu_point("menu_message", 1300000000000000000, 1200000000000000000) ?? (String(), String())
+    assert(p.0 == "menu.message")
+    let j = match parse(p.1) {
+        ok(v) => v,
+        err(_) => fail "not JSON",
+    }
+    assert((j.get("channel_id") ?? Json.Null).as_str() == some(String("1200000000000000000")))
+    assert(menu_point("menu_guild", 5, 0) != none and menu_point("page_name", 5, 0) == none)
+    assert(read_toast(#"{"text": "Saved", "kind": "success"}"#) != none)
+    assert(read_toast(#"{"kind": "success"}"#) == none)
+}

@@ -1,0 +1,323 @@
+module examples.plugins.voice_messages.plugin
+
+// Records a voice message from the message box and sends it as a Discord
+// voice message, with the waveform and length Discord shows. Cinder does
+// the recording, encoding and upload (docs/plugins/voice.md); this plugin
+// is the buttons. Build it with
+// `calx build --target wasm32 -o voice_messages.wasm examples/plugins/voice_messages/plugin.calx`.
+//
+// The buttons by step, at the right of the message box:
+//   idle       Microphone (record)
+//   recording  EndCall (cancel), Microphone (stop, with the time so far)
+//   recorded   EndCall (delete), Headphones (play it back), Waveform (send)
+//   sending    Waveform (busy)
+//
+// A composer button only has an icon and a tooltip, so the time recorded
+// is in the stop button's tooltip.
+
+import std.json.{Json}
+import sdk.{KEEP, Node, UiEvent, after, answer_ui, call_json, contribute_all, event, icon_button, nodes, object, set_state, state, subscribe, text_of, ui_event, warn}
+
+/// The plugin's name, which the recorder gives as `plugin` for its own
+/// recordings.
+const NAME: str = "voice_messages"
+const POINT: str = "ui.composer_button"
+
+// State slots. Calx has no globals, so what's kept between handler calls
+// is in the host's slots, which start at 0.
+/// The channel the recording is for, or 0 for none.
+const CHANNEL: i32 = 0
+const STEP: i32 = 1
+/// The milliseconds the buttons show, so they change once a second and
+/// not on every status the recorder sends.
+const SHOWN_MS: i32 = 2
+/// The timer that sends, so sending runs outside the click's handler.
+const SEND_TIMER: i32 = 3
+
+const IDLE: i64 = 0
+const RECORDING: i64 = 1
+const RECORDED: i64 = 2
+const PLAYING: i64 = 3
+const SENDING: i64 = 4
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    for point in [POINT, "voice.recording"] {
+        if let err(why) = subscribe(point) {
+            warn("not subscribed to {point}: {why}")
+            return 1
+        }
+    }
+    // A recording this plugin left when it last stopped, if Cinder still
+    // has one, belongs to a channel it no longer knows.
+    if let ok(s) = call_json("voice.recorder.status", object(List<(String, Json)>())) {
+        if text_of(s, "plugin") == NAME {
+            if let err(why) = recorder("cancel") {
+                warn(why)
+            }
+        }
+    }
+    return 0
+}
+
+/// m:ss
+fn clock(ms: i64) -> String {
+    let secs = ms / 1000
+    let s = secs % 60
+    let pad = if s < 10 { "0" } else { "" }
+    return "{secs / 60}:{pad}{s}"
+}
+
+/// The buttons for `step`, with `ms` recorded so far or the clip's length.
+fn buttons(step: i64, ms: i64) -> List<Node> {
+    if step == RECORDING {
+        return [
+            icon_button("EndCall", "Cancel recording", "cancel"),
+            icon_button("Microphone", "Stop recording ({clock(ms)})", "stop"),
+        ]
+    }
+    if step == RECORDED or step == PLAYING {
+        let play = if step == PLAYING { icon_button("Headphones", "Stop playing", "play_stop") } else { icon_button("Headphones", "Play it back ({clock(ms)})", "play") }
+        return [
+            icon_button("EndCall", "Delete voice message", "discard"),
+            play,
+            icon_button("Waveform", "Send voice message ({clock(ms)})", "send"),
+        ]
+    }
+    if step == SENDING {
+        return [icon_button("Waveform", "Sending voice message", "wait")]
+    }
+    return [icon_button("Microphone", "Record a voice message", "record")]
+}
+
+/// The buttons for `channel`'s message box. Only the channel the recording
+/// is for shows it.
+fn buttons_for(channel: i64) -> List<Node> {
+    if channel != 0 and channel == state(CHANNEL) {
+        return buttons(state(STEP), state(SHOWN_MS))
+    }
+    return buttons(IDLE, 0)
+}
+
+fn id_of(text: String) -> i64 {
+    return i64.parse(text) ?? 0
+}
+
+@export_c("cinder_filter")
+fn on_filter(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if e.name != POINT {
+        return KEEP
+    }
+    return contribute_all(buttons_for(id_of(text_of(e.data(), "channel_id"))))
+}
+
+/// Shows the current buttons in the recording's channel, outside a click.
+fn redraw(channel: i64) {
+    if channel == 0 {
+        return
+    }
+    let args = object([("point", Json.Str(POINT)), ("instance", Json.Str("{channel}")), ("tree", nodes(buttons_for(channel)))])
+    if let err(why) = call_json("ui.update", args) {
+        warn(why)
+    }
+}
+
+fn notice(text: String, kind: String) {
+    if let err(why) = call_json("ui.toast", object([("text", Json.Str(text.copy())), ("kind", Json.Str(kind.copy()))])) {
+        warn(why)
+    }
+}
+
+fn set_step(channel: i64, step: i64, ms: i64) {
+    set_state(STEP, step)
+    set_state(SHOWN_MS, ms)
+    set_state(CHANNEL, if step == IDLE { i64(0) } else { channel })
+}
+
+/// The recorder's status changed (`voice.recording`): every 100 ms while
+/// recording or playing, and when it stops.
+fn recorder_changed(s: Json) {
+    let channel = state(CHANNEL)
+    let owner = text_of(s, "plugin")
+    if channel == 0 or (owner != NAME and not owner.is_empty()) {
+        return
+    }
+    let was = state(STEP)
+    if was == SENDING {
+        return
+    }
+    let st = text_of(s, "state")
+    let has_clip = (s.get("has_clip") ?? Json.Null).as_bool() ?? false
+    let ms = (s.get("elapsed_ms") ?? Json.Null).as_i64() ?? 0
+    let step = if st == "recording" { RECORDING } else if st == "playing" { PLAYING } else if has_clip { RECORDED } else { IDLE }
+    let reason = text_of(s, "reason")
+    if reason == "error" {
+        notice("Voice message: {text_of(s, "error")}", "error")
+    } else if reason == "limit" {
+        notice("The recording reached its time limit", "info")
+    }
+    // While recording, `ms` grows; while playing, keep the clip's length.
+    let shown = if step == PLAYING { state(SHOWN_MS) } else { ms }
+    if step == was and shown / 1000 == state(SHOWN_MS) / 1000 {
+        return
+    }
+    set_step(channel, step, shown)
+    redraw(channel)
+}
+
+@export_c("cinder_event")
+fn on_event(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if let id = e.timer() {
+        if id == state(SEND_TIMER) {
+            send_now()
+        }
+        return 0
+    }
+    if e.name == "voice.recording" {
+        recorder_changed(e.data())
+    }
+    return 0
+}
+
+/// Answers a click with the channel's new buttons, and a toast if there's
+/// one to show.
+fn show(channel: i64, toast: String?) -> i32 {
+    var members: List<(String, Json)> = [("render", nodes(buttons_for(channel)))]
+    if let t = toast {
+        members.push(("toast", object([("text", Json.Str(t.copy())), ("kind", Json.Str("error"))])))
+    }
+    return answer_ui(members)
+}
+
+/// Calls one of the recorder's capabilities and gives its status, or shows
+/// why it failed.
+fn recorder(name: String) -> Json ! String {
+    return try call_json("voice.recorder.{name}", object(List<(String, Json)>()))
+}
+
+/// The recorder capability a button's handler asks for.
+fn capability_for(handler: String) -> String? {
+    for (h, name) in [("stop", "stop"), ("cancel", "cancel"), ("play", "preview"), ("play_stop", "preview_stop"), ("discard", "discard")] {
+        if handler == h {
+            return some(String(name))
+        }
+    }
+    return none
+}
+
+fn ms_of(s: Json) -> i64 {
+    return (s.get("elapsed_ms") ?? Json.Null).as_i64() ?? 0
+}
+
+@export_c("cinder_ui")
+fn on_ui(handler_len: i32, json_len: i32) -> i32 {
+    let e = ui_event(handler_len, json_len)
+    let channel = id_of(text_of(e.context, "channel_id"))
+    if channel == 0 {
+        return 0
+    }
+    return clicked(e, channel)
+}
+
+fn clicked(e: UiEvent, channel: i64) -> i32 {
+    let active = state(CHANNEL)
+    if e.handler == "record" {
+        if active != 0 and active != channel {
+            return show(channel, some(String("Finish the voice message in the other channel first")))
+        }
+        return match recorder("start") {
+            ok(_s) => {
+                set_step(channel, RECORDING, 0)
+                show(channel, none)
+            },
+            err(why) => show(channel, some("Couldn't record: {why}")),
+        }
+    }
+    if active != channel {
+        // A button from before the recording moved on: show what's true now.
+        return show(channel, none)
+    }
+    if e.handler == "send" {
+        return send_later(channel)
+    }
+    let asks = capability_for(e.handler) else return 0
+    return match recorder(asks) {
+        ok(s) => {
+            let st = text_of(s, "state")
+            let has_clip = (s.get("has_clip") ?? Json.Null).as_bool() ?? false
+            let step = if st == "recording" { RECORDING } else if st == "playing" { PLAYING } else if has_clip { RECORDED } else { IDLE }
+            let ms = if step == PLAYING { state(SHOWN_MS) } else { ms_of(s) }
+            set_step(channel, step, ms)
+            show(channel, none)
+        },
+        err(why) => show(channel, some(why)),
+    }
+}
+
+/// Sending can take longer than a click may wait, so the click only shows
+/// that it's sending, and a timer right after does the upload.
+fn send_later(channel: i64) -> i32 {
+    let id = after(10)
+    if id < 0 {
+        return show(channel, some(String("Couldn't send now, try again")))
+    }
+    set_state(SEND_TIMER, id)
+    set_state(STEP, SENDING)
+    return show(channel, none)
+}
+
+fn send_now() {
+    set_state(SEND_TIMER, -1)
+    let channel = state(CHANNEL)
+    if channel == 0 or state(STEP) != SENDING {
+        return
+    }
+    match call_json("voice.message.send", object([("channel_id", Json.Str("{channel}"))])) {
+        ok(_sent) => {
+            set_step(channel, IDLE, 0)
+            redraw_idle(channel)
+        },
+        err(why) => {
+            set_state(STEP, RECORDED)
+            redraw(channel)
+            notice("Couldn't send the voice message: {why}", "error")
+        },
+    }
+}
+
+/// After the clip is sent: the channel's buttons go back to record.
+fn redraw_idle(channel: i64) {
+    let args = object([("point", Json.Str(POINT)), ("instance", Json.Str("{channel}")), ("tree", nodes(buttons(IDLE, 0)))])
+    if let err(why) = call_json("ui.update", args) {
+        warn(why)
+    }
+}
+
+@test
+fn clock_reads_minutes_and_seconds() {
+    assert(clock(0) == "0:00")
+    assert(clock(7400) == "0:07")
+    assert(clock(65000) == "1:05")
+    assert(clock(1200000) == "20:00")
+}
+
+/// Member `key` of button `i` in `list`.
+fn button_text(list: own List<Node>, i: usize, key: String) -> String {
+    return text_of(nodes(list).at(i) ?? Json.Null, key)
+}
+
+@test
+fn buttons_follow_the_step() {
+    assert(buttons(IDLE, 0).len() == 1)
+    assert(button_text(buttons(RECORDING, 3000), 1, "label") == "Stop recording (0:03)")
+    assert(button_text(buttons(RECORDING, 3000), 0, "on_click") == "cancel")
+    assert(button_text(buttons(RECORDED, 12000), 2, "on_click") == "send")
+    assert(button_text(buttons(PLAYING, 12000), 1, "on_click") == "play_stop")
+    assert(buttons(SENDING, 0).len() == 1)
+    for h in ["stop", "cancel", "play", "play_stop", "discard"] {
+        assert(capability_for(h) != none)
+    }
+    assert(capability_for("send") == none and capability_for("record") == none)
+}

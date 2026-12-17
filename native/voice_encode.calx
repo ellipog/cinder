@@ -1,0 +1,250 @@
+module native.voice_encode
+
+// A voice message as Discord takes it: Ogg Opus, its length in seconds,
+// and a waveform of up to 256 bytes that its player draws as bars.
+//
+// `Encoding` takes the microphone's sound as it comes, 20 ms at a time,
+// so a long recording never sits in memory as raw samples.
+
+import std.bytes.{base64}
+import std.math.{sin}
+import std.opus.{Application, Encoder, OggOpus}
+
+/// The rate the recorder captures at and Opus codes at.
+pub const RATE: u32 = 48000
+/// Samples in one 20 ms frame at `RATE`, mono.
+pub const FRAME: usize = 960
+/// The most bars a waveform has, as Discord's clients send.
+pub const MAX_BARS: usize = 256
+/// One bar for each this many frames (100 ms), until `MAX_BARS`.
+const FRAMES_PER_BAR: usize = 5
+/// Bits a second: Discord's own voice messages are about 32 kb/s mono.
+const BITRATE: i32 = 32000
+
+/// A finished recording.
+pub struct Clip {
+    /// The Ogg Opus file.
+    pub ogg: List<u8>
+    /// How long it plays, in seconds.
+    pub duration_secs: f64
+    /// One byte per bar, 0 to 255, loudest bar 255.
+    pub waveform: List<u8>
+}
+
+impl Clip {
+    /// The waveform as the attachment's `waveform` field takes it.
+    pub fn waveform_base64(self) -> String {
+        return base64(self.waveform)
+    }
+}
+
+/// A recording being encoded.
+pub struct Encoding {
+    enc: Encoder
+    file: OggOpus
+    /// Samples not yet a whole frame.
+    pending: List<i16>
+    /// The loudness of each frame encoded, 0 to 1.
+    levels: List<f32>
+    /// Samples taken, so the end can be trimmed to them.
+    taken: usize
+    ahead: usize
+}
+
+impl Encoding {
+    pub fn new() -> Encoding {
+        var enc = Encoder.new(RATE, 1, Application.Voip)
+        enc.set_bitrate(BITRATE)
+        let ahead = enc.lookahead()
+        let file = OggOpus.new(1, u32.wrap(ahead), RATE)
+        return Encoding { enc: enc, file: file, pending: [], levels: [], taken: 0, ahead: ahead }
+    }
+
+    /// Adds mono samples at `RATE`, encoding each whole frame.
+    pub fn push(mut self, pcm: List<i16>) {
+        self.taken += pcm.len()
+        self.pending.extend(pcm)
+        if self.pending.len() < FRAME {
+            return
+        }
+        var at: usize = 0
+        while at + FRAME <= self.pending.len() {
+            let frame = self.pending[at..at + FRAME]
+            self.levels.push(rms(frame))
+            self.file.packets.push(self.enc.encode(frame))
+            at += FRAME
+        }
+        self.pending = self.pending[at..self.pending.len()]
+    }
+
+    /// How long it is so far, in milliseconds.
+    pub fn elapsed_ms(self) -> u64 {
+        return u64(self.taken) * 1000 / u64(RATE)
+    }
+
+    /// The loudness of the last frame, 0 to 1.
+    pub fn level(self) -> f32 {
+        if self.levels.is_empty() {
+            return 0.0
+        }
+        return self.levels[self.levels.len() - 1]
+    }
+
+    /// The finished clip. Encodes what's pending padded with silence, and
+    /// enough silence after it to bring out the encoder's lookahead, then
+    /// trims the end back to the samples taken.
+    pub fn finish(own self) -> Clip {
+        var me = self
+        var end: List<i16> = me.pending.copy()
+        let real = end.len()
+        while end.len() < FRAME {
+            end.push(0)
+        }
+        if real > 0 {
+            me.levels.push(rms(end[0..real]))
+        }
+        me.file.packets.push(me.enc.encode(end))
+        var coded = me.file.packets.len() * FRAME
+        while coded < me.taken + me.ahead {
+            let silence = zeros(FRAME)
+            me.file.packets.push(me.enc.encode(silence))
+            coded += FRAME
+        }
+        me.file.granule = i64.wrap(me.ahead + me.taken)
+        let bars = waveform(me.levels)
+        return Clip { ogg: me.file.encode(), duration_secs: me.file.duration(), waveform: bars }
+    }
+}
+
+/// The root mean square of `pcm`, 0 to 1.
+pub fn rms(pcm: List<i16>) -> f32 {
+    if pcm.is_empty() {
+        return 0.0
+    }
+    var sum: f64 = 0.0
+    for s in pcm {
+        let x = f64(s) / 32768.0
+        sum += x * x
+    }
+    return f32.nearest((sum / f64.nearest(pcm.len())).sqrt())
+}
+
+/// Bars from per-frame loudness: one per 100 ms, at most `MAX_BARS`, each
+/// the loudest frame in its span, scaled so the loudest bar is 255. Silence
+/// gives bars of 0.
+pub fn waveform(levels: List<f32>) -> List<u8> {
+    let n = levels.len()
+    if n == 0 {
+        return [0]
+    }
+    let bars = ((n + FRAMES_PER_BAR - 1) / FRAMES_PER_BAR).max(1).min(MAX_BARS)
+    var peaks: List<f32> = []
+    var top: f32 = 0.0
+    for b in 0..bars {
+        let from = b * n / bars
+        let to = ((b + 1) * n / bars).max(from + 1).min(n)
+        var peak: f32 = 0.0
+        for k in from..to {
+            peak = peak.max(levels[k])
+        }
+        peaks.push(peak)
+        top = top.max(peak)
+    }
+    var out: List<u8> = []
+    for p in peaks {
+        if top <= 0.0 {
+            out.push(0)
+        } else {
+            out.push(u8.wrap(i32.round(p / top * 255.0).max(0).min(255)))
+        }
+    }
+    return out
+}
+
+/// A clip read back from Ogg Opus bytes: decodes it to check it plays,
+/// and gives its samples at `RATE` and how long it plays.
+pub fn decode(ogg: List<u8>) -> (List<i16>, f64) ! String {
+    let file = try OggOpus.decode(ogg)
+    let pcm = match file.samples(RATE) {
+        ok(p) => p,
+        err(e) => fail "the clip doesn't decode: {e}",
+    }
+    return (pcm, file.duration())
+}
+
+// ---------------------------------------------------------------------------
+
+fn tone(ms: usize, hz: f64, amp: f64) -> List<i16> {
+    var out: List<i16> = []
+    let n = ms * usize(RATE) / 1000
+    for i in 0..n {
+        let t = f64.nearest(i) / f64(RATE)
+        out.push(i16.wrap(i32.saturate(amp * 32767.0 * sin(6.283185307179586 * hz * t))))
+    }
+    return out
+}
+
+@test
+fn clip_decodes_to_its_length() {
+    var e = Encoding.new()
+    let pcm = tone(1530, 440.0, 0.5)
+    // Odd-sized pushes, as a sound server hands them over.
+    var at: usize = 0
+    while at < pcm.len() {
+        let to = (at + 777).min(pcm.len())
+        e.push(pcm[at..to])
+        at = to
+    }
+    assert(e.elapsed_ms() == 1530)
+    let clip = e.finish()
+    assert(clip.duration_secs > 1.529 and clip.duration_secs < 1.531)
+    let (back, secs) = decode(clip.ogg)!
+    assert(back.len() == pcm.len())
+    assert(secs == clip.duration_secs)
+    // It's the tone, not silence.
+    assert(rms(back[RATE_SAMPLES_HALF..RATE_SAMPLES_HALF + 4800]) > 0.2)
+    assert(clip.ogg[0..4] == "OggS".to_bytes())
+}
+
+const RATE_SAMPLES_HALF: usize = 24000
+
+@test
+fn waveform_bar_per_100ms() {
+    var e = Encoding.new()
+    e.push(tone(500, 300.0, 0.1))
+    e.push(tone(500, 300.0, 0.8))
+    let clip = e.finish()
+    assert(clip.waveform.len() == 10)
+    assert(clip.waveform[9] == 255)
+    assert(clip.waveform[0] < 64)
+    assert(clip.waveform_base64().len() == 16)
+}
+
+@test
+fn waveform_stops_at_256() {
+    var levels: List<f32> = []
+    for i in 0..10000 {
+        levels.push(f32.nearest(i % 7) / 7.0)
+    }
+    let w = waveform(levels)
+    assert(w.len() == MAX_BARS)
+    assert(w.contains(255))
+}
+
+@test
+fn silence_gives_flat_bars() {
+    assert(waveform([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) == [0, 0])
+    assert(waveform([]) == [0])
+    let clip = Encoding.new().finish()
+    assert(clip.duration_secs == 0.0)
+    let (back, _secs) = decode(clip.ogg)!
+    assert(back.is_empty())
+}
+
+fn zeros(n: usize) -> List<i16> {
+    var out: List<i16> = []
+    for _i in 0..n {
+        out.push(0)
+    }
+    return out
+}

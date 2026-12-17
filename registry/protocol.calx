@@ -1,0 +1,1398 @@
+module registry.protocol
+
+// What the registry server and cinder-core's store client agree on: key
+// files, signed statements, the key chain, the index, plugin sources and the
+// sandboxed build.
+import manifest.{MANIFEST_LIMIT, MODULE_LIMIT, MODULE_LIMIT_V3, NativeBuild, PluginManifest, menu_entries, plugin_manifest, reserved_name, valid_name}
+import std.bytes.{base64, from_base64, from_hex, hex}
+import std.crypto.{Ed25519Key, Ed25519PublicKey}
+import std.fs
+import std.hash.{sha256}
+import std.json.{json, pretty}
+import std.process.{Command}
+import std.tar.{Kind, Tar, Writer}
+import std.toml.{Toml, parse}
+
+/// The largest source archive, in bytes.
+pub const SOURCE_LIMIT: usize = 1048576
+/// The most files a source archive holds.
+pub const MAX_FILES: usize = 64
+/// How far a signed request's time may be from the server's clock, in seconds.
+pub const WINDOW: i64 = 300
+/// The longest a build may run, in seconds of CPU time and of wall time.
+pub const BUILD_SECONDS: u64 = 120
+pub const ADMIN_KEY: str = "cinder-admin-key-v1"
+pub const AUTHOR_KEY: str = "cinder-author-key-v1"
+/// The platform of a WebAssembly build.
+pub const WASM: str = "wasm32"
+/// The platforms the store builds native plugins for, as `{os}-{arch}`.
+pub const NATIVE_PLATFORMS: [str; 1] = ["linux-x86_64"]
+
+// Key files.
+
+/// The text of a key file: its header line, then the seed in base64.
+pub fn key_text(header: str, key: Ed25519Key) -> String {
+    return "{header}\n{base64(key.seed())}\n"
+}
+
+/// The key in a key file's text, which must start with `header`.
+pub fn parse_key(header: str, text: String) -> Ed25519Key ! String {
+    let lines = text.lines()
+    if lines.len() != 2 or lines[0] != header {
+        fail "not a {header} file"
+    }
+    let seed = from_base64(lines[1].trim()) else fail "the key in it isn't base64"
+    let key = Ed25519Key.from_seed(seed) else fail "the key in it isn't 32 bytes"
+    return key
+}
+
+/// The key in the key file at `path`.
+pub fn read_key(path: String, header: str) -> Ed25519Key ! String {
+    let data = match fs.read_part(path.copy(), 0, 4097) {
+        ok(d) => d,
+        err(e) => fail "cannot read {path}: {e}",
+    }
+    let text = String.from_utf8(data) else fail "{path} isn't text"
+    return match parse_key(header, text) {
+        ok(k) => k,
+        err(e) => fail "{path}: {e}",
+    }
+}
+
+/// Makes a new key and writes it to `path` with mode 0600. Refuses to
+/// replace anything already there.
+pub fn create_key(path: String, header: str) -> Ed25519Key ! String {
+    if let dir = parent(path) {
+        if let err(e) = fs.make_dir_all(dir.copy()) {
+            fail "cannot make {dir}: {e}"
+        }
+    }
+    let key = Ed25519Key.generate()
+    let file = match fs.create_new(path.copy(), 0o600) {
+        ok(f) => f,
+        err(fs.FsError.Exists) => fail "{path} already exists",
+        err(e) => fail "cannot create {path}: {e}",
+    }
+    if let err(e) = file.write_parts([(0u64, key_text(header, key).to_bytes())], true) {
+        fail "cannot write {path}: {e}"
+    }
+    if let err(e) = file.close() {
+        fail "cannot write {path}: {e}"
+    }
+    return key
+}
+
+fn parent(path: String) -> String? {
+    let at = path.find_last("/") else return none
+    if at == 0 {
+        return none
+    }
+    return some(path[..at].copy())
+}
+
+/// A public key as text: its 32 bytes in base64.
+pub fn public_text(key: Ed25519Key) -> String {
+    return base64(key.public_key().bytes())
+}
+
+/// The public key `text` names, as `public_text` writes it.
+pub fn public_key(text: String) -> Ed25519PublicKey ! String {
+    let raw = from_base64(text) else fail "a public key must be base64"
+    if raw.len() != 32 or base64(raw.copy()) != text {
+        fail "a public key must be 32 bytes in base64"
+    }
+    let key = Ed25519PublicKey.from_bytes(raw) else fail "not an Ed25519 public key"
+    return key
+}
+
+/// Whether `text` is a public key, as `public_text` writes one.
+pub fn valid_public(text: String) -> bool {
+    return match public_key(text) {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
+/// `key`'s signature of `text`, in base64.
+pub fn sign(key: Ed25519Key, text: String) -> String {
+    return base64(key.sign(text.to_bytes()))
+}
+
+/// Whether `sig` (base64) is the signature of `text` by the public key `public`.
+pub fn verifies(public: String, text: String, sig: String) -> bool {
+    let key = match public_key(public) {
+        ok(k) => k,
+        err(_) => return false,
+    }
+    let raw = from_base64(sig.trim()) else return false
+    return key.verify(text.to_bytes(), raw)
+}
+
+/// SHA-256 as lowercase hex.
+pub fn sha256_hex(bytes: List<u8>) -> String {
+    return hex(sha256(bytes))
+}
+
+/// Whether `text` is a SHA-256 in lowercase hex.
+pub fn valid_sha256(text: String) -> bool {
+    if text.len() != 64 {
+        return false
+    }
+    for r in text.runes() {
+        if not ((r >= '0' and r <= '9') or (r >= 'a' and r <= 'f')) {
+            return false
+        }
+    }
+    return from_hex(text) != none
+}
+
+// Signed statements. Each is the exact text that is signed.
+
+/// What an author signs to submit a source archive.
+pub fn submit_statement(name: String, version: String, source_sha256: String, time: i64) -> String {
+    return "cinder-submit-v1\n{name}\n{version}\n{source_sha256}\n{time}"
+}
+
+/// What an author signs to have the server import a folder from GitHub.
+pub fn import_statement(repo: String, ref_: String, path: String, time: i64) -> String {
+    return "cinder-import-v1\n{repo}\n{ref_}\n{path}\n{time}"
+}
+
+/// What the admin signs for one request to an admin endpoint.
+pub fn admin_statement(method: String, path: String, time: i64, nonce: String) -> String {
+    return "cinder-admin-v1\n{method}\n{path}\n{time}\n{nonce}"
+}
+
+/// What the old admin key signs to hand over to the new one.
+pub fn rotation_statement(old: String, new: String, seq: i64) -> String {
+    return "cinder-key-rotation-v1\n{old}\n{new}\n{seq}"
+}
+
+/// Whether `nonce` is 16 to 64 letters, digits, `-` or `_`.
+pub fn valid_nonce(nonce: String) -> bool {
+    if nonce.len() < 16 or nonce.len() > 64 {
+        return false
+    }
+    for r in nonce.runes() {
+        if not (alnum(r) or r == '-' or r == '_') {
+            return false
+        }
+    }
+    return true
+}
+
+// The key chain.
+
+/// One hand-over from the admin key `old` to `new`, signed by `old`.
+@json
+pub struct Rotation {
+    pub old: String
+    pub new: String
+    pub seq: i64
+    pub sig: String
+}
+
+/// The compiled-in root key and every rotation since, oldest first.
+@json
+pub struct Chain {
+    pub root: String
+    pub rotations: List<Rotation>
+}
+
+/// The current admin key of `chain`, after checking that it starts at
+/// `root` and that each rotation is signed by the key before it.
+pub fn chain_key(chain: Chain, root: String) -> String ! String {
+    if chain.root != root {
+        fail "the key chain doesn't start at the trusted root key"
+    }
+    var current = root.copy()
+    var seen: List<String> = [root.copy()]
+    for (i, r) in chain.rotations.enumerate() {
+        if r.seq != i64.wrap(i + 1) {
+            fail "key rotation {i + 1} is out of order"
+        }
+        if r.old != current {
+            fail "key rotation {r.seq} doesn't start at the key before it"
+        }
+        if not valid_public(r.new.copy()) or seen.contains(r.new) {
+            fail "key rotation {r.seq} hands over to an invalid or earlier key"
+        }
+        if not verifies(r.old.copy(), rotation_statement(r.old.copy(), r.new.copy(), r.seq), r.sig.copy()) {
+            fail "key rotation {r.seq} isn't signed by the key before it"
+        }
+        current = r.new.copy()
+        seen.push(r.new.copy())
+    }
+    return current
+}
+
+/// Whether `newer` keeps every rotation of `older`, in order, so the chain
+/// only grew.
+pub fn chain_extends(older: Chain, newer: Chain) -> bool {
+    if older.root != newer.root or newer.rotations.len() < older.rotations.len() {
+        return false
+    }
+    for (i, r) in older.rotations.enumerate() {
+        let n = newer.rotations[i].copy()
+        if n.old != r.old or n.new != r.new or n.seq != r.seq or n.sig != r.sig {
+            return false
+        }
+    }
+    return true
+}
+
+// The index.
+
+/// A context menu item, as the index lists it.
+@json
+pub struct Menu {
+    pub target: String
+    pub label: String
+    pub export: String
+}
+
+/// One approved plugin in the index.
+@json
+pub struct Entry {
+    pub name: String
+    pub version: String
+    pub description: String
+    pub authors: List<String>
+    pub author_key: String
+    pub permissions: List<String>
+    pub menus: List<Menu>
+    pub wasm_sha256: String
+    pub wasm_size: u64
+    pub source_sha256: String
+    pub approved_at: i64
+}
+
+/// One build of an ABI 3 plugin: a WebAssembly module, or a native
+/// plugin's library for one platform.
+@json
+pub struct Build {
+    /// `wasm32`, or one of `NATIVE_PLATFORMS`.
+    pub platform: String
+    pub sha256: String
+    pub size: u64
+}
+
+/// One approved ABI 3 plugin in the index. Its description, authors,
+/// permissions and hosts are those its manifest gives.
+@json
+pub struct Hosted {
+    pub name: String
+    pub version: String
+    pub author_key: String
+    /// The source's plugin.toml, installed as `NAME.toml`.
+    pub manifest: String
+    pub builds: List<Build>
+    pub source_sha256: String
+    pub approved_at: i64
+}
+
+/// The signed list of approved plugins: menu plugins in `plugins`, and
+/// ABI 3 plugins in `hosted`, which clients from before ABI 3 pass over.
+@json
+pub struct Index {
+    pub seq: i64
+    pub generated: i64
+    pub plugins: List<Entry>
+    pub hosted: List<Hosted> = []
+}
+
+// Request and response bodies.
+
+/// The answer to a submit or an import.
+@json
+pub struct Submitted {
+    pub id: i64
+    pub name: String
+    pub version: String
+    pub status: String
+}
+
+/// The body of `POST /v1/import`.
+@json
+pub struct ImportRequest {
+    pub repo: String
+    pub git_ref: String
+    pub path: String
+    pub author: String
+    pub time: i64
+    pub sig: String
+}
+
+/// The body of `POST /v1/review`: the new index text and its signature.
+@json
+pub struct ReviewRequest {
+    pub index: String
+    pub sig: String
+}
+
+/// The body of `POST /v1/keys`: a rotation, and the index signed again by
+/// the new key, or empty strings while nothing is published.
+@json
+pub struct RotateRequest {
+    pub old: String
+    pub new: String
+    pub seq: i64
+    pub sig: String
+    pub index: String
+    pub index_sig: String
+}
+
+/// The body of `POST /v1/submissions/ID/reject`.
+@json
+pub struct RejectRequest {
+    pub reason: String
+}
+
+/// An error answer's body.
+@json
+pub struct Problem {
+    pub error: String
+}
+
+/// A submission as `GET /v1/pending` lists it.
+@json
+pub struct Pending {
+    pub id: i64
+    pub name: String
+    pub version: String
+    pub description: String
+    pub authors: List<String>
+    pub author_key: String
+    pub permissions: List<String>
+    pub menus: List<Menu>
+    pub source_sha256: String
+    pub source_size: i64
+    /// The build: a WebAssembly module, or a native plugin's library.
+    pub wasm_sha256: String
+    pub wasm_size: i64
+    pub status: String
+    pub update_from: String
+    pub origin: String
+    pub created: i64
+    pub abi: i64 = 2
+    pub trust: String = "wasm"
+    /// What the build is for: `wasm32` or a native platform.
+    pub platform: String = "wasm32"
+    /// An ABI 3 plugin's plugin.toml.
+    pub manifest: String = ""
+    pub hosts: List<String> = []
+}
+
+/// The text the admin signs for `index`.
+pub fn index_text(index: Index) -> String {
+    return "{pretty(index.to_json(), 2)}\n"
+}
+
+/// Whether two entries say the same in every field but `approved_at`.
+pub fn same_build(a: Entry, b: Entry) -> bool {
+    if a.menus.len() != b.menus.len() {
+        return false
+    }
+    for (i, m) in a.menus.enumerate() {
+        let o = b.menus[i].copy()
+        if m.target != o.target or m.label != o.label or m.export != o.export {
+            return false
+        }
+    }
+    return a.name == b.name and a.version == b.version and a.description == b.description and a.authors == b.authors and a.author_key == b.author_key and a.permissions == b.permissions and a.wasm_sha256 == b.wasm_sha256 and a.wasm_size == b.wasm_size and a.source_sha256 == b.source_sha256
+}
+
+/// Whether two ABI 3 entries say the same in every field but `approved_at`.
+pub fn same_hosted(a: Hosted, b: Hosted) -> bool {
+    if a.builds.len() != b.builds.len() {
+        return false
+    }
+    for (i, x) in a.builds.enumerate() {
+        let y = b.builds[i].copy()
+        if x.platform != y.platform or x.sha256 != y.sha256 or x.size != y.size {
+            return false
+        }
+    }
+    return a.name == b.name and a.version == b.version and a.author_key == b.author_key and a.manifest == b.manifest and a.source_sha256 == b.source_sha256
+}
+
+/// Checks every entry of `index`: names, versions, keys, hashes, sizes,
+/// menus and manifests, with no name twice.
+pub fn check_index(index: Index) ! String {
+    if index.seq < 1 {
+        fail "the index seq must be at least 1"
+    }
+    var names: List<String> = []
+    for e in index.plugins {
+        if names.contains(e.name) {
+            fail "the index lists {e.name} twice"
+        }
+        names.push(e.name.copy())
+        try check_entry(e)
+    }
+    for h in index.hosted {
+        if names.contains(h.name) {
+            fail "the index lists {h.name} twice"
+        }
+        names.push(h.name.copy())
+        _ = try hosted_manifest(h)
+    }
+}
+
+/// The manifest of an ABI 3 entry, after checking the entry: its name,
+/// version, keys and hashes, a manifest Cinder takes that names the same
+/// plugin and version, and one build for each platform it's for.
+pub fn hosted_manifest(h: Hosted) -> PluginManifest ! String {
+    if not valid_name(h.name.copy()) or h.name == "Cinder" {
+        fail "invalid plugin name {h.name}"
+    }
+    if not valid_version(h.version.copy()) {
+        fail "{h.name}: invalid version {h.version}"
+    }
+    if not valid_public(h.author_key.copy()) {
+        fail "{h.name}: invalid author key"
+    }
+    if not valid_sha256(h.source_sha256.copy()) {
+        fail "{h.name}: invalid hash"
+    }
+    let m = try store_manifest(h.manifest.copy())
+    if m.name != h.name or m.version != h.version {
+        fail "{h.name}: the manifest is for {m.name} {m.version}"
+    }
+    if h.builds.is_empty() or (m.trust == "wasm" and h.builds.len() != 1) or h.builds.len() > NATIVE_PLATFORMS.len() {
+        fail "{h.name}: wrong number of builds"
+    }
+    var seen: List<String> = []
+    for b in h.builds {
+        let fits = if m.trust == "wasm" { b.platform == WASM } else { native_platform(b.platform.copy()) }
+        if not fits or seen.contains(b.platform) {
+            fail "{h.name}: unexpected build for {b.platform}"
+        }
+        seen.push(b.platform.copy())
+        if not valid_sha256(b.sha256.copy()) {
+            fail "{h.name}: invalid hash"
+        }
+        if b.size == 0 or b.size > u64(MODULE_LIMIT_V3) {
+            fail "{h.name}: build size out of range"
+        }
+    }
+    return m
+}
+
+/// An ABI 3 manifest as the store takes it: one Cinder takes, with a
+/// semantic version, a description of 1 to 200 bytes and 1 to 8 authors.
+pub fn store_manifest(text: String) -> PluginManifest ! String {
+    if text.len() > MANIFEST_LIMIT {
+        fail "plugin.toml is over {MANIFEST_LIMIT} bytes"
+    }
+    let m = match plugin_manifest(text) {
+        ok(m) => m,
+        err(e) => fail "plugin.toml: {e}",
+    }
+    if not valid_version(m.version.copy()) {
+        fail "plugin.toml: version must be a semantic version such as 1.0.0"
+    }
+    if let err(e) = check_description(m.description.copy()) {
+        fail "plugin.toml: {e}"
+    }
+    if let err(e) = check_authors(m.authors) {
+        fail "plugin.toml: {e}"
+    }
+    return m
+}
+
+/// Whether the store builds native plugins for `platform`.
+pub fn native_platform(platform: String) -> bool {
+    for p in NATIVE_PLATFORMS {
+        if platform == p {
+            return true
+        }
+    }
+    return false
+}
+
+/// The file extension of a build for `platform`: `wasm`, or the native
+/// library's.
+pub fn build_ext(platform: String) -> String {
+    if platform == WASM {
+        return "wasm"
+    }
+    if platform.starts_with("windows-") {
+        return "dll"
+    }
+    if platform.starts_with("macos-") {
+        return "dylib"
+    }
+    return "so"
+}
+
+fn check_entry(e: Entry) ! String {
+    if not valid_name(e.name.copy()) or e.name == "Cinder" {
+        fail "invalid plugin name {e.name}"
+    }
+    if not valid_version(e.version.copy()) {
+        fail "{e.name}: invalid version {e.version}"
+    }
+    try check_description(e.description.copy())
+    try check_authors(e.authors)
+    if not valid_public(e.author_key.copy()) {
+        fail "{e.name}: invalid author key"
+    }
+    if not valid_sha256(e.wasm_sha256.copy()) or not valid_sha256(e.source_sha256.copy()) {
+        fail "{e.name}: invalid hash"
+    }
+    if e.wasm_size == 0 or e.wasm_size > u64(MODULE_LIMIT) {
+        fail "{e.name}: module size out of range"
+    }
+    _ = try runtime_manifest(e.permissions, e.menus)
+}
+
+fn check_description(text: String) ! String {
+    if text.trim().is_empty() or text.len() > 200 or text.trim() != text or not printable(text) {
+        fail "description must be one line of 1 to 200 bytes"
+    }
+}
+
+fn check_authors(authors: List<String>) ! String {
+    if authors.is_empty() or authors.len() > 8 {
+        fail "authors must list 1 to 8 names"
+    }
+    for a in authors {
+        if a.trim().is_empty() or a.len() > 64 or a.trim() != a or not printable(a) {
+            fail "each author must be 1 to 64 bytes on one line"
+        }
+    }
+}
+
+fn printable(text: String) -> bool {
+    for r in text.runes() {
+        let code = u32(r)
+        if code < 0x20 or (code >= 0x7F and code <= 0x9F) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The manifest installed as `NAME.toml`, checked as Cinder checks it.
+pub fn runtime_manifest(permissions: List<String>, menus: List<Menu>) -> String ! String {
+    var text = String("abi = 2\npermissions = [")
+    for (i, p) in permissions.enumerate() {
+        if i > 0 {
+            text.push_str(", ")
+        }
+        text.push_str("{Toml.Str(p.copy())}")
+    }
+    text.push_str("]\n")
+    for m in menus {
+        text.push_str("\n[[menu]]\ntarget = {Toml.Str(m.target.copy())}\nlabel = {Toml.Str(m.label.copy())}\nexport = {Toml.Str(m.export.copy())}\n")
+    }
+    if text.len() > MANIFEST_LIMIT {
+        fail "the manifest is over {MANIFEST_LIMIT} bytes"
+    }
+    if let err(e) = menu_entries(text.copy()) {
+        fail "{e}"
+    }
+    return text
+}
+
+// Versions.
+
+/// Whether `v` is a semantic version: MAJOR.MINOR.PATCH with an optional
+/// `-prerelease`, no build metadata, up to 64 bytes.
+pub fn valid_version(v: String) -> bool {
+    return parse_version(v) != none
+}
+
+struct Version {
+    core: List<u64>
+    pre: List<String>
+}
+
+fn digits(part: String) -> bool {
+    for r in part.runes() {
+        if r < '0' or r > '9' {
+            return false
+        }
+    }
+    return true
+}
+
+fn numeric(part: String) -> u64? {
+    if part.is_empty() or part.len() > 9 or (part.len() > 1 and part.starts_with("0")) or not digits(part.copy()) {
+        return none
+    }
+    return u64.parse(part)
+}
+
+fn parse_version(v: String) -> Version? {
+    if v.is_empty() or v.len() > 64 {
+        return none
+    }
+    var core_text = v.copy()
+    var pre: List<String> = []
+    if let (c, p) = v.split_once("-") {
+        core_text = c
+        for id in p.split(".") {
+            if id.is_empty() {
+                return none
+            }
+            for r in id.runes() {
+                if not (alnum(r) or r == '-') {
+                    return none
+                }
+            }
+            if digits(id.copy()) and numeric(id.copy()) == none {
+                return none
+            }
+            pre.push(id.copy())
+        }
+    }
+    let parts = core_text.split(".")
+    if parts.len() != 3 {
+        return none
+    }
+    var core: List<u64> = []
+    for p in parts {
+        let n = numeric(p.copy()) else return none
+        core.push(n)
+    }
+    return some(Version { core: core, pre: pre })
+}
+
+/// -1, 0 or 1 as `a` is below, equal to or above `b` by semver's precedence.
+/// Invalid versions sort below valid ones.
+pub fn compare_versions(a: String, b: String) -> i32 {
+    let va = parse_version(a) else return if valid_version(b) { -1 } else { 0 }
+    let vb = parse_version(b) else return 1
+    for i in 0usize..3 {
+        if va.core[i] != vb.core[i] {
+            return if va.core[i] < vb.core[i] { -1 } else { 1 }
+        }
+    }
+    if va.pre.is_empty() or vb.pre.is_empty() {
+        if va.pre.is_empty() and vb.pre.is_empty() {
+            return 0
+        }
+        return if va.pre.is_empty() { 1 } else { -1 }
+    }
+    for i in 0..va.pre.len().min(vb.pre.len()) {
+        let x = va.pre[i].copy()
+        let y = vb.pre[i].copy()
+        if x == y {
+            continue
+        }
+        let nx = numeric(x.copy())
+        let ny = numeric(y.copy())
+        if let p = nx {
+            if let q = ny {
+                return if p < q { -1 } else { 1 }
+            }
+            return -1
+        }
+        if ny != none {
+            return 1
+        }
+        return if x < y { -1 } else { 1 }
+    }
+    if va.pre.len() == vb.pre.len() {
+        return 0
+    }
+    return if va.pre.len() < vb.pre.len() { -1 } else { 1 }
+}
+
+// Plugin sources.
+
+/// What a plugin's `plugin.toml` says.
+pub struct Source {
+    pub name: String
+    pub version: String
+    pub description: String
+    pub authors: List<String>
+    pub permissions: List<String>
+    pub menus: List<Menu>
+    /// What is installed as `NAME.toml`.
+    pub manifest: String
+    /// 2 for a menu plugin, 3 for a plugin the host runs.
+    pub abi: i64
+    /// `wasm`, or `native` for an ABI 3 plugin built as a native library.
+    pub trust: String
+    pub hosts: List<String>
+    pub build: NativeBuild?
+}
+
+fn string_list(doc: Toml, key: str) -> List<String> ! String {
+    var out: List<String> = []
+    let value = doc.get(String(key)) else fail "plugin.toml has no {key}"
+    match value {
+        Toml.Array(items) => {
+            for item in items {
+                let s = item.as_str() else fail "{key} must be a list of strings"
+                out.push(s)
+            }
+        },
+        _ => fail "{key} must be a list of strings",
+    }
+    return out
+}
+
+fn string_key(doc: Toml, key: str) -> String ! String {
+    let value = doc.get(String(key)) else fail "plugin.toml has no {key}"
+    let s = value.as_str() else fail "{key} must be a string"
+    return s
+}
+
+/// Reads and checks a plugin's `plugin.toml`.
+pub fn read_source(text: String) -> Source ! String {
+    if text.len() > MANIFEST_LIMIT {
+        fail "plugin.toml is over {MANIFEST_LIMIT} bytes"
+    }
+    let doc = match parse(text) {
+        ok(d) => d,
+        err(e) => fail "plugin.toml: {e}",
+    }
+    let top_keys: List<String> = ["name", "version", "description", "authors", "abi", "permissions", "menu"]
+    let menu_keys: List<String> = ["target", "label", "export"]
+    if (doc.get("abi") ?? Toml.Int(0)).as_i64() == some(3) {
+        // The manifest is installed as it is, so it's checked as Cinder
+        // checks it, and as the store checks the rest.
+        let m = try store_manifest(text.copy())
+        return Source { name: m.name.copy(), version: m.version.copy(), description: m.description.copy(), authors: m.authors.copy(), permissions: m.permissions.copy(), menus: [], manifest: text.copy(), abi: 3, trust: m.trust.copy(), hosts: m.hosts.copy(), build: m.build.copy() }
+    }
+    for key in doc.keys() {
+        if not top_keys.contains(key) {
+            fail "plugin.toml: unknown key {key}"
+        }
+    }
+    let name = try string_key(doc, "name")
+    if not valid_name(name.copy()) {
+        fail "plugin.toml: name must be a letter or digit, then up to 31 letters, digits, _ or -"
+    }
+    // Reserved for ABI 2 plugins too, so a store name can move to ABI 3.
+    if reserved_name(name.copy()) {
+        fail "plugin.toml: the name {name} is Cinder's own"
+    }
+    let version = try string_key(doc, "version")
+    if not valid_version(version.copy()) {
+        fail "plugin.toml: version must be a semantic version such as 1.0.0"
+    }
+    let description = try string_key(doc, "description")
+    if let err(e) = check_description(description.copy()) {
+        fail "plugin.toml: {e}"
+    }
+    let authors = try string_list(doc, "authors")
+    if let err(e) = check_authors(authors) {
+        fail "plugin.toml: {e}"
+    }
+    let abi_value = doc.get("abi") else fail "plugin.toml has no abi"
+    let abi = abi_value.as_i64() else fail "plugin.toml: abi must be an integer"
+    if abi != 2 {
+        fail "plugin.toml: the store takes abi = 2 (menu plugins) and abi = 3"
+    }
+    let permissions = try string_list(doc, "permissions")
+    var menus: List<Menu> = []
+    if let items = doc.get("menu") {
+        for i in 0..items.len() {
+            let item = items.at(i) else fail "plugin.toml: menu must be an array of tables"
+            for key in item.keys() {
+                if not menu_keys.contains(key) {
+                    fail "plugin.toml: unknown key {key} in menu {i + 1}"
+                }
+            }
+            menus.push(Menu { target: try string_key(item, "target"), label: try string_key(item, "label"), export: try string_key(item, "export") })
+        }
+    }
+    let manifest = match runtime_manifest(permissions, menus) {
+        ok(m) => m,
+        err(e) => fail "plugin.toml: {e}",
+    }
+    return Source { name: name, version: version, description: description, authors: authors, permissions: permissions, menus: menus, manifest: manifest, abi: 2, trust: "wasm", hosts: [], build: none }
+}
+
+/// One file of a plugin's source.
+pub struct SourceFile {
+    pub name: String
+    pub bytes: List<u8>
+}
+
+fn alnum(r: rune) -> bool {
+    return (r >= '0' and r <= '9') or (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z')
+}
+
+/// Whether `name` is a relative path of 1 to 4 parts, each 1 to 64 letters,
+/// digits, `.`, `_` or `-`, not starting with `.`.
+pub fn valid_path(name: String) -> bool {
+    if name.is_empty() or name.len() > 200 {
+        return false
+    }
+    let parts = name.split("/")
+    if parts.len() > 4 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() or part.len() > 64 or part.starts_with(".") {
+            return false
+        }
+        for r in part.runes() {
+            if not (alnum(r) or r == '.' or r == '_' or r == '-') {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// Whether a source archive may hold the file `name`: `plugin.toml` at the
+/// top, `.calx` files, `.c` and `.h` files for a native plugin, and `.md`,
+/// `.txt`, `LICENSE` or `COPYING`. The builder provides `sdk.calx` and
+/// `sdk_native.calx`, so a plugin can't bring its own.
+pub fn source_file(name: String) -> bool {
+    if not valid_path(name.copy()) or name == "sdk.calx" or name == "sdk_native.calx" {
+        return false
+    }
+    let base = match name.find_last("/") {
+        some(at) => name[at + 1..].copy(),
+        none => name.copy(),
+    }
+    if base == "plugin.toml" {
+        return name == "plugin.toml"
+    }
+    return base.ends_with(".calx") or c_source(name.copy()) or base.ends_with(".md") or base.ends_with(".txt") or base == "LICENSE" or base == "COPYING"
+}
+
+fn c_source(name: String) -> bool {
+    return name.ends_with(".c") or name.ends_with(".h")
+}
+
+/// Checks a list of source files and gives what their plugin.toml says.
+pub fn check_files(files: List<SourceFile>) -> Source ! String {
+    if files.is_empty() or files.len() > MAX_FILES {
+        fail "a source holds 1 to {MAX_FILES} files"
+    }
+    var names: List<String> = []
+    var toml_text: String? = none
+    var entry: String? = none
+    for f in files {
+        if not source_file(f.name.copy()) {
+            fail "the source can't hold {f.name}: only plugin.toml, .calx, .c, .h, .md and .txt files, LICENSE and COPYING, without sdk.calx"
+        }
+        if names.contains(f.name) {
+            fail "the source holds {f.name} twice"
+        }
+        names.push(f.name.copy())
+        if f.name == "plugin.toml" {
+            toml_text = String.from_utf8(f.bytes.copy())
+            if toml_text == none {
+                fail "plugin.toml isn't UTF-8"
+            }
+        }
+        if f.name == "plugin.calx" {
+            entry = String.from_utf8(f.bytes.copy())
+            if entry == none {
+                fail "plugin.calx isn't UTF-8"
+            }
+        }
+    }
+    let text = toml_text else fail "the source has no plugin.toml"
+    let code = entry else fail "the source has no plugin.calx"
+    let src = try read_source(text)
+    _ = try module_dir(code)
+    if src.trust != "native" and names.any(|n| c_source(n.copy())) {
+        fail "only native plugins have C files"
+    }
+    if let b = src.build {
+        for c in b.c {
+            if not names.contains(c) {
+                fail "build.c names {c}, which the source doesn't hold"
+            }
+        }
+    }
+    return src
+}
+
+/// The folder `plugin.calx` goes in for its `module` line: `a/b` for
+/// `module a.b.plugin`, or empty for a file without one.
+pub fn module_dir(code: String) -> String ! String {
+    for raw in code.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() or line.starts_with("//") {
+            continue
+        }
+        if not line.starts_with("module ") {
+            return String()
+        }
+        let parts = line[7..].trim().split(".")
+        if parts.len() > 6 or parts[parts.len() - 1] != "plugin" {
+            fail "plugin.calx: the module line must name it as <folder>.plugin, such as my_plugin.plugin"
+        }
+        for p in parts {
+            if not identifier(p.copy()) {
+                fail "plugin.calx: {p} isn't a module name"
+            }
+        }
+        let top = parts[0].copy()
+        if top == "native" or top == "std" or top == "sdk" or top == "sdk_native" {
+            fail "plugin.calx: a plugin's module can't start with {top}"
+        }
+        return parts[..parts.len() - 1].join("/")
+    }
+    return String()
+}
+
+fn identifier(part: String) -> bool {
+    if part.is_empty() or part.len() > 64 {
+        return false
+    }
+    for (i, r) in part.runes().enumerate() {
+        let letter = (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') or r == '_'
+        if (i == 0 and not letter) or (not letter and not (r >= '0' and r <= '9')) {
+            return false
+        }
+    }
+    return true
+}
+
+/// A source archive of `files`: a plain tar, sorted by name, the same bytes
+/// for the same files.
+pub fn pack(files: List<SourceFile>) -> List<u8> {
+    var sorted: List<(String, usize)> = []
+    for (i, f) in files.enumerate() {
+        sorted.push((f.name.copy(), i))
+    }
+    sorted.sort()
+    var w = Writer.new()
+    for s in sorted {
+        w.add(s.0.copy(), files[s.1].bytes.copy())
+    }
+    return w.finish()
+}
+
+fn starts(bytes: List<u8>, magic: List<u8>) -> bool {
+    if bytes.len() < magic.len() {
+        return false
+    }
+    for (i, b) in magic.enumerate() {
+        if bytes[i] != b {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `bytes` start as a compressed stream that `Tar.open` would inflate.
+pub fn compressed(bytes: List<u8>) -> bool {
+    return starts(bytes, [0x1fu8, 0x8b]) or starts(bytes, [0x42u8, 0x5a, 0x68]) or starts(bytes, [0xfdu8, 0x37, 0x7a, 0x58, 0x5a, 0x00]) or starts(bytes, [0x28u8, 0xb5, 0x2f, 0xfd])
+}
+
+/// The files of a source archive, after checking that it's a plain tar of
+/// at most 1 MiB that holds only allowed regular files at safe paths.
+pub fn read_archive(bytes: List<u8>) -> List<SourceFile> ! String {
+    if bytes.len() < 1024 or bytes.len() > SOURCE_LIMIT {
+        fail "a source archive is a tar of at most {SOURCE_LIMIT} bytes"
+    }
+    if compressed(bytes.copy()) or bytes[257..262] != "ustar".to_bytes()[..] {
+        fail "a source archive must be a plain ustar tar"
+    }
+    let t = match Tar.open(bytes.copy()) {
+        ok(t) => t,
+        err(e) => fail "unreadable tar: {e}",
+    }
+    var files: List<SourceFile> = []
+    for (i, e) in t.entries().enumerate() {
+        if e.kind != Kind.File {
+            fail "{e.name}: a source archive holds only regular files"
+        }
+        if not valid_path(e.name.copy()) {
+            fail "{e.name}: unsafe path"
+        }
+        files.push(SourceFile { name: e.name.copy(), bytes: t.read(i) })
+    }
+    return files
+}
+
+// Building.
+
+/// Removes a WebAssembly module's custom sections, its names and debug
+/// information, which hold a temporary path that differs on every build.
+/// What's left is the same bytes for the same source and compiler.
+pub fn strip_wasm(bytes: List<u8>) -> List<u8> ! String {
+    if not starts(bytes.copy(), [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) {
+        fail "not a WebAssembly module"
+    }
+    var out = bytes[..8].copy()
+    var at: usize = 8
+    while at < bytes.len() {
+        let id = bytes[at]
+        var size: u64 = 0
+        var shift: u64 = 0
+        var p = at + 1
+        loop {
+            if p >= bytes.len() or shift > 28 {
+                fail "truncated WebAssembly section"
+            }
+            let b = bytes[p]
+            size |= u64(b & 0x7f) << shift
+            p += 1
+            if b & 0x80 == 0 {
+                break
+            }
+            shift += 7
+        }
+        let end = p + usize.wrap(size)
+        if end > bytes.len() or end < p {
+            fail "truncated WebAssembly section"
+        }
+        if id != 0 {
+            out.extend(bytes[at..end].copy())
+        }
+        at = end
+    }
+    return out
+}
+
+/// Writes `files` into `dir`, which must be empty, for `build_command` or
+/// `native_command`: in the folder plugin.calx's `module` line names, with
+/// empty placeholders for what the builder binds in: `sdk.calx`, or for a
+/// native plugin `sdk_native.calx` and `native/`. Gives plugin.calx's path
+/// in `dir`.
+pub fn write_source(dir: String, files: List<SourceFile>, native: bool) -> String ! String {
+    let code = files.find(|f| f.name == "plugin.calx") else fail "the source has no plugin.calx"
+    let sub = try module_dir(String.from_utf8(code.bytes.copy()) ?? String())
+    let base = if sub.is_empty() { dir.copy() } else { "{dir}/{sub}" }
+    for f in files {
+        let path = "{base}/{f.name}"
+        if let p = parent(path.copy()) {
+            if let err(e) = fs.make_dir_all(p) {
+                fail "cannot make a folder for {f.name}: {e}"
+            }
+        }
+        if let err(e) = fs.write(path, f.bytes.copy()) {
+            fail "cannot write {f.name}: {e}"
+        }
+    }
+    let placeholder = if native { "sdk_native.calx" } else { "sdk.calx" }
+    if let err(e) = fs.write_text("{dir}/{placeholder}", "") {
+        fail "cannot write {placeholder}: {e}"
+    }
+    if native {
+        if let err(e) = fs.make_dir_all("{dir}/native") {
+            fail "cannot make native/: {e}"
+        }
+    }
+    return if sub.is_empty() { String("plugin.calx") } else { "{sub}/plugin.calx" }
+}
+
+/// bubblewrap with no network, the calx install bound read only and a fresh
+/// tmpfs as the work folder, under limits on CPU time, memory and file
+/// size, with `binds` (pairs of a path and where it goes) added.
+fn sandbox(calx: String, files: usize, binds: List<String>, run: List<String>) -> Command ! String {
+    let bin = parent(calx.copy()) else fail "the calx path must be absolute"
+    let home = parent(bin) else fail "the calx path must be inside its install's bin folder"
+    var argv: List<String> = [
+        "--cpu={BUILD_SECONDS}",
+        "--as=4294967296",
+        "--fsize={files}",
+        "--core=0",
+        "--",
+        "bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind", "/usr", "/usr",
+        "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib64", "/lib64",
+        "--symlink", "usr/bin", "/bin",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--size", "67108864", "--tmpfs", "/tmp",
+        "--ro-bind", home, "/opt/calx",
+        "--size", "268435456", "--tmpfs", "/work",
+    ]
+    argv.extend(binds)
+    argv.extend([
+        "--setenv", "HOME", "/work",
+        "--setenv", "PATH", "/usr/bin",
+        "--setenv", "CALX_CACHE", "/work/cache",
+        "--chdir", "/work/src",
+    ])
+    argv.extend(run)
+    return Command.new("prlimit").args(argv).env_clear().env("PATH", "/usr/bin:/bin")
+}
+
+/// The sandboxed build of the source in `src` into `out/plugin.wasm`, with
+/// the SDK bound read only. `calx` is the calx binary, inside its install's
+/// `bin`; `entry` is what `write_source` gave.
+pub fn build_command(calx: String, sdk: String, src: String, out: String, entry: String) -> Command ! String {
+    let binds: List<String> = ["--ro-bind", src.copy(), "/work/src", "--ro-bind", sdk.copy(), "/work/src/sdk.calx", "--bind", out.copy(), "/work/out"]
+    return try sandbox(calx.copy(), MODULE_LIMIT * 4, binds, ["/opt/calx/bin/{fs_name(calx)}", "build", "--target", "wasm32", "-o", "/work/out/plugin.wasm", entry.copy()])
+}
+
+/// The sandboxed build of a native plugin's source in `src` into
+/// `out/plugin.so`, running `script` (from `native_script`) with the native
+/// SDK, `sdk_native.calx` and the `native/` folder beside it in `sdk`, bound
+/// read only.
+pub fn native_command(calx: String, sdk: String, src: String, out: String, script: String) -> Command ! String {
+    let binds: List<String> = [
+        "--ro-bind", src.copy(), "/work/src",
+        "--ro-bind", "{sdk}/sdk_native.calx", "/work/src/sdk_native.calx",
+        "--ro-bind", "{sdk}/native", "/work/src/native",
+        "--ro-bind", script.copy(), "/work/build.sh",
+        "--bind", out.copy(), "/work/out",
+    ]
+    return try sandbox(calx, MODULE_LIMIT_V3 * 4, binds, ["/bin/sh", "/work/build.sh"])
+}
+
+/// The shell script that builds a native plugin in the sandbox: each of
+/// `build.c` compiled with clang and its pkg-config packages' flags into
+/// `lib<link>.a`, then the plugin as a release C-ABI library for any
+/// x86-64 processor. Every name in it was checked by `plugin_manifest`, so
+/// none needs more than single quotes. It echoes each command, so the
+/// build log shows the admin what ran.
+pub fn native_script(calx: String, entry: String, build: NativeBuild?) -> String {
+    var s = String("set -eux\nmkdir -p /work/lib /work/obj\n")
+    var link = String()
+    if let b = build {
+        let at = match entry.find_last("/") {
+            some(i) => entry[..i + 1].copy(),
+            none => String(),
+        }
+        s.push_str("flags=")
+        if not b.pkg_config.is_empty() {
+            s.push_str("$(pkg-config --cflags")
+            for p in b.pkg_config {
+                s.push_str(" '{p}'")
+            }
+            s.push_str(")")
+        }
+        s.push_str("\n")
+        var objects = String()
+        for (i, c) in b.c.enumerate() {
+            s.push_str("clang -std=c11 -O2 -fPIC -Wall $flags -c '{at}{c}' -o /work/obj/{i}.o\n")
+            objects.push_str(" /work/obj/{i}.o")
+        }
+        s.push_str("ar rcs '/work/lib/lib{b.link}.a'{objects}\n")
+        link = " -L /work/lib"
+    }
+    s.push_str("/opt/calx/bin/{fs_name(calx)} build --cdylib --release --cpu x86-64{link} -o /work/out/plugin.so '{entry}'\n")
+    return s
+}
+
+fn fs_name(path: String) -> String {
+    return match path.find_last("/") {
+        some(at) => path[at + 1..].copy(),
+        none => path.copy(),
+    }
+}
+
+@test
+fn versions() {
+    for v in ["0.0.0", "1.2.3", "10.20.30", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-0.3.7", "1.0.0-x-y.7"] {
+        assert(valid_version(String(v)), v)
+    }
+    for v in ["", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.3-", "1.2.3-01", "1.2.3+b", "a.b.c", "1.2.3-a..b", " 1.2.3"] {
+        assert(not valid_version(String(v)), v)
+    }
+    let order = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1", "1.1.0", "2.0.0"]
+    for i in 0..order.len() {
+        for j in 0..order.len() {
+            let want = if i < j { -1 } else if i == j { 0 } else { 1 }
+            assert(compare_versions(String(order[i]), String(order[j])) == want, "{order[i]} {order[j]}")
+        }
+    }
+}
+
+@test
+fn keys_and_chain() ! String {
+    let a = Ed25519Key.generate()
+    let b = Ed25519Key.generate()
+    let c = Ed25519Key.generate()
+    let back = try parse_key(ADMIN_KEY, key_text(ADMIN_KEY, a))
+    assert(public_text(back) == public_text(a))
+    if let ok(_) = parse_key(AUTHOR_KEY, key_text(ADMIN_KEY, a)) {
+        fail "read an admin key as an author key"
+    }
+    let pa = public_text(a)
+    let pb = public_text(b)
+    let pc = public_text(c)
+    let r1 = Rotation { old: pa.copy(), new: pb.copy(), seq: 1, sig: sign(a, rotation_statement(pa.copy(), pb.copy(), 1)) }
+    let r2 = Rotation { old: pb.copy(), new: pc.copy(), seq: 2, sig: sign(b, rotation_statement(pb.copy(), pc.copy(), 2)) }
+    let one = Chain { root: pa.copy(), rotations: [r1.copy()] }
+    let two = Chain { root: pa.copy(), rotations: [r1.copy(), r2.copy()] }
+    assert(try chain_key(Chain { root: pa.copy(), rotations: [] }, pa.copy()) == pa)
+    assert(try chain_key(two, pa.copy()) == pc)
+    assert(chain_extends(one, two) and not chain_extends(two, one))
+    let forged = Rotation { old: pb.copy(), new: pc.copy(), seq: 2, sig: sign(c, rotation_statement(pb.copy(), pc.copy(), 2)) }
+    if let ok(_) = chain_key(Chain { root: pa.copy(), rotations: [r1.copy(), forged] }, pa.copy()) {
+        fail "accepted a rotation the old key didn't sign"
+    }
+    if let ok(_) = chain_key(Chain { root: pa.copy(), rotations: [r2.copy()] }, pa.copy()) {
+        fail "accepted a rotation out of order"
+    }
+    if let ok(_) = chain_key(two, pb.copy()) {
+        fail "accepted a chain from another root"
+    }
+    assert(verifies(pa.copy(), "x", sign(a, "x")) and not verifies(pa.copy(), "y", sign(a, "x")) and not verifies(pb, "x", sign(a, "x")))
+}
+
+@test
+fn sources() ! String {
+    let toml = ##"
+        name = "relative_time"
+        version = "1.0.0"
+        description = "Copy relative timestamps"
+        authors = ["Cinder"]
+        abi = 2
+        permissions = []
+        [[menu]]
+        target = "user"
+        label = "Copy relative time"
+        export = "relative_time"
+        "##
+    let files: List<SourceFile> = [SourceFile { name: "plugin.toml", bytes: toml.to_bytes() }, SourceFile { name: "plugin.calx", bytes: "fn x() \{\}".to_bytes() }, SourceFile { name: "lib/util.calx", bytes: [] }]
+    let src = try check_files(files)
+    assert(src.name == "relative_time" and src.menus.len() == 1 and src.manifest.contains("export = \"relative_time\""))
+    let tar = pack(files)
+    let back = try read_archive(tar)
+    assert(back.len() == 3 and back[0].name == "lib/util.calx" and back[2].name == "plugin.toml")
+    for bad in ["../x.calx", "/x.calx", "a/./b.calx", ".hidden.calx", "sdk.calx", "x/plugin.toml", "calx.toml", "a//b.calx", "a\\b.calx"] {
+        if let ok(_) = check_files([files[0].copy(), files[1].copy(), SourceFile { name: String(bad), bytes: [] }]) {
+            fail "accepted {bad}"
+        }
+    }
+    var w = Writer.new()
+    w.add("plugin.toml", toml.to_bytes())
+    w.add_symlink("plugin.calx", "/etc/passwd")
+    if let ok(_) = read_archive(w.finish()) {
+        fail "accepted a symlink"
+    }
+    var t = Writer.new()
+    t.add("../plugin.calx", [])
+    if let ok(_) = read_archive(t.finish()) {
+        fail "accepted a path out of the archive"
+    }
+    var z = Writer.new()
+    z.add("plugin.toml", toml.to_bytes())
+    if let ok(_) = read_archive(z.finish_gz(6)) {
+        fail "accepted a gzipped archive"
+    }
+    for broken in [toml.replace("abi = 2", "abi = 1"), toml.replace("permissions = []", "permissions = ['network']"), toml.replace("1.0.0", "1.0"), "{toml}\nextra = 1\n", toml.replace("relative_time\"\n", "Cinder\"\n"), toml.replace("relative_time\"\n", "Settings\"\n")] {
+        if let ok(_) = read_source(broken) {
+            fail "accepted manifest {broken}"
+        }
+    }
+    // An ABI 2 manifest has no trust.
+    if let ok(_) = read_source("trust = \"native\"\n{toml}") {
+        fail "accepted trust in a menu plugin"
+    }
+}
+
+@test
+fn hosted_sources() ! String {
+    let wasm = "name = \"Translate\"\nversion = \"1.2.0\"\ndescription = \"Translates messages\"\nauthors = [\"Ada\"]\nabi = 3\npermissions = [\"network.fetch\"]\nhosts = [\"api.example.com\"]\n"
+    let code = "module plugins.translate.plugin\n\nimport sdk.\{log\}\n"
+    let files: List<SourceFile> = [SourceFile { name: "plugin.toml", bytes: wasm.to_bytes() }, SourceFile { name: "plugin.calx", bytes: code.to_bytes() }]
+    let src = try check_files(files)
+    assert(src.abi == 3 and src.trust == "wasm" and src.manifest == wasm and src.hosts == ["api.example.com"] and src.menus.is_empty())
+    let native = "name = \"media_codecs\"\nversion = \"1.0.0\"\ndescription = \"Codecs\"\nauthors = [\"Cinder\"]\nabi = 3\ntrust = \"native\"\n\n[build]\nc = [\"codec.c\"]\nlink = \"media_codecs\"\npkg_config = [\"gstreamer-audio-1.0\"]\n"
+    let nfiles: List<SourceFile> = [SourceFile { name: "plugin.toml", bytes: native.to_bytes() }, SourceFile { name: "plugin.calx", bytes: "// Codecs.\nmodule examples.plugins.media_codecs.plugin\n".to_bytes() }, SourceFile { name: "codec.c", bytes: [] }, SourceFile { name: "codec.h", bytes: [] }]
+    let nsrc = try check_files(nfiles)
+    let b = nsrc.build else fail "lost the build table"
+    assert(nsrc.trust == "native" and b.link == "media_codecs")
+    // C files are for native plugins, and build.c must name files there.
+    let bads: List<List<SourceFile>> = [
+        [files[0].copy(), files[1].copy(), SourceFile { name: "x.c", bytes: [] }],
+        [nfiles[0].copy(), nfiles[1].copy()],
+        [nfiles[0].copy(), SourceFile { name: "plugin.calx", bytes: "module native.x.plugin\n".to_bytes() }, nfiles[2].copy()],
+        [nfiles[0].copy(), nfiles[1].copy(), nfiles[2].copy(), SourceFile { name: "sdk_native.calx", bytes: [] }],
+    ]
+    for bad in bads {
+        if let ok(_) = check_files(bad) {
+            fail "accepted a bad source"
+        }
+    }
+    for broken in [wasm.replace("1.2.0", "1.2"), wasm.replace("Translates messages", ""), wasm.replace("Translate\"", "Settings\""), "{wasm}extra = 1\n", wasm.replace("[\"api.example.com\"]", "[]"), native.replace("trust = \"native\"\n", "")] {
+        if let ok(_) = read_source(broken) {
+            fail "accepted manifest {broken}"
+        }
+    }
+    assert(try module_dir("// x\n\nmodule a.b.plugin\n") == "a/b" and try module_dir("import sdk\n") == "" and try module_dir("module plugin\n") == "")
+    for bad in ["module a.b\n", "module std.x.plugin\n", "module a..plugin\n", "module a.b-c.plugin\n", "module sdk.plugin\n"] {
+        if let ok(_) = module_dir(String(bad)) {
+            fail "took module line {bad}"
+        }
+    }
+    let dir = match fs.temp_dir() {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    assert(try write_source("{dir}/n", nfiles, true) == "examples/plugins/media_codecs/plugin.calx")
+    assert(fs.exists("{dir}/n/examples/plugins/media_codecs/codec.c") and fs.exists("{dir}/n/sdk_native.calx") and fs.exists("{dir}/n/native"))
+    assert(try write_source("{dir}/w", files, false) == "plugins/translate/plugin.calx" and fs.exists("{dir}/w/sdk.calx"))
+    if let err(e) = fs.remove_dir_all(dir) {
+        fail "{e}"
+    }
+    let script = native_script("/x/bin/calx", "examples/plugins/media_codecs/plugin.calx", nsrc.build)
+    assert(script.contains("$(pkg-config --cflags 'gstreamer-audio-1.0')") and script.contains("-c 'examples/plugins/media_codecs/codec.c' -o /work/obj/0.o"))
+    assert(script.contains("ar rcs '/work/lib/libmedia_codecs.a' /work/obj/0.o\n") and script.contains("calx build --cdylib --release --cpu x86-64 -L /work/lib -o /work/out/plugin.so 'examples/plugins/media_codecs/plugin.calx'"))
+}
+
+@test
+fn hosted_index() ! String {
+    let key = public_text(Ed25519Key.generate())
+    let hash = sha256_hex([1u8])
+    let manifest = String("name = \"media_codecs\"\nversion = \"1.0.0\"\ndescription = \"Codecs\"\nauthors = [\"Cinder\"]\nabi = 3\ntrust = \"native\"\n")
+    let h = Hosted { name: "media_codecs", version: "1.0.0", author_key: key.copy(), manifest: manifest.copy(), builds: [Build { platform: "linux-x86_64", sha256: hash.copy(), size: 10 }], source_sha256: hash.copy(), approved_at: 1 }
+    let index = Index { seq: 1, generated: 1, plugins: [], hosted: [h.copy()] }
+    try check_index(index.copy())
+    let back = match Index.from_json_text(index_text(index)) {
+        ok(i) => i,
+        err(e) => fail "{e}",
+    }
+    assert(back.hosted.len() == 1 and same_hosted(back.hosted[0].copy(), h.copy()))
+    // An index from before ABI 3 has no hosted list.
+    let old = match Index.from_json_text("\{\"seq\": 1, \"generated\": 1, \"plugins\": []\}") {
+        ok(i) => i,
+        err(e) => fail "{e}",
+    }
+    assert(old.hosted.is_empty())
+    var wasm = h.copy()
+    wasm.manifest = manifest.replace("trust = \"native\"\n", "")
+    wasm.builds = [Build { platform: "wasm32", sha256: hash.copy(), size: 10 }]
+    try check_index(Index { seq: 1, generated: 1, plugins: [], hosted: [wasm.copy()] })
+    var bads: List<Hosted> = []
+    var b1 = h.copy()
+    b1.builds = [Build { platform: "windows-x86_64", sha256: hash.copy(), size: 10 }]
+    bads.push(b1)
+    var b2 = wasm.copy()
+    b2.builds = [Build { platform: "linux-x86_64", sha256: hash.copy(), size: 10 }]
+    bads.push(b2)
+    var b3 = h.copy()
+    b3.version = "1.0.1"
+    bads.push(b3)
+    var b4 = h.copy()
+    b4.builds = []
+    bads.push(b4)
+    var b5 = h.copy()
+    b5.builds[0].size = 0
+    bads.push(b5)
+    var b6 = h.copy()
+    b6.builds = [h.builds[0].copy(), h.builds[0].copy()]
+    bads.push(b6)
+    for b in bads {
+        if let ok = check_index(Index { seq: 1, generated: 1, plugins: [], hosted: [b.copy()] }) {
+            fail "accepted {b.to_json()}"
+        }
+    }
+    assert(build_ext("linux-x86_64") == "so" and build_ext("wasm32") == "wasm" and native_platform("linux-x86_64") and not native_platform("macos-aarch64"))
+}
+
+@test
+fn wasm_sections() ! String {
+    let wasm: List<u8> = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x03, 0x01, 0x02, 0x03, 0x07, 0x00]
+    let stripped = try strip_wasm(wasm)
+    assert(stripped == [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x07, 0x00])
+    if let ok(_) = strip_wasm([0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x00]) {
+        fail "accepted a truncated section"
+    }
+}

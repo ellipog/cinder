@@ -1,0 +1,165 @@
+module tests.media_e2e
+
+// The Save image example end to end: examples/plugins/save_image, built to
+// build/save_image.wasm, runs in the plugin host as it does inside Discord.
+// It adds Save image to an image's menu, and a click saves the image through
+// media's real files.save. It downloads Discord's default avatar from
+// cdn.discordapp.com, so it needs the internet. Run it with
+// `make test-media`, which gives it an empty CINDER_CONFIG folder,
+// XDG_DOWNLOAD_DIR and CINDER_WASMTIME.
+
+import std.env.{variable}
+import std.fs
+import std.json.{Json, parse}
+import std.thread
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir}
+import native.host
+import native.media.{start_media}
+
+const PLUGIN: str = "save_image"
+const AVATAR: str = "https://cdn.discordapp.com/embed/avatars/0.png"
+
+/// ui.toast as the test sees it: each toast's JSON, one per line.
+fn toast(c: Call) -> Reply {
+    if let err(e) = fs.append_text("{config_dir()}/toasts", "{c.json}\n") {
+        return Reply.Failed("{e}")
+    }
+    return Reply.Done("\{\}")
+}
+
+fn options() -> host.Options {
+    return host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{config_dir()}/logs", persist: false, only: [PLUGIN], dev: false }
+}
+
+fn sleep_ms(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+/// Waits up to `ms` for the plugin's init to subscribe.
+fn subscribed(ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if bus.wants("menu.image") {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+fn text_of(j: Json, key: String) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? ""
+}
+
+/// Waits up to 60 seconds for the `n`th toast, and gives its text and kind.
+fn nth_toast(n: usize) -> (String, String) {
+    for _ in 0..6000 {
+        let text = match fs.read_text("{config_dir()}/toasts") {
+            ok(some(t)) => t,
+            _ => String(),
+        }
+        let lines = text.lines()
+        if lines.len() >= n {
+            let j = match parse(lines[n - 1].copy()) {
+                ok(j) => j,
+                err(_) => Json.Null,
+            }
+            return (text_of(j, "text"), text_of(j, "kind"))
+        }
+        sleep_ms(10)
+    }
+    return (String(), String())
+}
+
+/// The context media gives for an image the menu was opened on.
+fn context(kind: String, url: String, proxy: String, filename: String) -> String {
+    var o = LinkedMap<String, Json>()
+    o.insert("url", Json.Str(url.copy()))
+    o.insert("proxy_url", Json.Str(proxy.copy()))
+    o.insert("message_id", Json.Str("1100000000000000002"))
+    o.insert("channel_id", Json.Str("1100000000000000001"))
+    o.insert("kind", Json.Str(kind.copy()))
+    if not filename.is_empty() {
+        o.insert("filename", Json.Str(filename.copy()))
+    }
+    o.insert("content_type", Json.Str("image/png"))
+    o.insert("urls", Json.Array([Json.Str(url.copy())]))
+    return "{Json.Object(o)}"
+}
+
+/// Clicks Save image in the menu opened on `ctx`.
+fn click(ctx: String) {
+    let event = "\{\"point\":\"menu.image\",\"instance\":\"1100000000000000002\",\"context\":{ctx},\"key\":\"0\",\"event\":\"click\",\"value\":null\}"
+    // The plugin answers nothing; the toast says how it went.
+    _ = bus.ui_event(PLUGIN, "save", event)
+}
+
+fn is_png(path: String) -> bool {
+    return match fs.read(path) {
+        ok(b) => b.len() > 8 and b[0] == 0x89 and b[1] == 0x50 and b[2] == 0x4E and b[3] == 0x47,
+        err(_) => false,
+    }
+}
+
+fn install() ! String {
+    let plugins = "{config_dir()}/plugins"
+    if let err(e) = fs.make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("examples/plugins/save_image/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("build/save_image.wasm", "{plugins}/{PLUGIN}.wasm") {
+        fail "build/save_image.wasm: {e}"
+    }
+}
+
+@test
+fn saves_an_image_from_the_menu() ! String {
+    let downloads = variable("XDG_DOWNLOAD_DIR") ?? ""
+    if variable("CINDER_CONFIG") == none or downloads.is_empty() {
+        fail "run it with make test-media, which sets CINDER_CONFIG and XDG_DOWNLOAD_DIR"
+    }
+    try install()
+    // What ui's start offers and provides, and media's own start.
+    assert(bus.offer("menu.image", "ui.mount"))
+    assert(bus.provide("ui.toast", "ui.toast", toast))
+    start_media()
+
+    let h = host.start(options())
+    assert(h.started == [PLUGIN] and h.problems.is_empty())
+    assert(subscribed(10000))
+
+    // Its menu item.
+    let attachment = context("attachment", AVATAR, AVATAR, "avatar.png")
+    let menu = bus.contributions("menu.image", attachment.copy())
+    assert(menu.len() == 1 and menu[0].plugin == PLUGIN)
+    assert(menu[0].tree == #"{"type":"menu_item","label":"Save image","on_click":"save","icon":"Download"}"#)
+
+    // An attachment is saved from its url, under its file name.
+    click(attachment)
+    let first = nth_toast(1)
+    assert(first.0 == "Saved to {downloads}/avatar.png" and first.1 == "success")
+    assert(is_png("{downloads}/avatar.png"))
+
+    // An embed's url is the image's own site; it's saved from Discord's copy.
+    click(context("embed", "https://example.com/pic.png", AVATAR, ""))
+    let second = nth_toast(2)
+    assert(second.0 == "Saved to {downloads}/0.png" and second.1 == "success")
+    assert(is_png("{downloads}/0.png"))
+
+    // The same name again gets a free one.
+    click(context("attachment", AVATAR, AVATAR, "avatar.png"))
+    let third = nth_toast(3)
+    assert(third.0 == "Saved to {downloads}/avatar (1).png" and third.1 == "success")
+
+    // files.save downloads only from Discord, whatever the context says.
+    click(context("attachment", "https://example.com/a.png", "https://example.com/a.png", "a.png"))
+    let refused = nth_toast(4)
+    assert(refused.1 == "error" and refused.0.starts_with("Couldn't save the image: url must be on Discord's CDN"))
+    assert(not fs.exists("{downloads}/a.png"))
+
+    host.stop(h)
+    bus.reset()
+}

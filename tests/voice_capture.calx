@@ -1,0 +1,195 @@
+module tests.voice_capture
+
+// Records from a real PulseAudio source through voice messages' recorder and
+// checks what comes out, against a private PipeWire that holds only a test
+// tone, so it never opens the user's microphone or changes their audio.
+//
+//     calx run -L build tests/voice_capture.calx -- /tmp/some-empty-dir
+//
+// It starts its own PipeWire (no hardware, no session manager, no D-Bus) in
+// that folder, plays a 440 Hz tone into a null sink there, records the
+// sink's monitor for 2 seconds with Device.microphone, and checks the Ogg
+// Opus file with ffprobe and by decoding it. Then it previews the clip
+// through Device.speaker into the same private server.
+
+import native.voice_device.{Device}
+import native.voice_encode.{Encoding, FRAME, RATE, decode, rms}
+import std.env.{args}
+import std.fs
+import std.process.{Child, Command, Stdio, current_exe, exit}
+import std.thread
+
+const CONFIG: str = #"
+context.properties = { core.daemon = true core.name = pipewire-0 support.dbus = false }
+context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert audio.adapt = audioconvert/libspa-audioconvert support.* = support/libspa-support }
+context.modules = [
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-access args = { } }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-spa-node-factory }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-link-factory }
+    { name = libpipewire-module-protocol-pulse }
+]
+pulse.properties = { server.address = [ "unix:native" ] }
+stream.properties = { adapter.auto-port-config = { mode = dsp } }
+context.objects = [
+    { factory = spa-node-factory args = { factory.name = support.node.driver node.name = Dummy-Driver priority.driver = 20000 } }
+    { factory = adapter args = {
+        factory.name = support.null-audio-sink node.name = cinder_null media.class = Audio/Sink audio.position = [ MONO ]
+        adapter.auto-port-config = { mode = dsp monitor = true control = false position = preserve }
+    } }
+]
+"#
+
+fn env(c: own Command, dir: String) -> Command {
+    let rt = "{dir}/run"
+    return c.env("XDG_RUNTIME_DIR", rt.copy()).env("PIPEWIRE_RUNTIME_DIR", rt.copy()).env("PIPEWIRE_REMOTE", "pipewire-0").env("PULSE_SERVER", "unix:{rt}/pulse/native").env("PULSE_RUNTIME_PATH", "{rt}/pulse").env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+}
+
+fn ports(dir: String, flag: String) -> List<String> {
+    var list: List<String> = []
+    if let ok(out) = env(Command.new("pw-link").arg(flag).timeout(5000), dir).output() {
+        for line in out.text().lines() {
+            list.push(line.trim().copy())
+        }
+    }
+    return list
+}
+
+/// Links the first output port whose name starts with `from` to the first
+/// input port starting with `to`, waiting up to 10 s for both.
+fn link(dir: String, from: String, to: String) ! String {
+    for _try in 0..100 {
+        var out: String? = none
+        var into: String? = none
+        for p in ports(dir, "-o") {
+            if p.starts_with(from) and out == none {
+                out = some(p.copy())
+            }
+        }
+        for p in ports(dir, "-i") {
+            if p.starts_with(to) and into == none {
+                into = some(p.copy())
+            }
+        }
+        if let o = out {
+            if let i = into {
+                _ = env(Command.new("pw-link").arg(o.copy()).arg(i.copy()).timeout(5000), dir).output()!
+                println("linked {o} -> {i}")
+                return
+            }
+        }
+        unsafe { thread.sleep(100000000) }
+    }
+    fail "no ports {from} -> {to}: outputs {ports(dir, "-o")}, inputs {ports(dir, "-i")}"
+}
+
+fn record(path: String) ! String {
+    var mic = try Device.microphone("cinder_null.monitor")
+    var e = Encoding.new()
+    for _i in 0..100 {
+        e.push(try mic.read())
+    }
+    mic.close()
+    let clip = e.finish()
+    fs.write(path.copy(), clip.ogg.copy())!
+    let (pcm, secs) = try decode(clip.ogg)
+    println("recorded {secs} s, rms {rms(pcm[usize(RATE) / 2..usize(RATE)])}, waveform {clip.waveform.len()} bars {clip.waveform}")
+    var out = try Device.speaker()
+    var at: usize = 0
+    while at < pcm.len() {
+        let to = (at + FRAME).min(pcm.len())
+        try out.write(pcm[at..to])
+        at = to
+    }
+    out.drain()
+    out.close()
+    println("played back {pcm.len()} samples")
+}
+
+fn check(dir: String) ! String {
+    fs.make_dir_all("{dir}/run")!
+    fs.write("{dir}/pipewire.conf", CONFIG.to_bytes())!
+    let tone = Command.new("ffmpeg").args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=20", "-ac", "1", "-c:a", "pcm_s16le", "{dir}/tone.wav"]).output()!
+    if not tone.status.success() {
+        fail "ffmpeg can't make the tone: {tone.error_text()}"
+    }
+    let server = env(Command.new("pipewire").arg("-c").arg("{dir}/pipewire.conf").stdout(Stdio.Null).stderr(Stdio.Null).ends_with_this(), dir).spawn()!
+    var up = false
+    for _try in 0..50 {
+        if fs.exists("{dir}/run/pulse/native") {
+            up = true
+            break
+        }
+        unsafe { thread.sleep(100000000) }
+    }
+    if not up {
+        server.kill()
+        fail "the private PipeWire didn't start"
+    }
+    let player = env(Command.new("pacat").args(["--playback", "--device=cinder_null", "--file-format=wav", "{dir}/tone.wav"]).stdout(Stdio.Null).stderr(Stdio.Null).ends_with_this(), dir).spawn()!
+    let ogg = "{dir}/clip.ogg"
+    var rec = env(Command.new(current_exe()).arg("record").arg(ogg.copy()).stdout(Stdio.Pipe).stderr(Stdio.Pipe).ends_with_this(), dir).spawn()!
+    var why: String? = none
+    if let err(e) = drive(dir, ogg, mut rec) {
+        why = some(e)
+    }
+    player.kill()
+    server.kill()
+    if let e = why {
+        fail e
+    }
+}
+
+fn drive(dir: String, ogg: String, rec: mut Child) ! String {
+    try link(dir, "pacat:output", "cinder_null:playback")
+    try link(dir, "cinder_null:monitor", "Cinder:input")
+    // The preview's stream comes after the recording: link it to the sink.
+    try link(dir, "Cinder:output", "cinder_null:playback")
+    let done = rec.wait_timeout(20000)
+    if done == none {
+        rec.kill()
+    }
+    let out = rec.wait()
+    print(out.text())
+    if done == none or not out.status.success() {
+        fail "the recorder failed ({out.status}): {out.error_text()}"
+    }
+    let probe = Command.new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name,sample_rate,channels:format=format_name,duration", "-of", "default=noprint_wrappers=1", ogg.copy()]).output()!
+    let text = probe.text()
+    print("ffprobe:\n{text}")
+    if not text.contains("codec_name=opus") or not text.contains("sample_rate=48000") or not text.contains("channels=1") or not text.contains("format_name=ogg") {
+        fail "ffprobe doesn't see a mono 48 kHz Ogg Opus file"
+    }
+    let decoded = Command.new("ffmpeg").args(["-v", "error", "-i", ogg.copy(), "-f", "null", "-"]).output()!
+    if not decoded.status.success() or decoded.stderr.len() > 0 {
+        fail "ffmpeg can't decode it: {decoded.error_text()}"
+    }
+    println("ffmpeg decodes it cleanly")
+}
+
+fn main() {
+    let a = args()
+    if a.len() >= 2 and a[0] == "record" {
+        match record(a[1].copy()) {
+            ok => exit(0),
+            err(why) => {
+                eprintln("{why}")
+                exit(1)
+            },
+        }
+    }
+    if a.len() < 1 {
+        eprintln("usage: voice_capture <empty folder>")
+        exit(2)
+    }
+    match check(a[0].copy()) {
+        ok => println("ok"),
+        err(why) => {
+            eprintln("failed: {why}")
+            exit(1)
+        },
+    }
+}

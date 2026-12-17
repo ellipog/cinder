@@ -1,0 +1,908 @@
+module native.media
+
+// What media gives plugins: saving and opening files, uploading files the
+// way Phoenix does, the clipboard, and Discord's media without a browser's
+// CORS rules. Each is a bus capability that needs the permission of the
+// same name (native/host_perms.calx). Providers run on the calling plugin's
+// worker thread, so a dialog or a download may block there.
+
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir}
+import native.media_clip.{clip_image, clip_text, clip_types, set_clip_image, set_clip_text}
+import native.media_dialog.{Filter, downloads_dir, free_path, open_dialog, safe_name, save_dialog}
+import std.bytes.{base64, from_base64}
+import std.env.{variable}
+import std.fs.{copy, exists, make_dir_all, metadata, read, remove_file, write}
+import std.http.{Header, Version, get, get_to_file, put, request}
+import std.json.{Json, parse}
+import std.http.server.{Response, Server}
+import std.thread.{Task}
+import std.url.{Url}
+
+/// The most `media.fetch`, `files.open` and `clipboard.read` give back in
+/// one answer, since the bytes reach the plugin as base64 in JSON.
+const MAX_INLINE: u64 = 100 * 1024 * 1024
+/// What they give when the call doesn't say.
+const DEFAULT_INLINE: u64 = 25 * 1024 * 1024
+/// Discord takes at most 10 files a message.
+const MAX_FILES: usize = 10
+const FETCH_MS: u32 = 60000
+const CONNECT_MS: u32 = 15000
+/// Big files on a slow line take a while.
+const SAVE_MS: u32 = 30 * 60 * 1000
+const PUT_MS: u32 = 30 * 60 * 1000
+
+/// Registers media's capabilities. Runs before Discord's main, so it only
+/// fills in the bus's tables.
+pub fn start_media() {
+    _ = bus.provide("files.save", "files.save", save_file)
+    _ = bus.provide("files.open", "files.open", open_files)
+    _ = bus.provide("files.upload", "files.upload", upload_files)
+    _ = bus.provide("clipboard.read", "clipboard.read", read_clipboard)
+    _ = bus.provide("clipboard.write", "clipboard.write", write_clipboard)
+    _ = bus.provide("media.fetch", "media.fetch", fetch_media)
+    // The network area's request hook runs this filter for media hosts.
+    _ = bus.offer("media.image", "media.display")
+}
+
+/// Whether `url` is on Discord's CDN or media proxy, over HTTPS: the only
+/// places `media.fetch` and `files.save` download from.
+pub fn media_url(url: String) -> bool {
+    let u = match Url.parse(url) {
+        ok(x) => x,
+        err(_) => return false,
+    }
+    if u.scheme != "https" or (u.port ?? 443) != 443 or u.user != none {
+        return false
+    }
+    let host = u.host.copy() ?? String()
+    return host == "cdn.discordapp.com" or host == "cdn.discord.com" or host.ends_with(".discordapp.net")
+}
+
+// --- files.save -----------------------------------------------------------------
+
+fn save_file(c: Call) -> Reply {
+    return match save(c.json, c.plugin) {
+        ok(out) => Reply.Done(out),
+        err(e) => Reply.Failed(e),
+    }
+}
+
+fn save(json: String, plugin: String) -> String ! String {
+    let a = try object(json)
+    let url = text_of(a, "url")
+    let data = text_of(a, "data")
+    let file = text_of(a, "file")
+    var given = 0
+    for there in [url != none, data != none, file != none] {
+        if there {
+            given += 1
+        }
+    }
+    if given != 1 {
+        fail "give one of url, data or file"
+    }
+    var source = String()
+    if let f = file {
+        source = try plugin_file(plugin, f)
+        if not exists(source) {
+            fail "no file {f}"
+        }
+    }
+    var name = text_of(a, "filename") ?? String()
+    if name.is_empty() {
+        if let u = url {
+            name = url_name(u)
+        } else if let f = file {
+            name = url_name(f)
+        }
+    }
+    name = safe_name(name)
+    if let u = url {
+        if not media_url(u) {
+            fail "url must be on Discord's CDN or media proxy; download other files with network.fetch and pass data"
+        }
+    }
+    var bytes = List<u8>()
+    if let d = data {
+        let decoded = from_base64(d) else fail "data isn't base64"
+        bytes = decoded
+    }
+    let dir = downloads_dir()
+    var path = String()
+    if flag(a, "dialog") {
+        let title = text_of(a, "title") ?? String("Save file")
+        let picked = try save_dialog(title, name, dir)
+        let chosen = picked else return "\{\"path\":null\}"
+        path = chosen
+    } else {
+        if let err(e) = make_dir_all(dir) {
+            fail "can't make {dir}: {e}"
+        }
+        path = free_path(dir, name)
+    }
+    var size = u64(bytes.len())
+    if let u = url {
+        size = try download(u, path)
+    } else if not source.is_empty() {
+        if let err(e) = copy(source, path) {
+            fail "can't write {path}: {e}"
+        }
+        size = match metadata(path) {
+            ok(m) => m.size,
+            err(e) => fail "can't read {path}: {e}",
+        }
+    } else if let err(e) = write(path, bytes) {
+        fail "can't write {path}: {e}"
+    }
+    var o = LinkedMap<String, Json>()
+    o.insert("path", Json.Str(path))
+    o.insert("size", Json.Int(i64.wrap(size)))
+    return "{Json.Object(o)}"
+}
+
+/// The file name at the end of a URL's path.
+fn url_name(url: String) -> String {
+    let cut = url.find("?") ?? url.len()
+    let path = url[..cut]
+    let slash = path.find_last("/") ?? 0
+    return path[slash + 1..].copy()
+}
+
+/// Downloads `url` into the file at `path`. Gives its size.
+fn download(url: String, path: String) -> u64 ! String {
+    let existed = exists(path)
+    // No redirects: one could lead off Discord's servers.
+    var r = get_to_file(url, [], path, SAVE_MS, false, Version.Http1, 0, CONNECT_MS, 0, true)
+    let resp = match r.wait() {
+        ok(x) => x,
+        err(e) => {
+            forget(path, existed)
+            fail "the download failed: {e}"
+        },
+    }
+    if resp.status != 200 {
+        forget(path, existed)
+        fail "the download failed: the server answered {resp.status}"
+    }
+    return match metadata(path) {
+        ok(m) => m.size,
+        err(e) => fail "can't read {path}: {e}",
+    }
+}
+
+/// Removes what a failed download left at `path`, unless the file was
+/// there before.
+fn forget(path: String, existed: bool) {
+    if not existed and exists(path) {
+        if let err(_) = remove_file(path) {
+            // Nothing more to do: the caller reports the download's error.
+        }
+    }
+}
+
+// --- files.open -----------------------------------------------------------------
+
+fn open_files(c: Call) -> Reply {
+    return match open(c.json) {
+        ok(out) => Reply.Done(out),
+        err(e) => Reply.Failed(e),
+    }
+}
+
+fn open(json: String) -> String ! String {
+    let a = try object(json)
+    let title = text_of(a, "title") ?? String("Open")
+    let folders = flag(a, "folders")
+    var filters = List<Filter>()
+    if let list = a.get("filters") {
+        for i in 0..list.len() {
+            let f = list.at(i) ?? Json.Null
+            let patterns = strings(f, "patterns")
+            if not patterns.is_empty() {
+                filters.push(Filter { name: text_of(f, "name") ?? String("Files"), patterns: patterns })
+            }
+        }
+    }
+    let paths = try open_dialog(title, flag(a, "multiple"), folders, filters)
+    var o = LinkedMap<String, Json>()
+    var shown: List<Json> = []
+    for p in paths {
+        shown.push(Json.Str(p.copy()))
+    }
+    o.insert("paths", Json.Array(shown))
+    if flag(a, "read") and not folders {
+        let limit = inline_limit(a)
+        var total: u64 = 0
+        var files: List<Json> = []
+        for p in paths {
+            let bytes = match read(p) {
+                ok(b) => b,
+                err(e) => fail "can't read {p}: {e}",
+            }
+            total += u64(bytes.len())
+            if total > limit {
+                fail "the files are over {limit} bytes; raise max_bytes or read fewer"
+            }
+            var f = LinkedMap<String, Json>()
+            f.insert("path", Json.Str(p.copy()))
+            f.insert("name", Json.Str(url_name(p.replace("\\", "/"))))
+            f.insert("size", Json.Int(i64.wrap(u64(bytes.len()))))
+            f.insert("data", Json.Str(base64(bytes)))
+            files.push(Json.Object(f))
+        }
+        o.insert("files", Json.Array(files))
+    }
+    return "{Json.Object(o)}"
+}
+
+// --- clipboard ----------------------------------------------------------------
+
+fn read_clipboard(c: Call) -> Reply {
+    return match clipboard_out(c.json) {
+        ok(out) => Reply.Done(out),
+        err(e) => Reply.Failed(e),
+    }
+}
+
+fn clipboard_out(json: String) -> String ! String {
+    let a = try object(json)
+    let kind = text_of(a, "type") ?? String("text")
+    var o = LinkedMap<String, Json>()
+    if kind == "types" {
+        var list: List<Json> = []
+        for t in try clip_types() {
+            list.push(Json.Str(t.copy()))
+        }
+        o.insert("types", Json.Array(list))
+    } else if kind == "text" {
+        let text = try clip_text()
+        match text {
+            some(t) => {
+                o.insert("type", Json.Str(String("text/plain")))
+                o.insert("text", Json.Str(t))
+            },
+            none => o.insert("type", Json.Null),
+        }
+    } else if kind == "image" {
+        let image = try clip_image()
+        match image {
+            some(i) => {
+                if u64(i.data.len()) > inline_limit(a) {
+                    fail "the image is over {inline_limit(a)} bytes; raise max_bytes"
+                }
+                o.insert("type", Json.Str(i.content_type.copy()))
+                o.insert("data", Json.Str(base64(i.data)))
+            },
+            none => o.insert("type", Json.Null),
+        }
+    } else {
+        fail "type is text, image or types"
+    }
+    return "{Json.Object(o)}"
+}
+
+fn write_clipboard(c: Call) -> Reply {
+    return match clipboard_in(c.json) {
+        ok => Reply.Done(String("\{\}")),
+        err(e) => Reply.Failed(e),
+    }
+}
+
+fn clipboard_in(json: String) ! String {
+    let a = try object(json)
+    if let text = text_of(a, "text") {
+        try set_clip_text(text)
+        return
+    }
+    let data = text_of(a, "image") else fail "give text or image"
+    let bytes = from_base64(data) else fail "image isn't base64"
+    try set_clip_image(text_of(a, "type") ?? String("image/png"), bytes)
+}
+
+// --- media.fetch ----------------------------------------------------------------
+
+fn fetch_media(c: Call) -> Reply {
+    return match fetch(c.json, c.plugin) {
+        ok(out) => Reply.Done(out),
+        err(e) => Reply.Failed(e),
+    }
+}
+
+fn fetch(json: String, plugin: String) -> String ! String {
+    let a = try object(json)
+    let url = text_of(a, "url") else fail "url is missing"
+    if not media_url(url) {
+        fail "url must be on Discord's CDN or media proxy"
+    }
+    var target = String()
+    if let f = text_of(a, "file") {
+        target = try plugin_file(plugin, f)
+    }
+    let limit = inline_limit(a)
+    // No cookies or token: the CDN's URLs carry their own signature.
+    var r = get(url, [], FETCH_MS, usize.wrap(limit), Version.Http1, 0, CONNECT_MS, 0, true)
+    let resp = match r.wait() {
+        ok(x) => x,
+        err(e) => fail "the download failed: {e}",
+    }
+    var o = LinkedMap<String, Json>()
+    o.insert("status", Json.Int(i64(resp.status)))
+    o.insert("content_type", Json.Str(resp.header("content-type") ?? String()))
+    o.insert("size", Json.Int(i64.wrap(u64(resp.body.len()))))
+    if target.is_empty() {
+        o.insert("data", Json.Str(base64(resp.body)))
+    } else if resp.status == 200 {
+        // Into the plugin's own files folder, so the bytes never cross the
+        // sandbox: only a 200's body, so a failed download leaves no file.
+        if let at = target.find_last("/") {
+            if let err(e) = make_dir_all(target[..at]) {
+                fail "can't make the file's folder: {e}"
+            }
+        }
+        if let err(e) = write(target, resp.body) {
+            fail "can't write the file: {e}"
+        }
+    }
+    return "{Json.Object(o)}"
+}
+
+/// `path` in the calling plugin's own files folder, the one `files.read`
+/// reads: names of letters, digits, `.`, `_` and `-` joined by `/`, none of
+/// them `.` or `..`.
+fn plugin_file(plugin: String, path: String) -> String ! String {
+    var safe = not plugin.is_empty() and not path.is_empty() and path.len() <= 200
+    for part in path.split("/") {
+        if part.is_empty() or part == "." or part == ".." {
+            safe = false
+        }
+        for r in part.runes() {
+            if not ((r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') or (r >= '0' and r <= '9') or r == '.' or r == '_' or r == '-') {
+                safe = false
+            }
+        }
+    }
+    if not safe {
+        fail "file must be a path in the plugin's files folder, such as a/b.png"
+    }
+    return "{config_dir()}/data/{plugin}/files/{path}"
+}
+
+// --- files.upload ---------------------------------------------------------------
+//
+// Phoenix's own path (media/src/cloud_upload.rs): ask Discord for a slot on
+// its file store for each file, PUT the bytes there, then send the message
+// naming the uploaded files. Discord's API goes through the network area's
+// `discord.request`, which adds the token and runs the `http.request`
+// filter; the PUT needs no token, and runs the same filter here first.
+
+/// One file to upload.
+struct Upload {
+    filename: String
+    data: List<u8>
+    /// A voice message's length, passed on as the caller gave it.
+    duration: Json?
+    waveform: String?
+    description: String?
+}
+
+fn upload_files(c: Call) -> Reply {
+    return match upload(c) {
+        ok(out) => Reply.Done(out),
+        err(e) => Reply.Failed("upload failed: {e}"),
+    }
+}
+
+fn upload(c: Call) -> String ! String {
+    let a = try object(c.json)
+    let channel = text_of(a, "channel_id") ?? String()
+    if channel.is_empty() {
+        fail "channel_id is missing"
+    }
+    if not snowflake(channel) {
+        fail "channel_id isn't an id"
+    }
+    let list = a.get("files") ?? Json.Null
+    if list.len() == 0 {
+        fail "files is missing or empty"
+    }
+    if list.len() > MAX_FILES {
+        fail "at most {MAX_FILES} files go in one message"
+    }
+    var files = List<Upload>()
+    for i in 0..list.len() {
+        files.push(try one_file(list.at(i) ?? Json.Null, c.plugin))
+    }
+
+    var slots: List<Json> = []
+    for (i, f) in files.enumerate() {
+        var s = LinkedMap<String, Json>()
+        s.insert("id", Json.Str("{i}"))
+        s.insert("filename", Json.Str(f.filename.copy()))
+        s.insert("file_size", Json.Int(i64.wrap(u64(f.data.len()))))
+        slots.push(Json.Object(s))
+    }
+    var ask = LinkedMap<String, Json>()
+    ask.insert("files", Json.Array(slots))
+    let given = try api("POST", "/channels/{channel}/attachments", Json.Object(ask), "the upload request")
+    let places = given.get("attachments") ?? Json.Null
+    if places.len() != files.len() {
+        fail "Discord gave {places.len()} upload slots for {files.len()} files"
+    }
+
+    var named: List<Json> = []
+    for (i, f) in files.enumerate() {
+        let place = places.at(i) ?? Json.Null
+        let url = text_of(place, "upload_url") else fail "Discord gave no upload_url"
+        let stored = text_of(place, "upload_filename") else fail "Discord gave no upload_filename"
+        try put_file(url, f.data)
+        var n = LinkedMap<String, Json>()
+        n.insert("id", Json.Str("{i}"))
+        n.insert("filename", Json.Str(f.filename.copy()))
+        n.insert("uploaded_filename", Json.Str(stored))
+        if let d = f.duration {
+            n.insert("duration_secs", d.copy())
+        }
+        if let w = f.waveform {
+            n.insert("waveform", Json.Str(w.copy()))
+        }
+        if let d = f.description {
+            n.insert("description", Json.Str(d.copy()))
+        }
+        named.push(Json.Object(n))
+    }
+
+    var message = LinkedMap<String, Json>()
+    message.insert("content", Json.Str(text_of(a, "content") ?? String()))
+    let flags = number(a, "flags") ?? 0
+    if flags != 0 {
+        message.insert("flags", Json.Int(i64.wrap(flags)))
+    }
+    message.insert("attachments", Json.Array(named))
+    if let reply_to = text_of(a, "reply_to") {
+        if not snowflake(reply_to) {
+            fail "reply_to isn't an id"
+        }
+        var r = LinkedMap<String, Json>()
+        r.insert("message_id", Json.Str(reply_to))
+        r.insert("channel_id", Json.Str(channel.copy()))
+        r.insert("fail_if_not_exists", Json.Bool(false))
+        message.insert("message_reference", Json.Object(r))
+    }
+    let sent = try api("POST", "/channels/{channel}/messages", Json.Object(message), "the message")
+
+    var out = LinkedMap<String, Json>()
+    out.insert("message_id", Json.Str(text_of(sent, "id") ?? String()))
+    out.insert("channel_id", Json.Str(channel.copy()))
+    var attachments: List<Json> = []
+    let back = sent.get("attachments") ?? Json.Null
+    for i in 0..back.len() {
+        let one = back.at(i) ?? Json.Null
+        var o = LinkedMap<String, Json>()
+        o.insert("id", Json.Str(text_of(one, "id") ?? String()))
+        o.insert("url", Json.Str(text_of(one, "url") ?? String()))
+        o.insert("filename", Json.Str(text_of(one, "filename") ?? String()))
+        attachments.push(Json.Object(o))
+    }
+    out.insert("attachments", Json.Array(attachments))
+    return "{Json.Object(out)}"
+}
+
+fn one_file(f: Json, plugin: String) -> Upload ! String {
+    var name = text_of(f, "filename") ?? String()
+    var data = List<u8>()
+    if let d = text_of(f, "data") {
+        let decoded = from_base64(d) else fail "a file's data isn't base64"
+        data = decoded
+    } else if let p = text_of(f, "path") {
+        // A path could name any file, so only Cinder's own code uploads
+        // by path; plugins pass the bytes they got from files.open.
+        if not plugin.is_empty() {
+            fail "plugins give a file's bytes as data, not a path"
+        }
+        data = match read(p) {
+            ok(b) => b,
+            err(e) => fail "can't read {p}: {e}",
+        }
+        if name.is_empty() {
+            name = url_name(p.replace("\\", "/"))
+        }
+    } else {
+        fail "a file has no data"
+    }
+    name = safe_name(name)
+    if flag(f, "spoiler") and not name.starts_with("SPOILER_") {
+        name = "SPOILER_{name}"
+    }
+    var duration: Json? = none
+    if let d = f.get("duration_secs") {
+        if d.as_f64() == none {
+            fail "duration_secs isn't a number"
+        }
+        duration = some(d)
+    }
+    return Upload { filename: name, data: data, duration: duration, waveform: text_of(f, "waveform"), description: text_of(f, "description") }
+}
+
+/// Calls Discord's API through `discord.request`. Gives the answer's JSON,
+/// or fails saying what Discord answered to `what`.
+fn api(method: String, path: String, body: own Json, what: String) -> Json ! String {
+    var req = LinkedMap<String, Json>()
+    req.insert("method", Json.Str(method.copy()))
+    req.insert("path", Json.Str(path.copy()))
+    req.insert("json", body)
+    let answer = match bus.call("discord.request", "{Json.Object(req)}") {
+        ok(t) => t,
+        err(e) => fail e,
+    }
+    let got = match parse(answer) {
+        ok(j) => j,
+        err(_) => fail "discord.request gave something that isn't JSON",
+    }
+    let status = number(got, "status") ?? 0
+    let json = got.get("json") ?? Json.Null
+    if status < 200 or status >= 300 {
+        if let m = text_of(json, "message") {
+            fail "Discord answered {status} to {what}: {m}"
+        }
+        fail "Discord answered {status} to {what}"
+    }
+    return json
+}
+
+/// Where the upload URLs Discord gives for attachments point.
+pub const UPLOAD_HOST: str = "discord-attachments-uploads-prd.storage.googleapis.com"
+
+/// Whether `url` is plain HTTP to this machine (127.0.0.1 or localhost,
+/// any port).
+pub fn local_http(url: String) -> bool {
+    let u = match Url.parse(url) {
+        ok(x) => x,
+        err(_) => return false,
+    }
+    let host = (u.host.copy() ?? String()).to_lower_root()
+    return u.scheme == "http" and u.user == none and (host == "127.0.0.1" or host == "localhost")
+}
+
+/// Whether `put_file` may send a file to `url`: Discord's upload host over
+/// HTTPS. While `CINDER_DISCORD_API` points at a fake Discord on this
+/// machine, as in tests, this machine is fine too.
+pub fn upload_allowed(url: String) -> bool {
+    let u = match Url.parse(url) {
+        ok(x) => x,
+        err(_) => return false,
+    }
+    if u.scheme == "https" and (u.port ?? 443) == 443 and u.user == none {
+        return (u.host.copy() ?? String()).to_lower_root() == UPLOAD_HOST
+    }
+    return local_http(url) and local_http(variable("CINDER_DISCORD_API") ?? String())
+}
+
+/// PUTs a file's bytes to the slot Discord gave for it, once the
+/// `http.request` filter lets it go.
+fn put_file(url: String, data: List<u8>) ! String {
+    // The slot comes from discord.request's answer; never send the bytes
+    // anywhere but Discord's file store.
+    if not upload_allowed(url) {
+        fail "Discord gave an upload_url off its upload host"
+    }
+    let kind = Header { name: "Content-Type", value: "application/octet-stream" }
+    if bus.wants("http.request") {
+        var headers = LinkedMap<String, Json>()
+        headers.insert("Content-Type", Json.Str(kind.value.copy()))
+        var o = LinkedMap<String, Json>()
+        o.insert("method", Json.Str(String("PUT")))
+        o.insert("url", Json.Str(url.copy()))
+        o.insert("headers", Json.Object(headers))
+        // The bytes stay here: a filter decides from where they go.
+        o.insert("body", Json.Null)
+        o.insert("body_size", Json.Int(i64.wrap(u64(data.len()))))
+        if bus.filter("http.request", "{Json.Object(o)}") == none {
+            fail "cancelled by a plugin"
+        }
+    }
+    var r = put(url, [kind], data, PUT_MS, 65536, Version.Http1, 0, CONNECT_MS)
+    let resp = match r.wait() {
+        ok(x) => x,
+        err(e) => fail "the file store didn't answer: {e}",
+    }
+    if resp.status != 200 and resp.status != 201 {
+        fail "the file store answered {resp.status}"
+    }
+}
+
+// --- JSON arguments -------------------------------------------------------------
+
+fn object(json: String) -> Json ! String {
+    let j = match parse(json) {
+        ok(v) => v,
+        err(e) => fail "the argument isn't JSON: {e}",
+    }
+    if j.kind() != "an object" {
+        fail "the argument must be an object"
+    }
+    return j
+}
+
+fn text_of(j: Json, key: String) -> String? {
+    let v = j.get(key) else return none
+    return v.as_str()
+}
+
+fn flag(j: Json, key: String) -> bool {
+    let v = j.get(key) else return false
+    return v.as_bool() ?? false
+}
+
+fn number(j: Json, key: String) -> u64? {
+    let v = j.get(key) else return none
+    return v.as_u64()
+}
+
+fn strings(j: Json, key: String) -> List<String> {
+    var out = List<String>()
+    let list = j.get(key) else return out
+    for i in 0..list.len() {
+        if let s = (list.at(i) ?? Json.Null).as_str() {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+fn inline_limit(a: Json) -> u64 {
+    let asked = number(a, "max_bytes") ?? DEFAULT_INLINE
+    return if asked > MAX_INLINE { MAX_INLINE } else { asked }
+}
+
+fn snowflake(s: String) -> bool {
+    if s.is_empty() or s.len() > 20 {
+        return false
+    }
+    for b in s.to_bytes() {
+        if b < 0x30 or b > 0x39 {
+            return false
+        }
+    }
+    return true
+}
+
+// --- tests ----------------------------------------------------------------------
+
+@test
+fn checks_urls_and_names() {
+    assert(media_url("https://cdn.discordapp.com/attachments/1/2/a.png?ex=1&is=2&hm=3"))
+    assert(media_url("https://media.discordapp.net/attachments/1/2/a.png?format=webp"))
+    assert(media_url("https://images-ext-1.discordapp.net/external/abc/https/example.com/a.png"))
+    assert(not media_url("http://cdn.discordapp.com/a.png"))
+    assert(not media_url("https://cdn.discordapp.com:8443/a.png"))
+    assert(not media_url("https://example.com/a.png"))
+    assert(not media_url("https://discordapp.net.example.com/a.png"))
+    assert(not media_url("https://user@cdn.discordapp.com/a.png"))
+    assert(url_name("https://cdn.discordapp.com/attachments/1/2/IMG_6962.jpg?ex=1") == "IMG_6962.jpg")
+    assert(snowflake("1234567890123456789") and not snowflake("12a") and not snowflake(""))
+}
+
+@test
+fn files_stay_in_the_plugins_folder() {
+    let path = plugin_file("Logger", "media/3/42")!
+    assert(path == "{config_dir()}/data/Logger/files/media/3/42")
+    for bad in ["", "../x", "a/../../b", "/etc/passwd", "a//b", "a/./b", "a b", "a\\b"] {
+        assert(outside("Logger", bad))
+    }
+    // Cinder itself has no files folder.
+    assert(outside("", "a"))
+    match save(#"{"url":"https://cdn.discordapp.com/a.png","file":"a.png"}"#, "Logger") {
+        ok(_) => panic("saved from two sources"),
+        err(e) => assert(e == "give one of url, data or file"),
+    }
+    match save(#"{"file":"no/such-file.png"}"#, "Logger") {
+        ok(_) => panic("saved a missing file"),
+        err(e) => assert(e == "no file no/such-file.png"),
+    }
+    match fetch(#"{"url":"https://cdn.discordapp.com/a.png","file":"../a.png"}"#, "Logger") {
+        ok(_) => panic("fetched outside the folder"),
+        err(e) => assert(e.starts_with("file must be a path")),
+    }
+}
+
+fn outside(plugin: String, path: String) -> bool {
+    return match plugin_file(plugin, path) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+@test
+fn uploads_only_to_discord() {
+    assert(upload_allowed("https://discord-attachments-uploads-prd.storage.googleapis.com/a/b/voice-message.ogg?upload_id=x"))
+    assert(not upload_allowed("http://discord-attachments-uploads-prd.storage.googleapis.com/a"))
+    assert(not upload_allowed("https://discord-attachments-uploads-prd.storage.googleapis.com:8443/a"))
+    assert(not upload_allowed("https://discord-attachments-uploads-prd.storage.googleapis.com.example.com/a"))
+    assert(not upload_allowed("https://x@discord-attachments-uploads-prd.storage.googleapis.com/a"))
+    assert(not upload_allowed("https://example.com/upload/0") and not upload_allowed("http://10.0.0.1/upload/0"))
+    assert(local_http("http://127.0.0.1:8080/api/v9") and local_http("http://LOCALHOST/x"))
+    assert(not local_http("https://127.0.0.1/x") and not local_http("http://127.0.0.1.example.com/x") and not local_http("http://localhost@example.com/x"))
+    match put_file("https://example.com/upload/0", [1u8]) {
+        ok => panic("sent a file off Discord's upload host"),
+        err(e) => assert(e == "Discord gave an upload_url off its upload host"),
+    }
+}
+
+@test
+fn reads_upload_files() {
+    match one_file(parse_ok(#"{"data":"T2dnUw==","filename":"voice-message.ogg","spoiler":true,"duration_secs":2.375,"waveform":"AAAA"}"#), "Voice") {
+        ok(f) => {
+            assert(f.filename == "SPOILER_voice-message.ogg")
+            assert(f.data == [0x4fu8, 0x67, 0x67, 0x53])
+            assert("{f.duration ?? Json.Null}" == "2.375")
+            assert(f.waveform == some(String("AAAA")))
+        },
+        err(e) => panic(e),
+    }
+    match one_file(parse_ok(#"{"path":"/etc/hostname"}"#), "Voice") {
+        ok(_) => panic("a plugin uploaded by path"),
+        err(e) => assert(e == "plugins give a file's bytes as data, not a path"),
+    }
+    match upload_files(Call { plugin: String("Voice"), name: String("files.upload"), json: String(#"{"files":[]}"#) }) {
+        Done(_) => panic("no channel"),
+        Failed(e) => assert(e == "upload failed: channel_id is missing"),
+    }
+}
+
+fn parse_ok(text: String) -> Json {
+    return match parse(text) {
+        ok(j) => j,
+        err(e) => panic("{e}"),
+    }
+}
+
+extern "C" {
+    fn getpid() -> i32
+}
+
+/// The fake Discord's port: fixed per test process, so `fake_api`, which
+/// can't be handed it, finds it too.
+fn fake_port() -> u16 {
+    return u16.wrap(20000 + unsafe { getpid() } % 20000)
+}
+
+/// `discord.request` as the network area gives it, but to a local fake
+/// Discord: the `http.request` filter, then the request.
+fn fake_api(c: Call) -> Reply {
+    let req = parse_ok(c.json.copy())
+    let method = text_of(req, "method") ?? String("GET")
+    let url = "http://127.0.0.1:{fake_port()}/api/v9{text_of(req, "path") ?? String()}"
+    let body = "{req.get("json") ?? Json.Null}"
+    var o = LinkedMap<String, Json>()
+    o.insert("method", Json.Str(method.copy()))
+    o.insert("url", Json.Str(url.copy()))
+    o.insert("headers", Json.Object(LinkedMap<String, Json>()))
+    o.insert("body", Json.Str(body.copy()))
+    if bus.filter("http.request", "{Json.Object(o)}") == none {
+        return Reply.Failed(String("cancelled by a plugin"))
+    }
+    var r = request(method, url, [Header { name: "Content-Type", value: "application/json" }], body.to_bytes(), 10000, 1048576)
+    return match r.wait() {
+        ok(resp) => Reply.Done("\{\"status\":{resp.status},\"headers\":\{\},\"json\":{String.from_utf8(resp.body) ?? String("null")}\}"),
+        err(e) => Reply.Failed("{e}"),
+    }
+}
+
+/// Uploads on its own thread, as a plugin's worker would.
+struct Uploader {
+    json: String
+    done: Sender<String>
+}
+
+impl Task for Uploader {
+    fn run(own self) {
+        let reply = upload_files(Call { plugin: String("Voice"), name: String("files.upload"), json: self.json.copy() })
+        var to = self.done
+        to.send(match reply {
+            Done(t) => "done {t}",
+            Failed(t) => "failed {t}",
+        })
+    }
+}
+
+/// A plugin subscribed to `http.request` that drops every PUT, as a
+/// plugin that guards uploads would.
+struct Blocker {
+    jobs: Receiver<bus.Job>
+    seen: Sender<String>
+}
+
+impl Task for Blocker {
+    fn run(own self) {
+        var jobs = self.jobs
+        var seen = self.seen
+        while let job = jobs.wait() {
+            if job.kind != bus.JOB_FILTER {
+                continue
+            }
+            let drop = job.json.contains("\"method\":\"PUT\"")
+            if drop {
+                seen.send(job.json.copy())
+            }
+            if let reply = job.reply {
+                var to = reply.copy()
+                to.send(bus.Answer { status: if drop { bus.DROP } else { bus.KEEP }, json: String() })
+            }
+        }
+    }
+}
+
+/// Answers requests like Discord and its file store until the upload ends.
+/// Gives the upload's result; `log` gets each request.
+fn serve(server: mut Server, done: mut Receiver<String>, log: mut List<String>) -> String {
+    let port = fake_port()
+    for _ in 0..1000 {
+        if let result = unsafe { done.wait_for(1000000) } {
+            return result
+        }
+        let req = server.next(10) else continue
+        log.push("{req.method} {req.path} {req.body.len()} {req.text() ?? String()}")
+        let res = if req.path.ends_with("/attachments") {
+            Response.json(#"{"attachments":[{"id":0,"upload_url":"http://127.0.0.1:#{port}/upload/0","upload_filename":"up/0/SPOILER_voice-message.ogg"}]}"#)
+        } else if req.path == "/upload/0" {
+            Response.text(String())
+        } else if req.path.ends_with("/messages") {
+            Response.json(#"{"id":"999","channel_id":"123","attachments":[{"id":"555","url":"https://cdn.discordapp.com/attachments/123/555/SPOILER_voice-message.ogg","filename":"SPOILER_voice-message.ogg"}]}"#)
+        } else {
+            Response.error(404)
+        }
+        server.respond(req, res)
+    }
+    return String("timed out")
+}
+
+@test
+fn uploads_and_cancels() ! String {
+    // put_file sends to this machine only while the API points here.
+    if not local_http(variable("CINDER_DISCORD_API") ?? String()) {
+        fail "run it with make test-media, which points CINDER_DISCORD_API at 127.0.0.1"
+    }
+    var server = match Server.listen(fake_port()) {
+        ok(s) => s,
+        err(e) => fail "{e}",
+    }
+    _ = bus.offer("http.request", "")
+    _ = bus.provide("discord.request", "", fake_api)
+    let json = #"{"channel_id":"123","files":[{"data":"T2dnUw==","filename":"voice-message.ogg","spoiler":true,"duration_secs":2.375,"waveform":"AAAA"}],"flags":8192,"reply_to":"77"}"#
+
+    // The whole path, with nothing in the way.
+    var done = Receiver<String>()
+    let first = unsafe { Thread.spawn(Uploader { json: String(json), done: done.sender() }) }
+    var log = List<String>()
+    let result = serve(mut server, mut done, mut log)
+    first.join()
+    assert(result == #"done {"message_id":"999","channel_id":"123","attachments":[{"id":"555","url":"https://cdn.discordapp.com/attachments/123/555/SPOILER_voice-message.ogg","filename":"SPOILER_voice-message.ogg"}]}"#)
+    assert(log.len() == 3)
+    assert(log[0] == #"POST /api/v9/channels/123/attachments 75 {"files":[{"id":"0","filename":"SPOILER_voice-message.ogg","file_size":4}]}"#)
+    assert(log[1] == "PUT /upload/0 4 OggS")
+    assert(log[2].starts_with("POST /api/v9/channels/123/messages "))
+    assert(log[2].ends_with(#"{"content":"","flags":8192,"attachments":[{"id":"0","filename":"SPOILER_voice-message.ogg","uploaded_filename":"up/0/SPOILER_voice-message.ogg","duration_secs":2.375,"waveform":"AAAA"}],"message_reference":{"message_id":"77","channel_id":"123","fail_if_not_exists":false}}"#))
+
+    // A plugin drops the PUT: the bytes never leave, and no message is sent.
+    let jobs = Receiver<bus.Job>()
+    var seen = Receiver<String>()
+    let slot = bus.attach("Blocker", [], [String("http.request")], jobs.sender())
+    assert(slot >= 0)
+    try bus.subscribe(slot, "http.request")
+    let blocker = unsafe { Thread.spawn(Blocker { jobs: jobs, seen: seen.sender() }) }
+    var again = Receiver<String>()
+    let second = unsafe { Thread.spawn(Uploader { json: String(json), done: again.sender() }) }
+    var cancelled = List<String>()
+    let refused = serve(mut server, mut again, mut cancelled)
+    second.join()
+    assert(refused == "failed upload failed: cancelled by a plugin")
+    assert(cancelled.len() == 1 and cancelled[0].starts_with("POST /api/v9/channels/123/attachments"))
+    let filtered = unsafe { seen.wait_for(1000000000) } ?? String()
+    assert(filtered == "\{\"method\":\"PUT\",\"url\":\"http://127.0.0.1:{fake_port()}/upload/0\",\"headers\":\{\"Content-Type\":\"application/octet-stream\"\},\"body\":null,\"body_size\":4\}")
+
+    bus.detach(slot)
+    blocker.join()
+    bus.reset()
+}

@@ -1,0 +1,887 @@
+/* Shared state for voice and audio, and the audio frame tap. Calx has no
+ * global variables or atomics yet, and audio runs on the sound server's
+ * real-time threads, so this part is C:
+ *
+ * - cells: a few addresses of Calx values, each behind its own lock, for
+ *   state that a plain `fn` has to reach (the recorder's queue);
+ * - the tap: Discord's media engine (libdiscord_media_core.so) reads the
+ *   microphone and plays sound through PipeWire's pw_stream, found with
+ *   dlsym, or PulseAudio's pa_stream, imported. The tap patches those
+ *   lookups and imports in the engine alone, so every buffer passes through
+ *   `process`: the microphone before Discord's own processing, and what
+ *   Discord plays after its mixing. Native plugins add filters with
+ *   cinder_audio_add_filter; WebAssembly plugins get levels and a gain,
+ *   since a 10 ms buffer can't wait on a plugin's queue.
+ *
+ * Nothing on the audio path locks or allocates. With no filter and no gain
+ * the wrappers only measure the level and call through. */
+#define _GNU_SOURCE
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+static void relax(void) { SwitchToThread(); }
+#else
+#include <sched.h>
+static void relax(void) { sched_yield(); }
+#endif
+
+#define CELLS 8
+
+static _Atomic uint64_t cell_value[CELLS];
+static atomic_flag cell_lock[CELLS] = {ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT,
+                                       ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT};
+
+/* Locks cell `i` and gives what it holds, 0 for nothing. The caller gives it
+ * back with cinder_audio_cell_put on every path. */
+uint64_t cinder_audio_cell_take(int32_t i) {
+    if (i < 0 || i >= CELLS) return 0;
+    while (atomic_flag_test_and_set_explicit(&cell_lock[i], memory_order_acquire)) relax();
+    return atomic_load_explicit(&cell_value[i], memory_order_relaxed);
+}
+
+/* Stores `value` in cell `i` and unlocks it. */
+void cinder_audio_cell_put(int32_t i, uint64_t value) {
+    if (i < 0 || i >= CELLS) return;
+    atomic_store_explicit(&cell_value[i], value, memory_order_relaxed);
+    atomic_flag_clear_explicit(&cell_lock[i], memory_order_release);
+}
+
+/* An address as a pointer, which the installed Calx can't make itself. */
+uint8_t *cinder_audio_ptr(uint64_t addr) { return (uint8_t *)(uintptr_t)addr; }
+
+/* ---- Filters, gain and levels (every system) ---------------------------- */
+
+/* The microphone, before Discord's noise suppression, echo cancellation
+ * and gain; and what Discord plays, after it mixed every voice and sound. */
+#define DIR_INPUT 0
+#define DIR_OUTPUT 1
+#define FILTERS 16
+
+/* A native plugin's filter: changes `frames` interleaved float samples of
+ * `channels` channels in place, -1 to 1. Runs on the sound server's
+ * real-time thread: it must not lock, allocate or wait. */
+typedef void (*cinder_audio_filter_fn)(void *ctx, int32_t direction, float *samples, uint32_t frames, uint32_t channels,
+                                       uint32_t rate);
+
+struct filter {
+    _Atomic(cinder_audio_filter_fn) fn;
+    _Atomic(void *) ctx;
+};
+
+static struct filter filters[2][FILTERS];
+static _Atomic int32_t filter_count[2];
+/* The built-in gain as float bits; 1.0 is none. */
+static _Atomic uint32_t gain_bits[2] = {0x3f800000u, 0x3f800000u};
+static _Atomic uint32_t level_bits[2];
+static _Atomic uint64_t buffers_seen[2];
+static _Atomic uint64_t frames_seen[2];
+
+static float bits_float(uint32_t b) {
+    float f;
+    memcpy(&f, &b, 4);
+    return f;
+}
+
+static uint32_t float_bits(float f) {
+    uint32_t b;
+    memcpy(&b, &f, 4);
+    return b;
+}
+
+/* Holds a slot while its filter's context is stored, so the slot is
+ * claimed before anything in it changes. Does nothing if it runs. */
+static void claimed(void *ctx, int32_t direction, float *samples, uint32_t frames, uint32_t channels, uint32_t rate) {
+    (void)ctx, (void)direction, (void)samples, (void)frames, (void)channels, (void)rate;
+}
+
+/* Adds a filter. Gives its slot, for cinder_audio_remove_filter, or -1. */
+int32_t cinder_audio_add_filter(int32_t direction, cinder_audio_filter_fn fn, void *ctx) {
+    if (direction < 0 || direction > 1 || !fn || fn == claimed) return -1;
+    for (int32_t i = 0; i < FILTERS; i++) {
+        cinder_audio_filter_fn none = 0;
+        if (atomic_compare_exchange_strong(&filters[direction][i].fn, &none, claimed)) {
+            atomic_store(&filters[direction][i].ctx, ctx);
+            atomic_store(&filters[direction][i].fn, fn);
+            atomic_fetch_add(&filter_count[direction], 1);
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Removes a filter. Its last call may still be running on the audio thread
+ * for one buffer after this returns. */
+void cinder_audio_remove_filter(int32_t direction, int32_t slot) {
+    if (direction < 0 || direction > 1 || slot < 0 || slot >= FILTERS) return;
+    cinder_audio_filter_fn was = atomic_load(&filters[direction][slot].fn);
+    /* A slot being added isn't anyone's to remove yet. */
+    if (!was || was == claimed) return;
+    if (atomic_compare_exchange_strong(&filters[direction][slot].fn, &was, (cinder_audio_filter_fn)0))
+        atomic_fetch_sub(&filter_count[direction], 1);
+}
+
+/* Sets the built-in gain, a factor: 1 for none, 2 for twice as loud. */
+void cinder_audio_set_gain(int32_t direction, float factor) {
+    if (direction < 0 || direction > 1 || !(factor >= 0.0f) || factor > 64.0f) return;
+    atomic_store(&gain_bits[direction], float_bits(factor));
+}
+
+float cinder_audio_gain(int32_t direction) {
+    if (direction < 0 || direction > 1) return 1.0f;
+    return bits_float(atomic_load(&gain_bits[direction]));
+}
+
+/* The loudness of the last buffer, root mean square, 0 to 1. */
+float cinder_audio_level(int32_t direction) {
+    if (direction < 0 || direction > 1) return 0.0f;
+    return bits_float(atomic_load_explicit(&level_bits[direction], memory_order_relaxed));
+}
+
+/* Buffers and frames the tap has seen in a direction. */
+uint64_t cinder_audio_buffers(int32_t direction) {
+    if (direction < 0 || direction > 1) return 0;
+    return atomic_load_explicit(&buffers_seen[direction], memory_order_relaxed);
+}
+
+uint64_t cinder_audio_frames(int32_t direction) {
+    if (direction < 0 || direction > 1) return 0;
+    return atomic_load_explicit(&frames_seen[direction], memory_order_relaxed);
+}
+
+#define FMT_NONE 0
+#define FMT_S16 1
+#define FMT_F32 2
+#define SCRATCH 16384
+
+static _Thread_local float scratch[SCRATCH];
+
+static int busy(int32_t direction) {
+    return atomic_load_explicit(&filter_count[direction], memory_order_relaxed) > 0 ||
+           atomic_load_explicit(&gain_bits[direction], memory_order_relaxed) != 0x3f800000u;
+}
+
+/* Runs `bytes` of interleaved sound through the gain and the filters, and
+ * measures it. */
+static void run_filters(int32_t direction, float *x, uint32_t frames, uint32_t channels, uint32_t rate) {
+    float g = bits_float(atomic_load_explicit(&gain_bits[direction], memory_order_relaxed));
+    uint32_t n = frames * channels;
+    if (g != 1.0f)
+        for (uint32_t i = 0; i < n; i++) x[i] *= g;
+    if (atomic_load_explicit(&filter_count[direction], memory_order_relaxed) > 0) {
+        for (int i = 0; i < FILTERS; i++) {
+            cinder_audio_filter_fn fn = atomic_load_explicit(&filters[direction][i].fn, memory_order_acquire);
+            if (!fn || fn == claimed) continue;
+            void *ctx = atomic_load_explicit(&filters[direction][i].ctx, memory_order_acquire);
+            /* The slot was removed and taken again while its context was
+             * read: skip it this buffer rather than mix one filter's
+             * function with another's context. */
+            if (atomic_load_explicit(&filters[direction][i].fn, memory_order_acquire) != fn) continue;
+            fn(ctx, direction, x, frames, channels, rate);
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (x[i] > 1.0f) x[i] = 1.0f;
+        if (x[i] < -1.0f) x[i] = -1.0f;
+    }
+}
+
+static void measure(int32_t direction, double sum, uint32_t n, uint32_t frames) {
+    float rms = n ? (float)__builtin_sqrt(sum / n) : 0.0f;
+    atomic_store_explicit(&level_bits[direction], float_bits(rms), memory_order_relaxed);
+    atomic_fetch_add_explicit(&buffers_seen[direction], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&frames_seen[direction], frames, memory_order_relaxed);
+}
+
+/* Processes one buffer in place, or only measures it when it can't be
+ * written: memory the sound server mapped read-only would crash. */
+static void process(int32_t direction, void *data, uint32_t bytes, int fmt, uint32_t channels, uint32_t rate,
+                    int writable) {
+    if (!data || !channels || fmt == FMT_NONE) return;
+    int on = writable && busy(direction);
+    double sum = 0;
+    if (fmt == FMT_F32) {
+        float *x = data;
+        uint32_t n = bytes / 4;
+        uint32_t frames = n / channels;
+        if (on) run_filters(direction, x, frames, channels, rate);
+        for (uint32_t i = 0; i < n; i++) sum += (double)x[i] * x[i];
+        measure(direction, sum, n, frames);
+    } else if (fmt == FMT_S16) {
+        int16_t *s = data;
+        uint32_t n = bytes / 2;
+        uint32_t frames = n / channels;
+        if (on && n <= SCRATCH) {
+            for (uint32_t i = 0; i < n; i++) scratch[i] = s[i] / 32768.0f;
+            run_filters(direction, scratch, frames, channels, rate);
+            /* The same scale both ways, so a gain of 1 changes nothing. */
+            for (uint32_t i = 0; i < n; i++) {
+                float v = scratch[i] * 32768.0f;
+                v = v >= 0 ? v + 0.5f : v - 0.5f;
+                s[i] = v >= 32767.0f ? 32767 : v <= -32768.0f ? -32768 : (int16_t)v;
+            }
+        }
+        for (uint32_t i = 0; i < n; i++) sum += ((double)s[i] / 32768.0) * ((double)s[i] / 32768.0);
+        measure(direction, sum, n, frames);
+    }
+}
+
+/* Runs `samples` through a direction's chain, as the tap would: for tests
+ * and for Cinder's own use. `fmt` is 1 for 16-bit and 2 for float. */
+void cinder_audio_process(int32_t direction, void *data, uint32_t bytes, int32_t fmt, uint32_t channels, uint32_t rate) {
+    if (direction < 0 || direction > 1) return;
+    process(direction, data, bytes, fmt, channels, rate, 1);
+}
+
+/* ---- The tap (Linux) ----------------------------------------------------- */
+
+#ifdef __linux__
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <stdlib.h>
+
+#define BACKEND_PIPEWIRE 1
+#define BACKEND_PULSE 2
+#define STREAMS 64
+#define COPY_BYTES 65536
+
+/* A stream the engine opened, known once it connects. */
+struct stream {
+    _Atomic(void *) key;
+    int32_t backend;
+    int32_t direction;
+    int32_t fmt;
+    uint32_t channels;
+    uint32_t rate;
+    /* PulseAudio: what pa_stream_peek gave, copied so the server's
+     * read-only memory isn't written; and the buffer pa_stream_begin_write
+     * lent, which is written in place. */
+    uint8_t *copy;
+    const uint8_t *lent;
+    size_t lent_bytes;
+    _Atomic uint64_t buffers;
+};
+
+static struct stream streams[STREAMS];
+/* Formats a PulseAudio stream was made with, until it connects. */
+struct pending_format {
+    _Atomic(void *) key;
+    int32_t fmt;
+    uint32_t channels;
+    uint32_t rate;
+};
+static struct pending_format pending[STREAMS];
+static atomic_flag streams_lock = ATOMIC_FLAG_INIT;
+
+static struct stream *find_stream(void *key) {
+    if (!key) return 0;
+    for (int i = 0; i < STREAMS; i++)
+        if (atomic_load_explicit(&streams[i].key, memory_order_acquire) == key) return &streams[i];
+    return 0;
+}
+
+/* Registers a stream. Runs where the engine connects it, not on the audio
+ * thread, so it may allocate. */
+static void add_stream(void *key, int32_t backend, int32_t direction, int32_t fmt, uint32_t channels, uint32_t rate) {
+    if (!key) return;
+    while (atomic_flag_test_and_set_explicit(&streams_lock, memory_order_acquire)) relax();
+    struct stream *s = find_stream(key);
+    for (int i = 0; !s && i < STREAMS; i++)
+        if (!atomic_load(&streams[i].key)) s = &streams[i];
+    if (s) {
+        atomic_store(&s->key, (void *)0);
+        s->backend = backend;
+        s->direction = direction;
+        s->fmt = fmt;
+        s->channels = channels;
+        s->rate = rate;
+        s->lent = 0;
+        s->lent_bytes = 0;
+        atomic_store(&s->buffers, 0);
+        if (backend == BACKEND_PULSE && !s->copy) s->copy = malloc(COPY_BYTES);
+        atomic_store_explicit(&s->key, key, memory_order_release);
+    }
+    atomic_flag_clear_explicit(&streams_lock, memory_order_release);
+}
+
+static void drop_stream(void *key) {
+    struct stream *s = find_stream(key);
+    if (s) atomic_store_explicit(&s->key, (void *)0, memory_order_release);
+}
+
+/* What the tap has seen, for `audio.streams`: one line per stream,
+ * "backend direction format channels rate buffers". Gives the length. */
+int32_t cinder_audio_streams(char *out, int32_t cap) {
+    int32_t at = 0;
+    if (cap > 0) out[0] = 0;
+    for (int i = 0; i < STREAMS; i++) {
+        struct stream *s = &streams[i];
+        if (!atomic_load(&s->key)) continue;
+        char line[96];
+        int n = snprintf(line, sizeof line, "%s %s %s %u %u %llu\n", s->backend == BACKEND_PULSE ? "pulse" : "pipewire",
+                         s->direction == DIR_INPUT ? "input" : "output",
+                         s->fmt == FMT_S16 ? "s16" : s->fmt == FMT_F32 ? "f32" : "other", s->channels, s->rate,
+                         (unsigned long long)atomic_load(&s->buffers));
+        if (n <= 0 || at + n >= cap) break;
+        memcpy(out + at, line, (size_t)n + 1);
+        at += n;
+    }
+    return at;
+}
+
+/* -- PipeWire, found by the engine with dlsym -- */
+
+struct spa_pod {
+    uint32_t size;
+    uint32_t type;
+};
+struct spa_chunk {
+    uint32_t offset;
+    uint32_t size;
+    int32_t stride;
+    int32_t flags;
+};
+struct spa_data {
+    uint32_t type;
+    uint32_t flags;
+    int64_t fd;
+    uint32_t mapoffset;
+    uint32_t maxsize;
+    void *data;
+    struct spa_chunk *chunk;
+};
+struct spa_buffer {
+    uint32_t n_metas;
+    uint32_t n_datas;
+    void *metas;
+    struct spa_data *datas;
+};
+struct pw_buffer {
+    struct spa_buffer *buffer;
+};
+
+#define SPA_TYPE_Id 3
+#define SPA_TYPE_Int 4
+#define SPA_TYPE_Object 15
+#define SPA_TYPE_Choice 19
+#define SPA_TYPE_OBJECT_Format 0x40003
+#define SPA_FORMAT_mediaType 1
+#define SPA_FORMAT_AUDIO_format 0x10001
+#define SPA_FORMAT_AUDIO_rate 0x10003
+#define SPA_FORMAT_AUDIO_channels 0x10004
+#define SPA_MEDIA_TYPE_audio 1
+#define SPA_AUDIO_FORMAT_S16_LE 0x103
+#define SPA_AUDIO_FORMAT_F32_LE 0x11b
+#define SPA_AUDIO_FORMAT_S16P 0x202
+#define SPA_AUDIO_FORMAT_F32P 0x206
+#define SPA_DATA_FLAG_WRITABLE 2u
+
+/* A property's value, or the default of a choice. */
+static int pod_u32(const struct spa_pod *v, uint32_t *out) {
+    const uint8_t *body = (const uint8_t *)(v + 1);
+    uint32_t type = v->type;
+    uint32_t size = v->size;
+    if (type == SPA_TYPE_Choice) {
+        if (size < 16) return 0;
+        const struct spa_pod *child = (const struct spa_pod *)(body + 8);
+        if (child->size < 4 || size < 16 + child->size) return 0;
+        type = child->type;
+        body = (const uint8_t *)(child + 1);
+        size = child->size;
+    }
+    if ((type != SPA_TYPE_Id && type != SPA_TYPE_Int) || size < 4) return 0;
+    memcpy(out, body, 4);
+    return 1;
+}
+
+/* Reads an audio format from a stream's EnumFormat params. Gives 0 for
+ * anything that isn't raw audio, such as a screen share's video. */
+static int parse_format(const struct spa_pod **params, uint32_t n, int32_t *fmt, uint32_t *channels, uint32_t *rate) {
+    for (uint32_t p = 0; params && p < n; p++) {
+        const struct spa_pod *pod = params[p];
+        if (!pod || pod->type != SPA_TYPE_Object || pod->size < 8) continue;
+        const uint8_t *body = (const uint8_t *)(pod + 1);
+        uint32_t object_type;
+        memcpy(&object_type, body, 4);
+        if (object_type != SPA_TYPE_OBJECT_Format) continue;
+        uint32_t media = 0, format = 0, ch = 0, r = 0;
+        uint32_t at = 8;
+        while (at + 16 <= pod->size) {
+            uint32_t key;
+            memcpy(&key, body + at, 4);
+            const struct spa_pod *value = (const struct spa_pod *)(body + at + 8);
+            uint32_t vsize = value->size;
+            if (at + 16 + vsize > pod->size) break;
+            uint32_t got;
+            if (pod_u32(value, &got)) {
+                if (key == SPA_FORMAT_mediaType) media = got;
+                if (key == SPA_FORMAT_AUDIO_format) format = got;
+                if (key == SPA_FORMAT_AUDIO_channels) ch = got;
+                if (key == SPA_FORMAT_AUDIO_rate) r = got;
+            }
+            at += 16 + ((vsize + 7) & ~7u);
+        }
+        if (media != SPA_MEDIA_TYPE_audio) return 0;
+        *fmt = format == SPA_AUDIO_FORMAT_S16_LE || format == SPA_AUDIO_FORMAT_S16P   ? FMT_S16
+               : format == SPA_AUDIO_FORMAT_F32_LE || format == SPA_AUDIO_FORMAT_F32P ? FMT_F32
+                                                                                       : FMT_NONE;
+        /* Planar buffers hold one channel each. */
+        *channels = format == SPA_AUDIO_FORMAT_S16P || format == SPA_AUDIO_FORMAT_F32P ? 1 : (ch ? ch : 1);
+        *rate = r ? r : 48000;
+        return 1;
+    }
+    return 0;
+}
+
+typedef int (*pw_connect_fn)(void *, int, uint32_t, int, const struct spa_pod **, uint32_t);
+typedef struct pw_buffer *(*pw_dequeue_fn)(void *);
+typedef int (*pw_queue_fn)(void *, struct pw_buffer *);
+typedef int (*pw_simple_fn)(void *);
+typedef void (*pw_destroy_fn)(void *);
+
+static _Atomic(pw_connect_fn) real_pw_connect;
+static _Atomic(pw_dequeue_fn) real_pw_dequeue;
+static _Atomic(pw_queue_fn) real_pw_queue;
+static _Atomic(pw_simple_fn) real_pw_disconnect;
+static _Atomic(pw_destroy_fn) real_pw_destroy;
+
+static void pw_process(struct stream *s, struct pw_buffer *b) {
+    if (!s || !b || !b->buffer) return;
+    struct spa_buffer *sb = b->buffer;
+    for (uint32_t i = 0; i < sb->n_datas && i < 8; i++) {
+        struct spa_data *d = &sb->datas[i];
+        if (!d->data || !d->chunk) continue;
+        uint32_t off = d->chunk->offset % (d->maxsize ? d->maxsize : 1);
+        uint32_t size = d->chunk->size;
+        if (d->maxsize && off + size > d->maxsize) size = d->maxsize - off;
+        process(s->direction, (uint8_t *)d->data + off, size, s->fmt, s->channels, s->rate,
+                (d->flags & SPA_DATA_FLAG_WRITABLE) != 0);
+    }
+    atomic_fetch_add_explicit(&s->buffers, 1, memory_order_relaxed);
+}
+
+static int tap_pw_connect(void *stream, int direction, uint32_t target, int flags, const struct spa_pod **params,
+                          uint32_t n) {
+    int32_t fmt;
+    uint32_t channels, rate;
+    if (parse_format(params, n, &fmt, &channels, &rate))
+        add_stream(stream, BACKEND_PIPEWIRE, direction == 0 ? DIR_INPUT : DIR_OUTPUT, fmt, channels, rate);
+    return atomic_load(&real_pw_connect)(stream, direction, target, flags, params, n);
+}
+
+static struct pw_buffer *tap_pw_dequeue(void *stream) {
+    struct pw_buffer *b = atomic_load_explicit(&real_pw_dequeue, memory_order_relaxed)(stream);
+    struct stream *s = find_stream(stream);
+    if (b && s && s->direction == DIR_INPUT) pw_process(s, b);
+    return b;
+}
+
+static int tap_pw_queue(void *stream, struct pw_buffer *b) {
+    struct stream *s = find_stream(stream);
+    if (b && s && s->direction == DIR_OUTPUT) pw_process(s, b);
+    return atomic_load_explicit(&real_pw_queue, memory_order_relaxed)(stream, b);
+}
+
+static int tap_pw_disconnect(void *stream) {
+    drop_stream(stream);
+    return atomic_load(&real_pw_disconnect)(stream);
+}
+
+static void tap_pw_destroy(void *stream) {
+    drop_stream(stream);
+    atomic_load(&real_pw_destroy)(stream);
+}
+
+/* -- PulseAudio, imported by the engine -- */
+
+typedef void *(*pa_new_fn)(void *, const char *, const uint8_t *, const void *);
+typedef void *(*pa_new_props_fn)(void *, const char *, const uint8_t *, const void *, void *);
+typedef int (*pa_connect_record_fn)(void *, const char *, const void *, int);
+typedef int (*pa_connect_playback_fn)(void *, const char *, const void *, int, const void *, void *);
+typedef int (*pa_peek_fn)(void *, const void **, size_t *);
+typedef int (*pa_begin_write_fn)(void *, void **, size_t *);
+typedef int (*pa_write_fn)(void *, const void *, size_t, void (*)(void *), int64_t, int);
+typedef int (*pa_disconnect_fn)(void *);
+
+static _Atomic(pa_new_fn) real_pa_new;
+static _Atomic(pa_new_props_fn) real_pa_new_props;
+static _Atomic(pa_connect_record_fn) real_pa_connect_record;
+static _Atomic(pa_connect_playback_fn) real_pa_connect_playback;
+static _Atomic(pa_peek_fn) real_pa_peek;
+static _Atomic(pa_begin_write_fn) real_pa_begin_write;
+static _Atomic(pa_write_fn) real_pa_write;
+static _Atomic(pa_disconnect_fn) real_pa_disconnect;
+
+#define PA_SAMPLE_S16LE 3
+#define PA_SAMPLE_FLOAT32LE 5
+
+static void remember_spec(void *stream, const uint8_t *spec) {
+    if (!stream || !spec) return;
+    uint32_t format, rate;
+    memcpy(&format, spec, 4);
+    memcpy(&rate, spec + 4, 4);
+    int32_t fmt = format == PA_SAMPLE_S16LE ? FMT_S16 : format == PA_SAMPLE_FLOAT32LE ? FMT_F32 : FMT_NONE;
+    for (int i = 0; i < STREAMS; i++) {
+        void *none = 0;
+        if (atomic_load(&pending[i].key) == stream || atomic_compare_exchange_strong(&pending[i].key, &none, (void *)-1)) {
+            pending[i].fmt = fmt;
+            pending[i].channels = spec[8];
+            pending[i].rate = rate;
+            atomic_store(&pending[i].key, stream);
+            return;
+        }
+    }
+}
+
+static void connect_pending(void *stream, int32_t direction) {
+    for (int i = 0; i < STREAMS; i++) {
+        if (atomic_load(&pending[i].key) == stream) {
+            add_stream(stream, BACKEND_PULSE, direction, pending[i].fmt, pending[i].channels, pending[i].rate);
+            atomic_store(&pending[i].key, (void *)0);
+            return;
+        }
+    }
+}
+
+static void *tap_pa_new(void *c, const char *name, const uint8_t *spec, const void *map) {
+    void *s = atomic_load(&real_pa_new)(c, name, spec, map);
+    remember_spec(s, spec);
+    return s;
+}
+
+static void *tap_pa_new_props(void *c, const char *name, const uint8_t *spec, const void *map, void *props) {
+    void *s = atomic_load(&real_pa_new_props)(c, name, spec, map, props);
+    remember_spec(s, spec);
+    return s;
+}
+
+static int tap_pa_connect_record(void *s, const char *dev, const void *attr, int flags) {
+    connect_pending(s, DIR_INPUT);
+    return atomic_load(&real_pa_connect_record)(s, dev, attr, flags);
+}
+
+static int tap_pa_connect_playback(void *s, const char *dev, const void *attr, int flags, const void *volume,
+                                   void *sync) {
+    connect_pending(s, DIR_OUTPUT);
+    return atomic_load(&real_pa_connect_playback)(s, dev, attr, flags, volume, sync);
+}
+
+static int tap_pa_peek(void *stream, const void **data, size_t *bytes) {
+    int r = atomic_load_explicit(&real_pa_peek, memory_order_relaxed)(stream, data, bytes);
+    struct stream *s = find_stream(stream);
+    if (r != 0 || !s || s->direction != DIR_INPUT || !data || !*data || !bytes || !*bytes) return r;
+    if (busy(DIR_INPUT) && s->copy && *bytes <= COPY_BYTES) {
+        /* The server's memory may be mapped read-only: filter a copy, which
+         * stays valid until pa_stream_drop as the original would. */
+        memcpy(s->copy, *data, *bytes);
+        process(DIR_INPUT, s->copy, (uint32_t)*bytes, s->fmt, s->channels, s->rate, 1);
+        *data = s->copy;
+    } else {
+        process(DIR_INPUT, (void *)*data, (uint32_t)*bytes, s->fmt, s->channels, s->rate, 0);
+    }
+    atomic_fetch_add_explicit(&s->buffers, 1, memory_order_relaxed);
+    return r;
+}
+
+static int tap_pa_begin_write(void *stream, void **data, size_t *bytes) {
+    int r = atomic_load_explicit(&real_pa_begin_write, memory_order_relaxed)(stream, data, bytes);
+    struct stream *s = find_stream(stream);
+    if (r == 0 && s && data && bytes) {
+        s->lent = *data;
+        s->lent_bytes = *bytes;
+    }
+    return r;
+}
+
+static int tap_pa_write(void *stream, const void *data, size_t bytes, void (*free_cb)(void *), int64_t offset,
+                        int seek) {
+    pa_write_fn real = atomic_load_explicit(&real_pa_write, memory_order_relaxed);
+    struct stream *s = find_stream(stream);
+    if (!s || s->direction != DIR_OUTPUT || !data || !bytes) return real(stream, data, bytes, free_cb, offset, seek);
+    const uint8_t *p = data;
+    int lent = s->lent && p >= s->lent && p + bytes <= s->lent + s->lent_bytes;
+    atomic_fetch_add_explicit(&s->buffers, 1, memory_order_relaxed);
+    if (lent || !busy(DIR_OUTPUT)) {
+        /* A buffer PulseAudio lent is written in place; the engine's own
+         * memory is only measured. */
+        if (lent) s->lent = 0;
+        process(DIR_OUTPUT, (void *)data, (uint32_t)bytes, s->fmt, s->channels, s->rate, lent);
+        return real(stream, data, bytes, free_cb, offset, seek);
+    }
+    uint8_t buf[16384];
+    if (bytes > sizeof buf) {
+        process(DIR_OUTPUT, (void *)data, (uint32_t)bytes, s->fmt, s->channels, s->rate, 0);
+        return real(stream, data, bytes, free_cb, offset, seek);
+    }
+    memcpy(buf, data, bytes);
+    process(DIR_OUTPUT, buf, (uint32_t)bytes, s->fmt, s->channels, s->rate, 1);
+    /* With no free callback PulseAudio copies `buf` before returning. */
+    int r = real(stream, buf, bytes, 0, offset, seek);
+    if (free_cb) free_cb((void *)data);
+    return r;
+}
+
+static int tap_pa_disconnect(void *stream) {
+    drop_stream(stream);
+    return atomic_load(&real_pa_disconnect)(stream);
+}
+
+/* -- Finding and patching imports -- */
+
+typedef void *(*dlsym_fn)(void *, const char *);
+static _Atomic(dlsym_fn) real_dlsym;
+static char engine_name[128];
+static _Atomic int32_t engine_patched;
+static _Atomic int32_t patches_done;
+
+struct named {
+    const char *name;
+    void *tap;
+    void *real_slot;
+};
+
+#define REAL(x) ((void *)&(x))
+
+static const struct named pipewire_names[] = {
+    {"pw_stream_connect", (void *)tap_pw_connect, REAL(real_pw_connect)},
+    {"pw_stream_dequeue_buffer", (void *)tap_pw_dequeue, REAL(real_pw_dequeue)},
+    {"pw_stream_queue_buffer", (void *)tap_pw_queue, REAL(real_pw_queue)},
+    {"pw_stream_disconnect", (void *)tap_pw_disconnect, REAL(real_pw_disconnect)},
+    {"pw_stream_destroy", (void *)tap_pw_destroy, REAL(real_pw_destroy)},
+};
+
+static const struct named pulse_names[] = {
+    {"pa_stream_new", (void *)tap_pa_new, REAL(real_pa_new)},
+    {"pa_stream_new_with_proplist", (void *)tap_pa_new_props, REAL(real_pa_new_props)},
+    {"pa_stream_connect_record", (void *)tap_pa_connect_record, REAL(real_pa_connect_record)},
+    {"pa_stream_connect_playback", (void *)tap_pa_connect_playback, REAL(real_pa_connect_playback)},
+    {"pa_stream_peek", (void *)tap_pa_peek, REAL(real_pa_peek)},
+    {"pa_stream_begin_write", (void *)tap_pa_begin_write, REAL(real_pa_begin_write)},
+    {"pa_stream_write", (void *)tap_pa_write, REAL(real_pa_write)},
+    {"pa_stream_disconnect", (void *)tap_pa_disconnect, REAL(real_pa_disconnect)},
+};
+
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+/* The engine's dlsym: hands out the tap's PipeWire functions in place of
+ * the real ones, which it keeps. */
+static void *tap_dlsym(void *handle, const char *name) {
+    void *real = atomic_load(&real_dlsym)(handle, name);
+    if (!real || !name || strncmp(name, "pw_stream_", 10) != 0) return real;
+    for (size_t i = 0; i < COUNT(pipewire_names); i++) {
+        if (strcmp(name, pipewire_names[i].name) == 0) {
+            atomic_store((_Atomic(void *) *)pipewire_names[i].real_slot, real);
+            return pipewire_names[i].tap;
+        }
+    }
+    return real;
+}
+
+#if defined(__x86_64__)
+#define R_JUMP_SLOT R_X86_64_JUMP_SLOT
+#define R_GLOB_DAT R_X86_64_GLOB_DAT
+#elif defined(__aarch64__)
+#define R_JUMP_SLOT R_AARCH64_JUMP_SLOT
+#define R_GLOB_DAT R_AARCH64_GLOB_DAT
+#endif
+
+typedef void *(*resolve_fn)(void *ctx, const char *name);
+
+/* libcinder's one patch helper (native/native_plugins_rt.c): swaps each
+ * {address, old, new} triple's word if it still holds `old`, under the lock
+ * every patcher in libcinder shares, and gives each page its protection
+ * back. Fills `results` with 0 swapped, 1 held something else, 2 failed. */
+void cinder_native_patch_words(const uint64_t *words, size_t count, int32_t *results);
+
+#define IMPORT_SLOTS 16
+
+/* Points every import of `name` in the object at `base` to `to`. The
+ * function the tap calls on goes in `real_slot` first, so a thread that sees
+ * the new entry finds it: what a slot already holds, which may be a native
+ * plugin's hook, or what `resolve` finds while the slots still point into
+ * the object's own PLT for lazy binding. A slot holding another address
+ * again is someone else's hook and keeps it. Gives how many it patched. */
+static int patch_imports(ElfW(Addr) base, const ElfW(Phdr) *ph, int n_ph, const char *name, void *to, void *real_slot,
+                         resolve_fn resolve, void *ctx) {
+    const ElfW(Dyn) *dyn = 0;
+    ElfW(Addr) lo = (ElfW(Addr))-1, hi = 0;
+    for (int i = 0; i < n_ph; i++) {
+        if (ph[i].p_type == PT_DYNAMIC) dyn = (const ElfW(Dyn) *)(base + ph[i].p_vaddr);
+        if (ph[i].p_type == PT_LOAD) {
+            if (base + ph[i].p_vaddr < lo) lo = base + ph[i].p_vaddr;
+            if (base + ph[i].p_vaddr + ph[i].p_memsz > hi) hi = base + ph[i].p_vaddr + ph[i].p_memsz;
+        }
+    }
+    if (!dyn) return 0;
+    const ElfW(Sym) *syms = 0;
+    const char *strs = 0;
+    const ElfW(Rela) *tables[2] = {0, 0};
+    size_t sizes[2] = {0, 0};
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
+        /* glibc rewrites these to addresses; other loaders leave offsets. */
+        ElfW(Addr) p = d->d_un.d_ptr < base ? base + d->d_un.d_ptr : d->d_un.d_ptr;
+        if (d->d_tag == DT_SYMTAB) syms = (const ElfW(Sym) *)p;
+        if (d->d_tag == DT_STRTAB) strs = (const char *)p;
+        if (d->d_tag == DT_JMPREL) tables[0] = (const ElfW(Rela) *)p;
+        if (d->d_tag == DT_PLTRELSZ) sizes[0] = d->d_un.d_val;
+        if (d->d_tag == DT_RELA) tables[1] = (const ElfW(Rela) *)p;
+        if (d->d_tag == DT_RELASZ) sizes[1] = d->d_un.d_val;
+    }
+    if (!syms || !strs) return 0;
+    void **slots[IMPORT_SLOTS];
+    int n = 0;
+    for (int t = 0; t < 2; t++) {
+        if (!tables[t]) continue;
+        for (size_t k = 0; k < sizes[t] / sizeof(ElfW(Rela)) && n < IMPORT_SLOTS; k++) {
+            const ElfW(Rela) *r = &tables[t][k];
+            uint32_t type = (uint32_t)ELF64_R_TYPE(r->r_info);
+            if (type != R_JUMP_SLOT && type != R_GLOB_DAT) continue;
+            const ElfW(Sym) *sym = &syms[ELF64_R_SYM(r->r_info)];
+            if (strcmp(strs + sym->st_name, name) == 0) slots[n++] = (void **)(base + r->r_offset);
+        }
+    }
+    void *resolved = n ? resolve(ctx, name) : 0;
+    int patched = 0;
+    /* A swap fails if a plugin hooks the slot after it was read: read again. */
+    for (int round = 0; round < 3; round++) {
+        void *now[IMPORT_SLOTS];
+        void *real = 0;
+        for (int i = 0; i < n; i++) {
+            void *v = __atomic_load_n(slots[i], __ATOMIC_ACQUIRE);
+            now[i] = v;
+            int own = (ElfW(Addr))v >= lo && (ElfW(Addr))v < hi;
+            if (v && v != to && !own && (!real || (real == resolved && v != resolved))) real = v;
+        }
+        if (!real) real = resolved;
+        if (!real) return patched;
+        uint64_t words[3 * IMPORT_SLOTS];
+        int32_t results[IMPORT_SLOTS];
+        size_t m = 0;
+        for (int i = 0; i < n; i++) {
+            void *v = now[i];
+            int own = (ElfW(Addr))v >= lo && (ElfW(Addr))v < hi;
+            if (!v || v == to || (v != real && v != resolved && !own)) continue;
+            words[3 * m] = (uint64_t)(uintptr_t)slots[i];
+            words[3 * m + 1] = (uint64_t)(uintptr_t)v;
+            words[3 * m + 2] = (uint64_t)(uintptr_t)to;
+            m++;
+        }
+        if (m == 0) return patched;
+        atomic_store((_Atomic(void *) *)real_slot, real);
+        cinder_native_patch_words(words, m, results);
+        int again = 0;
+        for (size_t j = 0; j < m; j++) {
+            if (results[j] == 0) patched++;
+            if (results[j] == 1) again = 1;
+        }
+        if (!again) break;
+    }
+    return patched;
+}
+
+/* Resolves `name` the way the object's own lookups would: from the object
+ * and what it links against. */
+static void *resolve_in(void *handle, const char *name) { return dlsym(handle, name); }
+
+struct find {
+    const char *name; /* a part of the object's path, or "" for the program */
+    ElfW(Addr) base;
+    const ElfW(Phdr) *ph;
+    int n_ph;
+    char path[512];
+};
+
+static int find_object(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct find *f = data;
+    const char *path = info->dlpi_name ? info->dlpi_name : "";
+    int match = f->name[0] ? strstr(path, f->name) != 0 : path[0] == 0;
+    if (!match) return 0;
+    f->base = info->dlpi_addr;
+    f->ph = info->dlpi_phdr;
+    f->n_ph = info->dlpi_phnum;
+    strncpy(f->path, path, sizeof f->path - 1);
+    return 1;
+}
+
+typedef void *(*dlopen_fn)(const char *, int);
+static _Atomic(dlopen_fn) real_dlopen;
+static atomic_flag patching = ATOMIC_FLAG_INIT;
+
+/* Patches the engine: its dlsym, which finds PipeWire, and its PulseAudio
+ * imports. Gives the number of imports patched, or -1 if it isn't loaded. */
+static int patch_engine(void) {
+    struct find f = {engine_name, 0, 0, 0, {0}};
+    if (!engine_name[0] || !dl_iterate_phdr(find_object, &f)) return -1;
+    /* The real dlopen: when the tap is linked into the program itself (in
+     * tests), its own calls go through the patched entry. */
+    dlopen_fn open = atomic_load(&real_dlopen);
+    void *handle = (open ? open : dlopen)(f.path, RTLD_NOW | RTLD_NOLOAD);
+    if (!handle) return -1;
+    int n = patch_imports(f.base, f.ph, f.n_ph, "dlsym", (void *)tap_dlsym, REAL(real_dlsym), (resolve_fn)resolve_in, handle);
+    for (size_t i = 0; i < COUNT(pulse_names); i++)
+        n += patch_imports(f.base, f.ph, f.n_ph, pulse_names[i].name, pulse_names[i].tap, pulse_names[i].real_slot,
+                           (resolve_fn)resolve_in, handle);
+    dlclose(handle);
+    atomic_store(&engine_patched, 1);
+    atomic_fetch_add(&patches_done, n);
+    return n;
+}
+
+/* The program's dlopen: patches the engine once it's loaded, before the
+ * program can call into it. */
+static void *tap_dlopen(const char *file, int mode) {
+    void *h = atomic_load(&real_dlopen)(file, mode);
+    if (h && file && engine_name[0] && strstr(file, engine_name) && !atomic_load(&engine_patched) &&
+        !atomic_flag_test_and_set(&patching)) {
+        patch_engine();
+        atomic_flag_clear(&patching);
+    }
+    return h;
+}
+
+static void *resolve_global(void *ctx, const char *name) {
+    (void)ctx;
+    return dlsym(RTLD_DEFAULT, name);
+}
+
+/* Starts the tap for the engine library whose path contains `engine`: patches
+ * it now if it's loaded, and the program's dlopen so it's patched once it
+ * loads. Gives the imports patched so far, or -1 on failure. */
+int32_t cinder_audio_tap_install(const char *engine) {
+    if (!engine || !engine[0] || strlen(engine) >= sizeof engine_name) return -1;
+    if (engine_name[0]) return atomic_load(&patches_done);
+    strncpy(engine_name, engine, sizeof engine_name - 1);
+    int n = patch_engine();
+    if (n >= 0) return n;
+    struct find f = {"", 0, 0, 0, {0}};
+    if (!dl_iterate_phdr(find_object, &f)) return -1;
+    int p = patch_imports(f.base, f.ph, f.n_ph, "dlopen", (void *)tap_dlopen, REAL(real_dlopen), resolve_global, 0);
+    atomic_fetch_add(&patches_done, p);
+    return p > 0 ? 0 : -1;
+}
+
+/* Whether the engine has been patched, and how many imports in all. */
+int32_t cinder_audio_tap_state(void) {
+    return atomic_load(&engine_patched) ? atomic_load(&patches_done) : -atomic_load(&patches_done) - 1;
+}
+
+#else
+
+int32_t cinder_audio_tap_install(const char *engine) {
+    (void)engine;
+    return -1;
+}
+
+int32_t cinder_audio_tap_state(void) { return -1; }
+
+int32_t cinder_audio_streams(char *out, int32_t cap) {
+    if (cap > 0) out[0] = 0;
+    return 0;
+}
+
+#endif

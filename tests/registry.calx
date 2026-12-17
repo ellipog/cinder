@@ -1,0 +1,932 @@
+module tests.registry
+
+// The plugin store end to end: build/cinder-registry on 127.0.0.1 with its
+// folders under /tmp/cinder-registry-test, and build/plugin-test/cinder as
+// the admin, two authors, a user and a developer, each with a config and a
+// cache of their own. Needs bubblewrap and prlimit for the server's builds.
+import registry.protocol.{ADMIN_KEY, AUTHOR_KEY, Hosted, Index, ReviewRequest, admin_statement, index_text, public_text, read_key, sha256_hex, sign, submit_statement}
+import std.crypto.{Ed25519Key}
+import std.env.{variable}
+import std.fs
+import std.http
+import std.http.{Header}
+import std.http.server.{Response, Server}
+import std.process.{Child, Command, Stdio}
+import std.tar.{Writer}
+import std.thread.{Task, sleep}
+import std.time.{Instant, Timestamp}
+import std.toml.{Toml, parse}
+import std.uuid.{Uuid}
+
+const BASE: str = "/tmp/cinder-registry-test"
+
+struct Ctx {
+    repo: String
+    root: String
+    calx: String
+    key: String
+    url: String
+    /// The platform the client says it runs on, when not this one's.
+    platform: String
+}
+
+struct Ran {
+    ok: bool
+    out: String
+    err: String
+}
+
+fn now() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}
+
+fn nap(ms: u64) {
+    unsafe { sleep(ms * 1000000) }
+}
+
+fn write(path: String, text: String) ! String {
+    if let at = path.find_last("/") {
+        if let err(e) = fs.make_dir_all(path[..at].copy()) {
+            fail "cannot make the folder of {path}: {e}"
+        }
+    }
+    if let err(e) = fs.write_text(path.copy(), text) {
+        fail "cannot write {path}: {e}"
+    }
+}
+
+fn read(path: String) -> String ! String {
+    return match fs.read_text(path.copy()) {
+        ok(t) => t ?? String(),
+        err(e) => fail "cannot read {path}: {e}",
+    }
+}
+
+fn copy_file(from: String, to: String) ! String {
+    if let err(e) = fs.copy(from.copy(), to.copy()) {
+        fail "cannot copy {from} to {to}: {e}"
+    }
+}
+
+/// Runs build/plugin-test/cinder as `role`, whose HOME, config and cache are
+/// folders of its own under the test's root.
+fn cinder(c: Ctx, role: str, args: List<String>) -> Ran {
+    let home = "{c.root}/{role}"
+    var cmd = Command.new("{c.repo}/build/plugin-test/cinder").args(args).env_clear().env("HOME", home.copy()).env("PATH", "/usr/bin:/bin").env("CINDER_CONFIG", "{home}/config").env("CINDER_CACHE", "{home}/cache").env("CINDER_STORE_ROOT", c.key.copy()).env("CINDER_SDK", "{c.repo}/sdk.calx").env("CALX", c.calx.copy()).stdin(Stdio.Null).timeout(180000)
+    if not c.platform.is_empty() {
+        cmd = cmd.env("CINDER_STORE_PLATFORM", c.platform.copy())
+    }
+    return match cmd.output() {
+        ok(o) => Ran { ok: o.status.success(), out: String.from_utf8(o.stdout) ?? String(), err: String.from_utf8(o.stderr) ?? String() },
+        err(e) => Ran { ok: false, out: String(), err: "{e}" },
+    }
+}
+
+fn must(c: Ctx, role: str, args: List<String>) -> String ! String {
+    let r = cinder(c, role, args.copy())
+    if not r.ok {
+        fail "{role}: cinder-core {args.join(" ")} failed: {r.err}"
+    }
+    return r.out
+}
+
+fn refused(c: Ctx, role: str, args: List<String>, why: str) ! String {
+    let r = cinder(c, role, args.copy())
+    if r.ok {
+        fail "{role}: cinder-core {args.join(" ")} should have failed, and printed {r.out}"
+    }
+    if not r.err.contains(why) {
+        fail "{role}: cinder-core {args.join(" ")} failed without saying {why}: {r.err}"
+    }
+    println("refused as expected: {role} {args.join(" ")}")
+}
+
+fn toml(text: String) -> Toml ! String {
+    return match parse(text.copy()) {
+        ok(d) => d,
+        err(e) => fail "not TOML ({e}): {text}",
+    }
+}
+
+fn text_of(t: Toml, key: str) -> String {
+    let v = t.get(String(key)) else return String()
+    return v.as_str() ?? String()
+}
+
+fn int_of(t: Toml, key: str) -> i64 {
+    let v = t.get(String(key)) else return -1
+    return v.as_i64() ?? -1
+}
+
+fn bool_of(t: Toml, key: str) -> bool {
+    let v = t.get(String(key)) else return false
+    return v.as_bool() ?? false
+}
+
+/// The table in array `key` of `doc` whose `field` is `value`.
+fn row(doc: Toml, key: str, field: str, value: String) -> Toml? {
+    let items = doc.get(String(key)) else return none
+    for i in 0..items.len() {
+        let item = items.at(i) ?? Toml.Bool(false)
+        if text_of(item, field) == value {
+            return some(item)
+        }
+    }
+    return none
+}
+
+fn check(cond: bool, what: String) ! String {
+    if not cond {
+        fail what.copy()
+    }
+}
+
+fn set_store_url(c: Ctx, role: str) ! String {
+    try write("{c.root}/{role}/config/native.toml", "[store]\nurl = \"{c.url}\"\n")
+}
+
+// The server.
+
+fn start_server(c: Ctx, tag: str, codeload: String) -> Child ! String {
+    let dir = "{c.root}/{tag}"
+    if let err(e) = fs.make_dir_all("{dir}/work") {
+        fail "cannot make {dir}: {e}"
+    }
+    var args: List<String> = ["--listen", "127.0.0.1:0", "--db", "{dir}/registry.db", "--data", "{dir}/data", "--calx", c.calx.copy(), "--sdk", "{c.repo}/sdk.calx", "--native-sdk", c.repo.copy(), "--root", c.key.copy(), "--work", "{dir}/work"]
+    if not codeload.is_empty() {
+        args.push("--codeload")
+        args.push(codeload.copy())
+    }
+    let cmd = Command.new("{c.repo}/build/cinder-registry").args(args).env_clear().env("PATH", "/usr/bin:/bin").stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.File("{dir}/log")).own_group().ends_with_this()
+    return match cmd.spawn() {
+        ok(child) => child,
+        err(e) => fail "cannot start cinder-registry: {e}",
+    }
+}
+
+/// The address the server in `dir` says it listens on, without the last `/`.
+fn server_url(dir: String) -> String ! String {
+    let start = unsafe { Instant.now() }
+    var log = String()
+    while unsafe { Instant.now() }.nanos_since(start) < 20000000000 {
+        log = match read("{dir}/log") {
+            ok(t) => t,
+            err(_) => String(),
+        }
+        if let at = log.find("listening on ") {
+            let rest = log[at + 13..].copy()
+            if let end = rest.find("/, ") {
+                return rest[..end].copy()
+            }
+        }
+        nap(50)
+    }
+    fail "cinder-registry didn't start: {log}"
+}
+
+/// Stops the server with SIGTERM, as systemd does, and checks it ends.
+fn stop(child: own Child, log_path: String) ! String {
+    var ch = child
+    if let err(e) = ch.signal(15) {
+        fail "cannot signal cinder-registry: {e}"
+    }
+    if ch.wait_timeout(10000) == none {
+        ch.kill_tree()
+        _ = ch.wait()
+        fail "cinder-registry didn't stop on SIGTERM"
+    }
+    try check((try read(log_path)).contains("stopping on"), "cinder-registry didn't log its stop")
+}
+
+/// Waits for submission `id` to finish building and gives what
+/// `admin pending` says of it.
+fn wait_build(c: Ctx, id: i64) -> Toml ! String {
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(start) < 300000000000 {
+        let doc = try toml(try must(c, "admin", ["admin", "pending"]))
+        if let items = doc.get("submission") {
+            for i in 0..items.len() {
+                let item = items.at(i) ?? Toml.Bool(false)
+                let status = text_of(item, "status")
+                if int_of(item, "id") == id and (status == "built" or status == "failed") {
+                    return item
+                }
+            }
+        }
+        nap(250)
+    }
+    fail "submission {id} didn't finish building in 300 seconds"
+}
+
+fn submitted_id(out: String) -> i64 ! String {
+    let doc = try toml(out)
+    let id = int_of(doc, "id")
+    if id < 1 {
+        fail "no submission id in {out}"
+    }
+    return id
+}
+
+// Raw requests, for what the client never sends.
+
+fn raw(method: str, url: String, headers: List<Header>, body: List<u8>) -> (u32, String) {
+    var r = http.request(String(method), url, headers, body, 30000, 1048576, redirects: 0)
+    return match r.wait() {
+        ok(resp) => (resp.status, String.from_utf8(resp.body) ?? String()),
+        err(e) => (0u32, "{e}"),
+    }
+}
+
+/// A GET's status, Content-Type and body.
+fn fetch(url: String) -> (u32, String, List<u8>) {
+    var r = http.request("GET", url, [], [], 30000, 1048576, redirects: 0)
+    return match r.wait() {
+        ok(resp) => (resp.status, resp.header("Content-Type") ?? String(), resp.body),
+        err(e) => (0u32, "{e}", []),
+    }
+}
+
+fn admin_headers(key: Ed25519Key, method: str, path: str, time: i64, nonce: String) -> List<Header> {
+    let sig = sign(key, admin_statement(String(method), String(path), time, nonce.copy()))
+    return [Header { name: "X-Cinder-Time", value: "{time}" }, Header { name: "X-Cinder-Nonce", value: nonce.copy() }, Header { name: "X-Cinder-Signature", value: sig }]
+}
+
+fn expect(got: (u32, String), status: u32, why: str, what: str) ! String {
+    if got.0 != status or not got.1.contains(why) {
+        fail "{what}: expected {status} saying {why}, got {got.0} {got.1}"
+    }
+    println("refused as expected: {what} ({got.0})")
+}
+
+fn octal(n: u64, width: usize) -> String {
+    var digits = String()
+    var x = n
+    loop {
+        digits = "{x % 8}{digits}"
+        x = x / 8
+        if x == 0 {
+            break
+        }
+    }
+    while digits.len() < width {
+        digits = "0{digits}"
+    }
+    return digits
+}
+
+fn put(block: mut List<u8>, at: usize, text: String) {
+    for (i, b) in text.to_bytes().enumerate() {
+        block[at + i] = b
+    }
+}
+
+/// One ustar entry, written by hand so it can hold what std.tar won't write.
+fn tar_entry(name: str, data: List<u8>, kind: u8) -> List<u8> {
+    var h: List<u8> = []
+    for _ in 0..512 {
+        h.push(0)
+    }
+    put(mut h, 0, String(name))
+    put(mut h, 100, "0000644\0")
+    put(mut h, 108, "0000000\0")
+    put(mut h, 116, "0000000\0")
+    put(mut h, 124, "{octal(u64(data.len()), 11)}\0")
+    put(mut h, 136, "{octal(0, 11)}\0")
+    put(mut h, 148, "        ")
+    h[156] = kind
+    if kind == 0x32 {
+        put(mut h, 157, "/etc/passwd")
+    }
+    put(mut h, 257, "ustar\0")
+    put(mut h, 263, "00")
+    var sum: u64 = 0
+    for b in h {
+        sum += u64(b)
+    }
+    put(mut h, 148, "{octal(sum, 6)}\0 ")
+    var out = h.copy()
+    out.extend(data.copy())
+    while out.len() % 512 != 0 {
+        out.push(0)
+    }
+    return out
+}
+
+fn tar_end(entries: List<u8>) -> List<u8> {
+    var out = entries.copy()
+    for _ in 0..1024 {
+        out.push(0)
+    }
+    return out
+}
+
+/// Submits `archive` as `key`, signed for plugin `name` 0.1.0, as `publish` would.
+fn submit_raw(c: Ctx, key: Ed25519Key, name: str, archive: List<u8>) -> (u32, String) {
+    let time = now()
+    let sig = sign(key, submit_statement(String(name), "0.1.0", sha256_hex(archive.copy()), time))
+    let headers: List<Header> = [
+        Header { name: "Content-Type", value: "application/x-tar" },
+        Header { name: "X-Cinder-Author", value: public_of(key) },
+        Header { name: "X-Cinder-Time", value: "{time}" },
+        Header { name: "X-Cinder-Signature", value: sig },
+    ]
+    return raw("POST", "{c.url}/v1/submit", headers, archive)
+}
+
+fn public_of(key: Ed25519Key) -> String {
+    return public_text(key)
+}
+
+// A stand-in for codeload.github.com.
+
+struct Fake {
+    routes: List<(String, List<u8>)>
+    urls: Sender<String>
+    count: usize
+}
+
+impl Task for Fake {
+    fn run(own self) {
+        var server = match Server.listen(0) {
+            ok(s) => s,
+            err(_) => {
+                self.urls.send(String())
+                return
+            },
+        }
+        server.log = false
+        self.urls.send(server.url())
+        var served: usize = 0
+        let start = unsafe { Instant.now() }
+        while served < self.count and unsafe { Instant.now() }.nanos_since(start) < 600000000000 {
+            let req = server.next(200) else continue
+            var res = Response.error(404)
+            for r in self.routes {
+                if r.0 == req.path {
+                    res = Response.new(200, "application/x-gzip", r.1.copy())
+                }
+            }
+            server.respond(req, res)
+            served += 1
+        }
+        server.shutdown(1000)
+    }
+}
+
+fn github_archive(top: str, files: List<(String, String)>, link: String) -> List<u8> {
+    var w = Writer.new()
+    for f in files {
+        w.add("{top}/{f.0}", f.1.to_bytes())
+    }
+    if not link.is_empty() {
+        w.add_symlink("{top}/{link}", "/etc/passwd")
+    }
+    return w.finish_gz(6)
+}
+
+// Plugin sources.
+
+const HELLO_TOML: str = "name = \"hello\"\nversion = \"0.1.0\"\ndescription = \"Says hello.\"\nauthors = [\"Test\"]\nabi = 2\npermissions = []\n\n[[menu]]\ntarget = \"message\"\nlabel = \"Say hello\"\nexport = \"hello\"\n"
+
+const HELLO_CALX: str = "import sdk.\{reply\}\n\n@export_c(\"hello\")\nfn hello(_id: i64, _extra: i64) -> i64 \{\n    return reply(\"hello\")\n\}\n"
+
+/// A copy of examples/plugins/relative_time at `version`.
+fn relative_time(c: Ctx, version: str) -> String ! String {
+    let dir = "{c.root}/src/relative_time-{version}"
+    let src = "{c.repo}/examples/plugins/relative_time"
+    let manifest = (try read("{src}/plugin.toml")).replace("version = \"1.0.0\"", "version = \"{version}\"")
+    try write("{dir}/plugin.toml", manifest)
+    try copy_file("{src}/plugin.calx", "{dir}/plugin.calx")
+    try copy_file("{src}/README.md", "{dir}/README.md")
+    return dir
+}
+
+/// A plugin whose build runs an attribute that fetches `url`, failing the
+/// build when it can't.
+fn netprobe(c: Ctx) -> String ! String {
+    let dir = "{c.root}/src/netprobe"
+    try write("{dir}/plugin.toml", HELLO_TOML.replace("hello\"\nversion", "netprobe\"\nversion"))
+    try write("{dir}/plugin.calx", "import probe.\{reach\}\nimport sdk.\{reply\}\n\n@reach\nstruct Marker \{\n    x: i32\n\}\n\n@export_c(\"hello\")\nfn hello(_id: i64, _extra: i64) -> i64 \{\n    return reply(\"hi \{Marker \{ x: 1 \}.x\}\")\n\}\n")
+    try write("{dir}/probe.calx", "import std.http\nimport std.meta.\{Generated, StructDecl\}\n\n@attribute\npub fn reach(decl: StructDecl) -> Generated ! String \{\n    var r = http.get(\"{c.url}/v1/canary\", [], 5000, 4096)\n    match r.wait() \{\n        ok(_) => return Generated.new(),\n        err(e) => fail \"\{decl.name\}: no network: \{e\}\",\n    \}\n\}\n")
+    return dir
+}
+
+fn plugin_files(c: Ctx, role: str, name: str) -> (bool, bool) {
+    let dir = "{c.root}/{role}/config/plugins"
+    return (fs.exists("{dir}/{name}.wasm"), fs.exists("{dir}/{name}.toml"))
+}
+
+/// A copy of tests/store_native, the native fixture, at `version`.
+fn store_native(c: Ctx, version: str) -> String ! String {
+    let dir = "{c.root}/src/store_native-{version}"
+    let src = "{c.repo}/tests/store_native"
+    try write("{dir}/plugin.toml", (try read("{src}/plugin.toml")).replace("version = \"0.1.0\"", "version = \"{version}\""))
+    try copy_file("{src}/plugin.calx", "{dir}/plugin.calx")
+    try copy_file("{src}/fixture.c", "{dir}/fixture.c")
+    return dir
+}
+
+fn library_files(c: Ctx, role: str, name: str) -> (bool, bool) {
+    let dir = "{c.root}/{role}/config/plugins"
+    return (fs.exists("{dir}/{name}.so"), fs.exists("{dir}/{name}.toml"))
+}
+
+fn read_bytes(path: String) -> List<u8> ! String {
+    return match fs.read(path.copy()) {
+        ok(b) => b,
+        err(e) => fail "cannot read {path}: {e}",
+    }
+}
+
+/// A copy of examples/plugins/translate, an ABI 3 WebAssembly plugin.
+fn translate(c: Ctx) -> String ! String {
+    let dir = "{c.root}/src/translate"
+    if let err(e) = fs.make_dir_all(dir.copy()) {
+        fail "cannot make {dir}: {e}"
+    }
+    for f in ["plugin.toml", "plugin.calx", "README.md"] {
+        try copy_file("{c.repo}/examples/plugins/translate/{f}", "{dir}/{f}")
+    }
+    return dir
+}
+
+/// The index the server in `data` serves.
+fn served_index(data: String) -> Index ! String {
+    return match Index.from_json_text(try read("{data}/index.json")) {
+        ok(i) => i,
+        err(e) => fail "{data}/index.json: {e}",
+    }
+}
+
+/// ABI 3 plugin `name` in the index the server in `data` serves.
+fn served_hosted(data: String, name: str) -> Hosted ! String {
+    for h in (try served_index(data)).hosted {
+        if h.name == name {
+            return h.copy()
+        }
+    }
+    fail "the index doesn't list {name}"
+}
+
+fn plugin_on(c: Ctx, role: str, name: str) -> bool ! String {
+    let doc = try toml(try read("{c.root}/{role}/config/native.toml"))
+    let v = doc.path("plugins.{name}") else return false
+    return v.as_bool() ?? false
+}
+
+// The test.
+
+fn setup() -> Ctx ! String {
+    let repo = match fs.current_dir() {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    for need in ["build/cinder-registry", "build/plugin-test/cinder", "store.calx"] {
+        if not fs.exists("{repo}/{need}") {
+            fail "{repo}/{need} is missing; run make test-registry"
+        }
+    }
+    var calx = variable("CALX") ?? String()
+    if calx.is_empty() {
+        calx = "{variable("HOME") ?? String()}/.calx/bin/calx"
+    }
+    calx = match fs.real_path(calx.copy()) {
+        ok(p) => p,
+        err(e) => fail "cannot find calx at {calx}: {e}; set CALX",
+    }
+    let root = "{BASE}/run-{Uuid.random()}"
+    if let err(e) = fs.make_dir_all(root.copy()) {
+        fail "cannot make {root}: {e}"
+    }
+    return Ctx { repo: repo, root: root, calx: calx, key: String(), url: String(), platform: String() }
+}
+
+@test
+fn registry_end_to_end() ! String {
+    var c = try setup()
+    println("test folder {c.root}")
+
+    // The admin key, which the server and every client trust.
+    let pub_key = (try must(c, "admin", ["admin", "init"])).trim().copy()
+    let admin_file = "{c.root}/admin/config/admin.key"
+    let info = match fs.metadata(admin_file.copy()) {
+        ok(i) => i,
+        err(e) => fail "{admin_file}: {e}",
+    }
+    try check(info.mode & 0o777 == 0o600, "admin.key should be 0600, is {info.mode & 0o777}")
+    try check((try read(admin_file.copy())).starts_with("cinder-admin-key-v1\n"), "admin.key has no header")
+    try refused(c, "admin", ["admin", "init"], "already exists")
+    c.key = pub_key
+
+    // A stand-in for codeload.github.com, for two imports.
+    let hello_files: List<(String, String)> = [
+        ("README.md", "# plugins\n"),
+        ("plugins/hello/plugin.toml", String(HELLO_TOML)),
+        ("plugins/hello/plugin.calx", String(HELLO_CALX)),
+        ("plugins/other/other.calx", "fn other() \{\}\n"),
+    ]
+    let link_files: List<(String, String)> = [("plugins/hello/plugin.toml", String(HELLO_TOML))]
+    let routes: List<(String, List<u8>)> = [
+        ("/example/plugins/tar.gz/v1", github_archive("plugins-v1", hello_files, String())),
+        ("/example/plugins/tar.gz/link", github_archive("plugins-link", link_files, "plugins/hello/plugin.calx")),
+    ]
+    var fake_urls = Receiver<String>()
+    let fake = unsafe { Thread.spawn(Fake { routes: routes, urls: fake_urls.sender(), count: 2 }) }
+    var codeload = fake_urls.wait() ?? String()
+    try check(not codeload.is_empty(), "the stand-in for codeload didn't start")
+    codeload = codeload[..codeload.len() - 1].copy()
+
+    let server = try start_server(c, "server", codeload)
+    c.url = try server_url("{c.root}/server")
+    let log_path = "{c.root}/server/log"
+    let data = "{c.root}/server/data"
+    println("registry at {c.url}")
+    for role in ["admin", "alice", "mallory", "user", "dev"] {
+        try set_store_url(c, role)
+    }
+    let admin_key = match read_key(admin_file.copy(), ADMIN_KEY) {
+        ok(k) => k,
+        err(e) => fail e,
+    }
+
+    // Admin requests must be signed, fresh and not replayed.
+    try expect(raw("GET", "{c.url}/v1/pending", [], []), 401, "unsigned", "unsigned admin request")
+    try expect(raw("GET", "{c.url}/v1/pending", admin_headers(admin_key, "GET", "/v1/pending", now() - 1000, "stale-nonce-0001"), []), 401, "stale", "stale admin request")
+    let once = admin_headers(admin_key, "GET", "/v1/pending", now(), "replayed-nonce-01")
+    try expect(raw("GET", "{c.url}/v1/pending", once.copy(), []), 200, "[", "first use of a nonce")
+    try expect(raw("GET", "{c.url}/v1/pending", once, []), 401, "nonce", "replayed admin request")
+    try expect(raw("GET", "{c.url}/v1/pending", admin_headers(Ed25519Key.generate(), "GET", "/v1/pending", now(), "wrong-key-nonce-1"), []), 401, "bad signature", "admin request signed by another key")
+    try expect(raw("POST", "{c.url}/v1/pending", admin_headers(admin_key, "POST", "/v1/pending", now(), "post-pending-nonce"), []), 405, "GET only", "signed POST to the pending list")
+
+    // Publish, build, review and approve the first version.
+    let v1 = try relative_time(c, "1.0.0")
+    let id1 = try submitted_id(try must(c, "alice", ["publish", v1.copy()]))
+    let alice_key = match read_key("{c.root}/alice/config/author.key", AUTHOR_KEY) {
+        ok(k) => k,
+        err(e) => fail e,
+    }
+    let built1 = try wait_build(c, id1)
+    try check(text_of(built1, "status") == "built", "the first build failed: {try must(c, "admin", ["admin", "log", "{id1}"])}")
+    try check(text_of(built1, "name") == "relative_time" and text_of(built1, "version") == "1.0.0", "pending lists the wrong plugin")
+    try check(not bool_of(built1, "update") and int_of(built1, "wasm_size") > 0, "pending says {built1}")
+    try check(text_of(built1, "author_key") == public_of(alice_key), "pending names the wrong author key")
+    let menus = built1.get("menus") ?? Toml.Bool(false)
+    try check(menus.len() == 4, "pending lists {menus.len()} menus")
+    let review = (try must(c, "admin", ["admin", "source", "{id1}"])).trim().copy()
+    try check(review == "{c.root}/admin/cache/review/{id1}", "admin source put it in {review}")
+    for f in ["plugin.toml", "plugin.calx", "README.md"] {
+        try check(fs.is_file("{review}/{f}"), "the review copy has no {f}")
+    }
+    try check(not fs.exists("{review}/sdk.calx"), "the review copy holds sdk.calx")
+    _ = try must(c, "admin", ["admin", "approve", "{id1}"])
+    try copy_file("{data}/index.json", "{c.root}/seq1.json")
+    try copy_file("{data}/index.sig", "{c.root}/seq1.sig")
+
+    // A tampered index or signature is refused.
+    let good_index = try read("{data}/index.json")
+    let good_sig = try read("{data}/index.sig")
+    try write("{data}/index.json", good_index.replace("relative timestamp", "relative timestamps"))
+    try refused(c, "user", ["store", "refresh"], "isn't signed")
+    try write("{data}/index.json", good_index.copy())
+    try write("{data}/index.sig", "{sign(Ed25519Key.generate(), good_index.copy())}\n")
+    try refused(c, "user", ["store", "refresh"], "isn't signed")
+    try write("{data}/index.sig", good_sig)
+
+    // The user installs it, and it starts off even if a switch said on.
+    try write("{c.root}/user/config/native.toml", "[store]\nurl = \"{c.url}\"\n\n[plugins]\nrelative_time = true\n")
+    try check((try must(c, "user", ["store", "refresh"])).contains("seq = 1"), "refresh didn't get seq 1")
+    let list1 = try toml(try must(c, "user", ["store", "list"]))
+    let listed1 = row(list1, "plugin", "name", "relative_time") else fail "store list doesn't list relative_time"
+    try check(text_of(listed1, "installed") == "" and bool_of(listed1, "available"), "store list says {listed1}")
+    try write("{c.root}/user/config/plugins/relative_time.toml", "abi = 2\n")
+    try refused(c, "user", ["store", "install", "relative_time"], "wasn't installed by the store")
+    if let err(e) = fs.remove_file("{c.root}/user/config/plugins/relative_time.toml") {
+        fail "{e}"
+    }
+    _ = try must(c, "user", ["store", "install", "relative_time"])
+    try check(plugin_files(c, "user", "relative_time") == (true, true), "install didn't write both files")
+    try check(not (try plugin_on(c, "user", "relative_time")), "a new install should start off")
+    let installed = try read("{c.root}/user/config/plugins/relative_time.toml")
+    try check(installed.starts_with("abi = 2\n") and installed.contains("export = \"relative_time\""), "the installed manifest is {installed}")
+    let entry1 = match Index.from_json_text(good_index.copy()) {
+        ok(i) => i.plugins[0].copy(),
+        err(e) => fail "{e}",
+    }
+    let wasm1 = match fs.read("{c.root}/user/config/plugins/relative_time.wasm") {
+        ok(b) => b,
+        err(e) => fail "{e}",
+    }
+    try check(sha256_hex(wasm1) == entry1.wasm_sha256, "the installed module isn't the one the index names")
+    try check((try read("{c.root}/user/config/store.toml")).contains("[installed.relative_time]"), "store.toml has no record")
+    let listing = try must(c, "user", ["--list"])
+    try check(listing.contains("relative_time"), "cinder-core --list doesn't show the plugin: {listing}")
+    let list2 = try toml(try must(c, "user", ["store", "list"]))
+    let listed2 = row(list2, "plugin", "name", "relative_time") else fail "store list lost relative_time"
+    try check(text_of(listed2, "installed") == "1.0.0" and not bool_of(listed2, "on") and not bool_of(listed2, "update"), "store list says {listed2}")
+
+    // Only alice's key can publish relative_time.
+    let v9 = try relative_time(c, "9.0.0")
+    try refused(c, "mallory", ["publish", v9], "belongs to another author key")
+
+    // Version 1.1.0, as an update.
+    let v2 = try relative_time(c, "1.1.0")
+    let id2 = try submitted_id(try must(c, "alice", ["publish", v2]))
+    let built2 = try wait_build(c, id2)
+    try check(text_of(built2, "status") == "built" and bool_of(built2, "update") and text_of(built2, "update_from") == "1.0.0", "pending says {built2}")
+    _ = try must(c, "admin", ["admin", "approve", "{id2}"])
+    _ = try must(c, "user", ["store", "refresh"])
+    let list3 = try toml(try must(c, "user", ["store", "list"]))
+    let listed3 = row(list3, "plugin", "name", "relative_time") else fail "store list lost relative_time"
+    try check(bool_of(listed3, "update") and text_of(listed3, "version") == "1.1.0", "store list says {listed3}")
+    _ = try must(c, "user", ["store", "update"])
+    try check((try read("{c.root}/user/config/store.toml")).contains("version = \"1.1.0\""), "update didn't record 1.1.0")
+    try check((try must(c, "user", ["store", "update"])).contains("up to date"), "a second update should have nothing to do")
+
+    // An ABI 3 WebAssembly plugin, with its permissions and hosts.
+    let tr = try translate(c)
+    let id_tr = try submitted_id(try must(c, "alice", ["publish", tr]))
+    let built_tr = try wait_build(c, id_tr)
+    try check(text_of(built_tr, "status") == "built", "the ABI 3 build failed: {try must(c, "admin", ["admin", "log", "{id_tr}"])}")
+    try check(int_of(built_tr, "abi") == 3 and text_of(built_tr, "trust") == "wasm" and text_of(built_tr, "platform") == "wasm32", "pending says {built_tr}")
+    try check((built_tr.get("hosts") ?? Toml.Bool(false)).len() == 2 and (built_tr.get("permissions") ?? Toml.Bool(false)).len() == 6, "pending says {built_tr}")
+    _ = try must(c, "admin", ["admin", "approve", "{id_tr}"])
+    let hosted_tr = try served_hosted(data.copy(), "translate")
+    try check(hosted_tr.builds.len() == 1 and hosted_tr.builds[0].platform == "wasm32" and hosted_tr.author_key == public_of(alice_key), "the index lists translate with {hosted_tr.builds.len()} builds")
+    _ = try must(c, "user", ["store", "refresh"])
+    let listed_tr = row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "translate") else fail "store list doesn't list translate"
+    try check(int_of(listed_tr, "abi") == 3 and not bool_of(listed_tr, "native") and bool_of(listed_tr, "offered"), "store list says {listed_tr}")
+    try check((listed_tr.get("hosts") ?? Toml.Bool(false)).len() == 2 and (listed_tr.get("permissions") ?? Toml.Bool(false)).len() == 6, "store list says {listed_tr}")
+    _ = try must(c, "user", ["store", "install", "translate"])
+    try check(plugin_files(c, "user", "translate") == (true, true), "install didn't write translate's module and manifest")
+    try check(sha256_hex(try read_bytes("{c.root}/user/config/plugins/translate.wasm")) == hosted_tr.builds[0].sha256, "the installed module isn't the one the index names")
+    try check(not (try plugin_on(c, "user", "translate")), "a new install should start off")
+
+    // The page behind translate's share link, its preview image, and a name
+    // the index doesn't have.
+    let (page_status, _, page_body) = fetch("{c.url}/p/translate")
+    let page = String.from_utf8(page_body) ?? String()
+    try check(page_status == 200 and page.contains("<h1>translate</h1>") and page.contains("by Cinder · 1.0.0") and page.contains("Translates messages with a LibreTranslate server"), "the share page says {page_status} {page}")
+    try check(page.contains("<meta property=\"og:url\" content=\"https://cinder.moe/p/translate\">") and page.contains("<meta property=\"og:image\" content=\"https://cinder.moe/p/translate.png\">") and page.contains("id=\"cmd\""), "the share page's tags: {page}")
+    let (tile_status, tile_type, tile) = fetch("{c.url}/p/translate.png")
+    try check(tile_status == 200 and tile_type == "image/png" and tile.len() > 100 and tile[1] == b'P', "the preview image is {tile_status} {tile_type} {tile.len()} bytes")
+    let (again_status, _, again) = fetch("{c.url}/p/translate.png")
+    try check(again_status == 200 and again == tile, "the preview image changed")
+    for missing in ["/p/no_such_plugin", "/p/no_such_plugin.png", "/p/", "/p/..%2Fv1%2Fkeys"] {
+        let (status, _, body) = fetch("{c.url}{missing}")
+        try check(status == 404 and (String.from_utf8(body) ?? String()).contains("Plugin not found"), "{missing} answered {status}")
+    }
+
+    // A native plugin is taken only when the admin key signs it.
+    let native1 = try store_native(c, "0.1.0")
+    try refused(c, "alice", ["publish", native1.copy()], "cannot read the admin key")
+    var native_tar: List<u8> = []
+    for f in ["plugin.toml", "plugin.calx", "fixture.c"] {
+        native_tar.extend(tar_entry(f, (try read("{native1}/{f}")).to_bytes(), 0x30))
+    }
+    try expect(submit_raw(c, alice_key, "store_fixture", tar_end(native_tar)), 403, "admin key signs them", "native plugin signed by an author key")
+
+    // Signed with it, the server builds it from its C and Calx.
+    let id_n1 = try submitted_id(try must(c, "admin", ["publish", native1]))
+    let built_n1 = try wait_build(c, id_n1)
+    try check(text_of(built_n1, "status") == "built", "the native build failed: {try must(c, "admin", ["admin", "log", "{id_n1}"])}")
+    try check(int_of(built_n1, "abi") == 3 and text_of(built_n1, "trust") == "native" and text_of(built_n1, "platform") == "linux-x86_64", "pending says {built_n1}")
+    try check(text_of(built_n1, "author_key") == c.key, "the native submission isn't signed by the admin key")
+    let n1_log = try must(c, "admin", ["admin", "log", "{id_n1}"])
+    try check(n1_log.contains("pkg-config --cflags zlib") and n1_log.contains("ar rcs /work/lib/libstore_fixture.a"), "the build log doesn't show the C build: {n1_log}")
+    _ = try must(c, "admin", ["admin", "approve", "{id_n1}"])
+    let hosted1 = try served_hosted(data.copy(), "store_fixture")
+    try check(hosted1.version == "0.1.0" and hosted1.author_key == c.key, "the index lists store_fixture {hosted1.version}")
+    try check(hosted1.builds.len() == 1 and hosted1.builds[0].platform == "linux-x86_64", "the index lists {hosted1.builds.len()} builds")
+    let (native_status, _, native_page) = fetch("{c.url}/p/store_fixture")
+    try check(native_status == 200 and (String.from_utf8(native_page) ?? String()).contains("<p class=\"only\">Only for Linux</p>"), "store_fixture's share page doesn't say where it runs")
+    let so1 = try read_bytes("{data}/files/{hosted1.builds[0].sha256}.so")
+    try check(so1.len() > 64 and so1[0] == 0x7F and so1[1] == 0x45 and so1[2] == 0x4C and so1[3] == 0x46, "the build isn't an ELF library")
+    try check(sha256_hex(so1.copy()) == hosted1.builds[0].sha256 and u64(so1.len()) == hosted1.builds[0].size, "the served library isn't the one the index names")
+
+    // The user sees it as native, installs it, and it starts off.
+    _ = try must(c, "user", ["store", "refresh"])
+    let list_n1 = try toml(try must(c, "user", ["store", "list"]))
+    let listed_n1 = row(list_n1, "plugin", "name", "store_fixture") else fail "store list doesn't list store_fixture"
+    try check(bool_of(listed_n1, "native") and bool_of(listed_n1, "offered") and bool_of(listed_n1, "available") and int_of(listed_n1, "abi") == 3, "store list says {listed_n1}")
+    let installed_n1 = try must(c, "user", ["store", "install", "store_fixture"])
+    try check(installed_n1.contains("--trust-native"), "install should say how to turn a native plugin on: {installed_n1}")
+    try check(library_files(c, "user", "store_fixture") == (true, true), "install didn't write the library and its manifest")
+    try check(sha256_hex(try read_bytes("{c.root}/user/config/plugins/store_fixture.so")) == hosted1.builds[0].sha256, "the installed library isn't the one the index names")
+    try check((try read("{c.root}/user/config/plugins/store_fixture.toml")) == hosted1.manifest, "the installed manifest isn't the one the index holds")
+    let records_n1 = try toml(try read("{c.root}/user/config/store.toml"))
+    try check(text_of(records_n1.path("installed.store_fixture") ?? Toml.Bool(false), "module") == "so", "store.toml says {records_n1}")
+    try check(not (try plugin_on(c, "user", "store_fixture")), "a new native install should start off")
+    try check((try must(c, "user", ["--list"])).contains("store_fixture"), "cinder-core --list doesn't show store_fixture")
+    // Turning it on asks first; without a terminal to ask in, it stays off.
+    try refused(c, "user", ["--enable", "store_fixture"], "native plugin with full access")
+    try check(not (try plugin_on(c, "user", "store_fixture")), "--enable without an answer turned it on")
+    _ = try must(c, "user", ["--enable", "store_fixture", "--trust-native"])
+    try check(try plugin_on(c, "user", "store_fixture"), "--enable --trust-native left it off")
+
+    // A client on another platform isn't offered it, and can't install it.
+    c.platform = "windows-x86_64"
+    _ = try must(c, "dev", ["store", "refresh"])
+    let list_win = try toml(try must(c, "dev", ["store", "list"]))
+    let listed_win = row(list_win, "plugin", "name", "store_fixture") else fail "store list on windows doesn't list store_fixture"
+    try check(bool_of(listed_win, "native") and not bool_of(listed_win, "offered"), "store list on windows says {listed_win}")
+    try refused(c, "dev", ["store", "install", "store_fixture"], "no build for windows-x86_64")
+    c.platform = "macos-aarch64"
+    try refused(c, "dev", ["store", "install", "store_fixture"], "no build for macos-aarch64")
+    c.platform = String()
+    try check(library_files(c, "dev", "store_fixture") == (false, false), "a refused install left files")
+
+    // A library that doesn't match the index's hash is refused.
+    let served_so = "{data}/files/{hosted1.builds[0].sha256}.so"
+    var bad_so = so1.copy()
+    bad_so[64] = if bad_so[64] == 0 { 1u8 } else { 0u8 }
+    if let err(e) = fs.write(served_so.copy(), bad_so) {
+        fail "{e}"
+    }
+    _ = try must(c, "mallory", ["store", "refresh"])
+    try refused(c, "mallory", ["store", "install", "store_fixture"], "doesn't match the index")
+    try check(library_files(c, "mallory", "store_fixture") == (false, false), "a refused library was installed")
+    if let err(e) = fs.write(served_so.copy(), so1.copy()) {
+        fail "{e}"
+    }
+
+    // An update, which keeps it on.
+    let native2 = try store_native(c, "0.2.0")
+    let id_n2 = try submitted_id(try must(c, "admin", ["publish", native2]))
+    let built_n2 = try wait_build(c, id_n2)
+    try check(text_of(built_n2, "status") == "built" and bool_of(built_n2, "update") and text_of(built_n2, "update_from") == "0.1.0", "pending says {built_n2}")
+    _ = try must(c, "admin", ["admin", "approve", "{id_n2}"])
+    let hosted2 = try served_hosted(data.copy(), "store_fixture")
+    try check(hosted2.version == "0.2.0", "the index lists store_fixture {hosted2.version}")
+    _ = try must(c, "user", ["store", "refresh"])
+    let listed_n2 = row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "store_fixture") else fail "store list lost store_fixture"
+    try check(bool_of(listed_n2, "update") and text_of(listed_n2, "version") == "0.2.0", "store list says {listed_n2}")
+    _ = try must(c, "user", ["store", "update", "store_fixture"])
+    try check(sha256_hex(try read_bytes("{c.root}/user/config/plugins/store_fixture.so")) == hosted2.builds[0].sha256, "update didn't install the new library")
+    try check((try read("{c.root}/user/config/store.toml")).contains("version = \"0.2.0\""), "update didn't record 0.2.0")
+    try check(try plugin_on(c, "user", "store_fixture"), "update turned it off")
+
+    _ = try must(c, "user", ["store", "remove", "store_fixture"])
+    try check(library_files(c, "user", "store_fixture") == (false, false), "store remove left the library")
+    try check(not (try plugin_on(c, "user", "store_fixture")), "store remove left it on")
+
+    // An older index is refused once a newer one is cached.
+    let current_index = try read("{data}/index.json")
+    let current_sig = try read("{data}/index.sig")
+    try copy_file("{c.root}/seq1.json", "{data}/index.json")
+    try copy_file("{c.root}/seq1.sig", "{data}/index.sig")
+    try refused(c, "user", ["store", "refresh"], "older than the one cached")
+    try write("{data}/index.json", current_index)
+    try write("{data}/index.sig", current_sig)
+
+    // An index signed by the admin key that names a module no build made.
+    let forged = match Index.from_json_text(try read("{data}/index.json")) {
+        ok(i) => i,
+        err(e) => fail "{e}",
+    }
+    var bad_entry = forged.plugins[0].copy()
+    bad_entry.version = "5.0.0"
+    bad_entry.wasm_sha256 = sha256_hex([1u8, 2, 3])
+    let forged_index = Index { seq: forged.seq + 1, generated: now(), plugins: [bad_entry] }
+    let forged_text = index_text(forged_index)
+    let forged_body = ReviewRequest { index: forged_text.copy(), sig: sign(admin_key, forged_text.copy()) }
+    try expect(raw("POST", "{c.url}/v1/review", [], forged_body.to_json_text().to_bytes()), 409, "doesn't match a built submission", "index naming an unbuilt module")
+    let other_body = ReviewRequest { index: forged_text.copy(), sig: sign(Ed25519Key.generate(), forged_text) }
+    try expect(raw("POST", "{c.url}/v1/review", [], other_body.to_json_text().to_bytes()), 401, "isn't signed", "index signed by another key")
+
+    // Archives the server must refuse before building.
+    let toml_entry = tar_entry("plugin.toml", HELLO_TOML.replace("hello\"\nversion", "evil\"\nversion").to_bytes(), 0x30)
+    var traversal = toml_entry.copy()
+    traversal.extend(tar_entry("plugin.calx", HELLO_CALX.to_bytes(), 0x30))
+    traversal.extend(tar_entry("../evil.calx", "fn x() \{\}\n".to_bytes(), 0x30))
+    try expect(submit_raw(c, alice_key, "evil", tar_end(traversal)), 400, "", "archive with ../ in a path")
+    var absolute = toml_entry.copy()
+    absolute.extend(tar_entry("plugin.calx", HELLO_CALX.to_bytes(), 0x30))
+    absolute.extend(tar_entry("/tmp/evil.calx", "fn x() \{\}\n".to_bytes(), 0x30))
+    try expect(submit_raw(c, alice_key, "evil", tar_end(absolute)), 400, "", "archive with an absolute path")
+    var linked = toml_entry.copy()
+    linked.extend(tar_entry("plugin.calx", [], 0x32))
+    try expect(submit_raw(c, alice_key, "evil", tar_end(linked)), 400, "only regular files", "archive with a symlink")
+    var plain = toml_entry.copy()
+    plain.extend(tar_entry("plugin.calx", HELLO_CALX.to_bytes(), 0x30))
+    let wrong_sig = submit_raw(c, alice_key, "other", tar_end(plain).copy())
+    try expect(wrong_sig, 401, "signature", "archive signed for another name")
+    var big: List<u8> = []
+    for _ in 0..1572864 {
+        big.push(0)
+    }
+    try expect(submit_raw(c, alice_key, "evil", big.copy()), 413, "", "1.5 MiB submit body")
+    let more = big.copy()
+    big.extend(more)
+    try expect(submit_raw(c, alice_key, "evil", big), 413, "", "3 MiB submit body")
+
+    // A build that tries to reach the network fails, and never reaches it.
+    let probe = try netprobe(c)
+    let id_net = try submitted_id(try must(c, "alice", ["publish", probe.copy()]))
+    let built_net = try wait_build(c, id_net)
+    let net_log = try must(c, "admin", ["admin", "log", "{id_net}"])
+    try check(text_of(built_net, "status") == "failed" and net_log.contains("no network"), "the network build should fail for lack of network: {net_log}")
+    try check(not (try read(log_path.copy())).contains("/v1/canary"), "the sandboxed build reached the server")
+    try refused(c, "admin", ["admin", "approve", "{id_net}"], "only a built submission")
+    _ = try must(c, "admin", ["admin", "reject", "{id_net}", "reaches the network"])
+    // Built locally, without the sandbox, the same probe does reach the
+    // server, so the probe works. That build fails later, as a wasm32
+    // program can't import std.http.
+    try refused(c, "dev", ["dev", "build", probe], "isn't available when targeting")
+    try check((try read(log_path.copy())).contains("/v1/canary"), "the local build of the probe never reached the server")
+
+    // Dev folders: add, list, build and remove.
+    let hello = "{c.root}/src/hello"
+    try write("{hello}/plugin.toml", String(HELLO_TOML))
+    try write("{hello}/plugin.calx", String(HELLO_CALX))
+    _ = try must(c, "dev", ["dev", "add", hello.copy()])
+    let dev_list = try toml(try must(c, "dev", ["dev", "list"]))
+    let dev_row = row(dev_list, "folder", "name", "hello") else fail "dev list doesn't list hello"
+    try check(text_of(dev_row, "installed") == "" and text_of(dev_row, "problem") == "", "dev list says {dev_row}")
+    _ = try must(c, "dev", ["dev", "build", hello.copy()])
+    try check(plugin_files(c, "dev", "hello") == (true, true) and not (try plugin_on(c, "dev", "hello")), "dev build didn't install hello, off")
+    let dev_list2 = try toml(try must(c, "dev", ["dev", "list"]))
+    let dev_row2 = row(dev_list2, "folder", "name", "hello") else fail "dev list lost hello"
+    try check(text_of(dev_row2, "installed") == "0.1.0", "dev list says {dev_row2}")
+    try refused(c, "dev", ["store", "remove", "hello"], "dev remove")
+    _ = try must(c, "dev", ["dev", "remove", hello.copy()])
+    try check(plugin_files(c, "dev", "hello") == (false, false), "dev remove left hello's files")
+    try check(not (try must(c, "dev", ["dev", "list"])).contains("hello"), "dev remove left the folder")
+
+    // A GitHub import, from the stand-in, of one folder of a repository.
+    let id_gh = try submitted_id(try must(c, "alice", ["publish", "--github", "example/plugins@v1", "--path", "plugins/hello"]))
+    let built_gh = try wait_build(c, id_gh)
+    try check(text_of(built_gh, "status") == "built" and text_of(built_gh, "origin") == "github:example/plugins@v1:plugins/hello", "the import says {built_gh}")
+    let gh_review = (try must(c, "admin", ["admin", "source", "{id_gh}"])).trim().copy()
+    try check(fs.is_file("{gh_review}/plugin.calx") and not fs.exists("{gh_review}/README.md") and not fs.exists("{gh_review}/other.calx"), "the import took more than its folder")
+    try refused(c, "alice", ["publish", "--github", "example/plugins@link", "--path", "plugins/hello"], "is a link")
+    // Rejecting a name that was never approved lets someone else take it.
+    _ = try must(c, "admin", ["admin", "reject", "{id_gh}"])
+    let id_m = try submitted_id(try must(c, "mallory", ["publish", hello]))
+    _ = try wait_build(c, id_m)
+    _ = try must(c, "admin", ["admin", "reject", "{id_m}", "test"])
+    fake.join()
+
+    // Rotate the admin key, and approve with the new one.
+    let old_chain = try read("{data}/keys.json")
+    let new_pub = (try must(c, "admin", ["admin", "rotate", "{c.root}/admin/next.key"])).trim().copy()
+    try check(new_pub != c.key, "rotate printed the old key")
+    try check((try read("{c.root}/admin/config/native.toml")).contains("next.key"), "rotate didn't switch the admin key")
+    _ = try must(c, "user", ["store", "refresh"])
+    try expect(raw("GET", "{c.url}/v1/pending", admin_headers(admin_key, "GET", "/v1/pending", now(), "old-key-nonce-001"), []), 401, "bad signature", "admin request signed by the old key")
+    let rotated_chain = try read("{data}/keys.json")
+    try write("{data}/keys.json", old_chain)
+    try refused(c, "user", ["store", "refresh"], "doesn't extend")
+    try write("{data}/keys.json", rotated_chain)
+    let v3 = try relative_time(c, "1.2.0")
+    let id3 = try submitted_id(try must(c, "alice", ["publish", v3]))
+    let built3 = try wait_build(c, id3)
+    try check(text_of(built3, "status") == "built", "the third build failed")
+    _ = try must(c, "admin", ["admin", "approve", "{id3}"])
+    _ = try must(c, "user", ["store", "refresh"])
+    _ = try must(c, "user", ["store", "update", "relative_time"])
+    try check((try read("{c.root}/user/config/store.toml")).contains("version = \"1.2.0\""), "update didn't record 1.2.0")
+    // The native plugin the old key signed stays in the store.
+    let listed_rot = row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "store_fixture") else fail "rotation dropped store_fixture"
+    try check(bool_of(listed_rot, "native") and bool_of(listed_rot, "offered") and text_of(listed_rot, "version") == "0.2.0", "store list says {listed_rot}")
+    _ = try must(c, "admin", ["admin", "remove", "store_fixture"])
+    let left = try served_index(data.copy())
+    try check(left.hosted.len() == 1 and left.hosted[0].name == "translate", "admin remove left {left.hosted.len()} hosted plugins")
+
+    // Take it out of the store, then off the user's machine.
+    _ = try must(c, "admin", ["admin", "remove", "relative_time"])
+    _ = try must(c, "user", ["store", "refresh"])
+    let list4 = try toml(try must(c, "user", ["store", "list"]))
+    let listed4 = row(list4, "plugin", "name", "relative_time") else fail "store list should still list the installed plugin"
+    try check(not bool_of(listed4, "available") and text_of(listed4, "installed") == "1.2.0", "store list says {listed4}")
+    _ = try must(c, "user", ["store", "remove", "relative_time"])
+    try check(plugin_files(c, "user", "relative_time") == (false, false), "store remove left files")
+    try check(row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "relative_time") == none, "store list still lists relative_time")
+
+    let log = try read(log_path.copy())
+    try check(log.contains("GET /v1/files/") and log.contains("POST /v1/review 200"), "the server log is missing request lines")
+    try stop(server, log_path.copy())
+    if let err(e) = fs.remove_dir_all(c.root.copy()) {
+        fail "cannot remove {c.root}: {e}"
+    }
+}
+
+/// One import from the real codeload.github.com, of a public repository with
+/// no plugin in it. Runs only with CINDER_TEST_GITHUB=1.
+@test
+fn registry_github_import() ! String {
+    if (variable("CINDER_TEST_GITHUB") ?? String()) != "1" {
+        return
+    }
+    var c = try setup()
+    c.key = (try must(c, "admin", ["admin", "init"])).trim().copy()
+    let server = try start_server(c, "server", String())
+    c.url = try server_url("{c.root}/server")
+    try set_store_url(c, "alice")
+    try refused(c, "alice", ["publish", "--github", "octocat/Hello-World@master"], "no plugin source in the repository")
+    let log = try read("{c.root}/server/log")
+    try stop(server, "{c.root}/server/log")
+    try check(log.contains("POST /v1/import 400"), "the import wasn't logged: {log}")
+    if let err(e) = fs.remove_dir_all(c.root.copy()) {
+        fail "cannot remove {c.root}: {e}"
+    }
+}

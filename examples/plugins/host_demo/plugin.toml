@@ -1,0 +1,22 @@
+name = "host_demo"
+version = "1.0.0"
+authors = ["Cinder"]
+description = "The plugin host's test plugin: filters, events, timers, storage, settings, UI, a capability and calls that don't wait."
+abi = 3
+permissions = ["ui.mount", "network.fetch"]
+points = ["test.*", "menu.image"]
+hosts = ["127.0.0.1"]
+provides = ["host_demo.echo", "host_demo.start", "host_demo.cancel"]
+memory = 16
+
+[[settings]]
+key = "greeting"
+type = "text"
+label = "Greeting"
+default = "hello"
+
+[[settings]]
+key = "loud"
+type = "switch"
+label = "Shout"
+default = true

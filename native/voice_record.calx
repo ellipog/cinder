@@ -1,0 +1,666 @@
+module native.voice_record
+
+// The recorder behind voice messages. One thread owns the microphone, the
+// encoder, the finished clip and the preview's speaker, and takes commands
+// from a queue. A capability call never touches a device from Phoenix's
+// threads, and the sound keeps flowing while a call waits.
+
+import native.voice_device.{Device}
+import native.voice_encode.{Clip, Encoding, FRAME, RATE, decode}
+import std.json.{Json, json, parse}
+import std.thread
+import std.thread.{Task}
+
+@link("cinder_audio")
+extern "C" {
+    fn cinder_audio_cell_take(i: i32) -> u64
+    fn cinder_audio_cell_put(i: i32, value: u64)
+    fn cinder_audio_ptr(addr: u64) -> *u8
+}
+
+/// The cell in native/audio_core.c that holds the recorder's queue.
+const CELL_RECORDER: i32 = 0
+
+/// What a `Command` asks for.
+pub const START: u8 = 1
+pub const STOP: u8 = 2
+pub const CANCEL: u8 = 3
+pub const STATUS: u8 = 4
+pub const PREVIEW: u8 = 5
+pub const PREVIEW_STOP: u8 = 6
+/// Gives the finished clip in `Outcome.clip`, and keeps it.
+pub const TAKE: u8 = 7
+/// Drops the finished clip, once it's sent.
+pub const DISCARD: u8 = 8
+const QUIT: u8 = 9
+
+/// The longest recording unless `start` asks for less: 20 minutes.
+pub const MAX_SECS: u64 = 1200
+/// How long a request waits for the recorder.
+const REQUEST_MS: u64 = 10000
+
+/// What the recorder answers.
+pub struct Outcome {
+    pub ok: bool
+    /// The status as JSON, or why it failed.
+    pub json: String
+    pub clip: Clip?
+}
+
+/// A request to the recorder's thread.
+pub struct Command {
+    pub kind: u8
+    /// The plugin asking, or "" for Cinder itself.
+    pub plugin: String
+    pub json: String
+    pub reply: Sender<Outcome>?
+}
+
+/// Where the recorder's status goes as it changes: the `voice.recording`
+/// point, or nothing in tests.
+pub type Notify = fn(String)
+
+/// Whether a plugin is still running. What a plugin that stopped or
+/// crashed left behind is dropped, so the microphone doesn't stay on for a
+/// plugin that's gone.
+pub type Alive = fn(String) -> bool
+
+/// Ticks (20 ms each) between checks that the owner still runs.
+const ALIVE_TICKS: u64 = 50
+
+/// The microphone and speaker the recorder opens.
+pub enum Devices {
+    /// The system's.
+    System
+    /// Tests: a tone, and a speaker that keeps what it's given, as fast as
+    /// they go.
+    Fake
+    /// Tests: the same in real time, for a recorder on its own thread.
+    FakeLive
+}
+
+const IDLE: u8 = 0
+const RECORDING: u8 = 1
+const PLAYING: u8 = 2
+
+/// The recorder's state, as capabilities give it and `voice.recording`
+/// tells it.
+@json
+pub struct Status {
+    /// "idle", "recording" or "playing".
+    pub state: String
+    /// Recorded so far, or the finished clip's length.
+    pub elapsed_ms: u64
+    /// The microphone's loudness just now, 0 to 1.
+    pub level: f64
+    /// Whether a finished clip is waiting to be sent.
+    pub has_clip: bool
+    pub duration_secs: f64
+    /// The clip's waveform, base64, as Discord takes it.
+    pub waveform: String
+    /// How far a preview has played.
+    pub position_ms: u64
+    /// Why it changed: "", "stopped", "limit", "error", "canceled", "played".
+    pub reason: String
+    /// What went wrong, for "error".
+    pub error: String
+    /// The plugin that started the recording.
+    pub plugin: String
+}
+
+/// The recorder itself, without a thread, so tests drive it step by step.
+pub struct Recorder {
+    state: u8
+    mic: Device?
+    encoding: Encoding?
+    clip: Clip?
+    speaker: Device?
+    play: List<i16>
+    play_at: usize
+    limit_ms: u64
+    frames: u64
+    notify: Notify
+    alive: Alive
+    /// The plugin that started the recording. Only it may stop, play, send
+    /// or drop it, so plugins can't use each other's recordings.
+    owner: String
+    devices: Devices
+}
+
+fn quiet(_json: String) {}
+
+impl Recorder {
+    pub fn new(notify: Notify, alive: Alive, devices: Devices) -> Recorder {
+        return Recorder { state: IDLE, mic: none, encoding: none, clip: none, speaker: none, play: [], play_at: 0, limit_ms: MAX_SECS * 1000, frames: 0, notify: notify, alive: alive, owner: String(), devices: devices }
+    }
+
+    /// Drops the recording, preview and clip of an owner that isn't
+    /// running any more. Gives whether it did.
+    pub fn drop_orphan(mut self) -> bool {
+        if self.owner.is_empty() or (self.alive)(self.owner) {
+            return false
+        }
+        _ = self.cancel()
+        self.owner = String()
+        return true
+    }
+
+    /// Whether it's recording or playing, so its thread keeps ticking.
+    pub fn busy(self) -> bool {
+        return self.state != IDLE
+    }
+
+    pub fn status(self, reason: String, error: String) -> Status {
+        var s = Status { state: "idle", elapsed_ms: 0, level: 0.0, has_clip: false, duration_secs: 0.0, waveform: String(), position_ms: 0, reason: reason.copy(), error: error.copy(), plugin: self.owner.copy() }
+        if let c = self.clip {
+            s.has_clip = true
+            s.duration_secs = c.duration_secs
+            s.elapsed_ms = u64.wrap(i64.round(c.duration_secs * 1000.0))
+            s.waveform = c.waveform_base64()
+        }
+        if self.state == RECORDING {
+            s.state = "recording"
+            if let e = self.encoding {
+                s.elapsed_ms = e.elapsed_ms()
+                s.level = f64(e.level())
+            }
+        } else if self.state == PLAYING {
+            s.state = "playing"
+            s.position_ms = u64(self.play_at) * 1000 / u64(RATE)
+        }
+        return s
+    }
+
+    fn tell(self, reason: String, error: String) {
+        (self.notify)(self.status(reason, error).to_json_text())
+    }
+
+    /// Starts recording: `{"device": "", "max_secs": 1200}`, both optional.
+    /// Drops a clip that wasn't sent.
+    pub fn start(mut self, args_text: String) -> Status ! String {
+        if self.state == RECORDING {
+            fail "already recording"
+        }
+        self.stop_preview()
+        var device = String()
+        var max_secs = MAX_SECS
+        if let ok(args) = parse(args_text) {
+            if let d = args.get("device") {
+                device = d.as_str() ?? String()
+            }
+            if let m = args.get("max_secs") {
+                max_secs = (m.as_u64() ?? MAX_SECS).max(1).min(MAX_SECS)
+            }
+        }
+        let mic = match self.devices {
+            System => try Device.microphone(device),
+            Fake => Device.tone(440.0, 3600000),
+            FakeLive => Device.tone(440.0, 3600000).paced(),
+        }
+        self.mic = some(mic)
+        self.encoding = some(Encoding.new())
+        self.clip = none
+        self.limit_ms = max_secs * 1000
+        self.frames = 0
+        self.state = RECORDING
+        self.tell(String(), String())
+        return self.status(String(), String())
+    }
+
+    /// One step: 20 ms recorded or played. Waits for the device.
+    pub fn tick(mut self) {
+        if self.state == RECORDING {
+            var failed: String? = none
+            if let mic = mut self.mic {
+                match mic.read() {
+                    ok(pcm) => {
+                        if let e = mut self.encoding {
+                            e.push(pcm)
+                        }
+                    },
+                    err(why) => failed = some(why),
+                }
+            }
+            self.frames += 1
+            if let why = failed {
+                self.finish("error", why)
+                return
+            }
+            var elapsed: u64 = 0
+            if let e = self.encoding {
+                elapsed = e.elapsed_ms()
+            }
+            if elapsed >= self.limit_ms {
+                self.finish("limit", String())
+            } else if self.frames % 5 == 0 {
+                self.tell(String(), String())
+            }
+        } else if self.state == PLAYING {
+            if self.play_at >= self.play.len() {
+                if let s = mut self.speaker {
+                    s.drain()
+                }
+                self.close_speaker()
+                self.state = IDLE
+                self.tell("played", String())
+                return
+            }
+            let to = (self.play_at + FRAME).min(self.play.len())
+            let chunk = self.play[self.play_at..to]
+            var failed: String? = none
+            if let s = mut self.speaker {
+                if let err(why) = s.write(chunk) {
+                    failed = some(why)
+                }
+            }
+            self.play_at = to
+            if let why = failed {
+                self.close_speaker()
+                self.state = IDLE
+                self.tell("error", why)
+            } else if (self.play_at / FRAME) % 5 == 0 {
+                self.tell(String(), String())
+            }
+        }
+    }
+
+    /// Ends the recording and keeps the clip.
+    fn finish(mut self, reason: String, error: String) {
+        if let mic = self.mic.take() {
+            mic.close()
+        }
+        if let e = self.encoding.take() {
+            self.clip = some(e.finish())
+        }
+        self.state = IDLE
+        self.tell(reason, error)
+    }
+
+    pub fn stop(mut self) -> Status ! String {
+        if self.state == RECORDING {
+            self.finish("stopped", String())
+        } else if self.state == PLAYING {
+            self.stop_preview()
+        } else if self.clip == none {
+            fail "not recording"
+        }
+        return self.status("stopped", String())
+    }
+
+    /// Stops and drops everything.
+    pub fn cancel(mut self) -> Status {
+        if let mic = self.mic.take() {
+            mic.close()
+        }
+        self.encoding = none
+        self.close_speaker()
+        self.clip = none
+        self.play = []
+        self.state = IDLE
+        self.tell("canceled", String())
+        return self.status("canceled", String())
+    }
+
+    /// Plays the finished clip, decoded from the Ogg Opus that will be sent,
+    /// so the preview is exactly what the other side hears.
+    pub fn preview(mut self) -> Status ! String {
+        if self.state == RECORDING {
+            fail "still recording"
+        }
+        self.stop_preview()
+        let ogg = match self.clip {
+            some(c) => c.ogg.copy(),
+            none => fail "nothing recorded",
+        }
+        let (pcm, _secs) = try decode(ogg)
+        let speaker = match self.devices {
+            System => try Device.speaker(),
+            Fake => Device.sink(),
+            FakeLive => Device.sink().paced(),
+        }
+        self.speaker = some(speaker)
+        self.play = pcm
+        self.play_at = 0
+        self.state = PLAYING
+        self.tell(String(), String())
+        return self.status(String(), String())
+    }
+
+    pub fn stop_preview(mut self) {
+        if self.state != PLAYING {
+            return
+        }
+        if let s = mut self.speaker {
+            s.flush()
+        }
+        self.close_speaker()
+        self.play = []
+        self.state = IDLE
+        self.tell("stopped", String())
+    }
+
+    fn close_speaker(mut self) {
+        if let s = self.speaker.take() {
+            s.close()
+        }
+    }
+
+    /// Whether `plugin` may use what the recorder holds now. Cinder itself
+    /// ("") always may.
+    fn allows(self, plugin: String) -> bool {
+        if plugin.is_empty() or self.owner.is_empty() or plugin == self.owner {
+            return true
+        }
+        // Another plugin's finished clip doesn't block a new recording.
+        return false
+    }
+
+    /// Runs a command. Gives false for QUIT.
+    pub fn handle(mut self, c: own Command) -> bool {
+        var out = Outcome { ok: true, json: String(), clip: none }
+        let reply = c.reply
+        _ = self.drop_orphan()
+        let other = not self.allows(c.plugin)
+        if other and c.kind != QUIT and (c.kind != START or self.busy()) {
+            out = Outcome { ok: false, json: "another plugin is using the recorder", clip: none }
+            if let r = reply {
+                var to = r
+                to.send(out)
+            }
+            return true
+        }
+        match c.kind {
+            START => match self.start(c.json) {
+                ok(s) => {
+                    self.owner = c.plugin.copy()
+                    out.json = self.status(String(), String()).to_json_text()
+                    _ = s
+                },
+                err(why) => out = Outcome { ok: false, json: why, clip: none },
+            },
+            STOP => match self.stop() {
+                ok(s) => out.json = s.to_json_text(),
+                err(why) => out = Outcome { ok: false, json: why, clip: none },
+            },
+            CANCEL => {
+                out.json = self.cancel().to_json_text()
+                self.owner = String()
+            },
+            STATUS => out.json = self.status(String(), String()).to_json_text(),
+            PREVIEW => match self.preview() {
+                ok(s) => out.json = s.to_json_text(),
+                err(why) => out = Outcome { ok: false, json: why, clip: none },
+            },
+            PREVIEW_STOP => {
+                self.stop_preview()
+                out.json = self.status(String(), String()).to_json_text()
+            },
+            TAKE => {
+                if self.state == RECORDING {
+                    out = Outcome { ok: false, json: "still recording", clip: none }
+                } else if let c2 = self.clip {
+                    out.clip = some(c2.copy())
+                    out.json = self.status(String(), String()).to_json_text()
+                } else {
+                    out = Outcome { ok: false, json: "nothing recorded", clip: none }
+                }
+            },
+            DISCARD => {
+                if self.state == RECORDING {
+                    out = Outcome { ok: false, json: "still recording", clip: none }
+                } else {
+                    self.stop_preview()
+                    self.clip = none
+                    self.owner = String()
+                    out.json = self.status(String(), String()).to_json_text()
+                }
+            },
+            QUIT => {
+                _ = self.cancel()
+                if let r = reply {
+                    var to = r
+                    to.send(out)
+                }
+                return false
+            },
+            _ => out = Outcome { ok: false, json: "unknown command", clip: none },
+        }
+        if let r = reply {
+            var to = r
+            to.send(out)
+        }
+        return true
+    }
+}
+
+struct Worker {
+    jobs: Receiver<Command>
+    rec: Recorder
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        var me = self
+        var ticks: u64 = 0
+        loop {
+            if me.rec.busy() {
+                while let c = me.jobs.next() {
+                    if not me.rec.handle(c) {
+                        return
+                    }
+                }
+                ticks += 1
+                if ticks % ALIVE_TICKS == 0 and me.rec.drop_orphan() {
+                    continue
+                }
+                me.rec.tick()
+            } else {
+                let c = me.jobs.wait() else return
+                if not me.rec.handle(c) {
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// Starts the recorder's thread unless it's running.
+pub fn start_service(notify: Notify, alive: Alive, devices: Devices) {
+    unsafe {
+        let at = cinder_audio_cell_take(CELL_RECORDER)
+        if at != 0 {
+            cinder_audio_cell_put(CELL_RECORDER, at)
+            return
+        }
+        let jobs = Receiver<Command>()
+        let to = Box(jobs.sender())
+        _ = Thread.spawn(Worker { jobs: jobs, rec: Recorder.new(notify, alive, devices) })
+        cinder_audio_cell_put(CELL_RECORDER, u64(to.into_ptr().addr()))
+    }
+}
+
+/// Ends the recorder's thread, dropping what it held.
+pub fn stop_service() {
+    _ = request(QUIT, String(), String())
+    unsafe {
+        let at = cinder_audio_cell_take(CELL_RECORDER)
+        if at != 0 {
+            let to = cinder_audio_ptr(at).cast<Sender<Command>>().to_box()
+            _ = to
+        }
+        cinder_audio_cell_put(CELL_RECORDER, 0)
+    }
+}
+
+fn sender() -> Sender<Command>? {
+    unsafe {
+        let at = cinder_audio_cell_take(CELL_RECORDER)
+        if at == 0 {
+            cinder_audio_cell_put(CELL_RECORDER, 0)
+            return none
+        }
+        let to = cinder_audio_ptr(at).cast<Sender<Command>>().to_box()
+        let copy = to.value.copy()
+        cinder_audio_cell_put(CELL_RECORDER, u64(to.into_ptr().addr()))
+        return some(copy)
+    }
+}
+
+/// Asks the recorder's thread for `plugin` ("" for Cinder) and waits for
+/// the answer.
+pub fn request(kind: u8, plugin: String, args: own String) -> Outcome {
+    let to = sender() else return Outcome { ok: false, json: "the recorder isn't running", clip: none }
+    var back = Receiver<Outcome>()
+    var jobs = to
+    jobs.send(Command { kind: kind, plugin: plugin.copy(), json: args, reply: some(back.sender()) })
+    let got = unsafe { back.wait_for(REQUEST_MS * 1000000) }
+    return got ?? Outcome { ok: false, json: "the recorder didn't answer", clip: none }
+}
+
+// ---------------------------------------------------------------------------
+
+fn status_of(o: Outcome) -> Json {
+    assert(o.ok)
+    return parse(o.json)!
+}
+
+@test
+fn recorder_records_stops_and_previews() {
+    var r = Recorder.new(quiet, everyone, Devices.Fake)
+    let s = r.start("\{\"max_secs\": 30\}")!
+    assert(s.state == "recording")
+    for _i in 0..50 {
+        r.tick()
+    }
+    let st = r.stop()!
+    assert(st.state == "idle" and st.has_clip)
+    assert(st.elapsed_ms == 1000)
+    assert(st.waveform.len() > 0)
+    let p = r.preview()!
+    assert(p.state == "playing")
+    while r.busy() {
+        r.tick()
+    }
+    assert(r.status(String(), String()).has_clip)
+    assert(r.cancel().has_clip == false)
+}
+
+@test
+fn recorder_stops_at_its_limit() {
+    var r = Recorder.new(quiet, everyone, Devices.Fake)
+    _ = r.start("\{\"max_secs\": 1\}")!
+    var n = 0
+    while r.busy() and n < 1000 {
+        r.tick()
+        n += 1
+    }
+    assert(n == 50)
+    let st = r.status(String(), String())
+    assert(st.has_clip and st.duration_secs == 1.0)
+}
+
+@test
+fn recorder_refuses_what_makes_no_sense() {
+    var r = Recorder.new(quiet, everyone, Devices.Fake)
+    assert(match r.stop() {
+        ok(_s) => false,
+        err(_e) => true,
+    })
+    assert(match r.preview() {
+        ok(_s) => false,
+        err(_e) => true,
+    })
+    _ = r.start("not json")!
+    assert(match r.start("\{\}") {
+        ok(_s) => false,
+        err(_e) => true,
+    })
+    assert(match r.preview() {
+        ok(_s) => false,
+        err(_e) => true,
+    })
+}
+
+@test
+fn service_answers_requests_from_other_threads() {
+    start_service(quiet, everyone, Devices.Fake)
+    let started = status_of(request(START, "a", "\{\"max_secs\": 2\}"))
+    assert(started.get("state")!.as_str()! == "recording")
+    var waited = 0
+    var done = false
+    while not done and waited < 200 {
+        let s = status_of(request(STATUS, "a", String()))
+        done = s.get("has_clip")!.as_bool()!
+        unsafe { thread.sleep(5000000) }
+        waited += 1
+    }
+    assert(done)
+    let took = request(TAKE, "a", String())
+    assert(took.ok)
+    let clip = took.clip!
+    assert(clip.duration_secs == 2.0)
+    let (pcm, _s) = decode(clip.ogg)!
+    assert(pcm.len() == 2 * usize(RATE))
+    _ = request(DISCARD, "a", String())
+    assert(request(TAKE, "a", String()).ok == false)
+    stop_service()
+    assert(request(STATUS, "a", String()).ok == false)
+}
+
+fn ask(r: mut Recorder, kind: u8, plugin: String, args: String) -> Outcome {
+    var back = Receiver<Outcome>()
+    _ = r.handle(Command { kind: kind, plugin: plugin.copy(), json: args.copy(), reply: some(back.sender()) })
+    return back.next()!
+}
+
+@test
+fn only_its_plugin_uses_a_recording() {
+    var r = Recorder.new(quiet, everyone, Devices.Fake)
+    assert(ask(mut r, START, "a", "\{\"max_secs\": 1\}").ok)
+    let theirs = ask(mut r, STOP, "b", String())
+    assert(not theirs.ok and theirs.json == "another plugin is using the recorder")
+    assert(not ask(mut r, START, "b", String()).ok)
+    for _i in 0..50 {
+        r.tick()
+    }
+    assert(not ask(mut r, TAKE, "b", String()).ok)
+    assert(not ask(mut r, PREVIEW, "b", String()).ok)
+    assert(not ask(mut r, DISCARD, "b", String()).ok)
+    // Cinder itself may, and the owner may.
+    assert(ask(mut r, TAKE, String(), String()).clip != none)
+    assert(ask(mut r, TAKE, "a", String()).clip != none)
+    let status = parse(ask(mut r, STATUS, "a", String()).json)!
+    assert(status.get("plugin")!.as_str()! == "a")
+    // Another plugin may start once nothing is recording, which drops the clip.
+    assert(ask(mut r, START, "b", "\{\"max_secs\": 1\}").ok)
+    assert(not ask(mut r, STOP, "a", String()).ok)
+    assert(ask(mut r, CANCEL, "b", String()).ok)
+    assert(ask(mut r, START, "a", "\{\"max_secs\": 1\}").ok)
+    _ = ask(mut r, CANCEL, "a", String())
+}
+
+fn everyone(_plugin: String) -> bool {
+    return true
+}
+
+/// Plugin "gone" has stopped running.
+fn all_but_gone(plugin: String) -> bool {
+    return plugin != "gone"
+}
+
+@test
+fn a_stopped_plugins_recording_is_dropped() {
+    var r = Recorder.new(quiet, all_but_gone, Devices.Fake)
+    assert(ask(mut r, START, "gone", "\{\"max_secs\": 5\}").ok)
+    r.tick()
+    assert(r.busy())
+    // The next request, from anyone, finds the owner gone first.
+    let status = parse(ask(mut r, STATUS, "b", String()).json)!
+    assert(status.get("state")!.as_str()! == "idle")
+    assert(not status.get("has_clip")!.as_bool()!)
+    assert(status.get("plugin")!.as_str()! == "")
+    assert(not r.busy())
+    assert(ask(mut r, START, "b", "\{\"max_secs\": 1\}").ok)
+    assert(not r.drop_orphan())
+    _ = ask(mut r, CANCEL, "b", String())
+}

@@ -1,0 +1,257 @@
+module tests.native_fixture
+
+// The native plugin tests/native_e2e.calx loads: it uses the SDK as a real
+// plugin does, against code and a dispatcher the test makes, and logs what
+// it found. Not an example; docs/plugins/native.md has those.
+//
+// Built with `make build/native_fixture.so`. A plugin gets
+// `cinder_native_ptr` from libcinder.so; the test has no libcinder.so, so
+// this one links native_plugins_rt.c for it.
+
+import sdk_native.{Api, Call, GO_ON, Hook, Hooks, Locator, RISK_LOW, answer, callback, capability, job, read_bytes, read_u64, rust_str, write_u64}
+import std.env.{variable}
+import std.fs.{append_text}
+
+extern "C" {
+    fn malloc(n: u64) -> u64
+}
+
+// The plugin's state, in plain memory its callbacks reach through `data` or
+// `user`: the API table, then the test's targets (a function, a call site
+// and a slot), then the hooks on them.
+const S_TABLE: u64 = 0
+const S_FUNCTION: u64 = 8
+const S_SITE: u64 = 16
+const S_SLOT: u64 = 24
+const S_HOOKS: u64 = 32
+const S_BYTES: u64 = 56
+
+fn api_of(state: u64) -> Api {
+    return Api { table: read_u64(state + S_TABLE) }
+}
+
+/// Multiplies the second argument by 10.
+@export_c("native_fixture_before", on_panic: 0)
+fn before(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    c.set_arg(1, c.arg(1) * 10)
+    return GO_ON
+}
+
+/// Runs the original and doubles what it gave.
+@export_c("native_fixture_replace", on_panic: 0)
+fn replace(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    c.call_original()
+    c.set_ret(c.ret() * 2)
+    return GO_ON
+}
+
+/// Adds the hook's `user` word to the result.
+@export_c("native_fixture_after", on_panic: 0)
+fn after(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    c.set_ret(c.ret() + c.user())
+    return GO_ON
+}
+
+/// Hooks the test's targets: the function gets before and replace, the
+/// call site an after adding 100, the slot an after adding 1000.
+fn hook_all(state: u64) ! String {
+    let api = api_of(state)
+    var f = Hooks.new()
+    f.before = callback(before)
+    f.replace = callback(replace)
+    let a = try api.hook(read_u64(state + S_FUNCTION), f)
+    var s = Hooks.new()
+    s.after = callback(after)
+    s.user = 100
+    let b = try api.hook_call(read_u64(state + S_SITE), s)
+    var t = Hooks.new()
+    t.after = callback(after)
+    t.user = 1000
+    let c = try api.hook_slot(read_u64(state + S_SLOT), t)
+    write_u64(state + S_HOOKS, a.entry)
+    write_u64(state + S_HOOKS + 8, b.entry)
+    write_u64(state + S_HOOKS + 16, c.entry)
+}
+
+fn unhook_all(state: u64) -> bool {
+    let api = api_of(state)
+    var all = true
+    for i in 0..3u64 {
+        let e = read_u64(state + S_HOOKS + i * 8)
+        if e != 0 and not api.unhook(Hook { entry: e }) {
+            all = false
+        }
+        write_u64(state + S_HOOKS + i * 8, 0)
+    }
+    return all
+}
+
+@export_c("native_fixture_on_main", on_panic: 0)
+fn on_main(data: u64, app: u64) -> i32 {
+    api_of(data).log("ran on the main thread, app {app}")
+    return 0
+}
+
+/// `fixture.echo`: says who called with what.
+@export_c("native_fixture_echo", on_panic: -1)
+fn echo(data: u64, caller: u64, caller_len: u64, json: u64, json_len: u64, out: u64) -> i32 {
+    _ = data
+    answer(out, "\{\"from\":\"{rust_str(caller, caller_len)}\",\"got\":{rust_str(json, json_len)}\}")
+    return 0
+}
+
+/// `fixture.control`: "unhook", "hook" or "post", for the test.
+@export_c("native_fixture_control", on_panic: -1)
+fn control(data: u64, caller: u64, caller_len: u64, json: u64, json_len: u64, out: u64) -> i32 {
+    _ = caller
+    _ = caller_len
+    let what = rust_str(json, json_len)
+    if what == "\"unhook\"" {
+        answer(out, if unhook_all(data) { "true" } else { "false" })
+        return 0
+    }
+    if what == "\"hook\"" {
+        match hook_all(data) {
+            ok => answer(out, "true"),
+            err(why) => {
+                answer(out, why)
+                return 1
+            },
+        }
+        return 0
+    }
+    if what == "\"post\"" {
+        answer(out, if api_of(data).post_main(job(on_main), data) { "true" } else { "false" })
+        return 0
+    }
+    answer(out, "unknown {what}")
+    return 1
+}
+
+/// The test's targets, from its `test.targets`: `[function,site,slot]`.
+fn targets(api: Api) -> List<u64> ! String {
+    let text_ = try api.call_capability("test.targets", "[]")
+    var out: List<u64> = []
+    for part in text_.trim_prefix("[").trim_suffix("]").split(",") {
+        let n = u64.parse(part.trim()) else fail "test.targets gave {text_}"
+        out.push(n)
+    }
+    if out.len() != 3 {
+        fail "test.targets gave {text_}"
+    }
+    return out
+}
+
+fn file_of(path: String) -> String {
+    let parts = path.split("/")
+    return parts[parts.len() - 1].copy()
+}
+
+/// The only function using the marker text. The text is written out here,
+/// not as a `const`, which Calx reaches through a pointer: Rust code, such
+/// as Phoenix's, loads it directly, as this does.
+fn marked(api: Api) {
+    api.log("native fixture marker 7f3a")
+}
+
+/// The only caller of `marked`.
+@export_c("native_fixture_calls_marked", on_panic: -1)
+fn calls_marked(table: u64) -> i32 {
+    marked(Api { table: table })
+    return 0
+}
+
+/// Finds `marked` in this library as a plugin finds code in Phoenix, five
+/// ways that must agree.
+fn locate(api: Api) ! String {
+    var l = try Locator.loaded(api, file_of(api.library()))
+    // Made here, so this function doesn't use the text too.
+    let using = try l.functions_using("native fixture marker {0x7f3a:x}")
+    if using.len() != 1 {
+        fail "functions_using found {using.len()}"
+    }
+    let m = using[0]
+    let sites = try l.callers(m)
+    if sites.len() != 1 {
+        fail "callers found {sites.len()}"
+    }
+    let holder = try l.function(sites[0])
+    let f = holder else fail "no function holds 0x{sites[0]:x}"
+    if not (try l.calls_in(f.0)).contains((sites[0], m)) {
+        fail "calls_in missed the call at 0x{sites[0]:x}"
+    }
+    var pattern = String()
+    for b in read_bytes(m, 16) {
+        pattern.push_str("{b:02X} ")
+    }
+    if not (try l.find(pattern)).contains(m) {
+        fail "find missed 0x{m:x}"
+    }
+    try l.keep("marked", m)
+    let again = try Locator.loaded(api, file_of(api.library()))
+    if again.cached("marked") != some(m) {
+        fail "the cache didn't keep it"
+    }
+}
+
+fn start(api: Api) ! String {
+    api.log("name {api.name()}, build {api.build_id()}, library {file_of(api.library())}")
+    if not api.add_permission("fixture.read", "Read what the fixture found", RISK_LOW) {
+        fail "add_permission failed"
+    }
+    let state = unsafe { malloc(S_BYTES) }
+    if state == 0 {
+        fail "out of memory"
+    }
+    write_u64(state + S_TABLE, api.table)
+    let t = try targets(api)
+    write_u64(state + S_FUNCTION, t[0])
+    write_u64(state + S_SITE, t[1])
+    write_u64(state + S_SLOT, t[2])
+    for i in 0..3u64 {
+        write_u64(state + S_HOOKS + i * 8, 0)
+    }
+    if not api.provide("fixture.echo", "fixture.read", capability(echo), 0) or not api.provide("fixture.control", "", capability(control), state) {
+        fail "provide failed"
+    }
+    if not api.offer("fixture.found", "fixture.read") {
+        fail "offer failed"
+    }
+    try hook_all(state)
+    api.log("call gave {api.call(t[0], [2, 3])}")
+    api.log("posted {api.post_main(job(on_main), state)}")
+    try locate(api)
+    api.log("located")
+}
+
+@export_c("cinder_native_v1", on_panic: 1)
+fn cinder_native_v1(table: u64) -> i32 {
+    let api = match Api.from(table) {
+        ok(a) => a,
+        err(_) => return 1,
+    }
+    match start(api) {
+        ok => return 0,
+        err(why) => {
+            api.log("failed: {why}")
+            return 1
+        },
+    }
+}
+
+/// Notes the stop in `{CINDER_CONFIG}/fixture.stops`: it has no API table.
+@export_c("cinder_native_stop", on_panic: 1)
+fn cinder_native_stop() -> i32 {
+    if let d = variable("CINDER_CONFIG") {
+        if let err(_) = append_text("{d}/fixture.stops", "stopped\n") {
+            return 1
+        }
+    }
+    return 0
+}

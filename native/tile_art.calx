@@ -1,0 +1,174 @@
+module native.tile_art
+
+// Plugin tiles: the first letter of a plugin's name in Cinder Cut, on a
+// square in one of five black, white and grey looks picked from the name, so
+// a list of plugins doesn't repeat one tile. brand/CinderCut.ttf has only the
+// wordmark's c, i, n, d, e and r; the other letters are drawn here the same
+// way: flat cut polygons, tops rising to the right, one notch here and there.
+//
+// Letters sit in the wordmark's units: the x-height runs from about 30 to
+// the baseline at 101, ascenders start at 0 and descenders reach 131.
+
+struct Glyph {
+    w: f32
+    d: str
+}
+
+fn glyph(c: String) -> Glyph? {
+    return match c {
+        "a" => some(Glyph { w: 75.0, d: "M33 29L46 35L49 31L73 29L72 66L75 98L51 101L48 92L37 100L22 101L7 91L0 74L3 51L16 34ZM46 56L37 52L29 58L27 70L33 79L43 77L47 71Z" }),
+        "b" => some(Glyph { w: 75.0, d: "M1 4L27 0L28 37L38 31L53 29L66 36L74 52L75 73L69 90L55 100L40 102L29 96L26 101L2 101L4 94L3 60ZM28 58L35 52L45 54L48 66L45 77L36 79L29 72Z" }),
+        "c" => some(Glyph { w: 61.0, d: "M60 36L53 56L42 52L33 55L28 64L31 74L41 79L54 74L61 94L46 101L25 100L9 90L1 74L5 66L0 61L7 44L23 32L43 29Z" }),
+        "d" => some(Glyph { w: 75.0, d: "M47 5L74 0L73 24L68 31L73 30L72 66L75 98L51 101L48 92L37 100L22 101L7 91L0 74L3 51L16 34L33 29L46 35ZM46 56L37 52L29 58L27 70L33 79L43 77L47 71Z" }),
+        "e" => some(Glyph { w: 69.0, d: "M68 69L27 72L34 80L48 81L61 76L68 93L54 100L34 102L14 96L3 81L0 61L7 43L23 31L36 29L40 34L44 29L60 37L69 53ZM26 59L45 57L42 49L34 47L28 51Z" }),
+        "f" => some(Glyph { w: 56.0, d: "M9 101L11 43L1 44L0 32L11 31L12 18L22 5L40 0L56 4L51 25L41 21L37 26L37 30L51 29L50 42L37 43L39 97Z" }),
+        "g" => some(Glyph { w: 75.0, d: "M33 29L46 35L49 31L73 29L72 70L74 106L66 122L50 131L29 132L11 126L18 107L31 112L42 110L47 103L48 92L37 100L22 101L7 91L0 74L3 51L16 34ZM46 56L37 52L29 58L27 70L33 79L43 77L47 71Z" }),
+        "h" => some(Glyph { w: 74.0, d: "M1 4L27 0L27 40L38 31L54 29L67 36L73 52L71 73L74 97L52 101L46 96L46 58L40 52L32 54L29 60L29 98L2 101L4 54Z" }),
+        "i" => some(Glyph { w: 31.0, d: "M1 34L28 30L27 65L30 96L4 101L1 94L3 61ZM0 12L9 1L24 3L31 14L24 24L8 26L1 21Z" }),
+        "j" => some(Glyph { w: 38.0, d: "M8 34L35 30L34 70L36 108L29 124L14 131L0 129L3 110L9 107L10 70ZM7 12L16 1L31 3L38 14L31 24L15 26L8 21Z" }),
+        "k" => some(Glyph { w: 75.0, d: "M1 4L27 0L28 57L46 31L72 30L50 61L75 98L49 101L36 79L28 88L29 98L2 101L4 54Z" }),
+        "l" => some(Glyph { w: 30.0, d: "M1 4L28 0L27 65L30 96L4 101L1 94L3 61Z" }),
+        "m" => some(Glyph { w: 103.0, d: "M1 33L24 30L27 40L36 31L50 29L59 37L68 31L84 29L96 36L101 52L100 73L103 97L81 101L75 96L75 58L70 52L64 54L62 60L63 98L41 101L42 94L41 58L36 52L30 54L28 60L29 98L2 101L4 54Z" }),
+        "n" => some(Glyph { w: 74.0, d: "M1 33L24 30L27 40L38 31L54 29L67 36L73 52L71 73L74 97L52 101L46 96L46 58L40 52L32 54L29 60L29 98L2 101L4 54Z" }),
+        "o" => some(Glyph { w: 71.0, d: "M33 29L50 31L64 41L71 57L70 77L62 92L46 101L28 102L12 95L2 80L0 60L7 43L19 33ZM36 50L45 54L48 66L44 79L35 81L28 76L26 63L29 54Z" }),
+        "p" => some(Glyph { w: 75.0, d: "M1 33L24 30L27 40L38 31L53 29L66 36L74 52L75 73L69 90L55 100L40 102L29 96L29 128L2 131L4 90L3 60ZM28 58L35 52L45 54L48 66L45 77L36 79L29 72Z" }),
+        "q" => some(Glyph { w: 75.0, d: "M33 29L46 35L49 31L73 29L72 70L74 127L48 131L49 118L48 92L37 100L22 101L7 91L0 74L3 51L16 34ZM46 56L37 52L29 58L27 70L33 79L43 77L47 71Z" }),
+        "r" => some(Glyph { w: 53.0, d: "M0 34L23 30L26 43L35 32L53 29L49 56L38 55L30 62L29 98L2 101L4 57Z" }),
+        "s" => some(Glyph { w: 64.0, d: "M58 38L52 54L41 49L31 50L29 55L35 59L50 63L61 71L64 84L57 96L42 102L22 101L5 94L1 90L8 74L20 80L33 82L37 77L31 73L16 69L5 61L2 49L9 37L24 30L42 29Z" }),
+        "t" => some(Glyph { w: 55.0, d: "M12 14L37 9L37 30L52 29L51 42L37 43L37 80L42 85L52 83L55 97L42 102L26 101L13 92L11 43L1 44L0 32L11 31Z" }),
+        "u" => some(Glyph { w: 74.0, d: "M2 33L28 30L28 75L33 80L42 78L46 71L45 33L71 30L72 66L74 98L51 101L48 92L37 100L20 101L7 93L2 77L3 55Z" }),
+        "v" => some(Glyph { w: 72.0, d: "M0 33L27 30L38 70L48 31L72 30L52 99L24 101Z" }),
+        "w" => some(Glyph { w: 101.0, d: "M0 33L26 30L33 66L42 36L60 35L68 66L76 31L101 30L82 99L58 101L51 74L44 99L19 101Z" }),
+        "x" => some(Glyph { w: 74.0, d: "M1 33L28 30L37 50L47 31L73 30L51 64L74 98L47 101L37 82L27 100L0 101L23 65Z" }),
+        "y" => some(Glyph { w: 72.0, d: "M0 33L27 30L38 68L48 31L72 30L47 108L39 123L25 131L8 130L10 111L20 111L25 104L27 99Z" }),
+        "z" => some(Glyph { w: 70.0, d: "M3 34L68 30L67 50L33 81L69 79L70 98L2 101L1 83L35 51L4 53Z" }),
+        _ => none,
+    }
+}
+
+/// The logo's outline in its 200 unit square, for names that don't start
+/// with a letter.
+const COAL: str = "M18 100L12 81L29 60L43 58L42 39L61 22L88 26L95 37L110 17L139 23L149 43L145 61L161 55L183 76L177 97L161 109L180 122L170 151L145 161L130 153L119 179L88 185L71 169L68 152L42 162L23 150L20 128L37 111ZM110 45L91 82L79 90L48 93L83 110L91 121L93 154L111 114L124 107L145 105L117 90L108 78Z"
+
+/// How many looks a tile can have.
+pub const LOOKS: u8 = 5
+
+/// The letter a tile shows for `name`: its first letter, lowercased, or
+/// "-" when it doesn't start with one Cinder Cut has.
+pub fn tile_letter(name: String) -> String {
+    for c in name.chars() {
+        let l = "{c}".to_lower_root()
+        if glyph(l.copy()) != none {
+            return l
+        }
+        return String("-")
+    }
+    return String("-")
+}
+
+/// The look for `name`, the same every time: FNV-1a over its bytes.
+pub fn tile_look(name: String) -> u8 {
+    var h: u32 = 2166136261
+    for b in name.to_bytes() {
+        h = (h ^ u32(b)).wrapping_mul(16777619)
+    }
+    return u8.wrap(h % u32(LOOKS))
+}
+
+/// Where the tile for `name` is served.
+pub fn tile_path(name: String) -> String {
+    return "cinder/tile/{tile_letter(name)}-{tile_look(name.copy())}.svg"
+}
+
+/// The lowest and highest y in a path of M, L and Z with whole numbers.
+fn y_range(d: str) -> (f32, f32) {
+    var lo: f32 = 1000.0
+    var hi: f32 = -1000.0
+    var n: f32 = 0.0
+    var digits = false
+    var is_y = false
+    for c in d.chars() {
+        if c >= '0' and c <= '9' {
+            n = n * 10.0 + f32.nearest(u32(c) - u32('0'))
+            digits = true
+            continue
+        }
+        if digits {
+            if is_y {
+                lo = lo.min(n)
+                hi = hi.max(n)
+            }
+            is_y = not is_y
+            n = 0.0
+            digits = false
+        }
+        if c == 'M' {
+            is_y = false
+        }
+    }
+    return (lo, hi)
+}
+
+/// The colors of look `look`: the square, the letter, and the square's
+/// border. An empty letter color draws the letter as a white outline.
+pub fn tile_colors(look: u8) -> (str, str, str) {
+    return match look {
+        0 => ("#000000", "#ffffff", ""),
+        1 => ("#ffffff", "#000000", "#d4d7dc"),
+        2 => ("#5c5f66", "#ffffff", ""),
+        3 => ("#e3e5e8", "#000000", ""),
+        _ => ("#000000", "", ""),
+    }
+}
+
+/// Letter `letter`'s outline ("-" for the logo) and where it sits in the
+/// tile's 100 unit square: the path, its x and y offset, its scale, and
+/// how wide an outline of it is drawn.
+pub fn tile_glyph(letter: String) -> (str, f32, f32, f32, f32) {
+    if let g = glyph(letter) {
+        let s: f32 = 0.56
+        let (top, bottom) = y_range(g.d)
+        return (g.d, 50.0 - g.w * s / 2.0, 50.0 - (top + bottom) / 2.0 * s, s, 5.0)
+    }
+    return (COAL, 20.0, 20.0, 0.3, 9.0)
+}
+
+/// The tile for letter `letter` ("-" for the logo) in look `look`, in a
+/// 100 unit square with rounded corners.
+pub fn tile_svg(letter: String, look: u8) -> String {
+    let (bg, ink, edge) = tile_colors(look)
+    let (d, x, y, s, stroke) = tile_glyph(letter)
+    // Look 4 draws the letter as an outline.
+    let paint = if ink.is_empty() { "fill='none' stroke='#ffffff' stroke-width='{stroke}' stroke-linejoin='round'" } else { "fill='{ink}'" }
+    let body = "<path transform='translate({x} {y}) scale({s})' fill-rule='evenodd' {paint} d='{d}'/>"
+    let border = if edge.is_empty() { String() } else { " stroke='{edge}' stroke-width='2'" }
+    return "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'><rect x='1' y='1' width='98' height='98' rx='24' fill='{bg}'{border}/>{body}</svg>"
+}
+
+/// Every tile, by the path it's served at.
+pub fn tile_art() -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    for letter in "abcdefghijklmnopqrstuvwxyz-".chars() {
+        for look in 0u8..LOOKS {
+            let l = "{letter}"
+            out.push(("cinder/tile/{l}-{look}.svg", tile_svg(l.copy(), look)))
+        }
+    }
+    return out
+}
+
+@test
+fn tiles() {
+    assert(tile_letter("LinkPeek") == "l" and tile_letter("media_codecs") == "m" and tile_letter("2fa") == "-" and tile_letter("") == "-")
+    assert(tile_look("Pinboard") == tile_look("Pinboard") and tile_look("Pinboard") < LOOKS)
+    assert(tile_path("QuietMode").starts_with("cinder/tile/q-") and tile_path("QuietMode").ends_with(".svg"))
+    let all = tile_art()
+    assert(all.len() == 27 * usize(LOOKS))
+    for (path, svg) in all {
+        assert(path.starts_with("cinder/tile/"))
+        assert(svg.starts_with("<svg xmlns='http://www.w3.org/2000/svg'") and svg.ends_with("</svg>"))
+        assert(not svg.contains("\{") and not svg.contains("\}"))
+    }
+    let (top, bottom) = y_range("M1 4L27 0L28 37ZM2 131L3 60Z")
+    assert(top == 0.0 and bottom == 131.0)
+}

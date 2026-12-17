@@ -1,0 +1,8 @@
+import sdk.{reply, snowflake_ms}
+
+/// Discord's relative timestamp for when the message, user, channel or
+/// server `id` was made.
+@export_c("relative_time")
+fn relative_time(id: i64, _extra: i64) -> i64 {
+    return reply("<t:{snowflake_ms(id) / 1000}:R>")
+}

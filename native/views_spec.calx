@@ -1,0 +1,239 @@
+module native.views_spec
+
+import native.theme_file.{parse_color}
+import std.json.{Json, parse}
+
+// The names of `view.` and `element.` points and what plugins answer at
+// them. Kept apart from native/views.calx, which hooks Phoenix, so it can
+// be tested on its own.
+//
+// A point is `view.<name>/<place>` or `element.<id>/<place>`. The place
+// says what the plugin's UI does there, so a plugin's manifest lists
+// exactly what it changes, and each subscription is one change.
+
+/// Plugin UI instead of Discord's own.
+pub const REPLACE: u8 = 1
+/// Plugin UI above it (views) or as its first child (elements).
+pub const BEFORE: u8 = 2
+/// Plugin UI below it (views) or as its last child (elements).
+pub const AFTER: u8 = 3
+/// Plugin UI as the last child of the view's root element.
+pub const INSIDE: u8 = 4
+/// Nothing drawn there. The plugin's answer isn't asked for.
+pub const HIDE: u8 = 5
+/// Discord's own, with the props the plugin answers with.
+pub const PROPS: u8 = 6
+/// Plugin UI behind the root element's children, covering it: each node
+/// fills it, later ones over earlier ones.
+pub const BACK: u8 = 7
+
+const PLACES: [(str, u8); 7] = [("replace", REPLACE), ("before", BEFORE), ("after", AFTER), ("inside", INSIDE), ("hide", HIDE), ("props", PROPS), ("back", BACK)]
+
+/// A `view.` or `element.` point, read.
+pub struct Target {
+    /// A view (by type name) rather than an element (by id).
+    pub view: bool
+    /// The view's short or full type name, or the element's id.
+    pub name: String
+    pub place: u8
+}
+
+/// The parts of a point, or none if it isn't a `view.` or `element.`
+/// point that ends in a place.
+pub fn read_point(point: String) -> Target? {
+    var view = false
+    var rest = String()
+    if point.starts_with("view.") {
+        view = true
+        rest = point[5..].copy()
+    } else if point.starts_with("element.") {
+        rest = point[8..].copy()
+    } else {
+        return none
+    }
+    let slash = rest.find_last("/") else return none
+    if slash == 0 {
+        return none
+    }
+    let word = rest[slash + 1..].copy()
+    for p in PLACES {
+        if word == p.0 {
+            return some(Target { view: view, name: rest[..slash].copy(), place: p.1 })
+        }
+    }
+    return none
+}
+
+/// The place's name, as points spell it.
+pub fn place_name(place: u8) -> String {
+    for p in PLACES {
+        if p.1 == place {
+            return String(p.0)
+        }
+    }
+    return String("?")
+}
+
+/// Whether a place draws plugin UI, which is asked for with
+/// `bus.contributions`.
+pub fn draws(place: u8) -> bool {
+    return place == REPLACE or place == BEFORE or place == AFTER or place == INSIDE or place == BACK
+}
+
+/// What a plugin answers at a `/props` point.
+pub struct Props {
+    pub hidden: bool
+    /// From 0 to 1.
+    pub opacity: f32?
+    /// Theme colours while the view renders: token to 0xRRGGBBAA. Only
+    /// from plugins that also hold `theme.change`.
+    pub colors: List<(String, u32)>
+}
+
+/// The props in a `/props` answer: an object with `hidden`, `opacity` and
+/// `colors`. A list takes its first item, as `bus.contributions` gives
+/// what a plugin answered.
+pub fn read_props(text: String) -> Props ! String {
+    var v = match parse(text) {
+        ok(j) => j,
+        err(e) => fail "not JSON: {e}",
+    }
+    if let Json.Array(items) = v.copy() {
+        if items.is_empty() {
+            fail "props must be an object, not an empty list"
+        }
+        v = items[0].copy()
+    }
+    var props = Props { hidden: false, opacity: none, colors: [] }
+    let kind = v.kind()
+    let Json.Object(members) = v else fail "props must be an object, not {kind}"
+    for (name, p) in members {
+        if name == "hidden" {
+            let h = p.as_bool() else fail "\"hidden\" must be true or false"
+            props.hidden = h
+        } else if name == "opacity" {
+            let o = p.as_f64() else fail "\"opacity\" must be a number from 0 to 1"
+            if o < 0.0 or o > 1.0 {
+                fail "\"opacity\" must be from 0 to 1"
+            }
+            props.opacity = some(f32.nearest(o))
+        } else if name == "colors" {
+            let Json.Object(tokens) = p else fail "\"colors\" must be an object of token to \"#rrggbbaa\""
+            for (token, c) in tokens {
+                let shade = c.as_str() else fail "colors: \"{token}\" must be a string such as \"#102030ff\""
+                let rgba = parse_color(shade.copy()) else fail "colors: \"{token}\" isn't a colour: \"{shade}\""
+                props.colors.push((token.copy(), rgba))
+            }
+        } else {
+            fail "unknown prop \"{name}\"; props are hidden, opacity and colors"
+        }
+    }
+    return props
+}
+
+/// The name a view also goes by: its type's last path segment, without
+/// generic arguments. `a::b::Picker<c::D>` is `Picker`.
+pub fn short_name(type_name: String) -> String {
+    var base = type_name.copy()
+    if let lt = base.find("<") {
+        base = base[..lt].copy()
+    }
+    if let at = base.find_last("::") {
+        return base[at + 2..].copy()
+    }
+    return base
+}
+
+/// Whether `name`, from a `view.` point, names the view type
+/// `type_name`: its full path or its short name.
+pub fn names_view(name: String, type_name: String) -> bool {
+    return name == type_name or name == short_name(type_name)
+}
+
+/// A view's context for plugins: which view it is and the instance.
+pub fn view_context(type_name: String, instance: String) -> String {
+    let name = Json.Str(type_name.copy())
+    let inst = Json.Str(instance.copy())
+    return #"{"view":#{name},"instance":#{inst}}"#
+}
+
+/// An element's context for plugins.
+pub fn element_context(id: String) -> String {
+    let name = Json.Str(id.copy())
+    return #"{"element":#{name},"instance":#{name}}"#
+}
+
+fn bad_props(text: str) -> bool {
+    return match read_props(text) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+@test
+fn reads_points() {
+    let p = read_point("view.GoLivePicker/replace") else {
+        panic("no point")
+    }
+    assert(p.view and p.name == "GoLivePicker" and p.place == REPLACE)
+    let e = read_point("element.modal.brand:root/2/hide") else {
+        panic("no point")
+    }
+    assert(not e.view and e.name == "modal.brand:root/2" and e.place == HIDE)
+    let full = read_point("view.discord_desktop_voice::voice::go_live::GoLivePicker/after") else {
+        panic("no point")
+    }
+    assert(full.name == "discord_desktop_voice::voice::go_live::GoLivePicker" and full.place == AFTER)
+    assert(read_point("view.GoLivePicker") == none)
+    assert(read_point("view./hide") == none)
+    assert(read_point("view.X/wobble") == none)
+    assert(read_point("ui.thing/hide") == none)
+    assert(place_name(INSIDE) == "inside")
+    assert(draws(BEFORE) and not draws(HIDE) and not draws(PROPS))
+    let back = read_point("view.MessagesView/back") else {
+        panic("no point")
+    }
+    assert(back.view and back.name == "MessagesView" and back.place == BACK and draws(BACK) and place_name(BACK) == "back")
+}
+
+@test
+fn reads_props() ! String {
+    let p = try read_props(#"{"hidden": true, "opacity": 0.5}"#)
+    assert(p.hidden)
+    assert(p.opacity == some(0.5f32))
+    let q = try read_props("\{\}")
+    assert(not q.hidden and q.opacity == none)
+    assert(bad_props(#"{"opacity": 2}"#))
+    assert(bad_props(#"{"color": "red"}"#))
+    assert(bad_props("[1]"))
+    assert(bad_props("[]"))
+    assert(bad_props("\{"))
+    // As bus.contributions gives one plugin's answer: a node or a list.
+    let r = try read_props(#"[{"opacity": 0.25}, {"hidden": true}]"#)
+    assert(not r.hidden and r.opacity == some(0.25f32))
+    let c = try read_props(##"{"colors": {"background-base-low": "#102030ff", "text-default": "#fff"}}"##)
+    assert(c.colors.len() == 2)
+    assert(c.colors[0].0 == "background-base-low" and c.colors[0].1 == 0x102030FFu32)
+    assert(c.colors[1].0 == "text-default" and c.colors[1].1 == 0xFFFFFFFFu32)
+    assert(q.colors.is_empty())
+    assert(bad_props(#"{"colors": "red"}"#))
+    assert(bad_props(#"{"colors": {"text-default": "red"}}"#))
+    assert(bad_props(#"{"colors": {"text-default": 7}}"#))
+}
+
+@test
+fn names() {
+    let t = String("discord_desktop_voice::voice::go_live::GoLivePicker")
+    assert(short_name(t.copy()) == "GoLivePicker")
+    assert(short_name("a::b::Picker<c::D, e::F>") == "Picker")
+    assert(short_name("Plain") == "Plain")
+    assert(names_view("GoLivePicker", t.copy()))
+    assert(names_view(t.copy(), t.copy()))
+    assert(not names_view("go_live", t.copy()))
+}
+
+@test
+fn contexts() {
+    assert(view_context("a::B", "7") == #"{"view":"a::B","instance":"7"}"#)
+    assert(element_context("x") == #"{"element":"x","instance":"x"}"#)
+}

@@ -1,0 +1,1888 @@
+module examples.plugins.translate.plugin
+
+// Translates messages with a LibreTranslate server, per conversation: what
+// Discord receives (live messages and loaded history) into your language,
+// and, when you turn it on, what you send into theirs. Build it with
+// `calx build --target wasm32 -o translate.wasm examples/plugins/translate/plugin.calx`.
+//
+// A filter has 50 ms (bus.FILTER_MS), less than a translation takes, so the
+// filters only use translations already in the cache. Texts that aren't
+// are queued, and a timer translates them right after, in batches:
+//   - a message Discord already shows gets its translation under it
+//     (ui.message_accessory), and is translated in place when Discord
+//     loads it again;
+//   - a message you send is held back (the filter drops it) and sent again,
+//     translated, with discord.request.
+// The original text is kept for every message, and the message menu and
+// the accessory show it.
+//
+// Requests to the server and to Discord don't wait: each is started with
+// host.start, and its answer comes later as the event host.done. So the
+// filters go on answering while one runs, and a message that comes then is
+// still seen. The queue runs one request at a time.
+//
+// Kept between calls: preferences per conversation in storage
+// (`conv:<channel id>`), the queue in storage (`queue`), what the request
+// that runs is for (`step`), and each conversation's translations and
+// originals in `cache/<channel id>.json`.
+
+import std.json.{Json}
+import sdk.{KEEP, DROP, Finished, Node, after, answer_ui, button, cancel, cancel_call, column, contribute, contribute_all, event, file_delete, file_list, file_read, file_write, heading, info, menu_item, now_ms, object, parse, render, replace, row, select, set_state, settings, spacer, start_call, state, storage_delete, storage_get, storage_keys, storage_set, subscribe, text, text_of, toast, toggle, ui_event, unsubscribe, update, warn}
+
+const ACCESSORY: str = "ui.message_accessory"
+const PAGE: str = "ui.settings"
+const UI_POINTS: [str; 4] = ["menu.message", "menu.channel", "ui.message_accessory", "ui.settings"]
+/// What incoming translation filters.
+const IN_POINTS: [str; 3] = ["gateway.receive.MESSAGE_CREATE", "gateway.receive.MESSAGE_UPDATE", "http.response"]
+/// What outgoing translation filters: messages, edits, and typing.
+const OUT_POINT: str = "http.request"
+
+// State slots, which start at 0.
+const SUB_IN: i32 = 0
+const SUB_OUT: i32 = 1
+const NEED_IN: i32 = 2
+const NEED_OUT: i32 = 3
+/// The work timer's id + 1, or 0 when none is set.
+const TIMER: i32 = 4
+const TIMER_AT: i32 = 5
+/// No incoming work before this (Unix ms): you're typing where what you
+/// send is translated, and a send shouldn't wait behind a batch.
+const QUIET_UNTIL: i32 = 6
+/// The server failed: incoming work waits until this.
+const RETRY_AT: i32 = 7
+const BACKOFF: i32 = 8
+/// The id + 1 of the request that runs, or 0 when none does.
+const BUSY: i32 = 9
+/// When it started (Unix ms).
+const BUSY_AT: i32 = 10
+
+/// Between two steps of the queue.
+const GAP_MS: i64 = 20
+/// A request's answer later than this is given up on. Requests end well
+/// before: network.fetch within 60 s, discord.request within 15 s.
+const STUCK_MS: i64 = 90000
+const TYPING_MS: i64 = 10000
+/// A message held back longer than this isn't sent.
+const STALE_MS: i64 = 60000
+const IN_TIMEOUT_MS: i64 = 20000
+const OUT_TIMEOUT_MS: i64 = 15000
+const BACKOFF_FIRST_MS: i64 = 5000
+const BACKOFF_MAX_MS: i64 = 300000
+const BATCH_TEXTS: usize = 16
+const BATCH_BYTES: usize = 4000
+const QUEUE_MAX: usize = 300
+const MAX_TEXTS: usize = 2000
+const MAX_MESSAGES: usize = 2000
+const TOAST_MAX: usize = 1500
+const HISTORY: i64 = 50
+
+const CODES: [str; 28] = ["ar", "zh", "cs", "da", "nl", "en", "fi", "fr", "de", "el", "he", "hi", "hu", "id", "it", "ja", "ko", "nb", "pl", "pt", "ro", "ru", "es", "sv", "th", "tr", "uk", "vi"]
+const NAMES: [str; 28] = ["Arabic", "Chinese", "Czech", "Danish", "Dutch", "English", "Finnish", "French", "German", "Greek", "Hebrew", "Hindi", "Hungarian", "Indonesian", "Italian", "Japanese", "Korean", "Norwegian", "Polish", "Portuguese", "Romanian", "Russian", "Spanish", "Swedish", "Thai", "Turkish", "Ukrainian", "Vietnamese"]
+
+fn language_name(code: String) -> String {
+    for i in 0..CODES.len() {
+        if CODES[i] == code {
+            return String(NAMES[i])
+        }
+    }
+    return code.copy()
+}
+
+/// The options of a language select, `first` (a value and its label) first.
+fn language_options(first: String, label: String) -> List<(String, String)> {
+    var out: List<(String, String)> = [(first.copy(), label.copy())]
+    for i in 0..CODES.len() {
+        out.push((String(CODES[i]), String(NAMES[i])))
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Settings and preferences.
+
+struct Config {
+    server: String
+    key: String
+    language: String
+    all: bool
+    outgoing: bool
+}
+
+fn bool_of(j: Json, key: String) -> bool {
+    return (j.get(key) ?? Json.Null).as_bool() ?? false
+}
+
+fn config() -> Config {
+    let s = match settings() {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+    let language = text_of(s, "language")
+    return Config {
+        server: text_of(s, "server").trim().trim_suffix("/").copy(),
+        key: text_of(s, "api_key").trim().copy(),
+        language: if language.is_empty() { String("en") } else { language },
+        all: bool_of(s, "all"),
+        outgoing: bool_of(s, "outgoing"),
+    }
+}
+
+/// A conversation's preferences: stored, or the settings' defaults.
+struct Prefs {
+    on: bool
+    /// Their language, or `auto` to detect it.
+    from: String
+    /// Your language here, or empty for the setting's.
+    to: String
+    out: bool
+    stored: bool
+}
+
+fn prefs_of(channel: String, cfg: Config) -> Prefs {
+    if let saved = storage_get("conv:{channel}") {
+        let j = parse(saved)
+        let from = text_of(j, "from")
+        return Prefs { on: bool_of(j, "on"), from: if from.is_empty() { String("auto") } else { from }, to: text_of(j, "to"), out: bool_of(j, "out"), stored: true }
+    }
+    return Prefs { on: cfg.all, from: String("auto"), to: String(), out: cfg.all and cfg.outgoing, stored: false }
+}
+
+fn save_prefs(channel: String, p: Prefs) {
+    let j = object([("on", Json.Bool(p.on)), ("from", Json.Str(p.from.copy())), ("to", Json.Str(p.to.copy())), ("out", Json.Bool(p.out))])
+    if let err(why) = storage_set("conv:{channel}", "{j}") {
+        warn("couldn't save the conversation's preferences: {why}")
+    }
+}
+
+/// The language incoming messages are translated into.
+fn mine(p: Prefs, cfg: Config) -> String {
+    return if p.to.is_empty() { cfg.language.copy() } else { p.to.copy() }
+}
+
+/// The language what you send is translated into, if it's known.
+fn theirs(p: Prefs, c: Cache) -> String? {
+    if p.from != "auto" {
+        return some(p.from.copy())
+    }
+    if not c.lang.is_empty() {
+        return some(c.lang.copy())
+    }
+    return none
+}
+
+fn conversations() -> List<String> {
+    var out = List<String>()
+    for k in storage_keys() {
+        if k.starts_with("conv:") {
+            out.push(k[5..].copy())
+        }
+    }
+    out.sort()
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions. Network points cost Discord a wait for every message, so
+// the plugin holds them only while a conversation needs them.
+
+/// Works out which network points are needed, then subscribes to match.
+fn refresh_needs(cfg: Config) {
+    var need_in = cfg.all
+    var need_out = cfg.all and cfg.outgoing
+    for id in conversations() {
+        let p = prefs_of(id, cfg)
+        need_in = need_in or p.on
+        need_out = need_out or p.out
+    }
+    set_state(NEED_IN, if need_in { 1 } else { 0 })
+    set_state(NEED_OUT, if need_out { 1 } else { 0 })
+    match_needs()
+}
+
+fn match_needs() {
+    let want_in = state(NEED_IN) == 1
+    if want_in != (state(SUB_IN) == 1) {
+        for p in IN_POINTS {
+            if want_in {
+                if let err(why) = subscribe(String(p)) {
+                    warn("not subscribed to {p}: {why}")
+                }
+            } else {
+                unsubscribe(String(p))
+            }
+        }
+        set_state(SUB_IN, if want_in { 1 } else { 0 })
+    }
+    let want_out = state(NEED_OUT) == 1
+    if want_out != (state(SUB_OUT) == 1) {
+        if want_out {
+            if let err(why) = subscribe(OUT_POINT) {
+                warn("not subscribed to {OUT_POINT}: {why}")
+            }
+        } else {
+            unsubscribe(OUT_POINT)
+        }
+        set_state(SUB_OUT, if want_out { 1 } else { 0 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A conversation's cache: translations by language pair and text, and each
+// message's original. One file a conversation, so a history page costs one
+// read.
+
+struct Cache {
+    channel: String
+    /// Their language, as the server last detected it.
+    lang: String
+    /// Names seen, for the settings page.
+    who: List<String>
+    /// `key_of(from, to, text)` to `[language, translation]`; an empty
+    /// translation means the text was in your language already.
+    texts: LinkedMap<String, Json>
+    /// Message id to `{ "k": key, "p": shown in place, "u": its accessory was updated }`.
+    /// The key ends with the original text.
+    messages: LinkedMap<String, Json>
+    changed: bool
+}
+
+fn key_of(from: String, to: String, t: String) -> String {
+    return "{from}>{to}\n{t}"
+}
+
+/// Discord ids are digits, which also keeps them safe in file names.
+fn is_id(s: String) -> bool {
+    if s.is_empty() or s.len() > 20 {
+        return false
+    }
+    for b in s.to_bytes() {
+        if b < 0x30 or b > 0x39 {
+            return false
+        }
+    }
+    return true
+}
+
+fn cache_path(channel: String) -> String {
+    return "cache/{channel}.json"
+}
+
+fn load_cache(channel: String) -> Cache {
+    var c = Cache { channel: channel.copy(), lang: String(), who: [], texts: LinkedMap<String, Json>(), messages: LinkedMap<String, Json>(), changed: false }
+    let saved = match file_read(cache_path(channel)) {
+        ok(t) => t,
+        err(_) => return c,
+    }
+    let j = parse(saved)
+    c.lang = text_of(j, "lang")
+    if let Json.Array(names) = j.get("who") ?? Json.Null {
+        for n in names {
+            if let s = n.as_str() {
+                c.who.push(s)
+            }
+        }
+    }
+    if let Json.Object(t) = j.get("t") ?? Json.Null {
+        c.texts = t
+    }
+    if let Json.Object(m) = j.get("m") ?? Json.Null {
+        c.messages = m
+    }
+    return c
+}
+
+fn save_cache(c: mut Cache) {
+    if not c.changed {
+        return
+    }
+    while c.texts.len() > MAX_TEXTS {
+        _ = c.texts.pop_first()
+    }
+    while c.messages.len() > MAX_MESSAGES {
+        _ = c.messages.pop_first()
+    }
+    var names = List<Json>()
+    for n in c.who {
+        names.push(Json.Str(n.copy()))
+    }
+    let j = object([("lang", Json.Str(c.lang.copy())), ("who", Json.Array(names)), ("t", Json.Object(c.texts.copy())), ("m", Json.Object(c.messages.copy()))])
+    if let err(why) = file_write(cache_path(c.channel), "{j}") {
+        warn("couldn't save translations: {why}")
+    }
+    c.changed = false
+}
+
+/// A translation: the language the text was in, and the text in yours,
+/// empty when it was in yours already.
+struct Found {
+    lang: String
+    text: String
+}
+
+fn cached(c: Cache, key: String) -> Found? {
+    let v = c.texts.find(key) else return none
+    return some(Found { lang: text_of_at(v, 0), text: text_of_at(v, 1) })
+}
+
+fn text_of_at(j: Json, i: usize) -> String {
+    return (j.at(i) ?? Json.Null).as_str() ?? ""
+}
+
+fn remember(c: mut Cache, key: String, lang: String, translation: String) {
+    c.texts.insert(key.copy(), Json.Array([Json.Str(lang.copy()), Json.Str(translation.copy())]))
+    c.changed = true
+}
+
+struct Record {
+    original: String
+    key: String
+    placed: bool
+    updated: bool
+}
+
+fn record(c: Cache, id: String) -> Record? {
+    let v = c.messages.find(id) else return none
+    let key = text_of(v, "k")
+    let at = key.find("\n") else return none
+    return some(Record { original: key[at + 1..].copy(), key: key.copy(), placed: bool_of(v, "p"), updated: bool_of(v, "u") })
+}
+
+fn set_record(c: mut Cache, id: String, r: Record) {
+    c.messages.insert(id.copy(), object([("k", Json.Str(r.key.copy())), ("p", Json.Bool(r.placed)), ("u", Json.Bool(r.updated))]))
+    c.changed = true
+}
+
+// ---------------------------------------------------------------------------
+// Messages: what the filters and the history job do with each one.
+
+/// What a pass over messages found.
+struct Pass {
+    /// Texts to translate, as queue jobs.
+    jobs: List<Json>
+    /// Whether a message's text was replaced.
+    changed: bool
+    /// Messages whose accessory must change, because they're now shown in
+    /// place.
+    updates: List<String>
+    /// Whether Discord shows what the pass gives. The history job only
+    /// reads.
+    display: bool
+}
+
+fn new_pass(display: bool) -> Pass {
+    return Pass { jobs: [], changed: false, updates: [], display: display }
+}
+
+/// `msg` with its content translated where the cache has it, the content
+/// of the message it replies to too. Records each original, and queues
+/// what isn't cached.
+fn pass_message(msg: Json, from: String, to: String, c: mut Cache, pass: mut Pass) -> Json {
+    if let Json.Object(members) = msg {
+        let id = text_of(msg, "id")
+        let content = text_of(msg, "content")
+        note_author(mut c, msg.get("author") ?? Json.Null)
+        var out = LinkedMap<String, Json>()
+        for (k, v) in members {
+            if k == "content" and is_id(id) and worth(content) {
+                out.insert(k.copy(), Json.Str(shown(id, content, from, to, mut c, mut pass)))
+            } else if k == "referenced_message" {
+                out.insert(k.copy(), pass_message(v, from, to, mut c, mut pass))
+            } else {
+                out.insert(k.copy(), v.copy())
+            }
+        }
+        return Json.Object(out)
+    }
+    return msg.copy()
+}
+
+fn note_author(c: mut Cache, author: Json) {
+    var name = text_of(author, "global_name")
+    if name.is_empty() {
+        name = text_of(author, "username")
+    }
+    if name.is_empty() or c.who.len() >= 3 or c.who.contains(name) {
+        return
+    }
+    c.who.push(name)
+    c.changed = true
+}
+
+/// The text Discord should show for message `id`.
+fn shown(id: String, content: String, from: String, to: String, c: mut Cache, pass: mut Pass) -> String {
+    let key = key_of(from, to, content)
+    var placed = false
+    var result = content.copy()
+    if let found = cached(c, key) {
+        if not found.text.is_empty() and pass.display {
+            placed = true
+            result = found.text.copy()
+            pass.changed = true
+        }
+    } else {
+        pass.jobs.push(in_job(c.channel, id, content, from, to))
+    }
+    var updated = false
+    if let old = record(c, id) {
+        updated = old.updated
+        if not pass.display and old.key == key {
+            placed = old.placed
+        }
+        if old.key == key and old.placed == placed {
+            return result
+        }
+        if placed and updated {
+            pass.updates.push(id.copy())
+        }
+    }
+    set_record(mut c, id, Record { original: content.copy(), key: key, placed: placed, updated: updated })
+    return result
+}
+
+/// Whether a text has words to translate, past links, code, mentions and
+/// emoji.
+fn worth(t: String) -> bool {
+    var n: usize = 0
+    for p in pieces(t) {
+        if p.translate {
+            n += letters(p.text)
+        }
+    }
+    return n >= 2
+}
+
+fn is_letter(r: rune) -> bool {
+    let c = u32(r)
+    return (c >= 0x41 and c <= 0x5a) or (c >= 0x61 and c <= 0x7a) or (c >= 0xc0 and c <= 0x24f and c != 0xd7 and c != 0xf7) or (c >= 0x370 and c <= 0x1fff) or (c >= 0x3040 and c <= 0x9fff) or (c >= 0xac00 and c <= 0xd7af)
+}
+
+fn letters(t: String) -> usize {
+    var n: usize = 0
+    for r in t.runes() {
+        if is_letter(r) {
+            n += 1
+        }
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Pieces: a message's text split into what's translated and what's kept as
+// it is, so links, code, mentions, emoji and times come back unchanged.
+
+struct Piece {
+    text: String
+    translate: bool
+}
+
+const BACKTICK: u8 = 0x60
+const LESS: u8 = 0x3c
+const H: u8 = 0x68
+/// What starts Discord's `<...>` tags: mentions, channels, emoji, times,
+/// commands, links without a preview and guide links.
+const TAGS: [str; 8] = ["@", "#", ":", "a:", "t:", "/", "http", "id:"]
+
+fn is_space(b: u8) -> bool {
+    return b == 0x20 or b == 0x0a or b == 0x09 or b == 0x0d
+}
+
+/// Where the token at byte `i` ends, if one starts there. `i` is at an
+/// ASCII byte, so it starts a rune.
+fn token_end(t: String, i: usize) -> usize? {
+    let rest = t[i..]
+    if rest.starts_with("```") {
+        if let close = rest[3..].find("```") {
+            return some(i + 3 + close + 3)
+        }
+        return some(t.len())
+    }
+    if rest.starts_with("`") {
+        if let close = rest[1..].find("`") {
+            return some(i + 1 + close + 1)
+        }
+        return none
+    }
+    if rest.starts_with("http://") or rest.starts_with("https://") {
+        var j = i
+        while j < t.len() and not is_space(t.byte_at(j)) {
+            j += 1
+        }
+        return some(j)
+    }
+    if rest.starts_with("<") {
+        let close = rest.find(">") else return none
+        let inner = rest[1..close]
+        if inner.contains(" ") or inner.contains("\n") {
+            return none
+        }
+        for tag in TAGS {
+            if inner.starts_with(tag) {
+                return some(i + close + 1)
+            }
+        }
+    }
+    return none
+}
+
+fn pieces(t: String) -> List<Piece> {
+    var out = List<Piece>()
+    var start: usize = 0
+    var i: usize = 0
+    while i < t.len() {
+        let b = t.byte_at(i)
+        if b == BACKTICK or b == LESS or b == H {
+            if let end = token_end(t, i) {
+                add_run(mut out, t[start..i])
+                out.push(Piece { text: t[i..end].copy(), translate: false })
+                i = end
+                start = end
+                continue
+            }
+        }
+        i += 1
+    }
+    add_run(mut out, t[start..])
+    return out
+}
+
+/// Adds a run of plain text, with the white space around it kept apart,
+/// since a translation loses it.
+fn add_run(out: mut List<Piece>, run: String) {
+    if run.is_empty() {
+        return
+    }
+    let core = run.trim()
+    if letters(core) == 0 {
+        out.push(Piece { text: run.copy(), translate: false })
+        return
+    }
+    let lead = run.len() - run.trim_start().len()
+    let tail = run.trim_end().len()
+    if lead > 0 {
+        out.push(Piece { text: run[..lead].copy(), translate: false })
+    }
+    out.push(Piece { text: core.copy(), translate: true })
+    if tail < run.len() {
+        out.push(Piece { text: run[tail..].copy(), translate: false })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The server: LibreTranslate's POST /translate, every text in one request.
+
+/// What a request to the server came to.
+enum Outcome {
+    Done(List<Found>)
+    /// Worth trying again later: the server is down, busy or refused the key.
+    Retry(String)
+    /// These texts won't work: drop them.
+    Refused(String)
+}
+
+/// How starting a translation went.
+enum Asked {
+    /// A request to the server runs: its call's id.
+    Running(i64)
+    /// No request was needed, or none could be sent.
+    Now(Outcome)
+}
+
+/// Starts translating `texts` from `from` (or `auto`) into `to`.
+/// `translated_texts` reads what it comes to from its host.done.
+fn start_translate(texts: List<String>, from: String, to: String, cfg: Config, timeout_ms: i64) -> Asked {
+    let q = to_send(texts)
+    if q.is_empty() {
+        return Asked.Now(Outcome.Done(assemble(texts, q, [], from, to)))
+    }
+    return match ask_server(q, from, to, cfg, timeout_ms) {
+        ok(id) => Asked.Running(id),
+        err(why) => Asked.Now(Outcome.Retry(why)),
+    }
+}
+
+/// What translating `texts` came to, once its request `f` ended. Each
+/// result's text is empty when the text was in `to` already.
+fn translated_texts(texts: List<String>, from: String, to: String, f: Finished) -> Outcome {
+    let q = to_send(texts)
+    return match server_answer(f, q.len(), from) {
+        Outcome.Done(got) => Outcome.Done(assemble(texts, q, got, from, to)),
+        Outcome.Retry(why) => Outcome.Retry(why),
+        Outcome.Refused(why) => Outcome.Refused(why),
+    }
+}
+
+/// The pieces of `texts` the server translates, each once.
+fn to_send(texts: List<String>) -> List<String> {
+    var q = List<String>()
+    for t in texts {
+        for p in pieces(t) {
+            if p.translate and not q.contains(p.text) {
+                q.push(p.text.copy())
+            }
+        }
+    }
+    return q
+}
+
+/// Each text put back together from its pieces, with `got`, the server's
+/// translations of the pieces in `q`.
+fn assemble(texts: List<String>, q: List<String>, got: List<Found>, from: String, to: String) -> List<Found> {
+    var out = List<Found>()
+    for t in texts {
+        var joined = String()
+        var lang = String()
+        var longest: usize = 0
+        for p in pieces(t) {
+            if not p.translate {
+                joined.push_str(p.text)
+                continue
+            }
+            var i: usize = 0
+            while i < q.len() and q[i] != p.text {
+                i += 1
+            }
+            let f = got[i].copy()
+            joined.push_str(f.text)
+            if p.text.len() > longest {
+                longest = p.text.len()
+                lang = f.lang.copy()
+            }
+        }
+        if lang.is_empty() and from != "auto" {
+            lang = from.copy()
+        }
+        let same = lang == to or joined == t
+        out.push(Found { lang: lang, text: if same { String() } else { joined } })
+    }
+    return out
+}
+
+/// Starts asking the server to translate `q`, and gives the request's id.
+fn ask_server(q: List<String>, from: String, to: String, cfg: Config, timeout_ms: i64) -> i64 ! String {
+    if not cfg.server.starts_with("http://") and not cfg.server.starts_with("https://") {
+        fail "the server address must start with http:// or https://"
+    }
+    var items = List<Json>()
+    for t in q {
+        items.push(Json.Str(t.copy()))
+    }
+    var body: List<(String, Json)> = [("q", Json.Array(items)), ("source", Json.Str(from.copy())), ("target", Json.Str(to.copy())), ("format", Json.Str("text"))]
+    if not cfg.key.is_empty() {
+        body.push(("api_key", Json.Str(cfg.key.copy())))
+    }
+    let args = object([("url", Json.Str("{cfg.server}/translate")), ("method", Json.Str("POST")), ("headers", object([("Content-Type", Json.Str("application/json"))])), ("body", Json.Str("{object(body)}")), ("timeout_ms", Json.Int(timeout_ms))])
+    return try start_call("network.fetch", args)
+}
+
+/// What the server's answer to `n` texts came to, from its request `f`.
+fn server_answer(f: Finished, n: usize, from: String) -> Outcome {
+    if not f.error.is_empty() {
+        return Outcome.Retry(f.error.copy())
+    }
+    let res = f.value.copy()
+    let status = (res.get("status") ?? Json.Null).as_i64() ?? 0
+    let j = parse(text_of(res, "body"))
+    if status != 200 {
+        var why = text_of(j, "error")
+        if why.is_empty() {
+            why = String("no reason given")
+        }
+        let line = "the server answered {status}: {why}"
+        if status == 400 {
+            return Outcome.Refused(line)
+        }
+        return Outcome.Retry(line)
+    }
+    return match read_answer(j, n, from) {
+        ok(found) => Outcome.Done(found),
+        err(why) => Outcome.Retry(why),
+    }
+}
+
+/// LibreTranslate's answer: `translatedText` is a string or a list, and
+/// `detectedLanguage` (with source `auto`) an object or a list.
+fn read_answer(j: Json, n: usize, from: String) -> List<Found> ! String {
+    var texts = List<String>()
+    match j.get("translatedText") ?? Json.Null {
+        Json.Str(s) => texts.push(s),
+        Json.Array(items) => {
+            for x in items {
+                texts.push(x.as_str() ?? "")
+            }
+        },
+        _ => fail "the server's answer has no translatedText",
+    }
+    if texts.len() != n {
+        fail "the server gave {texts.len()} translations for {n} texts"
+    }
+    let detected = j.get("detectedLanguage") ?? Json.Null
+    var out = List<Found>()
+    for (i, t) in texts.enumerate() {
+        var lang = String()
+        if let Json.Array(_) = detected {
+            lang = text_of(detected.at(i) ?? Json.Null, "language")
+        } else {
+            lang = text_of(detected, "language")
+        }
+        if lang.is_empty() and from != "auto" {
+            lang = from.copy()
+        }
+        out.push(Found { lang: lang, text: t.copy() })
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The queue, in storage. Jobs:
+//   in    { c, m, t, f, o }   translate message m's text t from f into o
+//   out   { c, method, path, body, t, o, at }   send a message translated
+//   hist  { c }   read a conversation's last messages, to translate them
+//   one   { c, m }   translate one message now and show it
+//
+// A job that needs a request starts it, keeps what it's for in storage as
+// `step`, and goes on when the request's host.done comes. Steps:
+//   in    { jobs, texts, f, o }   a batch's translation
+//   hist  { job }   the conversation's last messages
+//   read  { job }   the text of the message to translate now
+//   one   { job, t, f, o }   its translation
+//   out   { job }   a held-back message's translation
+//   sent  { }   Discord's answer to that message, sent translated
+
+fn in_job(channel: String, id: String, t: String, from: String, to: String) -> Json {
+    return object([("k", Json.Str("in")), ("c", Json.Str(channel.copy())), ("m", Json.Str(id.copy())), ("t", Json.Str(t.copy())), ("f", Json.Str(from.copy())), ("o", Json.Str(to.copy()))])
+}
+
+fn load_queue() -> List<Json> {
+    if let Json.Array(jobs) = parse(storage_get("queue") ?? "[]") {
+        return jobs
+    }
+    return []
+}
+
+fn save_queue(q: List<Json>) {
+    if let err(why) = storage_set("queue", "{Json.Array(q.copy())}") {
+        warn("couldn't save the queue: {why}")
+    }
+}
+
+fn same_job(a: Json, b: Json) -> bool {
+    for k in ["k", "c", "m", "t", "o"] {
+        if text_of(a, k) != text_of(b, k) {
+            return false
+        }
+    }
+    return true
+}
+
+fn enqueue(jobs: List<Json>) {
+    if jobs.is_empty() {
+        return
+    }
+    var q = load_queue()
+    for j in jobs {
+        var dup = false
+        for old in q {
+            dup = dup or same_job(old, j)
+        }
+        if not dup {
+            q.push(j.copy())
+        }
+    }
+    // When it's over, the oldest incoming texts go first.
+    while q.len() > QUEUE_MAX {
+        var at: usize = 0
+        while at < q.len() - 1 and text_of(q[at], "k") != "in" {
+            at += 1
+        }
+        _ = q.remove(at)
+    }
+    save_queue(q)
+    schedule(GAP_MS)
+}
+
+/// Runs `work` in `ms`, unless it's set to run sooner already.
+fn schedule(ms: i64) {
+    let wait = if ms < 1 { i64(1) } else { ms }
+    let due = now_ms() + wait
+    let pending = state(TIMER)
+    if pending != 0 {
+        if state(TIMER_AT) <= due {
+            return
+        }
+        _ = cancel(pending - 1)
+    }
+    let id = after(wait)
+    if id < 0 {
+        warn("no timer for the queue")
+        set_state(TIMER, 0)
+        return
+    }
+    set_state(TIMER, id + 1)
+    set_state(TIMER_AT, due)
+}
+
+/// Starts one job, or one batch of texts, then sets the timer for the
+/// rest. While a request runs, the queue waits for its answer.
+fn work() {
+    set_state(TIMER, 0)
+    if state(BUSY) != 0 {
+        let since = now_ms() - state(BUSY_AT)
+        if since < STUCK_MS {
+            schedule(STUCK_MS - since)
+            return
+        }
+        warn("no answer to a request after {STUCK_MS / 1000} s, going on without it")
+        _ = cancel_call(state(BUSY) - 1)
+        set_state(BUSY, 0)
+        abandon()
+    }
+    var q = load_queue()
+    if q.is_empty() {
+        return
+    }
+    let cfg = config()
+    // A message you send, and one you asked to see, wait for nothing.
+    for kind in ["out", "one"] {
+        if let at = first_job(q, kind) {
+            let job = q.remove(at)
+            save_queue(q)
+            if kind == "out" {
+                send_translated(job, cfg)
+            } else {
+                translate_one(job, cfg)
+            }
+            next_step()
+            return
+        }
+    }
+    let now = now_ms()
+    let until = state(QUIET_UNTIL).max(state(RETRY_AT))
+    if now < until {
+        schedule(until - now)
+        return
+    }
+    if let at = first_job(q, "hist") {
+        let job = q.remove(at)
+        save_queue(q)
+        read_history(job, cfg)
+        next_step()
+        return
+    }
+    translate_batch(mut q, cfg)
+    next_step()
+}
+
+/// After a step: the timer for the rest of the queue, or, while a request
+/// runs, for when its answer is overdue.
+fn next_step() {
+    if state(BUSY) != 0 {
+        schedule(STUCK_MS)
+    } else if not load_queue().is_empty() {
+        schedule(GAP_MS)
+    }
+}
+
+/// Waits for request `id`'s answer, to go on with `step` then.
+fn wait_for(id: i64, step: Json) {
+    set_state(BUSY, id + 1)
+    set_state(BUSY_AT, now_ms())
+    if let err(why) = storage_set("step", "{step}") {
+        warn("couldn't keep what a request is for: {why}")
+    }
+}
+
+/// A request ended: goes on with the step it was for.
+fn on_done(f: Finished) {
+    if f.id + 1 != state(BUSY) {
+        return
+    }
+    set_state(BUSY, 0)
+    let step = parse(storage_get("step") ?? "null")
+    _ = storage_delete("step")
+    let cfg = config()
+    let kind = text_of(step, "k")
+    let job = step.get("job") ?? Json.Null
+    if kind == "in" {
+        batch_done(step, translated_texts(strings_of(step, "texts"), text_of(step, "f"), text_of(step, "o"), f))
+    } else if kind == "hist" {
+        history_read(job, f, cfg)
+    } else if kind == "read" {
+        one_text(job, message_text(f, text_of(job, "m")), cfg)
+    } else if kind == "one" {
+        one_translated(step, translated_texts([text_of(step, "t")], text_of(step, "f"), text_of(step, "o"), f))
+    } else if kind == "out" {
+        out_translated(job, translated_texts([text_of(job, "t")], "auto", text_of(job, "o"), f), cfg)
+    } else if kind == "sent" {
+        sent_answer(f)
+    }
+    next_step()
+}
+
+/// Gives up on the step of a request whose answer won't come: the
+/// incoming texts it was translating go back on the queue.
+fn abandon() {
+    let step = parse(storage_get("step") ?? "null")
+    _ = storage_delete("step")
+    if text_of(step, "k") == "in" {
+        if let Json.Array(jobs) = step.get("jobs") ?? Json.Null {
+            put_back(jobs)
+        }
+    }
+}
+
+/// Puts jobs taken off the queue back at its front.
+fn put_back(jobs: List<Json>) {
+    var q = jobs.copy()
+    for j in load_queue() {
+        q.push(j.copy())
+    }
+    save_queue(q)
+}
+
+fn strings_of(j: Json, key: String) -> List<String> {
+    var out = List<String>()
+    if let Json.Array(items) = j.get(key) ?? Json.Null {
+        for x in items {
+            out.push(x.as_str() ?? "")
+        }
+    }
+    return out
+}
+
+fn first_job(q: List<Json>, kind: String) -> usize? {
+    for (i, j) in q.enumerate() {
+        if text_of(j, "k") == kind {
+            return some(i)
+        }
+    }
+    return none
+}
+
+/// Starts translating the first incoming texts that share a language pair,
+/// as one request, and takes their jobs off `q`, which it saves. A text its
+/// conversation has cached by now isn't sent.
+fn translate_batch(q: mut List<Json>, cfg: Config) {
+    let first = first_job(q, "in") else {
+        q.clear()
+        save_queue(q)
+        return
+    }
+    let from = text_of(q[first], "f")
+    let to = text_of(q[first], "o")
+    var caches = List<Cache>()
+    var picked = List<usize>()
+    var texts = List<String>()
+    var bytes: usize = 0
+    for (i, j) in q.enumerate() {
+        if text_of(j, "k") != "in" or text_of(j, "f") != from or text_of(j, "o") != to {
+            continue
+        }
+        let t = text_of(j, "t")
+        let at = cache_index(mut caches, text_of(j, "c"))
+        if cached(caches[at], key_of(from, to, t)) == none and not texts.contains(t) {
+            if not texts.is_empty() and (texts.len() >= BATCH_TEXTS or bytes + t.len() > BATCH_BYTES) {
+                break
+            }
+            bytes += t.len()
+            texts.push(t)
+        }
+        picked.push(i)
+    }
+    var jobs = List<Json>()
+    for i in picked {
+        jobs.push(q[i].copy())
+    }
+    var n = picked.len()
+    while n > 0 {
+        n -= 1
+        _ = q.remove(picked[n])
+    }
+    save_queue(q)
+    let step = object([("k", Json.Str("in")), ("jobs", Json.Array(jobs)), ("texts", Json.Array(texts.map(|t| Json.Str(t.copy())))), ("f", Json.Str(from.copy())), ("o", Json.Str(to.copy()))])
+    match start_translate(texts, from, to, cfg, IN_TIMEOUT_MS) {
+        Asked.Running(id) => wait_for(id, step),
+        Asked.Now(outcome) => batch_done(step, outcome),
+    }
+}
+
+/// Keeps what a batch came to: each text's translation, shown under its
+/// message where Discord shows it untranslated. When the server should be
+/// asked again, the batch's jobs go back on the queue.
+fn batch_done(step: Json, outcome: Outcome) {
+    let from = text_of(step, "f")
+    let to = text_of(step, "o")
+    var texts = strings_of(step, "texts")
+    let jobs = match step.get("jobs") ?? Json.Null {
+        Json.Array(list) => list,
+        _ => List<Json>(),
+    }
+    var found = List<Found>()
+    match outcome {
+        Outcome.Done(list) => {
+            set_state(BACKOFF, 0)
+            set_state(RETRY_AT, 0)
+            found = list.copy()
+        },
+        Outcome.Retry(why) => {
+            let wait = if state(BACKOFF) == 0 { BACKOFF_FIRST_MS } else { (state(BACKOFF) * 2).min(BACKOFF_MAX_MS) }
+            set_state(BACKOFF, wait)
+            set_state(RETRY_AT, now_ms() + wait)
+            warn("translating failed, trying again in {wait / 1000} s: {why}")
+            put_back(jobs)
+            return
+        },
+        Outcome.Refused(why) => {
+            warn("the server refused {texts.len()} texts: {why}")
+            texts.clear()
+        },
+    }
+    if found.len() != texts.len() {
+        return
+    }
+    var caches = List<Cache>()
+    for j in jobs {
+        store_one(mut caches, j, texts, found, from, to)
+    }
+    for c in mut caches {
+        save_cache(mut c)
+    }
+}
+
+/// Where `channel`'s cache is in `caches`, loaded if it isn't there yet.
+fn cache_index(caches: mut List<Cache>, channel: String) -> usize {
+    for (i, c) in caches.enumerate() {
+        if c.channel == channel {
+            return i
+        }
+    }
+    caches.push(load_cache(channel))
+    return caches.len() - 1
+}
+
+/// Keeps one job's translation in its conversation's cache, and shows it
+/// under the message, which Discord shows untranslated.
+fn store_one(caches: mut List<Cache>, job: Json, texts: List<String>, found: List<Found>, from: String, to: String) {
+    let at = cache_index(mut caches, text_of(job, "c"))
+    let id = text_of(job, "m")
+    let t = text_of(job, "t")
+    let key = key_of(from, to, t)
+    var f = Found { lang: String(), text: String() }
+    if let n = texts.position(|x| x == t) {
+        f = found[n].copy()
+        remember(mut caches[at], key, f.lang, f.text)
+        if from == "auto" and not f.lang.is_empty() and f.lang != to {
+            caches[at].lang = f.lang.copy()
+        }
+    } else if let had = cached(caches[at], key) {
+        f = had
+    }
+    if id.is_empty() {
+        return
+    }
+    var r = record(caches[at], id) ?? Record { original: t.copy(), key: key.copy(), placed: false, updated: false }
+    if r.key != key {
+        r = Record { original: t.copy(), key: key.copy(), placed: false, updated: false }
+    }
+    if not f.text.is_empty() {
+        r.updated = true
+        show_accessory(id, r, f)
+    }
+    set_record(mut caches[at], id, r)
+}
+
+fn show_accessory(id: String, r: Record, f: Found) {
+    let tree = accessory(r, f, false) else return
+    if let err(why) = update(ACCESSORY, id, tree) {
+        warn("couldn't show a translation: {why}")
+    }
+}
+
+/// Reads a conversation's last messages as the user, to translate them now
+/// rather than when Discord loads them. Where only what you send is
+/// translated, it's to find their language, so nothing is kept or shown
+/// but that.
+fn read_history(job: Json, cfg: Config) {
+    let channel = text_of(job, "c")
+    let p = prefs_of(channel, cfg)
+    if not p.on and not p.out {
+        return
+    }
+    let args = object([("method", Json.Str("GET")), ("path", Json.Str("/channels/{channel}/messages")), ("query", object([("limit", Json.Int(HISTORY))]))])
+    match start_call("discord.request", args) {
+        ok(id) => wait_for(id, object([("k", Json.Str("hist")), ("job", job.copy())])),
+        err(why) => warn("couldn't read the conversation's messages: {why}"),
+    }
+}
+
+/// The conversation's last messages came: what's in them is queued.
+fn history_read(job: Json, f: Finished, cfg: Config) {
+    if not f.error.is_empty() {
+        warn("couldn't read the conversation's messages: {f.error}")
+        return
+    }
+    let channel = text_of(job, "c")
+    let p = prefs_of(channel, cfg)
+    if not p.on and not p.out {
+        return
+    }
+    let items = f.value.get("json") ?? Json.Null
+    var c = load_cache(channel)
+    var pass = new_pass(false)
+    if let Json.Array(list) = items {
+        for m in list {
+            _ = pass_message(m, p.from, mine(p, cfg), mut c, mut pass)
+        }
+    }
+    if p.on {
+        save_cache(mut c)
+        enqueue(pass.jobs)
+        return
+    }
+    // Jobs with no message only keep the translation and the language.
+    var jobs = List<Json>()
+    for j in pass.jobs {
+        jobs.push(with_member(j, "m", Json.Str("")))
+    }
+    enqueue(jobs)
+}
+
+/// The message menu's "Translate message": translates it and shows it,
+/// reading its text as the user first when the cache doesn't have it.
+fn translate_one(job: Json, cfg: Config) {
+    let channel = text_of(job, "c")
+    let id = text_of(job, "m")
+    if let r = record(load_cache(channel), id) {
+        one_text(job, r.original, cfg)
+        return
+    }
+    let args = object([("method", Json.Str("GET")), ("path", Json.Str("/channels/{channel}/messages")), ("query", object([("around", Json.Str(id.copy())), ("limit", Json.Int(1))]))])
+    match start_call("discord.request", args) {
+        ok(call) => wait_for(call, object([("k", Json.Str("read")), ("job", job.copy())])),
+        err(why) => {
+            warn("couldn't read the message: {why}")
+            one_text(job, String(), cfg)
+        },
+    }
+}
+
+/// Message `id`'s text, from discord.request's answer `f`, or empty.
+fn message_text(f: Finished, id: String) -> String {
+    if let Json.Array(list) = f.value.get("json") ?? Json.Null {
+        for m in list {
+            if text_of(m, "id") == id {
+                return text_of(m, "content")
+            }
+        }
+    }
+    return String()
+}
+
+/// Translates text `t` of "Translate message", from the cache or the
+/// server.
+fn one_text(job: Json, t: String, cfg: Config) {
+    if not worth(t) {
+        notice("This message has no text to translate", "info")
+        return
+    }
+    let channel = text_of(job, "c")
+    let p = prefs_of(channel, cfg)
+    let to = mine(p, cfg)
+    var c = load_cache(channel)
+    if let f = cached(c, key_of(p.from, to, t)) {
+        show_one(job, t, key_of(p.from, to, t), to, f, mut c)
+        return
+    }
+    let step = object([("k", Json.Str("one")), ("job", job.copy()), ("t", Json.Str(t.copy())), ("f", Json.Str(p.from.copy())), ("o", Json.Str(to.copy()))])
+    match start_translate([t.copy()], p.from, to, cfg, OUT_TIMEOUT_MS) {
+        Asked.Running(id) => wait_for(id, step),
+        Asked.Now(outcome) => one_translated(step, outcome),
+    }
+}
+
+/// What "Translate message" came to: kept and shown, or why not.
+fn one_translated(step: Json, outcome: Outcome) {
+    let f = match outcome {
+        Outcome.Done(list) => list[0].copy(),
+        Outcome.Retry(why) => {
+            notice("Couldn't translate it: {why}", "error")
+            return
+        },
+        Outcome.Refused(why) => {
+            notice("Couldn't translate it: {why}", "error")
+            return
+        },
+    }
+    let job = step.get("job") ?? Json.Null
+    let t = text_of(step, "t")
+    let key = key_of(text_of(step, "f"), text_of(step, "o"), t)
+    var c = load_cache(text_of(job, "c"))
+    remember(mut c, key, f.lang, f.text)
+    show_one(job, t, key, text_of(step, "o"), f, mut c)
+}
+
+/// Shows "Translate message"'s translation `f` of `t` into `to`, under the
+/// message and as a notice, and saves `c`.
+fn show_one(job: Json, t: String, key: String, to: String, f: Found, c: mut Cache) {
+    let id = text_of(job, "m")
+    if f.text.is_empty() {
+        notice("It's in {language_name(to)} already", "info")
+    } else {
+        var r = record(c, id) ?? Record { original: t.copy(), key: key.copy(), placed: false, updated: false }
+        if r.key != key {
+            r = Record { original: t.copy(), key: key.copy(), placed: false, updated: false }
+        }
+        r.updated = true
+        show_accessory(id, r, f)
+        set_record(mut c, id, r)
+        notice(shorten(f.text), "info")
+    }
+    save_cache(mut c)
+}
+
+/// Starts translating a message that was held back, to send it.
+fn send_translated(job: Json, cfg: Config) {
+    if now_ms() - ((job.get("at") ?? Json.Null).as_i64() ?? 0) > STALE_MS {
+        notice("A message wasn't sent: its translation took too long", "error")
+        return
+    }
+    match start_translate([text_of(job, "t")], "auto", text_of(job, "o"), cfg, OUT_TIMEOUT_MS) {
+        Asked.Running(id) => wait_for(id, object([("k", Json.Str("out")), ("job", job.copy())])),
+        Asked.Now(outcome) => out_translated(job, outcome, cfg),
+    }
+}
+
+/// A held-back message's translation came: it's kept both ways, and the
+/// message sent translated.
+fn out_translated(job: Json, outcome: Outcome, cfg: Config) {
+    let channel = text_of(job, "c")
+    let t = text_of(job, "t")
+    let to = text_of(job, "o")
+    var content = t.copy()
+    var lang = String()
+    match outcome {
+        Outcome.Done(list) => {
+            lang = list[0].lang.copy()
+            if not list[0].text.is_empty() {
+                content = list[0].text.copy()
+            }
+        },
+        Outcome.Retry(why) => {
+            notice("Not sent: couldn't translate it ({why})", "error")
+            return
+        },
+        Outcome.Refused(why) => {
+            notice("Not sent: couldn't translate it ({why})", "error")
+            return
+        },
+    }
+    // Kept both ways: the same text sent again goes out at once, and your
+    // message reads as you wrote it when it comes back.
+    let p = prefs_of(channel, cfg)
+    let back = mine(p, cfg)
+    var c = load_cache(channel)
+    remember(mut c, key_of("auto", to, t), lang, if content == t { String() } else { content.copy() })
+    if content != t and lang == back {
+        remember(mut c, key_of(p.from, back, content), to, t)
+    }
+    save_cache(mut c)
+
+    var body = job.get("body") ?? Json.Null
+    body = with_member(body, "content", Json.Str(content.copy()))
+    let args = object([("method", Json.Str(text_of(job, "method"))), ("path", Json.Str(text_of(job, "path"))), ("json", body)])
+    // A started call runs as the plugin, so the plugin's own http.request
+    // filter doesn't see it and hold the message back again.
+    match start_call("discord.request", args) {
+        ok(id) => wait_for(id, object([("k", Json.Str("sent"))])),
+        err(why) => notice("Not sent: {why}", "error"),
+    }
+}
+
+/// Discord's answer to a message sent translated.
+fn sent_answer(f: Finished) {
+    if not f.error.is_empty() {
+        notice("Not sent: {f.error}", "error")
+        return
+    }
+    let status = (f.value.get("status") ?? Json.Null).as_i64() ?? 0
+    if status < 200 or status > 299 {
+        let why = text_of(f.value.get("json") ?? Json.Null, "message")
+        notice(if why.is_empty() { "Not sent: Discord answered {status}" } else { "Not sent: {why}" }, "error")
+    }
+}
+
+/// `j` with member `key` set to `value`, in its place.
+fn with_member(j: Json, key: String, value: Json) -> Json {
+    var out = LinkedMap<String, Json>()
+    if let Json.Object(members) = j {
+        for (k, v) in members {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    out.insert(key.copy(), value.copy())
+    return Json.Object(out)
+}
+
+fn shorten(t: String) -> String {
+    if t.len() <= TOAST_MAX {
+        return t.copy()
+    }
+    var end = TOAST_MAX
+    while end > 0 and (t.byte_at(end) & 0xc0) == 0x80 {
+        end -= 1
+    }
+    return "{t[..end]}..."
+}
+
+fn notice(message: String, kind: String) {
+    if let err(why) = toast(message, kind) {
+        warn("{message} (not shown: {why})")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filters.
+
+/// The conversation and the rest of the path in a URL to Discord's API:
+/// `https://discord.com/api/v9/channels/1/messages?limit=50` gives `1` and
+/// `/messages`.
+fn channel_route(url: String) -> (String, String)? {
+    let api = url.find("/api/") else return none
+    var path = url[api..]
+    if let q = path.find("?") {
+        path = path[..q]
+    }
+    let at = path.find("/channels/") else return none
+    let rest = path[at + 10..]
+    let end = rest.find("/") ?? rest.len()
+    let id = rest[..end].copy()
+    if not is_id(id) {
+        return none
+    }
+    return some((id, rest[end..].copy()))
+}
+
+/// `/messages` or `/messages/<id>`.
+fn is_messages(rest: String) -> bool {
+    return rest == "/messages" or (rest.starts_with("/messages/") and is_id(rest[10..].copy()))
+}
+
+/// Live messages and edits, from the gateway.
+fn live(payload: Json) -> i32 {
+    let msg = payload.get("d") ?? Json.Null
+    let channel = text_of(msg, "channel_id")
+    if not is_id(channel) or (msg.get("content") ?? Json.Null).as_str() == none {
+        return KEEP
+    }
+    let cfg = config()
+    let p = prefs_of(channel, cfg)
+    if not p.on {
+        return KEEP
+    }
+    var c = load_cache(channel)
+    var pass = new_pass(true)
+    let now = pass_message(msg, p.from, mine(p, cfg), mut c, mut pass)
+    finish(mut c, pass)
+    if not pass.changed {
+        return KEEP
+    }
+    return replace("{with_member(payload, "d", now)}")
+}
+
+/// History Discord loads: `GET .../channels/<id>/messages`.
+fn history(answer: Json) -> i32 {
+    if text_of(answer, "method") != "GET" or (answer.get("status") ?? Json.Null).as_i64() != some(200) {
+        return KEEP
+    }
+    let route = channel_route(text_of(answer, "url")) else return KEEP
+    if not is_messages(route.1) {
+        return KEEP
+    }
+    let cfg = config()
+    let p = prefs_of(route.0, cfg)
+    if not p.on {
+        return KEEP
+    }
+    let body = parse(text_of(answer, "body"))
+    var c = load_cache(route.0)
+    var pass = new_pass(true)
+    let to = mine(p, cfg)
+    var now = Json.Null
+    if let Json.Array(items) = body {
+        var list = List<Json>()
+        for m in items {
+            list.push(pass_message(m, p.from, to, mut c, mut pass))
+        }
+        now = Json.Array(list)
+    } else {
+        now = pass_message(body, p.from, to, mut c, mut pass)
+    }
+    finish(mut c, pass)
+    if not pass.changed {
+        return KEEP
+    }
+    return replace("{with_member(answer, "body", Json.Str("{now}"))}")
+}
+
+/// Saves what a filter's pass found, queues what it didn't, and changes
+/// the accessories of messages now shown in place.
+fn finish(c: mut Cache, pass: Pass) {
+    for id in pass.updates {
+        if let r = record(c, id) {
+            if let f = cached(c, r.key) {
+                show_accessory(id, r, f)
+            }
+        }
+    }
+    save_cache(mut c)
+    enqueue(pass.jobs)
+}
+
+/// What you send: messages and edits in a conversation that translates
+/// them, and typing there, which keeps the queue quiet.
+fn outgoing(request: Json) -> i32 {
+    let method = text_of(request, "method")
+    let route = channel_route(text_of(request, "url")) else return KEEP
+    let channel = route.0.copy()
+    let rest = route.1.copy()
+    let send = method == "POST" and rest == "/messages"
+    let edit = method == "PATCH" and rest.starts_with("/messages/") and is_id(rest[10..].copy())
+    let typing = method == "POST" and rest == "/typing"
+    if not send and not edit and not typing {
+        return KEEP
+    }
+    let cfg = config()
+    let p = prefs_of(channel, cfg)
+    if not p.out {
+        return KEEP
+    }
+    if typing {
+        set_state(QUIET_UNTIL, now_ms() + TYPING_MS)
+        return KEEP
+    }
+    let body = parse(text_of(request, "body"))
+    let t = text_of(body, "content")
+    if not worth(t) {
+        return KEEP
+    }
+    let c = load_cache(channel)
+    let to = theirs(p, c) else {
+        notice("Not sent: their language isn't known yet. Set it on Translate's settings page.", "error")
+        return DROP
+    }
+    if let found = cached(c, key_of("auto", to, t)) {
+        if found.text.is_empty() {
+            return KEEP
+        }
+        let now = with_member(body, "content", Json.Str(found.text.copy()))
+        return replace("{with_member(request, "body", Json.Str("{now}"))}")
+    }
+    let job = object([("k", Json.Str("out")), ("c", Json.Str(channel.copy())), ("method", Json.Str(method.copy())), ("path", Json.Str("/channels/{channel}{rest}")), ("body", body.copy()), ("t", Json.Str(t.copy())), ("o", Json.Str(to.copy())), ("at", Json.Int(now_ms()))])
+    var q = load_queue()
+    q.push(job)
+    save_queue(q)
+    schedule(1)
+    return DROP
+}
+
+// ---------------------------------------------------------------------------
+// UI.
+
+fn check_item(label: String, checked: bool, handler: String) -> Node {
+    return menu_item(label, handler).with("checked", Json.Bool(checked))
+}
+
+fn conversation_items(p: Prefs) -> List<Node> {
+    return [check_item("Translate conversation", p.on, "conv_on"), check_item("Translate what I send", p.out, "conv_out")]
+}
+
+fn message_menu(ctx: Json) -> List<Node> {
+    let channel = text_of(ctx, "channel_id")
+    let id = text_of(ctx, "message_id")
+    if not is_id(channel) {
+        return []
+    }
+    let cfg = config()
+    var items = conversation_items(prefs_of(channel, cfg))
+    if not is_id(id) {
+        return items
+    }
+    let c = load_cache(channel)
+    if let r = record(c, id) {
+        if let f = cached(c, r.key) {
+            if not f.text.is_empty() {
+                items.push(if r.placed { menu_item("Show original", "show_orig") } else { menu_item("Show translation", "show_tr") })
+            }
+            return items
+        }
+    }
+    items.push(menu_item("Translate message", "tr_msg"))
+    return items
+}
+
+/// What goes under a message: the translation, or, for a message shown
+/// translated, where it's from and the original on request.
+fn accessory(r: Record, f: Found, original: bool) -> Node? {
+    if f.text.is_empty() {
+        return none
+    }
+    let from = if f.lang.is_empty() { String("Translated") } else { "Translated from {language_name(f.lang)}" }
+    if not r.placed {
+        return some(column([text(f.text).markdown(), text(from).size("xs").color("text-muted")]).gap(2))
+    }
+    if original {
+        return some(column([text(r.original).markdown(), row([text("Original").size("xs").color("text-muted"), button("Hide original", "acc_hide").variant("secondary").size("xs")]).gap(6)]).gap(2))
+    }
+    return some(row([text(from).size("xs").color("text-muted"), button("Show original", "acc_orig").variant("secondary").size("xs")]).gap(6))
+}
+
+fn accessory_for(ctx: Json, original: bool) -> Node? {
+    let channel = text_of(ctx, "channel_id")
+    let id = text_of(ctx, "message_id")
+    if not is_id(channel) or not is_id(id) {
+        return none
+    }
+    let c = load_cache(channel)
+    let r = record(c, id) else return none
+    let f = cached(c, r.key) else return none
+    return accessory(r, f, original)
+}
+
+fn settings_page() -> Node {
+    let cfg = config()
+    var children = List<Node>()
+    let ids = conversations()
+    if not ids.is_empty() {
+        children.push(heading("Conversations", 3))
+    }
+    for id in ids {
+        children.push(conversation_row(id, cfg))
+    }
+    children.push(button("Clear saved translations", "s_clear").variant("secondary").size("sm"))
+    return column(children).gap(12)
+}
+
+fn conversation_row(id: String, cfg: Config) -> Node {
+    let p = prefs_of(id, cfg)
+    let c = load_cache(id)
+    let label = if c.who.is_empty() { "Channel {id}" } else { c.who.join(", ") }
+    let detect = if c.lang.is_empty() { String("Detect") } else { "Detect ({language_name(c.lang)})" }
+    return column([
+        row([text(label).weight("semibold"), spacer(), button("Forget", "s_forget:{id}").variant("secondary").size("sm")]).gap(8),
+        toggle("Translate", p.on, "s_on:{id}"),
+        toggle("Translate what I send", p.out, "s_out:{id}"),
+        row([text("Their language").grow(1), select(language_options("auto", detect), p.from, "s_from:{id}")]).gap(8),
+        row([text("Your language").grow(1), select(language_options("", "Default ({language_name(cfg.language)})"), p.to, "s_to:{id}")]).gap(8),
+    ]).gap(6).key(id)
+}
+
+// ---------------------------------------------------------------------------
+// Handlers.
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    for p in UI_POINTS {
+        if let err(why) = subscribe(String(p)) {
+            warn("not subscribed to {p}: {why}")
+            return 1
+        }
+    }
+    // A request that ran when Discord last closed won't answer: its texts
+    // go back on the queue. Messages held back then aren't sent now.
+    abandon()
+    var q = load_queue()
+    let before = q.len()
+    var kept = List<Json>()
+    for j in q {
+        if text_of(j, "k") != "out" {
+            kept.push(j.copy())
+        }
+    }
+    if kept.len() != before {
+        info("{before - kept.len()} messages held back for translation weren't sent before Discord closed")
+        q = kept
+        save_queue(q)
+    }
+    refresh_needs(config())
+    if not q.is_empty() {
+        schedule(1000)
+    }
+    return 0
+}
+
+@export_c("cinder_filter")
+fn on_filter(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    let point = e.name.copy()
+    if point == "menu.message" {
+        return contribute_all(message_menu(e.data()))
+    }
+    if point == "menu.channel" {
+        let channel = text_of(e.data(), "channel_id")
+        if not is_id(channel) {
+            return KEEP
+        }
+        return contribute_all(conversation_items(prefs_of(channel, config())))
+    }
+    if point == ACCESSORY {
+        let node = accessory_for(e.data(), false) else return KEEP
+        return contribute(node)
+    }
+    if point == PAGE {
+        return contribute(settings_page())
+    }
+    if point == "http.response" {
+        return history(e.data())
+    }
+    if point == OUT_POINT {
+        return outgoing(e.data())
+    }
+    if point.starts_with("gateway.receive.") {
+        return live(e.data())
+    }
+    return KEEP
+}
+
+@export_c("cinder_event")
+fn on_event(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if let id = e.timer() {
+        if id + 1 == state(TIMER) {
+            work()
+        }
+        return 0
+    }
+    if let f = e.finished() {
+        on_done(f)
+        return 0
+    }
+    if e.name == "settings.changed" {
+        let key = text_of(e.data(), "key")
+        if key == "server" or key == "api_key" {
+            set_state(RETRY_AT, 0)
+            set_state(BACKOFF, 0)
+        }
+        refresh_needs(config())
+        if not load_queue().is_empty() {
+            schedule(GAP_MS)
+        }
+    }
+    return 0
+}
+
+fn flag(value: Json) -> bool {
+    if let b = value.as_bool() {
+        return b
+    }
+    return value.as_str() == some(String("true"))
+}
+
+fn toast_answer(message: String) -> i32 {
+    return answer_ui([("toast", object([("text", Json.Str(message.copy())), ("kind", Json.Str("info"))]))])
+}
+
+@export_c("cinder_ui")
+fn on_ui(handler_len: i32, json_len: i32) -> i32 {
+    let e = ui_event(handler_len, json_len)
+    let h = e.handler.copy()
+    if h.starts_with("s_") {
+        return settings_event(h, e.value)
+    }
+    let channel = text_of(e.context, "channel_id")
+    let id = text_of(e.context, "message_id")
+    if not is_id(channel) {
+        return 0
+    }
+    let cfg = config()
+    if h == "conv_on" or h == "conv_out" {
+        let on = flag(e.value)
+        var p = prefs_of(channel, cfg)
+        if h == "conv_on" {
+            p.on = on
+            if on and not p.stored {
+                p.out = cfg.outgoing
+            }
+        } else {
+            p.out = on
+        }
+        save_prefs(channel, p)
+        refresh_needs(cfg)
+        // Their last messages are translated now, which also finds out
+        // their language.
+        let c = load_cache(channel)
+        let unknown = theirs(p, c) == none
+        if on and c.messages.is_empty() and (h == "conv_on" or unknown) {
+            enqueue([object([("k", Json.Str("hist")), ("c", Json.Str(channel.copy()))])])
+        }
+        if h == "conv_on" {
+            if on and p.out {
+                return toast_answer("Translating this conversation and what you send here")
+            }
+            return toast_answer(if on { "Translating this conversation" } else { "Stopped translating this conversation" })
+        }
+        if on and unknown {
+            return toast_answer("Translating what you send here once their language is known")
+        }
+        return toast_answer(if on { "Translating what you send here" } else { "Stopped translating what you send here" })
+    }
+    if not is_id(id) {
+        return 0
+    }
+    if h == "tr_msg" {
+        var q = load_queue()
+        q.push(object([("k", Json.Str("one")), ("c", Json.Str(channel.copy())), ("m", Json.Str(id.copy()))]))
+        save_queue(q)
+        schedule(1)
+        return 0
+    }
+    let c = load_cache(channel)
+    let r = record(c, id) else return 0
+    let f = cached(c, r.key) else return 0
+    if h == "show_orig" {
+        return toast_answer(shorten(r.original))
+    }
+    if h == "show_tr" {
+        return toast_answer(shorten(f.text))
+    }
+    if h == "acc_orig" or h == "acc_hide" {
+        let node = accessory(r, f, h == "acc_orig") else return 0
+        return render(node)
+    }
+    return 0
+}
+
+/// The settings page's controls: `s_<what>:<channel id>`, and `s_clear`.
+fn settings_event(h: String, value: Json) -> i32 {
+    let cfg = config()
+    var message = String()
+    if h == "s_clear" {
+        if let ok(names) = file_list("cache") {
+            for n in names {
+                if let err(why) = file_delete("cache/{n}") {
+                    warn("couldn't delete {n}: {why}")
+                }
+            }
+        }
+        message = String("Cleared saved translations")
+    } else if let (what, id) = h.split_once(":") {
+        if not is_id(id) {
+            return 0
+        }
+        var p = prefs_of(id, cfg)
+        if what == "s_forget" {
+            _ = storage_delete("conv:{id}")
+            if let err(why) = file_delete(cache_path(id)) {
+                info("no translations to delete for {id}: {why}")
+            }
+        } else {
+            if what == "s_on" {
+                p.on = flag(value)
+            } else if what == "s_out" {
+                p.out = flag(value)
+            } else if what == "s_from" {
+                p.from = value.as_str() ?? "auto"
+            } else if what == "s_to" {
+                p.to = value.as_str() ?? ""
+            } else {
+                return 0
+            }
+            save_prefs(id, p)
+        }
+        refresh_needs(cfg)
+    }
+    var members: List<(String, Json)> = [("render", settings_page().json())]
+    if not message.is_empty() {
+        members.push(("toast", object([("text", Json.Str(message.copy())), ("kind", Json.Str("success"))])))
+    }
+    return answer_ui(members)
+}
+
+// ---------------------------------------------------------------------------
+// Tests of the parts that need no host.
+
+fn shapes(t: String) -> String {
+    var out = List<String>()
+    for p in pieces(t) {
+        out.push(if p.translate { "[{p.text}]" } else { p.text.copy() })
+    }
+    return out.join("")
+}
+
+@test
+fn pieces_keep_links_code_and_mentions() {
+    assert(shapes("hei verden") == "[hei verden]")
+    assert(shapes("  hei <@123> se https://x.no/a?b=c nå ") == "  [hei] <@123> [se] https://x.no/a?b=c [nå] ")
+    assert(shapes("kjør `make test` og ```\nkode her\n``` ferdig") == "[kjør] `make test` [og] ```\nkode her\n``` [ferdig]")
+    assert(shapes("<:smile:42> <t:1700000000:R> <a b> hei") == "<:smile:42> <t:1700000000:R> [<a b> hei]")
+    assert(shapes("hah, ikke en lenke") == "[hah, ikke en lenke]")
+    assert(shapes("`åpen kode") == "[`åpen kode]")
+    assert(worth("hei") and not worth("<@1> 👍 https://x.no") and not worth("1234 !!") and not worth("a"))
+    assert(worth("日本語") and worth("Привет"))
+}
+
+@test
+fn urls_name_the_conversation() {
+    assert(channel_route("https://discord.com/api/v9/channels/300/messages?limit=50") == some((String("300"), String("/messages"))))
+    assert(channel_route("https://discord.com/api/v9/channels/300/messages/42") == some((String("300"), String("/messages/42"))))
+    assert(channel_route("https://discord.com/api/v9/channels/300/typing") == some((String("300"), String("/typing"))))
+    assert(channel_route("https://discord.com/api/v9/channels/30x/messages") == none)
+    assert(channel_route("https://discord.com/channels/300/messages") == none)
+    assert(is_messages("/messages") and is_messages("/messages/42") and not is_messages("/messages/search") and not is_messages("/pins"))
+    assert(is_id("1100000000000000001") and not is_id("") and not is_id("../x") and not is_id("123456789012345678901"))
+}
+
+@test
+fn answers_from_libretranslate() ! String {
+    let one = try read_answer(parse(#"{"detectedLanguage":{"confidence":90,"language":"nb"},"translatedText":"hello"}"#), 1, "auto")
+    assert(one.len() == 1 and one[0].lang == "nb" and one[0].text == "hello")
+    let many = try read_answer(parse(#"{"detectedLanguage":[{"language":"nb"},{"language":"de"}],"translatedText":["a","b"]}"#), 2, "auto")
+    assert(many[1].lang == "de" and many[1].text == "b")
+    let given = try read_answer(parse(#"{"translatedText":["a"]}"#), 1, "fr")
+    assert(given[0].lang == "fr")
+    if let ok(_) = read_answer(parse(#"{"translatedText":["a"]}"#), 2, "auto") {
+        fail "two texts can't have one translation"
+    }
+    if let ok(_) = read_answer(parse(#"{"error":"x"}"#), 1, "auto") {
+        fail "an error isn't a translation"
+    }
+}
+
+@test
+fn messages_take_what_the_cache_has() {
+    var c = Cache { channel: String("300"), lang: String(), who: [], texts: LinkedMap<String, Json>(), messages: LinkedMap<String, Json>(), changed: false }
+    remember(mut c, key_of("auto", "en", "hei verden"), "nb", "hello world")
+    remember(mut c, key_of("auto", "en", "hello"), "en", "")
+    var pass = new_pass(true)
+    let msg = parse(#"{"id":"1","channel_id":"300","content":"hei verden","author":{"username":"ola"},"referenced_message":{"id":"0","content":"god morgen"}}"#)
+    let now = pass_message(msg, "auto", "en", mut c, mut pass)
+    assert(text_of(now, "content") == "hello world" and pass.changed)
+    assert(text_of(now.get("referenced_message") ?? Json.Null, "content") == "god morgen")
+    assert(pass.jobs.len() == 1 and text_of(pass.jobs[0], "t") == "god morgen" and text_of(pass.jobs[0], "m") == "0")
+    let r = record(c, "1") ?? Record { original: String(), key: String(), placed: false, updated: false }
+    assert(r.original == "hei verden" and r.placed)
+    assert(c.who == [String("ola")])
+    // Text already in your language stays, and isn't queued.
+    var pass2 = new_pass(true)
+    let same = pass_message(parse(#"{"id":"2","content":"hello"}"#), "auto", "en", mut c, mut pass2)
+    assert(text_of(same, "content") == "hello" and not pass2.changed and pass2.jobs.is_empty())
+    // Reading only (the history job) never marks a message as shown.
+    var pass3 = new_pass(false)
+    _ = pass_message(parse(#"{"id":"3","content":"hei verden"}"#), "auto", "en", mut c, mut pass3)
+    assert(not pass3.changed and not (record(c, "3") ?? r).placed)
+}
+
+@test
+fn accessories_and_languages() {
+    let r = Record { original: String("hei"), key: String("k"), placed: true, updated: false }
+    let f = Found { lang: String("nb"), text: String("hi") }
+    let tree = accessory(r, f, false) ?? text("none")
+    assert("{tree.json()}".contains("Translated from Norwegian") and "{tree.json()}".contains("acc_orig"))
+    let original = accessory(r, f, true) ?? text("none")
+    assert("{original.json()}".contains(#""text":"hei""#))
+    let below = accessory(Record { original: String("hei"), key: String("k"), placed: false, updated: false }, f, false) ?? text("none")
+    assert("{below.json()}".contains(#""text":"hi""#) and not "{below.json()}".contains("acc_orig"))
+    assert(accessory(r, Found { lang: String("en"), text: String() }, false) == none)
+    assert(language_name("nb") == "Norwegian" and language_name("xx") == "xx")
+    assert(language_options("auto", "Detect").len() == CODES.len() + 1)
+    assert(shorten("x".repeat(TOAST_MAX + 10)).len() == TOAST_MAX + 3)
+    assert(shorten("å".repeat(TOAST_MAX)).len() <= TOAST_MAX + 3)
+}

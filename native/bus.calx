@@ -1,0 +1,1660 @@
+module native.bus
+
+// The plugin bus: how Cinder's hooks reach plugins and plugins reach Cinder.
+// Points are named `<area>.<name>` and carry JSON. Capabilities are named the
+// same way and take and give JSON. Permissions are named `<area>.<verb>`.
+//
+// Every function here is safe to call from any thread, before the plugin
+// host has started (they then do nothing), and in unit tests. They never
+// panic, since a panic in libcinder stops all of Cinder.
+//
+// Calx has no globals or atomics, so what every thread shares is in
+// native/host_core.c: the point table with a bit per subscribed plugin slot,
+// and a lock around the address of `BusState`.
+
+import std.json.{parse}
+import std.thread.{Task, sleep}
+import native.host_perms
+
+@link("cinder_host")
+extern "C" {
+    fn cinder_bus_find(name: *const u8, len: usize) -> i32
+    fn cinder_bus_intern(name: *const u8, len: usize) -> i32
+    fn cinder_bus_wanted(index: i32) -> i32
+    fn cinder_bus_wants(name: *const u8, len: usize) -> i32
+    fn cinder_bus_mask(index: i32, word: i32) -> u64
+    fn cinder_bus_set(index: i32, slot: i32, on: i32) -> i32
+    fn cinder_bus_clear(slot: i32)
+    fn cinder_bus_read() -> u64
+    fn cinder_bus_unread()
+    fn cinder_bus_write() -> u64
+    fn cinder_bus_unwrite(next: u64)
+    fn cinder_bus_current() -> i32
+    fn cinder_bus_pending(slot: i32, delta: i32) -> i32
+    fn cinder_bus_notice(enter: i32)
+    fn cinder_bus_health_reset(slot: i32)
+    fn cinder_bus_benched(slot: i32, now: u64) -> i32
+    fn cinder_bus_working(slot: i32, since: u64)
+    fn cinder_bus_busy_since(slot: i32) -> u64
+    fn cinder_bus_skip(slot: i32)
+    fn cinder_bus_missed(slot: i32, now: u64, after: u32, base_ns: u64, max_ns: u64) -> u64
+    fn cinder_bus_kept(slot: i32) -> i32
+    fn cinder_bus_note_due(slot: i32, now: u64, every: u64) -> i32
+    fn cinder_bus_health(slot: i32, field: i32) -> u64
+    fn cinder_host_now_ns() -> u64
+    fn cinder_host_ptr(addr: u64) -> *u8
+}
+
+/// How much a permission lets a plugin do (`Risk.Low`, `Medium`, `High`).
+/// The catalog in native/host_perms.calx defines it.
+pub type Risk = host_perms.Risk
+/// A permission: its name, the line shown when installing, and its risk.
+pub type Permission = host_perms.Permission
+
+/// One plugin's UI at a mount point, from `contributions`.
+pub struct Contribution {
+    /// The plugin that made it. `ui_event` takes it back with a handler.
+    pub plugin: String
+    /// The plugin's answer: a node or a list of nodes, JSON in the schema
+    /// of docs/plugins/ui.md. Never `null`: a plugin that adds nothing has
+    /// no contribution.
+    pub tree: String
+}
+
+/// A capability call a provider answers.
+pub struct Call {
+    /// The plugin calling, or "" when Cinder itself calls.
+    pub plugin: String
+    /// The capability's name, such as `discord.request`.
+    pub name: String
+    /// The argument, JSON.
+    pub json: String
+}
+
+/// What a provider gives back for a `Call`.
+pub enum Reply {
+    /// The result, JSON.
+    Done(String)
+    /// Why it failed, one short line the plugin gets as its error.
+    Failed(String)
+}
+
+/// How long `filter` and `contributions` wait for each plugin, at most. At a
+/// point whose budget is less, each plugin has the budget.
+pub const FILTER_MS: u64 = 50
+/// How long `filter` and `contributions` wait at one point for one payload,
+/// for all its plugins together, unless the point has a budget of its own
+/// (`budget`). Without it the limits would add up: five slow plugins on
+/// one point would hold Discord up for 250 ms.
+pub const BUDGET_MS: u64 = 100
+/// The budget at points Discord's UI thread waits on, where every
+/// millisecond holds up drawing and typing: those under `keys.`,
+/// `window.`, `links.`, `view.`, `element.` and `menu.`.
+pub const UI_BUDGET_MS: u64 = 30
+/// Misses in a row that bench a plugin: the bus skips it at every filter and
+/// mount point for a while, its payloads passing on unchanged, then asks it
+/// again. A miss is using a plugin's whole limit without answering, or
+/// using the most of a budget that ran out before the others had their turn.
+pub const BENCH_AFTER: u32 = 3
+/// How long the first bench lasts. Each one after it, until the plugin
+/// answers in time again, lasts twice as long, up to `BENCH_MAX_MS`.
+pub const BENCH_MS: u64 = 1000
+pub const BENCH_MAX_MS: u64 = 60000
+/// How long `ui_event` waits for the plugin's answer.
+pub const UI_MS: u64 = 2000
+/// How long a call to a capability a plugin provides waits.
+pub const CAPABILITY_MS: u64 = 10000
+/// The most jobs a plugin's queue holds before `emit` drops more for it.
+pub const QUEUE_LIMIT: i32 = 1000
+
+/// The prefixes of the points Discord's UI thread waits on.
+const UI_POINTS: [str; 6] = ["keys.", "window.", "links.", "view.", "element.", "menu."]
+/// With less of a budget left, the plugins after are skipped, not asked.
+const MIN_LEFT_NS: u64 = 1000000
+/// A plugin hears it was skipped, though not benched, at most once a minute.
+const NOTE_EVERY_NS: u64 = 60000000000
+const MS: u64 = 1000000
+
+/// Whether any plugin is subscribed to `point`. Hooks check it before they
+/// build a payload: with no subscriptions at all it's one atomic load, and
+/// otherwise one hash of the name and a few loads. No locks, no JSON.
+pub fn wants(point: String) -> bool {
+    return unsafe { cinder_bus_wants(point.as_ptr(), point.len()) } != 0
+}
+
+/// Runs `json` through every plugin subscribed to `point`, in load order.
+/// Each can change it or drop it. Gives the result, or none if a plugin
+/// dropped it. A plugin that takes longer than `FILTER_MS` or fails is
+/// skipped, and what it was given goes on unchanged.
+///
+/// All of them together get the point's budget (`BUDGET_MS`, `UI_BUDGET_MS`
+/// or what `budget` set). Once it's spent, the plugins after are skipped. A
+/// plugin that keeps missing its time is benched for a while (`BENCH_AFTER`).
+///
+/// It waits for the plugins, so call it where Discord can wait. Check
+/// `wants` first, which is far cheaper than building the JSON.
+pub fn filter(point: String, json: own String) -> String? {
+    let way = route(point)
+    if way.targets.is_empty() {
+        return some(json)
+    }
+    let own_ns = FILTER_MS.min(way.budget_ms) * MS
+    let end = now_ns() + way.budget_ms * MS
+    var value = json
+    var tally = Tally { point: point.copy(), budget_ms: way.budget_ms, asked: [], short: [] }
+    for target in way.targets {
+        let now = now_ns()
+        if passed_over(target, point, now) {
+            continue
+        }
+        let left = if end > now { end - now } else { 0 }
+        if left < MIN_LEFT_NS {
+            tally.short.push(target.copy())
+            continue
+        }
+        // A plugin cut short by the ones before it still has its own time
+        // to run; the bus only stops waiting sooner, so it isn't counted
+        // against the plugin.
+        let wait = own_ns.min(left)
+        var back = send(target.jobs.copy(), target.slot, JOB_FILTER, point.copy(), value.copy(), String(), now + wait, now + own_ns)
+        let answer = unsafe { back.wait_for(wait) } ?? Answer { status: TIMEOUT, json: String() }
+        let status = answer.status
+        tally.asked.push(Asked { target: target.copy(), took: now_ns() - now, timely: status != TIMEOUT, cut: wait < own_ns })
+        if status == REPLACE {
+            value = answer.json
+        } else if status == DROP {
+            settle(tally)
+            return none
+        }
+    }
+    settle(tally)
+    return some(value)
+}
+
+/// `filter` for a point only a Cinder thread waits on, never Discord's: each
+/// plugin has up to `ms` (at most `CAPABILITY_MS`), one after the other, so
+/// it can make a request before it answers. A plugin that takes longer or
+/// fails is skipped, with a line in its log, and isn't benched for it. A
+/// benched plugin is skipped. Gives none if a plugin dropped `json`.
+pub fn filter_for(point: String, json: own String, ms: u64) -> String? {
+    let way = route(point)
+    let wait = ms.min(CAPABILITY_MS)
+    var value = json
+    for target in way.targets {
+        if unsafe { cinder_bus_benched(target.slot, now_ns()) } != 0 {
+            unsafe { cinder_bus_skip(target.slot) }
+            continue
+        }
+        let answer = ask(target.jobs.copy(), target.slot, JOB_FILTER, point.copy(), value.copy(), String(), wait)
+        if answer.status == REPLACE {
+            value = answer.json
+        } else if answer.status == DROP {
+            return none
+        } else if answer.status == TIMEOUT {
+            note(target, "warn", "skipped at {point}: it took over its {wait} ms")
+        }
+    }
+    return some(value)
+}
+
+/// Tells every plugin subscribed to `point` about `json`, without waiting.
+pub fn emit(point: String, json: own String) {
+    for target in targets(point) {
+        if unsafe { cinder_bus_pending(target.slot, 1) } > QUEUE_LIMIT {
+            _ = unsafe { cinder_bus_pending(target.slot, -1) }
+            continue
+        }
+        var to = target.jobs.copy()
+        to.send(Job { kind: JOB_EVENT, name: point.copy(), json: json.copy(), caller: String(), reply: none, expires: 0, deadline: 0, id: 0 })
+    }
+}
+
+/// The UI plugins add at the mount point `point`, in load order. `context`
+/// is JSON about where it is, such as the message a row is for. Each
+/// subscribed plugin's filter handler gets `context` and answers with a
+/// node, a list of nodes or `null`. A plugin that takes longer than
+/// `FILTER_MS` (or the point's budget, if that's less), fails, or answers
+/// with something that isn't JSON adds nothing this time.
+///
+/// Every plugin is asked at once, so the wait is the slowest plugin's, not
+/// the sum, and each has its whole time wherever it is in the order. A
+/// benched plugin adds nothing.
+pub fn contributions(point: String, context: String) -> List<Contribution> {
+    var out = List<Contribution>()
+    let way = route(point)
+    if way.targets.is_empty() {
+        return out
+    }
+    let start = now_ns()
+    let until = start + FILTER_MS.min(way.budget_ms) * MS
+    var waiting = List<Waiting>()
+    for target in way.targets {
+        if passed_over(target, point, start) {
+            continue
+        }
+        let back = send(target.jobs.copy(), target.slot, JOB_RENDER, point.copy(), context.copy(), String(), until, until)
+        waiting.push(Waiting { target: target.copy(), back: back })
+    }
+    var tally = Tally { point: point.copy(), budget_ms: way.budget_ms, asked: [], short: [] }
+    for w in mut waiting {
+        let now = now_ns()
+        let got = if now < until { unsafe { w.back.wait_for(until - now) } } else { w.back.next() }
+        let answer = got ?? Answer { status: TIMEOUT, json: String() }
+        tally.asked.push(Asked { target: w.target.copy(), took: now_ns() - start, timely: answer.status != TIMEOUT, cut: false })
+        if answer.status != REPLACE {
+            continue
+        }
+        if let ok(tree) = parse(answer.json.copy()) {
+            if not tree.is_null() {
+                out.push(Contribution { plugin: w.target.plugin.copy(), tree: answer.json })
+            }
+        }
+    }
+    settle(tally)
+    return out
+}
+
+/// Sets how long `filter` and `contributions` wait at `point` for one
+/// payload, for all its plugins together: `ms`, 1 to 1000. `point` can end
+/// in `.*` for every point under a prefix; a point's own budget wins over a
+/// prefix's, and a longer prefix over a shorter one. A point without one
+/// has `UI_BUDGET_MS` under the UI thread's prefixes and `BUDGET_MS`
+/// elsewhere. An area or native plugin with another point Discord's UI
+/// thread waits on sets `UI_BUDGET_MS` for it. Gives false if the name or
+/// `ms` isn't valid.
+pub fn budget(point: String, ms: u64) -> bool {
+    if not valid_offer(point) or ms < 1 or ms > 1000 {
+        return false
+    }
+    var state = lock_write()
+    state.value.budgets.insert(point.copy(), ms)
+    unlock_write(state)
+    return true
+}
+
+/// How a running plugin keeps to its time at filters and mount points.
+pub struct Health {
+    pub plugin: String
+    /// Payloads it was skipped for since it started: benched, busy with
+    /// another job, or the point's budget spent before its turn.
+    pub skipped: u64
+    /// Times it was benched since it started.
+    pub benches: u64
+    /// Misses in a row.
+    pub misses: u32
+    /// Whether it's benched now.
+    pub benched: bool
+}
+
+/// How the running plugin `plugin` keeps to its time, or none if it isn't
+/// running.
+pub fn health(plugin: String) -> Health? {
+    let target = worker(plugin) else return none
+    let slot = target.slot
+    return some(Health {
+        plugin: plugin.copy(),
+        skipped: unsafe { cinder_bus_health(slot, 2) },
+        benches: unsafe { cinder_bus_health(slot, 3) },
+        misses: u32.wrap(unsafe { cinder_bus_health(slot, 4) }),
+        benched: unsafe { cinder_bus_benched(slot, now_ns()) } != 0,
+    })
+}
+
+/// One line for the Plugins page about the running plugin `plugin` being
+/// slow, or "" when there's nothing to say.
+pub fn trouble(plugin: String) -> String {
+    let h = health(plugin) else return String()
+    if h.benched {
+        return "Too slow: skipped for now"
+    }
+    if h.benches == 1 {
+        return "Was too slow once since Discord started"
+    }
+    if h.benches > 1 {
+        return "Was too slow {h.benches} times since Discord started"
+    }
+    return String()
+}
+
+/// Tells `plugin` that one of its UI elements was used: `handler` is the
+/// name the element gave for it, and `json` the event (docs/plugins/ui.md).
+/// Waits up to `UI_MS` and gives the plugin's answer, JSON, or none if it
+/// gave none, failed, took too long or isn't running. Events to one
+/// plugin run one at a time, in order.
+pub fn ui_event(plugin: String, handler: String, json: own String) -> String? {
+    let target = worker(plugin) else return none
+    let answer = ask(target.jobs.copy(), target.slot, JOB_UI, handler.copy(), json, String(), UI_MS)
+    if answer.status != REPLACE {
+        return none
+    }
+    return some(answer.json)
+}
+
+/// Registers capability `name`, which plugins call with JSON and get JSON
+/// back from. A plugin may call it only if its manifest lists
+/// `permission`; an empty `permission` lets every plugin call it, for
+/// capabilities that only reach the caller's own things. `f` runs on the
+/// calling plugin's worker thread, so it can block. `Call.plugin` says who
+/// called. A second `provide` of the same name replaces the first. Gives
+/// false if `name` or `permission` isn't a valid name.
+pub fn provide(name: String, permission: String, f: fn(Call) -> Reply) -> bool {
+    if not valid_name(name) or (not permission.is_empty() and not valid_name(permission)) {
+        return false
+    }
+    var state = lock_write()
+    state.value.providers.insert(name.copy(), Provider { permission: permission.copy(), kind: BY_FUNCTION, f: f, slot: -1, c_fn: 0, c_ctx: 0 })
+    unlock_write(state)
+    return true
+}
+
+/// Declares that Cinder offers `point`: plugins may subscribe to it if
+/// their manifest lists the point and `permission`. An empty `permission`
+/// lets every plugin subscribe. A point nobody offered can't be
+/// subscribed to. Gives false if a name isn't valid.
+///
+/// `point` can end in `.*`, such as `view.*`, to offer every point under
+/// that prefix. A point with no offer of its own takes the longest prefix
+/// offer that covers it.
+pub fn offer(point: String, permission: String) -> bool {
+    if not valid_offer(point) or (not permission.is_empty() and not valid_name(permission)) {
+        return false
+    }
+    var state = lock_write()
+    state.value.offers.insert(point.copy(), permission.copy())
+    unlock_write(state)
+    return true
+}
+
+/// Adds `name` to the permission catalog, with the one line users see
+/// when they install a plugin that asks for it. Gives false if `name`
+/// isn't `<area>.<verb>` or the description is empty or over 200 bytes.
+/// The catalog in native/host_perms.calx has the permissions every area
+/// ships with; this is for ones a native plugin adds while running.
+pub fn add_permission(name: String, description: String, risk: Risk) -> bool {
+    if not valid_name(name) or description.is_empty() or description.len() > 200 {
+        return false
+    }
+    var state = lock_write()
+    var found = false
+    for p in mut state.value.permissions {
+        if p.name == name {
+            p.description = description.copy()
+            p.risk = risk
+            found = true
+        }
+    }
+    if not found {
+        state.value.permissions.push(Permission { name: name.copy(), description: description.copy(), risk: risk })
+    }
+    unlock_write(state)
+    return true
+}
+
+/// Calls capability `name` as Cinder itself, with no permission check.
+pub fn call(name: String, json: own String) -> String ! String {
+    return match dispatch(-1, String(), name, json) {
+        Done(out) => out,
+        Failed(reason) => fail reason,
+    }
+}
+
+/// Calls `f(point, true)` when a point whose name starts with `prefix`
+/// gets its first subscriber, and `f(point, false)` when it loses its last
+/// one, whether the plugin unsubscribed or stopped. Points under `prefix`
+/// that already have subscribers get `f(point, true)` before `watch`
+/// returns. This lets an area install a hook only once a plugin wants it.
+///
+/// `f` runs on the thread that subscribed or unsubscribed, usually a
+/// plugin's worker. Notices to all watchers are taken one at a time, and
+/// each says how things are when it's made, so the last notice for a
+/// point is always right; one may repeat the one before it. `f` can call
+/// `wants`, `offer`, `provide` and the like, but not subscribe a plugin.
+/// Gives false if `prefix` is empty or over 128 bytes.
+pub fn watch(prefix: String, f: fn(String, bool)) -> bool {
+    if prefix.is_empty() or prefix.len() > 128 {
+        return false
+    }
+    var state = lock_write()
+    state.value.watchers.push(Watcher { prefix: prefix.copy(), f: f })
+    var now = List<String>()
+    for slot in state.value.slots {
+        if slot.jobs == none {
+            continue
+        }
+        for p in slot.subscribed {
+            if p.starts_with(prefix) and not now.contains(p) {
+                now.push(p.copy())
+            }
+        }
+    }
+    unlock_write(state)
+    unsafe { cinder_bus_notice(1) }
+    for p in now {
+        if wants(p) {
+            f(p.copy(), true)
+        }
+    }
+    unsafe { cinder_bus_notice(0) }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// The host's side. Areas don't need what follows.
+
+/// What a plugin's worker is asked to do.
+pub const JOB_EVENT: u8 = 1
+pub const JOB_FILTER: u8 = 2
+pub const JOB_RENDER: u8 = 3
+pub const JOB_UI: u8 = 4
+pub const JOB_CAPABILITY: u8 = 5
+/// A timer of the plugin's fired: `name` is "timer", `json` its id.
+pub const JOB_TIMER: u8 = 6
+/// Stop the plugin and end the worker.
+pub const JOB_STOP: u8 = 7
+/// A call the plugin started with `host.start` ended: `name` is
+/// "host.done", `json` the event, `id` the call's id.
+pub const JOB_DONE: u8 = 8
+/// The bus has something to say about the plugin keeping to its time, such
+/// as that it's benched: `name` is the level ("warn" or "info") and `json`
+/// one line of text for the plugin's log and Cinder's. Nothing answers.
+pub const JOB_NOTE: u8 = 9
+
+/// Work for a plugin's worker thread.
+pub struct Job {
+    pub kind: u8
+    /// The point, the UI handler or the capability.
+    pub name: String
+    pub json: String
+    /// For a capability: the plugin calling it, or "" for Cinder.
+    pub caller: String
+    /// Where the answer goes, when someone waits for it.
+    pub reply: Sender<Answer>?
+    /// The monotonic time in nanoseconds after which nobody waits for the
+    /// answer, so the worker skips the job; 0 for never.
+    pub expires: u64
+    /// When the plugin's own time for the job runs out, if that's after
+    /// `expires`: a filter's point budget was nearly spent, so the bus
+    /// waited less than the plugin's limit. Running past `expires` then
+    /// isn't the plugin's fault. 0 when it's `expires`.
+    pub deadline: u64
+    /// For JOB_DONE: the call's id. 0 otherwise.
+    pub id: i64
+}
+
+/// What a worker answers.
+pub struct Answer {
+    pub status: u8
+    pub json: String
+}
+
+/// Leave the value as it was, or there's no answer.
+pub const KEEP: u8 = 0
+/// `json` is the new value or the answer.
+pub const REPLACE: u8 = 1
+/// Drop the value.
+pub const DROP: u8 = 2
+/// The plugin failed; `json` says why.
+pub const FAILED: u8 = 3
+/// Nobody answered in time.
+pub const TIMEOUT: u8 = 4
+
+/// A running plugin, as the bus knows it.
+struct Slot {
+    name: String
+    permissions: List<String>
+    /// The points its manifest lists, which are all it may subscribe to.
+    /// An entry ending in `.*` covers every point under that prefix.
+    points: List<String>
+    /// The points it's subscribed to now.
+    subscribed: List<String>
+    jobs: Sender<Job>?
+}
+
+struct Watcher {
+    prefix: String
+    f: fn(String, bool)
+}
+
+const BY_FUNCTION: u8 = 0
+const BY_PLUGIN: u8 = 1
+
+struct Provider {
+    permission: String
+    kind: u8
+    f: fn(Call) -> Reply
+    /// BY_PLUGIN: the plugin's slot.
+    slot: i32
+    /// BY_C: `c_fn(c_ctx, ...)`, from a native plugin through the C ABI.
+    c_fn: u64
+    c_ctx: u64
+}
+
+struct BusState {
+    slots: List<Slot>
+    offers: Map<String, String>
+    providers: Map<String, Provider>
+    permissions: List<Permission>
+    watchers: List<Watcher>
+    /// Points' budgets in milliseconds, from `budget`.
+    budgets: Map<String, u64>
+}
+
+/// A plugin a point goes to.
+struct Target {
+    plugin: String
+    slot: i32
+    jobs: Sender<Job>
+}
+
+/// The plugins a point goes to, and its budget.
+struct Route {
+    targets: List<Target>
+    budget_ms: u64
+}
+
+/// A plugin `filter` or `contributions` asked.
+struct Asked {
+    target: Target
+    /// How long the bus waited for its answer.
+    took: u64
+    /// It answered in time.
+    timely: bool
+    /// The bus waited less than the plugin's limit, since the plugins before
+    /// it used most of the budget.
+    cut: bool
+}
+
+/// What happened at one point for one payload, for `settle`.
+struct Tally {
+    point: String
+    budget_ms: u64
+    asked: List<Asked>
+    /// The plugins left out because the budget was spent.
+    short: List<Target>
+}
+
+/// A plugin `contributions` asked and waits for.
+struct Waiting {
+    target: Target
+    back: Receiver<Answer>
+}
+
+fn unprovided(c: Call) -> Reply {
+    return Reply.Failed("no capability {c.name}")
+}
+
+fn empty_state() -> BusState {
+    return BusState { slots: [], offers: Map(), providers: Map(), permissions: [], watchers: [], budgets: Map() }
+}
+
+/// The bus state for reading, or none before anything was written. Give it
+/// back with `unlock_read` on every path: dropping it would free it.
+fn lock_read() -> Box<BusState>? {
+    unsafe {
+        let at = cinder_bus_read()
+        if at == 0 {
+            cinder_bus_unread()
+            return none
+        }
+        return some(cinder_host_ptr(at).cast<BusState>().to_box())
+    }
+}
+
+fn unlock_read(state: own Box<BusState>) {
+    unsafe {
+        _ = state.into_ptr()
+        cinder_bus_unread()
+    }
+}
+
+fn lock_write() -> Box<BusState> {
+    unsafe {
+        let at = cinder_bus_write()
+        if at == 0 {
+            return Box(empty_state())
+        }
+        return cinder_host_ptr(at).cast<BusState>().to_box()
+    }
+}
+
+fn unlock_write(state: own Box<BusState>) {
+    unsafe {
+        let at = state.into_ptr()
+        cinder_bus_unwrite(u64(at.addr()))
+    }
+}
+
+/// Whether `name` is `<area>.<rest>`, 3 to 128 bytes of ASCII. The area
+/// starts with a letter and has letters, digits, `_` and `-`. The rest
+/// can also have `.`, `:` and `/`, so element ids fit as they are (such as
+/// `element.modal.brand:root/2`), but no empty part between dots and no
+/// dot at the end.
+pub fn valid_name(name: String) -> bool {
+    let n = name.len()
+    if n < 3 or n > 128 {
+        return false
+    }
+    var dot = false
+    var last = ' '
+    for (i, r) in name.runes().enumerate() {
+        let letter = (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z')
+        let digit = r >= '0' and r <= '9'
+        if i == 0 and not letter {
+            return false
+        }
+        if r == '.' {
+            if i + 1 == n or last == '.' {
+                return false
+            }
+            dot = true
+        } else if dot and (r == ':' or r == '/') {
+            // Allowed after the area only.
+        } else if not letter and not digit and r != '_' and r != '-' {
+            return false
+        }
+        last = r
+    }
+    return dot
+}
+
+/// Whether `name` can be offered: a valid name, or a prefix such as
+/// `view.*` or `element.modal.*`.
+fn valid_offer(name: String) -> bool {
+    if name.ends_with(".*") {
+        return valid_name("{name[0..name.len() - 2]}.x")
+    }
+    return valid_name(name)
+}
+
+/// Whether a manifest's `points` let a plugin subscribe to `point`.
+fn listed(points: List<String>, point: String) -> bool {
+    for p in points {
+        if p == point {
+            return true
+        }
+        if p.ends_with(".*") and point.starts_with(p[0..p.len() - 1]) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Tells the watchers of `point` whether it has subscribers now.
+fn notify(point: String) {
+    let state = lock_read() else return
+    var fs = List<fn(String, bool)>()
+    for w in state.value.watchers {
+        if point.starts_with(w.prefix) {
+            fs.push(w.f)
+        }
+    }
+    unlock_read(state)
+    if fs.is_empty() {
+        return
+    }
+    unsafe { cinder_bus_notice(1) }
+    let on = wants(point)
+    for f in fs {
+        f(point.copy(), on)
+    }
+    unsafe { cinder_bus_notice(0) }
+}
+
+fn now_ns() -> u64 {
+    return unsafe { cinder_host_now_ns() }
+}
+
+/// The running plugins subscribed to `point`, in slot order, leaving out
+/// the plugin whose worker this thread is: it can't answer itself.
+fn targets(point: String) -> List<Target> {
+    return route(point).targets
+}
+
+/// `targets`, with the point's budget.
+fn route(point: String) -> Route {
+    var out = Route { targets: [], budget_ms: BUDGET_MS }
+    let index = unsafe { cinder_bus_find(point.as_ptr(), point.len()) }
+    if index < 0 or unsafe { cinder_bus_wanted(index) } == 0 {
+        return out
+    }
+    var words: List<u64> = []
+    for w in 0..4 {
+        words.push(unsafe { cinder_bus_mask(index, w) })
+    }
+    let me = unsafe { cinder_bus_current() }
+    let state = lock_read() else return out
+    for (i, slot) in state.value.slots.enumerate() {
+        if i >= 256 or i32.wrap(i) == me or (words[i / 64] >> u64(i % 64)) & 1 == 0 {
+            continue
+        }
+        if let jobs = slot.jobs {
+            out.targets.push(Target { plugin: slot.name.copy(), slot: i32.wrap(i), jobs: jobs.copy() })
+        }
+    }
+    out.budget_ms = budget_of(state.value, point)
+    unlock_read(state)
+    return out
+}
+
+/// The budget at `point` in milliseconds: its own, else the longest
+/// `<prefix>.*` one covering it, else `UI_BUDGET_MS` at the UI thread's
+/// points, else `BUDGET_MS`.
+fn budget_of(state: BusState, point: String) -> u64 {
+    if not state.budgets.is_empty() {
+        if let ms = state.budgets.find(point) {
+            return ms
+        }
+        var best: u64 = 0
+        var longest: usize = 0
+        for (key, ms) in state.budgets {
+            if key.ends_with(".*") and key.len() > longest and point.starts_with(key[0..key.len() - 1]) {
+                best = ms
+                longest = key.len()
+            }
+        }
+        if longest > 0 {
+            return best
+        }
+    }
+    for prefix in UI_POINTS {
+        if point.starts_with(prefix) {
+            return UI_BUDGET_MS
+        }
+    }
+    return BUDGET_MS
+}
+
+/// Whether to skip `target` at `point` without asking it: it's benched, or
+/// its worker has been on another job for longer than any filter may run,
+/// such as an event handler waiting for a request, so it can't answer soon.
+fn passed_over(target: Target, point: String, now: u64) -> bool {
+    if unsafe { cinder_bus_benched(target.slot, now) } != 0 {
+        unsafe { cinder_bus_skip(target.slot) }
+        return true
+    }
+    let since = unsafe { cinder_bus_busy_since(target.slot) }
+    if since == 0 or now < since + FILTER_MS * MS {
+        return false
+    }
+    unsafe { cinder_bus_skip(target.slot) }
+    if unsafe { cinder_bus_note_due(target.slot, now, NOTE_EVERY_NS) } != 0 {
+        note(target, "warn", "skipped at {point}: busy with another job for {(now - since) / MS} ms")
+    }
+    return true
+}
+
+/// After a point's plugins were asked for one payload: a plugin that
+/// answered in time is in good standing, and one that used its whole limit
+/// without answering has a miss. If the budget ran out before every plugin
+/// had its whole limit, the one that used the most of it has a miss too.
+/// So the slow plugin is benched, wherever it is in the order, and the ones
+/// after it get their turn back.
+fn settle(tally: own Tally) {
+    var spent = not tally.short.is_empty()
+    for a in tally.asked {
+        if a.cut and not a.timely {
+            spent = true
+        }
+    }
+    var hog: i32 = -1
+    var hog_name = String()
+    var most: u64 = 0
+    if spent {
+        for a in tally.asked {
+            if a.took > most {
+                most = a.took
+                hog = a.target.slot
+                hog_name = a.target.plugin.copy()
+            }
+        }
+    }
+    let limit = FILTER_MS.min(tally.budget_ms)
+    for a in tally.asked {
+        if a.timely and a.target.slot != hog {
+            if unsafe { cinder_bus_kept(a.target.slot) } != 0 {
+                note(a.target, "info", "answers in time again at {tally.point}, so it isn't skipped any more")
+            }
+        } else if not a.timely and not a.cut {
+            missed(a.target, "it took over its {limit} ms at {tally.point}")
+        } else if a.target.slot == hog {
+            missed(a.target, "it used {a.took / MS} ms of the {tally.budget_ms} ms all plugins at {tally.point} have, and others were skipped")
+        }
+    }
+    let now = now_ns()
+    for t in tally.short {
+        unsafe { cinder_bus_skip(t.slot) }
+        if unsafe { cinder_bus_note_due(t.slot, now, NOTE_EVERY_NS) } != 0 {
+            note(t, "warn", "skipped at {tally.point}: the plugins before it used the {tally.budget_ms} ms all plugins there have, {hog_name} {most / MS} ms of it")
+        }
+    }
+}
+
+/// Counts a miss for `target`, and when that benches it, tells it why.
+fn missed(target: Target, why: String) {
+    let ns = unsafe { cinder_bus_missed(target.slot, now_ns(), BENCH_AFTER, BENCH_MS * MS, BENCH_MAX_MS * MS) }
+    if ns > 0 {
+        note(target, "warn", "skipped at every point for {ns / MS / 1000} s: {why}")
+    }
+}
+
+/// Sends `target` a JOB_NOTE, unless its queue is full.
+fn note(target: Target, level: str, text: String) {
+    if unsafe { cinder_bus_pending(target.slot, 1) } > QUEUE_LIMIT {
+        _ = unsafe { cinder_bus_pending(target.slot, -1) }
+        return
+    }
+    var to = target.jobs.copy()
+    to.send(Job { kind: JOB_NOTE, name: String(level), json: text.copy(), caller: String(), reply: none, expires: 0, deadline: 0, id: 0 })
+}
+
+/// The worker of the plugin in `slot` began a job (`busy`) or ended it. A
+/// worker that stays on one job longer than any filter may run is skipped
+/// at filters and mount points until it's done.
+pub fn working(slot: i32, busy: bool) {
+    unsafe { cinder_bus_working(slot, if busy { now_ns() } else { 0 }) }
+}
+
+/// The running plugin called `plugin`.
+fn worker(plugin: String) -> Target? {
+    let state = lock_read() else return none
+    var found: Target? = none
+    for (i, slot) in state.value.slots.enumerate() {
+        if slot.name == plugin {
+            if let jobs = slot.jobs {
+                found = some(Target { plugin: slot.name.copy(), slot: i32.wrap(i), jobs: jobs.copy() })
+            }
+        }
+    }
+    unlock_read(state)
+    return found
+}
+
+/// Sends a job to a worker and waits up to `ms` for its answer.
+fn ask(to: own Sender<Job>, slot: i32, kind: u8, name: own String, json: own String, caller: own String, ms: u64) -> Answer {
+    let wait = ms * MS
+    let until = now_ns() + wait
+    var back = send(to, slot, kind, name, json, caller, until, until)
+    let got = unsafe { back.wait_for(wait) }
+    return got ?? Answer { status: TIMEOUT, json: String() }
+}
+
+/// Sends a job that wants an answer, and gives where the answer comes.
+fn send(to: own Sender<Job>, slot: i32, kind: u8, name: own String, json: own String, caller: own String, expires: u64, deadline: u64) -> Receiver<Answer> {
+    let back = Receiver<Answer>()
+    var jobs = to
+    _ = unsafe { cinder_bus_pending(slot, 1) }
+    jobs.send(Job { kind: kind, name: name, json: json, caller: caller, reply: some(back.sender()), expires: expires, deadline: deadline, id: 0 })
+    return back
+}
+
+/// Starts routing to a plugin: gives its slot, or -1 when all 256 are
+/// taken or the name is running already. Slots are handed out lowest
+/// first, so plugins started in order keep that order.
+pub fn attach(name: String, permissions: List<String>, points: List<String>, jobs: own Sender<Job>) -> i32 {
+    var state = lock_write()
+    var at: i32 = -1
+    var live = false
+    for (i, slot) in state.value.slots.enumerate() {
+        if slot.name == name and slot.jobs != none {
+            live = true
+        }
+        if at < 0 and slot.jobs == none {
+            at = i32.wrap(i)
+        }
+    }
+    if live {
+        unlock_write(state)
+        return -1
+    }
+    let entry = Slot { name: name.copy(), permissions: permissions.copy(), points: points.copy(), subscribed: [], jobs: some(jobs) }
+    if at < 0 {
+        if state.value.slots.len() >= 256 {
+            unlock_write(state)
+            return -1
+        }
+        at = i32.wrap(state.value.slots.len())
+        state.value.slots.push(entry)
+    } else {
+        state.value.slots[usize.wrap(at)] = entry
+    }
+    // A slot another plugin had starts with a clean record.
+    unsafe { cinder_bus_health_reset(at) }
+    unlock_write(state)
+    return at
+}
+
+/// Stops routing to the plugin in `slot`: unsubscribes it everywhere and
+/// takes back the capabilities it provided.
+pub fn detach(slot: i32) {
+    unsafe { cinder_bus_clear(slot) }
+    unsafe { cinder_bus_health_reset(slot) }
+    var state = lock_write()
+    var dropped = List<String>()
+    if slot >= 0 and usize.wrap(slot) < state.value.slots.len() {
+        dropped = state.value.slots[usize.wrap(slot)].subscribed.copy()
+        state.value.slots[usize.wrap(slot)] = Slot { name: String(), permissions: [], points: [], subscribed: [], jobs: none }
+        var gone = List<String>()
+        for (key, p) in state.value.providers {
+            if p.kind == BY_PLUGIN and p.slot == slot {
+                gone.push(key.copy())
+            }
+        }
+        for key in gone {
+            _ = state.value.providers.remove(key)
+        }
+    }
+    unlock_write(state)
+    for point in dropped {
+        if not wants(point) {
+            notify(point)
+        }
+    }
+}
+
+/// The permission a plugin needs to subscribe to `point`, if anyone offers
+/// it: its own offer, else the longest `<prefix>.*` offer covering it.
+/// Points named `<Plugin>.<name>` are offered by that running plugin and
+/// need `plugins.<Plugin>`.
+fn point_permission(state: BusState, point: String) -> String? {
+    if let p = state.offers.find(point) {
+        return some(p.copy())
+    }
+    var best: String? = none
+    var longest: usize = 0
+    for (key, p) in state.offers {
+        if key.ends_with(".*") and key.len() > longest and point.starts_with(key[0..key.len() - 1]) {
+            best = some(p.copy())
+            longest = key.len()
+        }
+    }
+    if best != none {
+        return best
+    }
+    let owner = point.split_once(".") else return none
+    for slot in state.slots {
+        if slot.jobs != none and slot.name == owner.0 {
+            return some("plugins.{owner.0}")
+        }
+    }
+    return none
+}
+
+/// Subscribes the plugin in `slot` to `point`. Fails, saying why, unless
+/// someone offers the point, the plugin's manifest lists it, and the
+/// manifest has the permission it needs.
+pub fn subscribe(slot: i32, point: String) ! String {
+    if not valid_name(point) {
+        fail "{point} isn't a point's name"
+    }
+    var state = lock_write()
+    if slot < 0 or usize.wrap(slot) >= state.value.slots.len() or state.value.slots[usize.wrap(slot)].jobs == none {
+        unlock_write(state)
+        fail "the plugin isn't running"
+    }
+    let at = usize.wrap(slot)
+    if let why = refusal(state.value, at, point) {
+        unlock_write(state)
+        fail why
+    }
+    let index = unsafe { cinder_bus_intern(point.as_ptr(), point.len()) }
+    if index < 0 {
+        unlock_write(state)
+        fail "too many points"
+    }
+    let first = unsafe { cinder_bus_wanted(index) } == 0
+    _ = unsafe { cinder_bus_set(index, slot, 1) }
+    if not state.value.slots[at].subscribed.contains(point) {
+        state.value.slots[at].subscribed.push(point.copy())
+    }
+    unlock_write(state)
+    if first {
+        notify(point)
+    }
+}
+
+/// Why the plugin in `slot` may not subscribe to `point`, or none if it may.
+fn refusal(state: BusState, slot: usize, point: String) -> String? {
+    let permission = point_permission(state, point) else return some("nobody offers {point}")
+    if not listed(state.slots[slot].points, point) {
+        return some("the manifest doesn't list the point {point}")
+    }
+    if not permission.is_empty() and not state.slots[slot].permissions.contains(permission) {
+        return some("{point} needs the permission {permission}")
+    }
+    return none
+}
+
+/// Unsubscribes the plugin in `slot` from `point`.
+pub fn unsubscribe(slot: i32, point: String) {
+    let index = unsafe { cinder_bus_find(point.as_ptr(), point.len()) }
+    if index < 0 {
+        return
+    }
+    _ = unsafe { cinder_bus_set(index, slot, 0) }
+    var state = lock_write()
+    if slot >= 0 and usize.wrap(slot) < state.value.slots.len() {
+        let at = usize.wrap(slot)
+        state.value.slots[at].subscribed = state.value.slots[at].subscribed.filter(|p| p != point)
+    }
+    unlock_write(state)
+    if unsafe { cinder_bus_wanted(index) } == 0 {
+        notify(point)
+    }
+}
+
+/// Registers capability `<Plugin>.<name>` for the plugin in `slot`, which
+/// other plugins call with the permission `plugins.<Plugin>`. Refuses a
+/// name someone else provides already, so a plugin can't take over one of
+/// Cinder's capabilities or another plugin's.
+pub fn provide_plugin(slot: i32, name: String) ! String {
+    var state = lock_write()
+    if slot < 0 or usize.wrap(slot) >= state.value.slots.len() {
+        unlock_write(state)
+        fail "the plugin isn't running"
+    }
+    let owner = state.value.slots[usize.wrap(slot)].name.copy()
+    if not valid_name(name) or not name.starts_with("{owner}.") {
+        unlock_write(state)
+        fail "a plugin's capabilities are named {owner}.<name>"
+    }
+    var held = false
+    if let p = state.value.providers.find(name) {
+        held = p.kind != BY_PLUGIN or p.slot != slot
+    }
+    if held {
+        unlock_write(state)
+        fail "{name} is provided already"
+    }
+    state.value.providers.insert(name.copy(), Provider { permission: "plugins.{owner}", kind: BY_PLUGIN, f: unprovided, slot: slot, c_fn: 0, c_ctx: 0 })
+    unlock_write(state)
+}
+
+/// Calls capability `name` for the plugin in `slot`, after checking its
+/// permission.
+pub fn invoke(slot: i32, name: String, json: own String) -> Reply {
+    return match may_call(slot, name) {
+        ok(caller) => dispatch(slot, caller, name, json),
+        err(why) => Reply.Failed(why),
+    }
+}
+
+/// Checks that the plugin in `slot` may call capability `name`, as `invoke`
+/// does, and gives the plugin's name for `call_as`. Fails, saying why, when
+/// nobody provides it, the plugin lacks its permission, or it's the
+/// plugin's own.
+pub fn may_call(slot: i32, name: String) -> String ! String {
+    let state = lock_read() else fail "no capability {name}"
+    if slot < 0 or usize.wrap(slot) >= state.value.slots.len() or state.value.slots[usize.wrap(slot)].jobs == none {
+        unlock_read(state)
+        fail "the plugin isn't running"
+    }
+    let s = state.value.slots[usize.wrap(slot)].copy()
+    var needs: String? = none
+    var own_one = false
+    if let p = state.value.providers.find(name) {
+        needs = some(p.permission.copy())
+        own_one = p.kind == BY_PLUGIN and p.slot == slot
+    }
+    unlock_read(state)
+    let permission = needs else fail "no capability {name}"
+    if own_one {
+        fail "a plugin can't call its own capability"
+    }
+    if not permission.is_empty() and not s.permissions.contains(permission) {
+        fail "{name} needs the permission {permission}"
+    }
+    return s.name
+}
+
+/// Runs capability `name` for plugin `caller` in `slot`, which `may_call`
+/// has checked, on any thread. The host runs the calls a plugin starts with
+/// `host.start` this way, each on a thread of its own.
+pub fn call_as(slot: i32, caller: String, name: String, json: own String) -> Reply {
+    return dispatch(slot, caller.copy(), name, json)
+}
+
+/// Runs a capability for `caller` (slot -1 and "" for Cinder).
+fn dispatch(slot: i32, caller: own String, name: String, json: own String) -> Reply {
+    let state = lock_read() else return Reply.Failed("no capability {name}")
+    var kind: u8 = 255
+    var f: fn(Call) -> Reply = unprovided
+    var target: Sender<Job>? = none
+    var target_slot: i32 = -1
+    if let p = state.value.providers.find(name) {
+        kind = p.kind
+        f = p.f
+        target_slot = p.slot
+        if p.kind == BY_PLUGIN and p.slot >= 0 and usize.wrap(p.slot) < state.value.slots.len() {
+            if let jobs = state.value.slots[usize.wrap(p.slot)].jobs {
+                target = some(jobs.copy())
+            }
+        }
+    }
+    unlock_read(state)
+    if kind == BY_FUNCTION {
+        return f(Call { plugin: caller, name: name.copy(), json: json })
+    }
+    if kind == BY_PLUGIN {
+        if target_slot == slot {
+            return Reply.Failed("a plugin can't call its own capability")
+        }
+        let jobs = target else return Reply.Failed("the plugin providing {name} isn't running")
+        let answer = ask(jobs, target_slot, JOB_CAPABILITY, name.copy(), json, caller, CAPABILITY_MS)
+        return match answer.status {
+            REPLACE => Reply.Done(answer.json),
+            FAILED => Reply.Failed(answer.json),
+            TIMEOUT => Reply.Failed("{name} took too long"),
+            _ => Reply.Failed("{name} gave no answer"),
+        }
+    }
+    return Reply.Failed("no capability {name}")
+}
+
+/// Forgets every slot, offer, capability and added permission, and frees
+/// the bus's state. For tests, and for the host when Cinder stops.
+pub fn reset() {
+    for slot in 0..256 {
+        unsafe { cinder_bus_clear(slot) }
+        unsafe { cinder_bus_health_reset(slot) }
+    }
+    unsafe {
+        let at = cinder_bus_write()
+        if at != 0 {
+            _ = cinder_host_ptr(at).cast<BusState>().to_box()
+        }
+        cinder_bus_unwrite(0)
+    }
+}
+
+/// Marks a job the worker took off its queue, for `QUEUE_LIMIT`.
+pub fn taken(slot: i32) {
+    _ = unsafe { cinder_bus_pending(slot, -1) }
+}
+
+/// Sends `point` and `json` to the running plugin `plugin` alone, whether
+/// it subscribed or not, without waiting: for the host's own events, such
+/// as `settings.changed`. Gives false if it isn't running.
+pub fn tell(plugin: String, point: String, json: own String) -> bool {
+    let target = worker(plugin) else return false
+    var to = target.jobs
+    _ = unsafe { cinder_bus_pending(target.slot, 1) }
+    to.send(Job { kind: JOB_EVENT, name: point.copy(), json: json, caller: String(), reply: none, expires: 0, deadline: 0, id: 0 })
+    return true
+}
+
+/// Asks the running plugin `plugin` to stop. Its worker detaches it.
+pub fn stop(plugin: String) -> bool {
+    let target = worker(plugin) else return false
+    var to = target.jobs
+    to.send(Job { kind: JOB_STOP, name: String(), json: String(), caller: String(), reply: none, expires: 0, deadline: 0, id: 0 })
+    return true
+}
+
+/// The running plugins, in slot order.
+pub fn running() -> List<String> {
+    var out = List<String>()
+    let state = lock_read() else return out
+    for slot in state.value.slots {
+        if slot.jobs != none {
+            out.push(slot.name.copy())
+        }
+    }
+    unlock_read(state)
+    return out
+}
+
+/// Whether the running plugin `plugin` holds `permission`, for an area that
+/// gates part of a plugin's answer (a prop, an op) on top of the point's
+/// own permission. False when it isn't running.
+pub fn holds(plugin: String, permission: String) -> bool {
+    let state = lock_read() else return false
+    var found = false
+    for slot in state.value.slots {
+        if slot.jobs != none and slot.name == plugin {
+            found = permission.is_empty() or slot.permissions.contains(permission)
+        }
+    }
+    unlock_read(state)
+    return found
+}
+
+/// The permissions added with `add_permission`.
+pub fn added_permissions() -> List<Permission> {
+    let state = lock_read() else return []
+    let out = state.value.permissions.copy()
+    unlock_read(state)
+    return out
+}
+
+/// The offered points and the permission each needs, sorted.
+pub fn offered() -> List<(String, String)> {
+    var out = List<(String, String)>()
+    let state = lock_read() else return out
+    for (key, p) in state.value.offers {
+        out.push((key.copy(), p.copy()))
+    }
+    unlock_read(state)
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    return out
+}
+
+/// The capabilities and the permission each needs, sorted.
+pub fn provided() -> List<(String, String)> {
+    var out = List<(String, String)>()
+    let state = lock_read() else return out
+    for (key, p) in state.value.providers {
+        out.push((key.copy(), p.permission.copy()))
+    }
+    unlock_read(state)
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    return out
+}
+
+fn echo_capability(c: Call) -> Reply {
+    return Reply.Done(#"{"plugin":"#{c.plugin}","json":#{c.json}}"#)
+}
+
+@test
+fn names() {
+    for good in ["gateway.receive", "view.message_row", "a.b", "net.http-request", "plugins.Translate", "element.modal.brand:root/2", "element.2fa"] {
+        assert(valid_name(good))
+    }
+    for bad in ["", "ab", "gateway", ".a", "a.", "a..b", "1a.b", "a b.c", "a/b.c", "a:b.c", "é.b", "view.*"] {
+        assert(not valid_name(bad))
+    }
+    assert(not valid_name("x.{"x".repeat(127)}"))
+    assert(valid_offer("view.*") and valid_offer("element.modal.*") and valid_offer("view.x"))
+    assert(not valid_offer(".*") and not valid_offer("*") and not valid_offer("view.**"))
+    assert(listed(["view.*"], "view.Row") and listed(["a.b"], "a.b"))
+    assert(not listed(["view.*"], "views.Row") and not listed(["a.b"], "a.c"))
+}
+
+/// Records each notice as an offer, since a test's `fn` can't reach a
+/// variable.
+fn seen(point: String, on: bool) {
+    let what = if on { "on" } else { "off" }
+    _ = offer("seen.{what}.{point}", "")
+}
+
+fn notices(what: String) -> i32 {
+    var n: i32 = 0
+    for o in offered() {
+        if o.0.starts_with("seen.{what}.") {
+            n += 1
+        }
+    }
+    return n
+}
+
+@test
+fn prefixes_and_watch() ! String {
+    assert(offer("tv.*", ""))
+    assert(offer("tv.locked.*", "tv.unlock"))
+    assert(offer("tv.locked.open", ""))
+    let jobs = Receiver<Job>()
+    let slot = attach("Plug", ["tv.paint"], ["tv.*", "other.x"], jobs.sender())
+    assert(slot >= 0)
+    assert(holds("Plug", "tv.paint") and not holds("Plug", "tv.unlock") and not holds("Other", "tv.paint"))
+    assert(watch("tv.", seen))
+    try subscribe(slot, "tv.Main")
+    assert(wants("tv.Main") and notices("on") == 1)
+    try subscribe(slot, "tv.Main")
+    assert(notices("on") == 1)
+    if let ok = subscribe(slot, "tv.locked.door") {
+        fail "subscribed without the prefix offer's permission"
+    }
+    try subscribe(slot, "tv.locked.open")
+    if let ok = subscribe(slot, "other.x") {
+        fail "subscribed to a point nobody offers"
+    }
+    unsubscribe(slot, "tv.Main")
+    assert(not wants("tv.Main") and notices("off") == 1)
+    try subscribe(slot, "tv.modal.brand:root/2")
+    assert(notices("on") == 3)
+    assert(watch("tv.modal.", seen))
+    assert(notices("on") == 3)
+    detach(slot)
+    assert(not holds("Plug", "tv.paint"))
+    assert(not wants("tv.modal.brand:root/2") and not wants("tv.locked.open"))
+    assert(notices("off") == 3)
+    reset()
+}
+
+@test
+fn plugins_keep_off_other_capabilities() ! String {
+    assert(provide("demo.echo", "", echo_capability))
+    let jobs = Receiver<Job>()
+    let slot = attach("demo", [], [], jobs.sender())
+    assert(slot >= 0)
+    if let ok = provide_plugin(slot, "demo.echo") {
+        fail "a plugin took over a capability Cinder provides"
+    }
+    try provide_plugin(slot, "demo.own")
+    try provide_plugin(slot, "demo.own")
+    assert(provided().any(|p| p.0 == "demo.own" and p.1 == "plugins.demo"))
+    assert(provided().any(|p| p.0 == "demo.echo" and p.1 == ""))
+    detach(slot)
+    assert(try call("demo.echo", "[1]") == #"{"plugin":"","json":[1]}"#)
+    assert(not provided().any(|p| p.0 == "demo.own"))
+    reset()
+}
+
+@test
+fn checks_apart_from_calls() ! String {
+    assert(provide("test.echo", "test.read", echo_capability))
+    let jobs = Receiver<Job>()
+    let slot = attach("Reader", ["test.read"], [], jobs.sender())
+    let other = attach("Other", [], [], jobs.sender())
+    assert(slot >= 0 and other >= 0)
+    assert(try may_call(slot, "test.echo") == "Reader")
+    if let ok(_) = may_call(other, "test.echo") {
+        fail "may call without the permission"
+    }
+    if let ok(_) = may_call(slot, "test.none") {
+        fail "may call a capability nobody provides"
+    }
+    try provide_plugin(slot, "Reader.own")
+    if let ok(_) = may_call(slot, "Reader.own") {
+        fail "may call its own capability"
+    }
+    if let Done(out) = call_as(slot, "Reader", "test.echo", "[2]") {
+        assert(out == #"{"plugin":"Reader","json":[2]}"#)
+    } else {
+        fail "call_as failed"
+    }
+    detach(slot)
+    if let ok(_) = may_call(slot, "test.echo") {
+        fail "may call from a slot that stopped"
+    }
+    detach(other)
+    reset()
+}
+
+@test
+fn nothing_subscribed() {
+    assert(not wants("test.nobody"))
+    assert(filter("test.nobody", #"{"a":1}"#) == some(String(#"{"a":1}"#)))
+    emit("test.nobody", "[]")
+    assert(contributions("test.nobody", "[]").is_empty())
+    assert(ui_event("Nobody", "click", "[]") == none)
+}
+
+@test
+fn capabilities_and_offers() ! String {
+    assert(provide("test.echo", "", echo_capability))
+    assert(not provide("echo", "", echo_capability))
+    assert(not provide("test.echo", "bad", echo_capability))
+    assert(try call("test.echo", "[1]") == #"{"plugin":"","json":[1]}"#)
+    if let ok(_) = call("test.missing", "[]") {
+        fail "called a capability nobody provides"
+    }
+    assert(offer("test.point", "test.read"))
+    assert(not offer("point", ""))
+    assert(offered().any(|o| o.0 == "test.point" and o.1 == "test.read"))
+    assert(provided().any(|p| p.0 == "test.echo" and p.1 == ""))
+    assert(add_permission("test.read", "Read tests", Risk.Low))
+    assert(add_permission("test.read", "Read the tests", Risk.Medium))
+    assert(not add_permission("test", "x", Risk.Low))
+    let added = added_permissions().filter(|p| p.name == "test.read")
+    assert(added.len() == 1 and added[0].description == "Read the tests")
+    reset()
+    assert(provided().is_empty())
+}
+
+/// A stand-in plugin for the budget tests. Its payloads are text such as
+/// `A=40 B=0|A`: before `|`, how many milliseconds each plugin takes (0 if
+/// it isn't named); after it, who has answered so far. It takes its time,
+/// no longer than the job's own deadline, as the host would, then adds its
+/// name. At a mount point it answers with its name as a JSON string. Notes
+/// go to `notes` as "<name> <level> <text>".
+struct Sleeper {
+    name: String
+    slot: i32
+    jobs: Receiver<Job>
+    notes: Sender<String>
+}
+
+impl Task for Sleeper {
+    fn run(own self) {
+        var jobs = self.jobs
+        var notes = self.notes
+        while let job = jobs.wait() {
+            taken(self.slot)
+            if job.kind == JOB_STOP {
+                return
+            }
+            if job.kind == JOB_NOTE {
+                notes.send("{self.name} {job.name} {job.json}")
+                continue
+            }
+            let start = now_ns()
+            let to = job.reply else continue
+            if job.expires != 0 and start >= job.expires {
+                continue
+            }
+            let until = if job.deadline > job.expires { job.deadline } else { job.expires }
+            let want = start + delay(job.json, self.name) * MS
+            var back = to.copy()
+            if want > until {
+                unsafe { sleep(until - start) }
+                back.send(Answer { status: TIMEOUT, json: String() })
+                continue
+            }
+            unsafe { sleep(want - start) }
+            if job.kind == JOB_RENDER {
+                back.send(Answer { status: REPLACE, json: "\"{self.name}\"" })
+            } else {
+                let sep = if job.json.ends_with("|") { "" } else { "," }
+                back.send(Answer { status: REPLACE, json: "{job.json}{sep}{self.name}" })
+            }
+        }
+    }
+}
+
+/// How many milliseconds `name` takes for a Sleeper payload.
+fn delay(payload: String, name: String) -> u64 {
+    let (head, _) = payload.split_once("|") ?? (payload.copy(), String())
+    for part in head.split(" ") {
+        if let (who, ms) = part.split_once("=") {
+            if who == name {
+                return u64.parse(ms) ?? 0
+            }
+        }
+    }
+    return 0
+}
+
+/// Who answered a Sleeper payload, as "A,B".
+fn answered(payload: String) -> String {
+    let (_, tail) = payload.split_once("|") ?? (String(), String())
+    return tail
+}
+
+/// Starts a Sleeper per name, subscribed to `points`. Gives their slots and
+/// threads.
+fn sleepers(who: List<String>, points: List<String>, notes: Sender<String>) -> List<(i32, Thread)> ! String {
+    var out = List<(i32, Thread)>()
+    for name in who {
+        let jobs = Receiver<Job>()
+        let slot = attach(name, [], points.copy(), jobs.sender())
+        if slot < 0 {
+            fail "no slot for {name}"
+        }
+        for p in points {
+            try subscribe(slot, p)
+        }
+        out.push((slot, unsafe { Thread.spawn(Sleeper { name: name.copy(), slot: slot, jobs: jobs, notes: notes.copy() }) }))
+    }
+    return out
+}
+
+fn stop_sleepers(started: own List<(i32, Thread)>) {
+    var all = started
+    while let (slot, t) = all.pop() {
+        let to = worker_jobs(slot)
+        if let s = to {
+            var jobs = s
+            jobs.send(Job { kind: JOB_STOP, name: String(), json: String(), caller: String(), reply: none, expires: 0, deadline: 0, id: 0 })
+        }
+        t.join()
+        detach(slot)
+    }
+}
+
+fn worker_jobs(slot: i32) -> Sender<Job>? {
+    let state = lock_read() else return none
+    var out: Sender<Job>? = none
+    if slot >= 0 and usize.wrap(slot) < state.value.slots.len() {
+        if let jobs = state.value.slots[usize.wrap(slot)].jobs {
+            out = some(jobs.copy())
+        }
+    }
+    unlock_read(state)
+    return out
+}
+
+/// Runs `payload` through `point`, giving who answered and how many
+/// milliseconds it took.
+fn timed_filter(point: String, payload: String) -> (String, u64) {
+    let t0 = now_ns()
+    let out = filter(point, payload.copy()) ?? String("dropped|")
+    return (answered(out), (now_ns() - t0) / MS)
+}
+
+/// The notes that come within `ms`, up to `n` of them.
+fn notes_within(notes: mut Receiver<String>, n: usize, ms: u64) -> List<String> {
+    var out = List<String>()
+    let until = now_ns() + ms * MS
+    while out.len() < n {
+        let now = now_ns()
+        if now >= until {
+            break
+        }
+        let got = unsafe { notes.wait_for(until - now) } else break
+        out.push(got)
+    }
+    return out
+}
+
+@test
+fn budget_caps_the_total() ! String {
+    assert(offer("slow.*", ""))
+    assert(budget("slow.point", 100))
+    assert(not budget("slow.point", 0) and not budget("slow.point", 1001) and not budget("slow", 10))
+    var notes = Receiver<String>()
+    let started = try sleepers(["A", "B", "C", "D", "E"], ["slow.point"], notes.sender())
+    // A takes 45 ms and B 35. C has 20 ms left, so the bus stops waiting
+    // for it early, and D and E are skipped. A used the most of the budget.
+    let slow = "A=45 B=35 C=40 D=0 E=0|"
+    for round in 0..3 {
+        let (who, ms) = timed_filter("slow.point", slow)
+        assert(who == "A,B", "round {round}: {who} answered")
+        assert(ms >= 95 and ms < 130, "round {round} took {ms} ms")
+    }
+    let a = health("A") ?? panic("A isn't running")
+    let c = health("C") ?? panic("C isn't running")
+    let d = health("D") ?? panic("D isn't running")
+    assert(a.benched and a.benches == 1 and a.misses == 3)
+    assert(c.misses == 0 and not c.benched, "C was only cut short")
+    assert(d.skipped == 3 and not d.benched)
+    assert(trouble("A") == "Too slow: skipped for now" and trouble("D") == "")
+    let said = notes_within(mut notes, 3, 1000)
+    assert(said.any(|n| n.starts_with("D warn skipped at slow.point") and n.contains("A 45 ms")), "{said}")
+    assert(said.any(|n| n.starts_with("E warn skipped at slow.point")), "{said}")
+    assert(said.any(|n| n.starts_with("A warn skipped at every point for 1 s: it used")), "{said}")
+
+    // With A benched, the ones after it get their turn, and the total stays
+    // in the budget.
+    let (who, ms) = timed_filter("slow.point", slow)
+    assert(who == "B,C,D,E", "{who} answered")
+    assert(ms < 100, "took {ms} ms")
+
+    // A gets fast. Once its bench is over it's asked again, and it's back.
+    unsafe { sleep(1050 * MS) }
+    let (back, quick) = timed_filter("slow.point", "A=0 B=0 C=0 D=0 E=0|")
+    assert(back == "A,B,C,D,E" and quick < 20, "{back} in {quick} ms")
+    let again = health("A") ?? panic("A isn't running")
+    assert(not again.benched and again.misses == 0 and again.benches == 1)
+    assert(trouble("A") == "Was too slow once since Discord started")
+    let later = notes_within(mut notes, 1, 1000)
+    assert(later.any(|n| n.starts_with("A info answers in time again at slow.point")), "{later}")
+    stop_sleepers(started)
+    reset()
+}
+
+@test
+fn hung_plugins_are_benched() ! String {
+    assert(offer("slow.*", ""))
+    assert(offer("keys.*", ""))
+    var notes = Receiver<String>()
+    let started = try sleepers(["H", "G"], ["slow.hang", "keys.test"], notes.sender())
+    // On the UI thread's points the budget is UI_BUDGET_MS, so H has 30 ms
+    // there, not FILTER_MS, and leaves nothing for G.
+    let (first, ui_ms) = timed_filter("keys.test", "H=500|")
+    assert(first == "" and ui_ms >= 29 and ui_ms < 45, "{first} in {ui_ms} ms")
+    assert((health("G") ?? panic("G isn't running")).skipped == 1)
+    // Elsewhere it has FILTER_MS, and G after it still answers.
+    for _ in 0..2 {
+        let (who, ms) = timed_filter("slow.hang", "H=500|")
+        assert(who == "G" and ms >= 49 and ms < 70, "{who} in {ms} ms")
+    }
+    let h = health("H") ?? panic("H isn't running")
+    assert(h.benched and h.benches == 1)
+    assert((health("G") ?? panic("G isn't running")).misses == 0)
+    // Benched, it costs nothing.
+    let (who, ms) = timed_filter("keys.test", "H=500|")
+    assert(who == "G" and ms < 10, "{who} in {ms} ms")
+    // Still hung when asked again: benched twice as long.
+    unsafe { sleep(1050 * MS) }
+    _ = timed_filter("slow.hang", "H=500|")
+    assert((health("H") ?? panic("H isn't running")).benches == 2)
+    let said = notes_within(mut notes, 3, 1000)
+    assert(said.any(|n| n.starts_with("G warn skipped at keys.test: the plugins before it used the 30 ms")), "{said}")
+    assert(said.any(|n| n.starts_with("H warn skipped at every point for 1 s: it took over its 50 ms at slow.hang")), "{said}")
+    assert(said.any(|n| n.starts_with("H warn skipped at every point for 2 s")), "{said}")
+    stop_sleepers(started)
+    reset()
+}
+
+@test
+fn mount_points_ask_at_once() ! String {
+    assert(offer("slow.*", ""))
+    let notes = Receiver<String>()
+    let started = try sleepers(["P", "Q", "R", "S"], ["slow.mount"], notes.sender())
+    // One at a time this would take 120 ms.
+    let t0 = now_ns()
+    let all = contributions("slow.mount", "P=30 Q=30 R=30 S=30|")
+    let ms = (now_ns() - t0) / MS
+    assert(all.len() == 4 and ms < 50, "{all.len()} in {ms} ms")
+    assert(all[0].plugin == "P" and all[3].plugin == "S" and all[0].tree == "\"P\"")
+    // One that hangs costs its own limit, not the others' answers.
+    let t1 = now_ns()
+    let some_of = contributions("slow.mount", "P=0 Q=500 R=0 S=0|")
+    let ms2 = (now_ns() - t1) / MS
+    assert(some_of.len() == 3 and ms2 >= 49 and ms2 < 70, "{some_of.len()} in {ms2} ms")
+    assert((health("Q") ?? panic("Q isn't running")).misses == 1)
+    stop_sleepers(started)
+    reset()
+}
+
+@test
+fn busy_workers_are_skipped() ! String {
+    assert(offer("slow.*", ""))
+    var notes = Receiver<String>()
+    let started = try sleepers(["W"], ["slow.busy"], notes.sender())
+    let slot = started[0].0
+    // Its worker has been on one job for longer than any filter may run.
+    working(slot, true)
+    unsafe { sleep(60 * MS) }
+    let (who, ms) = timed_filter("slow.busy", "W=0|")
+    assert(who == "" and ms < 10, "{who} in {ms} ms")
+    let w = health("W") ?? panic("W isn't running")
+    assert(w.skipped == 1 and w.misses == 0 and not w.benched)
+    let said = notes_within(mut notes, 1, 1000)
+    assert(said.any(|n| n.starts_with("W warn skipped at slow.busy: busy with another job")), "{said}")
+    working(slot, false)
+    let (after, _) = timed_filter("slow.busy", "W=0|")
+    assert(after == "W")
+    stop_sleepers(started)
+    reset()
+}

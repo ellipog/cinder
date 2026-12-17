@@ -1,0 +1,1492 @@
+module native.store_page
+
+// Cinder's two settings pages while Discord runs: what they show, kept at
+// an address only the main thread uses, and what their controls do. Store
+// commands, the update check and Cinder's own update run Cinder's tool on a
+// thread of their own, which hands what it found back to the main thread.
+// native/settings_model.calx makes the pages' models and
+// native/settings_pages.calx draws them. Where this build of Discord lacks
+// a piece the pages need, the store shows as rows on Cinder's older page.
+import manifest.{Setting, native_plugins, plugins_v3}
+import native.app.{END_ENTER, END_ESCAPE, FIELD_PLUGINS, FIELD_SETTING, MODAL_PLUGINS, field_blur, field_drawn, field_finished, field_focus, field_set, field_take, field_text, modal_close, modal_drawn, modal_open}
+import native.bus
+import native.config.{config_dir, plugin_on, set_switch, switch_value}
+import native.discord.{Element, Scratch, Text, poke_u8}
+import native.experiments_page.{experiments_summary}
+import native.dispatch.{MainPoster, main_poster}
+import native.hook.{peek}
+import native.host_perms
+import native.native_plugins.{RESTART_TO_START, RESTART_TO_UNLOAD, native_list}
+import native.settings.{Control, Row}
+import native.settings_kit.{CRITICAL, Kit, PRIMARY, SECONDARY}
+import native.setting_values.{setting_now, setting_text, stepped, toggle_pick, with_item, without_item}
+import native.settings_model.{Checked, Folder, Listed, Listing, Local, Submission, asks_first, command_words, detail_of, dev_cards, experiment_counts, installed_cards, phoenix_build, read_check, read_folders, read_listing, read_pending, read_version, restart_tool, review_queue, search_cards, search_reviews, short, store_cards, tilde, update_count}
+import native.settings_pages.{ABOUT, ACTIONS, DEVELOPMENT, DISCOVER, Home, INSTALLED, Plugins, REVIEW, SETTINGS, UPDATE_AVAILABLE, UPDATE_CHECKING, UPDATE_LATEST, UPDATE_READY, UPDATE_UNKNOWN, UPDATE_UPDATING, Ui, home_page, home_state, plugins_layered, plugins_page}
+import native.theme_file.{theme_only, with_themes}
+import native.ui_mount.{draw_settings_page}
+import native.views.{draw_layer, layers_drawn, want_layer}
+import std.env.{variable}
+import std.fs.{append_text, exists, make_dir_all, read_link, read_text, remove_file, write_text}
+import std.json.{Json, parse as json_parse}
+import std.process.{Command, Stdio, attach}
+import std.thread.{Task, sleep}
+import std.toml.{Toml, parse}
+import native.media_clip.{set_clip_text}
+import native.settings_model.{with_share}
+import native.share_link.{share_url}
+
+extern "C" fn cinder_ptr(addr: u64) -> *u8
+extern "C" fn getpid() -> i32
+
+/// Button indices from here up are the pages' commands.
+pub const STORE_BUTTONS: u64 = ACTIONS
+
+/// The longest one store command may run: an approve refreshes, fetches
+/// the pending list and posts the index.
+const COMMAND_MS: u64 = 180000
+/// The longest Cinder's own update may run: it downloads a release.
+const UPDATE_MS: u64 = 900000
+/// The longest a plugin's manifest read here may be.
+const MANIFEST_BYTES: usize = 16384
+/// How long the page waits before it looks again for the experiments'
+/// counts, and how many times it looks.
+const RECOUNT_NS: u64 = 1000000000
+const RECOUNTS: u8 = 10
+
+/// Drawing a plugin's dialog over the whole window: not tried yet this
+/// run, tried until a layer has drawn, working, or not done this run.
+const LAYER_UNTRIED: u8 = 0
+const LAYER_TRYING: u8 = 1
+const LAYER_ON: u8 = 2
+const LAYER_OFF: u8 = 3
+/// Renders in a row that drew no layer before the dialog goes back in its
+/// page.
+const LAYER_MISSES: u8 = 3
+
+/// What a job does.
+const FIRST: u8 = 0
+const STORE: u8 = 1
+const CHECK: u8 = 2
+const UPDATE: u8 = 3
+const RECOUNT: u8 = 4
+/// Copies a plugin's share link, `what` being its name.
+const SHARE: u8 = 5
+
+/// What a job found, for the main thread.
+struct Report {
+    listing: Listing?
+    submissions: List<Submission>?
+    folders: List<Folder>?
+    /// Cinder's version, or empty when the job didn't ask.
+    version: String
+    check: Checked?
+    /// Cinder's own update ended, and whether this was the latest already.
+    updated: bool
+    latest_already: bool
+    /// What went wrong with the check or the update, or empty.
+    update_problem: String
+    /// What went wrong with a store command, as a sentence and a detail.
+    problem: String
+    detail: String
+    /// A store command ended.
+    done: bool
+    /// It changed the installed plugins.
+    changed: bool
+    /// A wait for the experiments' counts ended.
+    recounted: bool
+    /// The plugin whose share link was copied, or empty.
+    shared: String
+}
+
+fn report() -> Report {
+    return Report { listing: none, submissions: none, folders: none, version: String(), check: none, updated: false, latest_already: false, update_problem: String(), problem: String(), detail: String(), done: false, changed: false, recounted: false, shared: String() }
+}
+
+/// What one click, or opening the pages, runs.
+struct Job {
+    kind: u8
+    /// The tool's words, or empty for none.
+    action: List<String>
+    /// What's said while it runs.
+    what: String
+    refresh: bool
+    list: bool
+    pending: bool
+    folders: bool
+    changes: bool
+    to_page: Sender<Report>
+    poster: MainPoster?
+    entity: u64
+    log: String
+}
+
+/// What the pages show and the commands their controls run.
+pub struct StorePage {
+    log: String
+    ui: Ui
+    listing: Listing
+    listed: bool
+    submissions: List<Submission>
+    folders: List<Folder>
+    locals: List<Local>
+    /// The installed plugins need reading again.
+    stale: bool
+    /// What switching a plugin said, by plugin.
+    said: Map<String, String>
+    tab: u8
+    /// The plugin waiting for a yes to go on, or empty.
+    confirm: String
+    /// The plugin whose dialog is open, or empty, and the tab it shows.
+    open: String
+    open_tab: u8
+    /// native/app.calx keeps the dialog too, so Escape closes it.
+    modal_live: bool
+    /// Drawing the dialog over the whole window: LAYER_UNTRIED, LAYER_TRYING
+    /// until a layer has drawn, LAYER_ON or LAYER_OFF.
+    layer: u8
+    /// A file that's there while it's tried. Still there when Discord
+    /// starts, it crashed Discord, and the dialog stays in its page.
+    layer_marker: String
+    /// Whether views holds what drawing over the window takes; whether the
+    /// last render drew the dialog over the window, the layers drawn by
+    /// then, and the renders in a row since that drew none.
+    layer_wanted: bool
+    layer_last: bool
+    layer_seen: u64
+    layer_misses: u8
+    /// The open plugin's settings, as settings.get gave them, once it has.
+    values: Json
+    values_ready: bool
+    /// The setting being typed in, or empty; `keys` when its field waits
+    /// for a shortcut.
+    editing: String
+    keys: bool
+    /// Why the last change to a setting wasn't saved, or empty.
+    setting_problem: String
+    problem: String
+    detail: String
+    /// What store command is running, as the page says it, or empty.
+    busy: String
+    started: bool
+    changed: bool
+    update: u8
+    latest: String
+    notes: List<String>
+    update_problem: String
+    version: String
+    phoenix: String
+    /// Where the settings host keeps the page it shows, as drawn last.
+    nav: u64
+    /// The numbers of Cinder's, the Plugins and the Experiments pages there.
+    pages: (u64, u64, u64)
+    /// How many times the page has waited for the experiments' counts, and
+    /// whether it's waiting now.
+    recounts: u8
+    recounting: bool
+    /// The plugin whose share link was just copied, or empty.
+    shared: String
+    reports: Receiver<Report>
+    to_page: Sender<Report>
+}
+
+fn note(log: String, line: String) {
+    if let err(_) = append_text(log, "{line}\n") {
+        return
+    }
+}
+
+/// Whether Cinder checks for its updates when Discord starts.
+fn check_on_start() -> bool {
+    return switch_value("cinder", "check_updates") ?? true
+}
+
+/// Whether the pages draw dark. Cinder doesn't know which of Discord's
+/// themes is on yet (native/theme.calx knows each theme's colours, not
+/// which one shows), so they draw light.
+fn page_dark() -> bool {
+    return false
+}
+
+/// The Experiments row's counts: how many experiments are on, and how many
+/// are overridden, from the experiments page, or none before it has read
+/// the list.
+fn experiments_counts() -> (u64, u64)? {
+    return experiment_counts(experiments_summary())
+}
+
+/// The pages' side of Cinder, at the address it gives. Starts the update
+/// check when it's on.
+pub fn make_store_page(log: own String, layer_marker: own String) -> u64 ! String {
+    let reports = Receiver<Report>()
+    let to_page = reports.sender()
+    let exe = match read_link("/proc/self/exe") {
+        ok(l) => if let link = l { link.target } else { String() },
+        err(_) => String(),
+    }
+    var page = StorePage {
+        log: log.copy(),
+        ui: try Ui.new(log.copy()),
+        listing: Listing { plugins: [], url: String(), admin: false },
+        listed: false,
+        submissions: [],
+        folders: [],
+        locals: [],
+        stale: true,
+        said: Map(),
+        tab: INSTALLED,
+        confirm: String(),
+        open: String(),
+        open_tab: ABOUT,
+        modal_live: false,
+        layer: LAYER_UNTRIED,
+        layer_marker: layer_marker.copy(),
+        layer_wanted: false,
+        layer_last: false,
+        layer_seen: 0,
+        layer_misses: 0,
+        values: Json.Null,
+        values_ready: false,
+        editing: String(),
+        keys: false,
+        setting_problem: String(),
+        problem: String(),
+        detail: String(),
+        busy: String(),
+        started: false,
+        changed: false,
+        update: UPDATE_UNKNOWN,
+        latest: String(),
+        notes: [],
+        update_problem: String(),
+        version: String(),
+        phoenix: phoenix_build(exe),
+        nav: 0,
+        pages: (0, 0, 0),
+        recounts: 0,
+        recounting: false,
+        shared: String(),
+        reports: reports,
+        to_page: to_page,
+    }
+    if check_on_start() {
+        page.update = UPDATE_CHECKING
+        // No poster yet: the page takes the answer when it's first drawn.
+        start(page, job(CHECK, String("Checking"), page.to_page.copy(), none, 0, log.copy()))
+    }
+    unsafe {
+        let p = Box(page).into_ptr()
+        return u64(p.addr())
+    }
+}
+
+/// Static text for `s`, kept with the pages' texts.
+pub fn store_text(addr: u64, s: String) -> Text {
+    unsafe {
+        var b = cinder_ptr(addr).cast<StorePage>().to_box()
+        let t = b.value.ui.t(s)
+        _ = b.into_ptr()
+        return t
+    }
+}
+
+/// Takes what finished jobs found, and starts the first load when a page
+/// is first shown. Call it on the main thread while a page is drawn, with
+/// the App that draws it. Gives whether the installed plugins changed.
+pub fn store_update(addr: u64, dispatch: u64, app: u64, notify: u64, entity: u64) -> bool {
+    unsafe {
+        var b = cinder_ptr(addr).cast<StorePage>().to_box()
+        while let r = b.value.reports.next() {
+            apply(mut b.value, r)
+        }
+        // A setting's field let go by a key: Enter saves what's typed, and
+        // Escape leaves the setting as it was. A list's field stays, empty,
+        // for the next item.
+        if not b.value.editing.is_empty() {
+            let end = field_finished(FIELD_SETTING)
+            if end == END_ENTER {
+                if save_edit(mut b.value) {
+                    field_set(FIELD_SETTING, String())
+                    field_take(FIELD_SETTING, entity, none, false)
+                } else {
+                    b.value.editing = String()
+                }
+            } else if end == END_ESCAPE {
+                b.value.editing = String()
+            }
+        }
+        if not b.value.started {
+            b.value.started = true
+            // A poster is found only inside an update, where the App's cell is
+            // borrowed; anywhere else the first load is taken at the next draw.
+            let poster = if app != 0 and peek(app - 8) == u64.MAX { main_poster(dispatch, app, notify) } else { none }
+            b.value.busy = "Refreshing"
+            var first = job(FIRST, String("Refreshing"), b.value.to_page.copy(), poster, entity, b.value.log.copy())
+            first.refresh = true
+            first.list = true
+            first.pending = true
+            first.folders = true
+            start(b.value, first)
+        }
+        // The experiments page reads its list in the background and draws
+        // only itself again, so this page looks for the counts again later.
+        if not b.value.recounting and b.value.recounts < RECOUNTS and experiments_counts() == none {
+            if app != 0 and peek(app - 8) == u64.MAX {
+                if let p = main_poster(dispatch, app, notify) {
+                    b.value.recounting = true
+                    b.value.recounts += 1
+                    start(b.value, job(RECOUNT, String(), b.value.to_page.copy(), some(p), entity, b.value.log.copy()))
+                }
+            }
+        }
+        let changed = b.value.changed
+        b.value.changed = false
+        _ = b.into_ptr()
+        return changed
+    }
+}
+
+fn apply(page: mut StorePage, r: own Report) {
+    if not r.shared.is_empty() {
+        page.shared = r.shared.copy()
+    }
+    if let l = r.listing {
+        page.listing = l.copy()
+        page.listed = true
+    }
+    if let subs = r.submissions {
+        page.submissions = subs.copy()
+    }
+    if let f = r.folders {
+        page.folders = f.copy()
+    }
+    if not r.version.is_empty() {
+        page.version = r.version.copy()
+    }
+    if let c = r.check {
+        page.latest = c.latest.copy()
+        page.notes = c.notes.copy()
+        page.update = if c.update { UPDATE_AVAILABLE } else { UPDATE_LATEST }
+        if page.version.is_empty() {
+            page.version = c.current.copy()
+        }
+    }
+    if r.updated {
+        page.update = if r.latest_already { UPDATE_LATEST } else { UPDATE_READY }
+    }
+    if not r.update_problem.is_empty() {
+        page.update_problem = r.update_problem.copy()
+        if page.update == UPDATE_CHECKING {
+            page.update = UPDATE_UNKNOWN
+        }
+        if page.update == UPDATE_UPDATING {
+            page.update = UPDATE_AVAILABLE
+        }
+    }
+    if not r.problem.is_empty() {
+        page.problem = r.problem.copy()
+        page.detail = r.detail.copy()
+    }
+    if r.changed {
+        page.changed = true
+        page.stale = true
+    }
+    if r.done {
+        page.busy = String()
+    }
+    if r.recounted {
+        page.recounting = false
+    }
+}
+
+fn job(kind: u8, what: own String, to_page: own Sender<Report>, poster: own MainPoster?, entity: u64, log: own String) -> Job {
+    return Job { kind: kind, action: [], what: what, refresh: false, list: false, pending: false, folders: false, changes: false, to_page: to_page, poster: poster, entity: entity, log: log }
+}
+
+fn start(page: StorePage, j: own Job) {
+    if j.kind != RECOUNT {
+        note(page.log.copy(), "settings: {if j.action.is_empty() { j.what.copy() } else { j.action.join(" ") }}")
+    }
+    _ = unsafe { Thread.spawn(j) }
+}
+
+/// Whether the store's rows show plugin `name`, with its switch.
+pub fn store_shows(addr: u64, name: String) -> bool {
+    unsafe {
+        let b = cinder_ptr(addr).cast<StorePage>().to_box()
+        let shown = b.value.listing.plugins.any(|p| p.name == name and not p.installed.is_empty())
+        _ = b.into_ptr()
+        return shown
+    }
+}
+
+// Drawing.
+
+/// Draws Cinder's page, or the Plugins page when `plugins`, into the
+/// `AnyElement` at `out`. `nav` is where the settings host keeps the page
+/// it shows; `state` is what Cinder's click handler gets.
+pub fn store_draw(addr: u64, k: Kit, plugins: bool, nav: u64, state: u64, entity: u64, app: u64, out: u64) {
+    unsafe {
+        var b = cinder_ptr(addr).cast<StorePage>().to_box()
+        b.value.ui.state = state
+        b.value.ui.vtable = k.st.button_vtable
+        b.value.nav = nav
+        b.value.pages = (k.st.page, k.st.plugins_page, k.st.experiments_page)
+        if b.value.stale {
+            b.value.locals = read_locals(b.value.said.copy())
+            b.value.stale = false
+        }
+        let e = if plugins { draw_plugins(mut b.value, k, entity, app) } else { draw_home(mut b.value, k) }
+        e.write(out)
+        _ = b.into_ptr()
+    }
+}
+
+fn draw_home(page: mut StorePage, k: Kit) -> Element {
+    let st = home_state(page.update, page.latest.copy(), page.phoenix.copy(), true)
+    var on: u64 = 0
+    for l in page.locals {
+        if l.on {
+            on += 1
+        }
+    }
+    let counts = experiments_counts()
+    let home = Home {
+        dark: page_dark(),
+        look: st.0,
+        version: page.version.copy(),
+        status: st.1,
+        problem: page.update_problem.copy(),
+        update: st.2,
+        update_off: st.3,
+        notes_title: if page.latest.is_empty() { String("What's new") } else { "What's new in {page.latest}" },
+        notes: page.notes.copy(),
+        installed: u64(page.locals.len()),
+        on: on,
+        updates: update_count(page.listing.plugins.copy()),
+        experiments_on: if let c = counts { some(c.0) } else { none },
+        experiments_overridden: if let c = counts { c.1 } else { 0 },
+        check_on_start: check_on_start(),
+        folder: tilde("{config_dir()}/plugins", variable("HOME") ?? String()),
+    }
+    return home_page(k, mut page.ui, home)
+}
+
+fn draw_plugins(page: mut StorePage, k: Kit, entity: u64, app: u64) -> Element {
+    // Escape closes the dialog, and so does its page going, in native/app.calx.
+    if not page.open.is_empty() and page.modal_live and not modal_drawn(MODAL_PLUGINS) {
+        close_dialog(mut page)
+    }
+    // A setting's field that lost the keyboard some other way.
+    let (edit_focused, edit_caret) = field_drawn(FIELD_SETTING)
+    if not page.editing.is_empty() and not edit_focused {
+        page.editing = String()
+    }
+    var p = Plugins {
+        dark: page_dark(),
+        tab: page.tab,
+        installed: u64(page.locals.len()),
+        reviews: u64(page.submissions.len()),
+        show_review: page.listing.admin,
+        show_dev: not page.folders.is_empty(),
+        updates: update_count(page.listing.plugins.copy()),
+        restart: page.locals.any(|l| waits_for_restart(l)),
+        busy: page.busy.copy(),
+        problem: page.problem.copy(),
+        detail: page.detail.copy(),
+        cards: [],
+        store: [],
+        queue: [],
+        empty: String(),
+        store_empty: String(),
+        query: String(),
+        focused: false,
+        caret: false,
+        fold_installed: switch_value("cinder", "fold_installed") ?? false,
+        fold_store: switch_value("cinder", "fold_store") ?? false,
+        dialog: none,
+        dialog_tab: page.open_tab,
+        values: page.values.copy(),
+        values_ready: page.values_ready,
+        editing: page.editing.copy(),
+        edit_text: if page.editing.is_empty() { String() } else { field_text(FIELD_SETTING) },
+        edit_focused: edit_focused,
+        edit_caret: edit_caret,
+        setting_problem: page.setting_problem.copy(),
+    }
+    // A tab that's gone, and Discover, which is part of it now, show the
+    // Plugins tab.
+    if (p.tab == REVIEW and not p.show_review) or (p.tab == DEVELOPMENT and not p.show_dev) or p.tab == DISCOVER {
+        p.tab = INSTALLED
+        page.tab = INSTALLED
+    }
+    // The search shows on every tab and narrows what it lists.
+    let (focused, caret) = field_drawn(FIELD_PLUGINS)
+    p.query = field_text(FIELD_PLUGINS)
+    p.focused = focused
+    p.caret = caret
+    match p.tab {
+        REVIEW => {
+            p.queue = search_reviews(review_queue(page.submissions.copy()), p.query.copy())
+            p.empty = String("Nothing to review")
+        },
+        DEVELOPMENT => {
+            p.cards = search_cards(dev_cards(page.folders.copy(), page.listing.plugins.copy(), variable("HOME") ?? String()), p.query.copy())
+            p.empty = String("No development folders")
+        },
+        _ => {
+            p.cards = search_cards(installed_cards(page.locals.copy(), page.listing.plugins.copy()), p.query.copy())
+            p.empty = String("No plugins installed")
+            p.store = search_cards(store_cards(page.listing.plugins.copy(), page.locals.copy()), p.query.copy())
+            p.store_empty = if not page.listed {
+                String("Loading")
+            } else if page.listing.plugins.any(|l| l.available) {
+                String("Every plugin in the store is installed")
+            } else {
+                String("No plugins in the store yet")
+            }
+        },
+    }
+    // The open plugin's dialog; a plugin that's gone closes it.
+    var settings: Element? = none
+    if not page.open.is_empty() {
+        match detail_of(page.open.copy(), page.locals.copy(), page.listing.plugins.copy(), page.confirm.copy()) {
+            some(d) => {
+                if d.has_settings and page.open_tab == SETTINGS {
+                    var mem = Scratch.new(0x20)
+                    if draw_settings_page(page.open.copy(), entity, app, mem.at()) {
+                        settings = some(Element.read(mem.at()))
+                    }
+                }
+                p.dialog = some(with_share(d, page.listing.plugins.copy(), page.shared == page.open))
+            },
+            none => close_dialog(mut page),
+        }
+    }
+    let d = p.dialog.copy() else {
+        lay_down(mut page)
+        return plugins_page(k, mut page.ui, p, settings)
+    }
+    if not layered(mut page) {
+        return plugins_page(k, mut page.ui, p, settings)
+    }
+    let (shown, layer) = plugins_layered(k, mut page.ui, p, d, settings)
+    draw_layer(Element { words: shown.words.copy() }, layer)
+    return shown
+}
+
+/// Whether this render draws the open dialog over the whole window. The
+/// first try leaves a file that says so until a layer has drawn, and a
+/// layer that doesn't draw puts the dialog back in its page.
+fn layered(page: mut StorePage) -> bool {
+    if page.layer == LAYER_OFF {
+        return false
+    }
+    if page.layer == LAYER_UNTRIED {
+        if page.layer_marker.is_empty() or exists(page.layer_marker.copy()) {
+            page.layer = LAYER_OFF
+            note(page.log.copy(), "settings: plugin dialogs stay in their page; drawing one over the window last crashed Discord")
+            return false
+        }
+        page.layer_wanted = true
+        if not want_layer(true) {
+            return false
+        }
+        if let err(_) = write_text(page.layer_marker.copy(), "") {
+            page.layer = LAYER_OFF
+            lay_down(mut page)
+            return false
+        }
+        page.layer = LAYER_TRYING
+        page.layer_last = true
+        page.layer_seen = layers_drawn()
+        page.layer_misses = 0
+        return true
+    }
+    page.layer_wanted = true
+    if not want_layer(true) {
+        page.layer_last = false
+        return false
+    }
+    let drawn = layers_drawn()
+    if page.layer_last and drawn == page.layer_seen {
+        page.layer_misses += 1
+        if page.layer_misses >= LAYER_MISSES {
+            note(page.log.copy(), "settings: plugin dialogs stay in their page; drawing one over the window drew nothing")
+            if page.layer == LAYER_TRYING {
+                untry(page.log.copy(), page.layer_marker.copy())
+            }
+            page.layer = LAYER_OFF
+            lay_down(mut page)
+            return false
+        }
+    } else if page.layer_last {
+        page.layer_misses = 0
+        if page.layer == LAYER_TRYING {
+            untry(page.log.copy(), page.layer_marker.copy())
+            page.layer = LAYER_ON
+            note(page.log.copy(), "settings: plugin dialogs draw over the window")
+        }
+    }
+    page.layer_last = true
+    page.layer_seen = drawn
+    return true
+}
+
+/// Gives back what drawing over the window took.
+fn lay_down(page: mut StorePage) {
+    page.layer_last = false
+    if page.layer_wanted {
+        _ = want_layer(false)
+        page.layer_wanted = false
+    }
+}
+
+/// Removes the file that says drawing over the window is being tried.
+fn untry(log: String, marker: String) {
+    if let err(e) = remove_file(marker.copy()) {
+        note(log, "settings: cannot remove {marker}: {e}")
+    }
+}
+
+/// A plugin manifest's `key`, read as text.
+fn manifest_field(doc: Toml, key: str) -> String {
+    let v = doc.get(String(key)) else return String()
+    return v.as_str() ?? String()
+}
+
+/// What a sandboxed plugin's note says when it waits for Discord to
+/// restart, to start or to stop.
+const STARTS_ON_RESTART: str = "Starts when Discord restarts"
+const STOPS_ON_RESTART: str = "Stops when Discord restarts"
+
+/// Whether a plugin turns on or off only once Discord restarts.
+fn waits_for_restart(l: Local) -> bool {
+    let n = l.note.copy()
+    return n == RESTART_TO_START or n == RESTART_TO_UNLOAD or n == STARTS_ON_RESTART or n == STOPS_ON_RESTART
+}
+
+/// The installed plugins, each with what's said about its state.
+fn read_locals(said: Map<String, String>) -> List<Local> {
+    let config = config_dir()
+    let natives = native_list()
+    let running = bus.running()
+    // Permissions native plugins added, so the cards describe them too.
+    let added = bus.added_permissions()
+    var out: List<Local> = []
+    for f in plugins_v3(config.copy()) {
+        let on = plugin_on(f.name.copy())
+        var l = Local { name: f.name.copy(), title: String(), version: String(), description: String(), authors: [], native: false, on: on, settings: false, note: String(), problem: f.problem.copy(), asks: [], hosts: [], schema: [] }
+        if let m = f.manifest {
+            l.title = m.title.copy()
+            l.version = m.version.copy()
+            l.description = m.description.copy()
+            l.authors = m.authors.copy()
+            l.native = m.trust == "native"
+            l.asks = host_perms.asked(m.permissions, l.native, added.copy())
+            l.hosts = m.hosts.copy()
+            l.schema = m.settings.copy()
+            l.settings = not m.settings.is_empty() or m.points.any(|p| p == "ui.settings" or p == "ui.*")
+            if l.native {
+                for n in natives {
+                    if n.name == f.name {
+                        l.note = n.note.copy()
+                    }
+                }
+            } else if not theme_only(config.copy(), f.name.copy()) {
+                // A sandboxed plugin starts and stops with Discord.
+                let live = running.contains(f.name)
+                if on and not live {
+                    l.note = String(STARTS_ON_RESTART)
+                } else if live and not on {
+                    l.note = String(STOPS_ON_RESTART)
+                } else if live {
+                    l.note = bus.trouble(f.name.copy())
+                }
+            }
+        }
+        out.push(l)
+    }
+    for p in with_themes(native_plugins(config.copy()), config.copy()) {
+        if out.any(|l| l.name == p.name) {
+            continue
+        }
+        var l = Local { name: p.name.copy(), title: String(), version: String(), description: String(), authors: [], native: false, on: plugin_on(p.name.copy()), settings: false, note: String(), problem: String(), asks: [], hosts: [], schema: [] }
+        if let ok(text) = read_text("{config}/plugins/{p.name}.toml") {
+            let body = text ?? String()
+            if body.len() <= MANIFEST_BYTES {
+                if let ok(doc) = parse(body) {
+                    l.title = manifest_field(doc, "title")
+                    l.version = manifest_field(doc, "version")
+                    l.description = manifest_field(doc, "description")
+                    if let a = doc.get("authors") {
+                        for i in 0..a.len() {
+                            if let s = (a.at(i) ?? Toml.Bool(false)).as_str() {
+                                l.authors.push(s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(l)
+    }
+    for l in mut out {
+        if l.note.is_empty() {
+            if let s = said.find(l.name) {
+                l.note = s.copy()
+            }
+        }
+    }
+    return out
+}
+
+// Clicks.
+
+/// `s` after `prefix`, when it starts with it.
+fn after(s: String, prefix: str) -> String? {
+    if s.starts_with(prefix) {
+        return some(s[prefix.len()..].copy())
+    }
+    return none
+}
+
+/// A control on the pages was used. `switch` turns a plugin on or off and
+/// gives what to say about it. Gives whether the page should be drawn again.
+pub fn store_click(addr: u64, number: u64, poster: MainPoster?, entity: u64, switch: fn(String, bool) -> String) -> bool {
+    unsafe {
+        var b = cinder_ptr(addr).cast<StorePage>().to_box()
+        let redraw = click(mut b.value, number, poster, entity, switch)
+        _ = b.into_ptr()
+        return redraw
+    }
+}
+
+fn click(page: mut StorePage, number: u64, poster: MainPoster?, entity: u64, switch: fn(String, bool) -> String) -> bool {
+    let found = page.ui.command(number) else return false
+    let cmd = found.0.copy()
+    note(page.log.copy(), "settings: {cmd}")
+    if cmd == "noop" {
+        return false
+    }
+    // The search field has the keyboard until another control is used.
+    if cmd == "search" {
+        field_focus(FIELD_PLUGINS, entity, poster.copy())
+        return true
+    }
+    if cmd == "search clear" {
+        field_set(FIELD_PLUGINS, String())
+        return true
+    }
+    _ = field_blur(FIELD_PLUGINS)
+    // A setting's field has the keyboard until another control is used,
+    // which saves what's typed.
+    if let key = after(cmd.copy(), "edit ") {
+        if key == page.editing and not page.keys {
+            field_take(FIELD_SETTING, entity, poster.copy(), false)
+        } else {
+            finish_edit(mut page)
+            start_edit(mut page, key, false, entity, poster.copy())
+        }
+        return true
+    }
+    if let key = after(cmd.copy(), "keys ") {
+        finish_edit(mut page)
+        start_edit(mut page, key, true, entity, poster.copy())
+        return true
+    }
+    finish_edit(mut page)
+    if let which = after(cmd.copy(), "tab ") {
+        page.tab = u8.parse(which) ?? INSTALLED
+        close_dialog(mut page)
+        return true
+    }
+    if let which = after(cmd.copy(), "fold ") {
+        let key = if which == "store" { "fold_store" } else { "fold_installed" }
+        if let err(e) = set_switch("cinder", key, not (switch_value("cinder", key) ?? false)) {
+            note(page.log.copy(), "settings: {e}")
+        }
+        return true
+    }
+    // A plugin's dialog.
+    if let name = after(cmd.copy(), "show ") {
+        page.shared = String()
+        open_dialog(mut page, name, ABOUT, entity, poster.copy())
+        return true
+    }
+    // Its link goes on the clipboard off the main thread, since the
+    // clipboard's tools can take a while; the button says when it's there.
+    if let name = after(cmd.copy(), "share ") {
+        page.shared = String()
+        start(page, job(SHARE, name, page.to_page.copy(), poster.copy(), entity, page.log.copy()))
+        return true
+    }
+    if cmd == "close" {
+        close_dialog(mut page)
+        return true
+    }
+    if let which = after(cmd.copy(), "dtab ") {
+        page.open_tab = u8.parse(which) ?? ABOUT
+        if page.open_tab == SETTINGS and not page.values_ready {
+            load_values(mut page)
+        }
+        return true
+    }
+    if let rest = after(cmd.copy(), "setting ") {
+        let (key, text) = rest.split_once(" ") else return false
+        match json_parse(text) {
+            ok(v) => set_setting(mut page, key, v),
+            err(e) => note(page.log.copy(), "settings: {cmd}: {e}"),
+        }
+        return true
+    }
+    if let rest = after(cmd.copy(), "step ") {
+        let (key, by) = rest.split_once(" ") else return false
+        let s = open_setting(page, key.copy()) else return false
+        let next = stepped(s, setting_now(s, page.values.copy()), by == "1")
+        set_setting(mut page, key, next)
+        return true
+    }
+    if let rest = after(cmd.copy(), "pick ") {
+        let (key, v) = rest.split_once(" ") else return false
+        let s = open_setting(page, key.copy()) else return false
+        let next = toggle_pick(s, setting_now(s, page.values.copy()), v)
+        set_setting(mut page, key, next)
+        return true
+    }
+    if let rest = after(cmd.copy(), "unlist ") {
+        let (key, at) = rest.split_once(" ") else return false
+        let s = open_setting(page, key.copy()) else return false
+        let i = usize.parse(at) else return false
+        let next = without_item(setting_now(s, page.values.copy()), i)
+        set_setting(mut page, key, next)
+        return true
+    }
+    if let to = after(cmd.copy(), "page ") {
+        return navigate(mut page, to)
+    }
+    if let url = after(cmd.copy(), "open ") {
+        open(page.log.copy(), url)
+        return false
+    }
+    if cmd == "open-folder" {
+        let dir = "{config_dir()}/plugins"
+        if let err(e) = make_dir_all(dir.copy()) {
+            note(page.log.copy(), "settings: cannot make {dir}: {e}")
+        }
+        open(page.log.copy(), dir)
+        return false
+    }
+    if let name = after(cmd.copy(), "toggle ") {
+        let on = not plugin_on(name.copy())
+        // A native plugin runs its own code, and a high-risk permission
+        // reaches private data or the network, so those ask first, in the
+        // plugin's dialog.
+        if on and page.locals.any(|l| l.name == name and asks_first(l)) {
+            page.confirm = name.copy()
+            open_dialog(mut page, name, ABOUT, entity, poster.copy())
+        } else {
+            turn(mut page, name, on, switch)
+        }
+        return true
+    }
+    if let name = after(cmd.copy(), "confirm ") {
+        page.confirm = String()
+        turn(mut page, name, true, switch)
+        return true
+    }
+    if cmd == "cancel" {
+        page.confirm = String()
+        return true
+    }
+    if cmd == "toggle-check" {
+        if let err(e) = set_switch("cinder", "check_updates", not check_on_start()) {
+            note(page.log.copy(), "settings: {e}")
+        }
+        return true
+    }
+    if cmd == "check" or cmd == "update" {
+        if page.update == UPDATE_CHECKING or page.update == UPDATE_UPDATING {
+            return false
+        }
+        page.update = if cmd == "check" { UPDATE_CHECKING } else { UPDATE_UPDATING }
+        page.update_problem = String()
+        start(page, job(if cmd == "check" { CHECK } else { UPDATE }, found.1.copy(), page.to_page.copy(), poster.copy(), entity, page.log.copy()))
+        return true
+    }
+    if cmd == "restart" {
+        let problem = restart(page.log.copy(), "Close Discord and open it again to use it.")
+        if not problem.is_empty() {
+            page.update_problem = problem
+        }
+        return true
+    }
+    // The Plugins page's restart says what went wrong on that page.
+    if cmd == "restart plugins" {
+        let problem = restart(page.log.copy(), "Close Discord and open it again.")
+        if not problem.is_empty() {
+            page.problem = problem
+            page.detail = String()
+        }
+        return true
+    }
+    // Everything else is one of the tool's store commands.
+    if not page.busy.is_empty() {
+        note(page.log.copy(), "settings: busy, {cmd} not run")
+        return false
+    }
+    let j = store_job(cmd.copy(), found.1.copy(), page.to_page.copy(), poster.copy(), entity, page.log.copy())
+    page.busy = j.what.copy()
+    page.problem = String()
+    page.detail = String()
+    if j.poster == none {
+        // Without main-thread posting the page would only show the result
+        // at its next draw, so the click waits for it.
+        note(page.log.copy(), "settings: {cmd}, in place")
+        j.run()
+        while let r = page.reports.next() {
+            apply(mut page, r)
+        }
+    } else {
+        start(page, j)
+    }
+    return true
+}
+
+/// Turns plugin `name` on or off and keeps what it said.
+fn turn(page: mut StorePage, name: String, on: bool, switch: fn(String, bool) -> String) {
+    let said = switch(name.copy(), on)
+    if said.is_empty() {
+        _ = page.said.remove(name)
+    } else {
+        page.said.insert(name.copy(), said)
+    }
+    page.stale = true
+    page.changed = true
+}
+
+// A plugin's dialog and its settings. Settings are read and saved through
+// Cinder's settings.get and settings.set, which check each value against
+// the plugin's manifest and tell a running plugin what changed.
+
+fn open_dialog(page: mut StorePage, name: String, tab: u8, entity: u64, poster: MainPoster?) {
+    if page.open != name {
+        page.values_ready = false
+        page.setting_problem = String()
+        if page.confirm != name {
+            page.confirm = String()
+        }
+    }
+    page.open = name.copy()
+    page.open_tab = tab
+    page.modal_live = modal_open(MODAL_PLUGINS, entity, poster)
+    if tab == SETTINGS {
+        load_values(mut page)
+    }
+}
+
+fn close_dialog(page: mut StorePage) {
+    if page.open.is_empty() {
+        return
+    }
+    page.open = String()
+    page.confirm = String()
+    page.editing = String()
+    page.values_ready = false
+    page.setting_problem = String()
+    _ = field_blur(FIELD_SETTING)
+    modal_close(MODAL_PLUGINS)
+    page.modal_live = false
+}
+
+/// `{ plugin }` for the open plugin, with `key` and `value` when given.
+fn settings_args(plugin: String, key: String?, value: Json?) -> String {
+    var o = LinkedMap<String, Json>()
+    o.insert("plugin", Json.Str(plugin.copy()))
+    if let k = key {
+        o.insert("key", Json.Str(k.copy()))
+    }
+    if let v = value {
+        o.insert("value", v.copy())
+    }
+    return "{Json.Object(o)}"
+}
+
+fn load_values(page: mut StorePage) {
+    page.values_ready = true
+    page.values = Json.Object(LinkedMap())
+    match bus.call("settings.get", settings_args(page.open.copy(), none, none)) {
+        ok(text) => {
+            if let ok(v) = json_parse(text) {
+                page.values = v
+            }
+        },
+        err(e) => {
+            page.setting_problem = e.copy()
+            note(page.log.copy(), "settings: {page.open}'s settings: {e}")
+        },
+    }
+}
+
+/// Saves setting `key` of the open plugin, then reads its settings again.
+fn set_setting(page: mut StorePage, key: String, value: own Json) {
+    match bus.call("settings.set", settings_args(page.open.copy(), some(key.copy()), some(value))) {
+        ok(_) => page.setting_problem = String(),
+        err(e) => {
+            page.setting_problem = e.copy()
+            note(page.log.copy(), "settings: {page.open} {key}: {e}")
+        },
+    }
+    load_values(mut page)
+}
+
+/// Setting `key` as the open plugin's manifest declares it.
+fn open_setting(page: StorePage, key: String) -> Setting? {
+    for l in page.locals {
+        if l.name == page.open {
+            for s in l.schema {
+                if s.key == key and s.kind != "section" {
+                    return some(s.copy())
+                }
+            }
+        }
+    }
+    return none
+}
+
+/// Gives setting `key`'s field the keyboard: to type in, or for the next
+/// key pressed when `keys`. A list's field adds an item, so it starts empty.
+fn start_edit(page: mut StorePage, key: String, keys: bool, entity: u64, poster: MainPoster?) {
+    let s = open_setting(page, key.copy()) else return
+    if not page.values_ready {
+        load_values(mut page)
+    }
+    page.setting_problem = String()
+    let text = if keys or s.kind == "list" { String() } else { setting_text(setting_now(s, page.values.copy())) }
+    field_set(FIELD_SETTING, text)
+    field_take(FIELD_SETTING, entity, poster, keys)
+    page.editing = key.copy()
+    page.keys = keys
+}
+
+/// Another control was used while a setting's field had the keyboard:
+/// saves what's typed. A field waiting for a shortcut saves nothing.
+fn finish_edit(page: mut StorePage) {
+    if page.editing.is_empty() {
+        return
+    }
+    if field_blur(FIELD_SETTING) and not page.keys {
+        _ = save_edit(mut page)
+    }
+    page.editing = String()
+}
+
+/// Saves what's typed in the field of the setting being changed, when it
+/// changed. Gives whether it added an item to a list.
+fn save_edit(page: mut StorePage) -> bool {
+    let key = page.editing.copy()
+    let s = open_setting(page, key.copy()) else return false
+    let typed = field_text(FIELD_SETTING)
+    let now = setting_now(s, page.values.copy())
+    if s.kind == "list" {
+        if typed.trim().is_empty() {
+            return false
+        }
+        set_setting(mut page, key, with_item(now, typed))
+        return true
+    }
+    if typed != setting_text(now) {
+        set_setting(mut page, key, Json.Str(typed))
+    }
+    return false
+}
+
+/// Shows the Plugins or Experiments page in the settings host, from
+/// Cinder's page.
+fn navigate(page: mut StorePage, to: String) -> bool {
+    let at = page.nav
+    if at == 0 {
+        return false
+    }
+    // Only from Cinder's own page, which the host showed when it was drawn.
+    let home = page.pages.0
+    let target = if to == "plugins" { page.pages.1 } else if to == "experiments" { page.pages.2 } else { 0 }
+    if target == 0 or (peek(at) & 0xFF) != home {
+        return false
+    }
+    poke_u8(at, u8.wrap(target))
+    close_dialog(mut page)
+    return true
+}
+
+/// Opens `target`, a link or a folder, with the desktop's own app.
+fn open(log: String, target: String) {
+    let cmd = Command.new("xdg-open").arg(target.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+    if let err(e) = cmd.spawn() {
+        note(log, "settings: cannot open {target}: {e}")
+    }
+}
+
+/// Starts Discord again with the installed Cinder: it waits for this
+/// Discord to end and starts it, then this Discord ends. Only a Discord
+/// started by an installed Cinder restarts so; any other gives `by_hand`.
+/// Gives what went wrong, or "".
+fn restart(log: String, by_hand: str) -> String {
+    let cinder = variable("CINDER_TOOL") ?? String()
+    let current = restart_tool(cinder) ?? String()
+    if current.is_empty() or not exists(current.copy()) {
+        return String(by_hand)
+    }
+    let pid = unsafe { getpid() }
+    let cmd = Command.new(current.copy()).args(["launch", "--after", "{pid}"]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+    match cmd.spawn() {
+        ok(_) => {
+            note(log, "settings: restarting Discord with {current}")
+            // SIGTERM, as Cinder's installer closes Phoenix.
+            if let p = attach(u32.wrap(pid)) {
+                if let err(e) = p.signal(15) {
+                    return "Couldn't close Discord: {e}"
+                }
+            }
+            return String()
+        },
+        err(e) => return "Couldn't restart Discord: {e}",
+    }
+}
+
+/// The job behind a store command.
+fn store_job(cmd: String, busy: String, to_page: own Sender<Report>, poster: own MainPoster?, entity: u64, log: own String) -> Job {
+    var j = job(STORE, if busy.is_empty() { cmd.copy() } else { busy.copy() }, to_page, poster, entity, log)
+    let words = command_words(cmd.copy())
+    j.list = true
+    if cmd == "store refresh" {
+        j.refresh = true
+        j.pending = true
+        return j
+    }
+    if words[0] == "store" {
+        j.changes = true
+    } else if words[0] == "admin" {
+        j.list = words.len() < 2 or words[1] != "source"
+        j.pending = j.list
+    } else {
+        // dev and publish: what's built and installed changes.
+        j.changes = true
+        j.folders = true
+    }
+    j.action = words
+    return j
+}
+
+impl Task for Job {
+    fn run(own self) {
+        if self.kind == RECOUNT {
+            unsafe { sleep(RECOUNT_NS) }
+            var r = report()
+            r.recounted = true
+            self.finish(r)
+            return
+        }
+        if self.kind == SHARE {
+            var r = report()
+            match set_clip_text(share_url(self.what.copy())) {
+                ok => r.shared = self.what.copy(),
+                err(e) => {
+                    r.problem = String("Couldn't copy the link.")
+                    r.detail = e
+                },
+            }
+            self.finish(r)
+            return
+        }
+        if self.kind == CHECK {
+            var r = report()
+            match tool(["update", "--check"], COMMAND_MS) {
+                ok(out) => match read_check(out) {
+                    ok(c) => r.check = some(c),
+                    err(e) => r.update_problem = "Couldn't read the update check: {e}",
+                },
+                err(e) => r.update_problem = "Couldn't check for updates: {e}",
+            }
+            self.finish(r)
+            return
+        }
+        if self.kind == UPDATE {
+            var r = report()
+            match tool(["update"], UPDATE_MS) {
+                ok(out) => {
+                    r.updated = true
+                    r.latest_already = out.contains("is the latest release")
+                },
+                err(e) => r.update_problem = "Couldn't update: {e}",
+            }
+            self.finish(r)
+            return
+        }
+        if self.kind == FIRST {
+            // What's cached first, for the page to show at once.
+            var early = report()
+            if let ok(v) = tool(["version"], COMMAND_MS) {
+                early.version = read_version(v)
+            }
+            early.listing = list_store().0
+            early.folders = dev_folders()
+            self.to_page.send(early)
+            self.post()
+        }
+        var problem = String()
+        var detail = String()
+        if not self.action.is_empty() {
+            if let err(e) = tool(self.action.copy(), COMMAND_MS) {
+                problem = "{self.what} failed."
+                detail = e
+            }
+        }
+        if self.refresh {
+            if let err(e) = tool(["store", "refresh"], COMMAND_MS) {
+                if problem.is_empty() {
+                    problem = String("Couldn't reach the plugin store.")
+                    detail = e
+                }
+            }
+        }
+        var r = report()
+        r.done = true
+        r.changed = self.changes
+        if self.list {
+            let found = list_store()
+            if let l = found.0 {
+                if self.pending {
+                    if l.admin {
+                        match pending() {
+                            ok(subs) => r.submissions = some(subs),
+                            err(e) => {
+                                if problem.is_empty() {
+                                    problem = String("Couldn't load the review queue.")
+                                    detail = e
+                                }
+                            },
+                        }
+                    } else {
+                        r.submissions = some([])
+                    }
+                }
+                r.listing = some(l.copy())
+            } else if problem.is_empty() {
+                problem = String("Couldn't read the plugin store.")
+                detail = found.1
+            }
+        }
+        if self.folders {
+            r.folders = dev_folders()
+        }
+        if not problem.is_empty() {
+            note(self.log.copy(), "settings: {problem} {detail}")
+        }
+        r.problem = problem
+        r.detail = detail
+        self.finish(r)
+    }
+}
+
+impl Job {
+    fn finish(mut self, r: own Report) {
+        self.to_page.send(r)
+        self.post()
+    }
+
+    /// Draws the page again from the main thread.
+    fn post(self) {
+        if let p = self.poster {
+            var poster = p.copy()
+            if not poster.refresh(self.entity) {
+                note(self.log.copy(), "settings: cannot post the page's refresh")
+            }
+        }
+    }
+}
+
+/// Runs Cinder's tool with `args`, with nothing on its standard input, and
+/// gives what it printed.
+fn tool(args: List<String>, ms: u64) -> String ! String {
+    let path = variable("CINDER_TOOL") else fail "Cinder's tool isn't known"
+    let out = match Command.new(path).args(args).stdin(Stdio.Null).timeout(ms).output() {
+        ok(o) => o,
+        err(e) => fail "cannot run Cinder's tool: {e}",
+    }
+    if out.status.timed_out {
+        fail "timed out"
+    }
+    if not out.status.success() {
+        fail short(out.error_text())
+    }
+    return out.text()
+}
+
+/// The store's plugins, its address and whether the admin key is here,
+/// from `store list`, or none and why not.
+fn list_store() -> (Listing?, String) {
+    let out = match tool(["store", "list"], COMMAND_MS) {
+        ok(o) => o,
+        err(e) => return (none, e),
+    }
+    return match read_listing(out) {
+        ok(l) => (some(l), String()),
+        err(e) => (none, e),
+    }
+}
+
+/// The submissions waiting for review, from `admin pending`.
+fn pending() -> List<Submission> ! String {
+    return try read_pending(try tool(["admin", "pending"], COMMAND_MS))
+}
+
+/// The folders plugins are built from, from `dev list`.
+fn dev_folders() -> List<Folder>? {
+    let out = match tool(["dev", "list"], COMMAND_MS) {
+        ok(o) => o,
+        err(_) => return none,
+    }
+    return match read_folders(out) {
+        ok(f) => some(f),
+        err(_) => none,
+    }
+}
+
+// The store's rows on Cinder's older page, for builds of Discord the pages
+// can't be drawn in.
+
+/// A plugin's switch on the older page: its name, the switch's index and
+/// whether it's on.
+pub struct PluginOn {
+    pub name: String
+    pub index: u64
+    pub on: bool
+}
+
+/// The store's sections: Discover, and Review when the admin key is there.
+pub fn store_rows(addr: u64, switches: List<PluginOn>) -> List<Row> {
+    unsafe {
+        var b = cinder_ptr(addr).cast<StorePage>().to_box()
+        let out = build_rows(mut b.value, switches)
+        _ = b.into_ptr()
+        return out
+    }
+}
+
+fn index(page: mut StorePage, cmd: String, busy: String) -> u64 {
+    return page.ui.act(cmd, busy).index
+}
+
+fn build_rows(page: mut StorePage, switches: List<PluginOn>) -> List<Row> {
+    var out: List<Row> = []
+    out.push(Row.section(page.ui.t("Discover")))
+    let status = if not page.busy.is_empty() {
+        page.busy.copy()
+    } else if not page.problem.is_empty() {
+        "{page.problem} {page.detail}"
+    } else if not page.listed {
+        String("Not loaded")
+    } else {
+        count(page.listing.plugins.len())
+    }
+    out.push(Row.action(page.ui.t(host_of(page.listing.url.copy())), page.ui.t(status), page.ui.t("cinder-store-refresh"), index(mut page, "store refresh", "Refreshing"), page.ui.t("Refresh"), SECONDARY))
+    for p in page.listing.plugins.copy() {
+        out.push(plugin_row(mut page, p, switches))
+    }
+    if page.listing.admin {
+        out.push(Row.section(page.ui.t("Review")))
+        if page.submissions.is_empty() {
+            out.push(Row.note(page.ui.t("Nothing to review")))
+        }
+        for s in page.submissions.copy() {
+            out.push(review_row(mut page, s))
+        }
+    }
+    return out
+}
+
+fn count(n: usize) -> String {
+    return match n {
+        0 => "No plugins",
+        1 => "1 plugin",
+        _ => "{n} plugins",
+    }
+}
+
+/// The store's host, as its address names it.
+fn host_of(url: String) -> String {
+    if url.is_empty() {
+        return "Store"
+    }
+    var h = url.copy()
+    if let (_, rest) = url.split_once("://") {
+        h = rest
+    }
+    return h
+}
+
+fn plugin_row(page: mut StorePage, p: Listed, switches: List<PluginOn>) -> Row {
+    let installed = not p.installed.is_empty()
+    let version = if installed { p.installed.copy() } else { p.version.copy() }
+    let title = page.ui.t("{p.name} {version}")
+    var lines: List<String> = []
+    if not p.description.is_empty() {
+        lines.push(p.description.copy())
+    }
+    if not p.authors.is_empty() {
+        lines.push("By {p.authors.join(", ")}")
+    }
+    if not p.available {
+        lines.push("No longer in the store")
+    }
+    if lines.is_empty() {
+        lines.push(p.name.copy())
+    }
+    let desc = page.ui.t(lines.join("\n"))
+    if not installed {
+        return Row.action(title, desc, page.ui.t("cinder-store-install-{p.name}"), index(mut page, "store install {p.name}", "Installing {p.name}"), page.ui.t("Install"), PRIMARY)
+    }
+    var more: List<Control> = []
+    let remove = Control.button(page.ui.t("Remove"), page.ui.t("cinder-store-remove-{p.name}"), index(mut page, "store remove {p.name}", "Removing {p.name}"), CRITICAL)
+    for s in switches {
+        if s.name == p.name {
+            more.push(Control.switch(page.ui.t("cinder-plugin-{p.name}"), s.index, s.on))
+        }
+    }
+    if p.update {
+        var all: List<Control> = [remove]
+        all.extend(more)
+        return Row.controls(title, desc, page.ui.t("cinder-store-update-{p.name}"), index(mut page, "store update {p.name}", "Updating {p.name} to {p.version}"), page.ui.t("Update to {p.version}"), PRIMARY, all)
+    }
+    return Row.controls(title, desc, remove.id, remove.index, remove.label, remove.variant, more)
+}
+
+fn review_row(page: mut StorePage, s: Submission) -> Row {
+    let q = review_queue([s.copy()])[0].copy()
+    let title = page.ui.t(q.title.copy())
+    let desc = page.ui.t("{q.state}\n{q.meta}")
+    var more: List<Control> = [Control.button(page.ui.t("Reject"), page.ui.t("cinder-review-reject-{s.id}"), index(mut page, q.reject.copy(), "Rejecting {q.title}"), CRITICAL)]
+    if q.built {
+        more.push(Control.button(page.ui.t("Approve"), page.ui.t("cinder-review-approve-{s.id}"), index(mut page, q.approve.copy(), "Approving {q.title}"), PRIMARY))
+    }
+    return Row.controls(title, desc, page.ui.t("cinder-review-source-{s.id}"), index(mut page, q.source.copy(), "Opening the source of {q.title}"), page.ui.t("Source"), SECONDARY, more)
+}
+
+@test
+fn rows_name_the_store() {
+    assert(host_of("https://registry.cinder.moe") == "registry.cinder.moe")
+    assert(host_of("") == "Store")
+    assert(count(1) == "1 plugin")
+}
+
+@test
+fn notes_that_wait_for_a_restart() {
+    var l = Local { name: String("a"), title: String(), version: String(), description: String(), authors: [], native: true, on: true, settings: false, note: String(), problem: String(), asks: [], hosts: [], schema: [] }
+    assert(not waits_for_restart(l.copy()))
+    for n in [RESTART_TO_START, RESTART_TO_UNLOAD, STARTS_ON_RESTART, STOPS_ON_RESTART] {
+        l.note = String(n)
+        assert(waits_for_restart(l.copy()))
+    }
+    l.note = String("Stopped after an error: boom")
+    assert(not waits_for_restart(l.copy()))
+}

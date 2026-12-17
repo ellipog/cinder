@@ -1,0 +1,1074 @@
+module native.net_state
+
+// The state cache (docs/plugins/network.md): what this client knows about
+// its account, built from READY and the dispatches after it, as Discord got
+// them after plugins' filters. Plugins ask it with the `state.*`
+// capabilities and hear about changes on the `state.*` points.
+//
+// It keeps a copy of a lot, so it's off until something wants it. The
+// network hooks hand it gateway text and message history over a channel,
+// and one worker thread applies them, so Discord's threads only copy text.
+// Objects are kept as compact JSON text, which takes far less memory than
+// parsed values.
+
+import native.bus
+import native.bus.{Call, Reply}
+import std.json.{Json, parse}
+import std.thread.{Task}
+
+@link("cinder_net")
+extern "C" {
+    fn cinder_net_read(slot: i32) -> u64
+    fn cinder_net_unread(slot: i32)
+    fn cinder_net_write(slot: i32) -> u64
+    fn cinder_net_unwrite(slot: i32, next: u64)
+    fn cinder_net_flags() -> u32
+    fn cinder_net_flag(bit: u32, on: i32)
+    fn cinder_net_pending(delta: i64) -> i64
+}
+
+@link("cinder_host")
+extern "C" {
+    fn cinder_host_ptr(addr: u64) -> *u8
+}
+
+/// The flags in native/net_core.c: which network points have subscribers
+/// and what the hooks do besides.
+pub const F_RECEIVE: u32 = 1
+pub const F_SEND: u32 = 2
+pub const F_REQUEST: u32 = 4
+pub const F_RESPONSE: u32 = 8
+/// Some `gateway.receive.<TYPE>` point has subscribers.
+pub const F_EVENTS: u32 = 16
+/// The state cache is on.
+pub const F_CACHE: u32 = 32
+pub const F_MEDIA: u32 = 64
+/// The session's headers and token are still to be read from a request.
+pub const F_SESSION: u32 = 128
+/// Time each hook (CINDER_NET_MEASURE).
+pub const F_MEASURE: u32 = 256
+/// `messages.outgoing` has subscribers.
+pub const F_OUTGOING: u32 = 512
+
+/// The lock slots in native/net_core.c.
+pub const SLOT_SESSION: i32 = 0
+const SLOT_CACHE: i32 = 1
+
+/// The most messages kept per channel, and channels with messages kept.
+pub const CHANNEL_MESSAGES: usize = 100
+pub const MESSAGE_CHANNELS: usize = 100
+/// The most members and users kept. Past it the oldest go first.
+const MEMBERS_MAX: usize = 50000
+const USERS_MAX: usize = 50000
+/// The most feeds waiting for the worker before more are dropped.
+const PENDING_MAX: i64 = 10000
+
+/// What the hooks hand the cache.
+pub struct Feed {
+    pub kind: u8
+    /// A gateway payload, or a message history response's body.
+    pub text: String
+    /// FEED_HISTORY: the request's URL.
+    pub url: String
+}
+
+pub const FEED_GATEWAY: u8 = 1
+pub const FEED_HISTORY: u8 = 2
+
+/// One message kept: its id and its JSON.
+pub struct Kept {
+    pub id: String
+    pub json: String
+}
+
+pub struct Cache {
+    /// Whether it has seen this session's READY. A cache turned on later
+    /// lacks what came before.
+    pub complete: bool
+    /// The account's user, JSON, or "" before READY.
+    pub user: String
+    pub guilds: LinkedMap<String, String>
+    pub channels: LinkedMap<String, String>
+    /// By `<guild_id>/<role_id>`.
+    pub roles: LinkedMap<String, String>
+    /// By `<guild_id>/<user_id>`.
+    pub members: LinkedMap<String, String>
+    pub users: LinkedMap<String, String>
+    /// By the other user's id.
+    pub relationships: LinkedMap<String, String>
+    /// By channel, oldest first. The channel heard from last is last.
+    pub messages: LinkedMap<String, List<Kept>>
+}
+
+pub fn empty_cache(complete: bool) -> Cache {
+    return Cache { complete: complete, user: String(), guilds: LinkedMap(), channels: LinkedMap(), roles: LinkedMap(), members: LinkedMap(), users: LinkedMap(), relationships: LinkedMap(), messages: LinkedMap() }
+}
+
+// ---------------------------------------------------------------------------
+// The shared cache, behind lock slot 1.
+
+fn cache_read() -> Box<Cache>? {
+    unsafe {
+        let at = cinder_net_read(SLOT_CACHE)
+        if at == 0 {
+            cinder_net_unread(SLOT_CACHE)
+            return none
+        }
+        return some(cinder_host_ptr(at).cast<Cache>().to_box())
+    }
+}
+
+fn cache_unread(c: own Box<Cache>) {
+    unsafe {
+        _ = c.into_ptr()
+        cinder_net_unread(SLOT_CACHE)
+    }
+}
+
+/// The cache for changing, made empty if there's none.
+fn cache_write() -> Box<Cache> {
+    unsafe {
+        let at = cinder_net_write(SLOT_CACHE)
+        if at == 0 {
+            return Box(empty_cache(false))
+        }
+        return cinder_host_ptr(at).cast<Cache>().to_box()
+    }
+}
+
+fn cache_unwrite(c: own Box<Cache>) {
+    unsafe {
+        let at = c.into_ptr()
+        cinder_net_unwrite(SLOT_CACHE, u64(at.addr()))
+    }
+}
+
+pub fn cache_wanted() -> bool {
+    return (unsafe { cinder_net_flags() } & F_CACHE) != 0
+}
+
+/// Turns the cache on. Gives false if it was on already.
+pub fn cache_on() -> bool {
+    if cache_wanted() {
+        return false
+    }
+    let c = cache_write()
+    cache_unwrite(c)
+    unsafe { cinder_net_flag(F_CACHE, 1) }
+    return true
+}
+
+/// Turns the cache off and frees it. For tests.
+pub fn cache_reset() {
+    unsafe {
+        cinder_net_flag(F_CACHE, 0)
+        let at = cinder_net_write(SLOT_CACHE)
+        if at != 0 {
+            _ = cinder_host_ptr(at).cast<Cache>().to_box()
+        }
+        cinder_net_unwrite(SLOT_CACHE, 0)
+    }
+}
+
+/// Applies `feed` to the shared cache and tells plugins what changed.
+pub fn update(feed: Feed) {
+    var c = cache_write()
+    let said = if feed.kind == FEED_HISTORY { apply_history(mut c.value, feed.url, feed.text) } else { apply(mut c.value, feed.text) }
+    cache_unwrite(c)
+    for p in said {
+        bus.emit(p.0, p.1.copy())
+    }
+}
+
+/// Where the hooks' feeds go.
+struct Worker {
+    feeds: Receiver<Feed>
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        var feeds = self.feeds
+        while let f = feeds.wait() {
+            _ = unsafe { cinder_net_pending(-1) }
+            update(f)
+        }
+    }
+}
+
+/// Starts the cache's worker. Gives where to send it feeds.
+pub fn start_cache() -> Sender<Feed> {
+    let feeds = Receiver<Feed>()
+    let to = feeds.sender()
+    _ = unsafe { Thread.spawn(Worker { feeds: feeds }) }
+    return to
+}
+
+/// Sends `feed` to the worker, unless too many wait already: then the
+/// cache can't be whole any more.
+pub fn send_feed(to: own Sender<Feed>, feed: own Feed) {
+    if unsafe { cinder_net_pending(1) } > PENDING_MAX {
+        _ = unsafe { cinder_net_pending(-1) }
+        var c = cache_write()
+        c.value.complete = false
+        cache_unwrite(c)
+        return
+    }
+    var s = to
+    s.send(feed)
+}
+
+// ---------------------------------------------------------------------------
+// Applying dispatches.
+
+fn text_of(j: Json, key: String) -> String? {
+    return (j.get(key) ?? Json.Null).as_str()
+}
+
+fn list_of(j: Json, key: String) -> List<Json> {
+    if let Json.Array(xs) = j.get(key) ?? Json.Null {
+        return xs
+    }
+    return []
+}
+
+/// `j` with `key` set to the text `value`.
+fn with_field(j: Json, key: str, value: own String) -> Json {
+    let Json.Object(m) = j else return j.copy()
+    var out = m.copy()
+    out.insert(String(key), Json.Str(value))
+    return Json.Object(out)
+}
+
+/// `old` with the fields of `new` over it.
+fn merged(old: Json, new: Json) -> Json {
+    let Json.Object(a) = old else return new.copy()
+    let Json.Object(b) = new else return old.copy()
+    var out = a.copy()
+    for (k, v) in b {
+        out.insert(k.copy(), v.copy())
+    }
+    return Json.Object(out)
+}
+
+fn copy_of(m: LinkedMap<String, String>, key: String) -> String? {
+    if let v = m.find(key) {
+        return some(v.copy())
+    }
+    return none
+}
+
+fn parsed(text: String) -> Json {
+    return match parse(text) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn quoted(s: String) -> String {
+    return "{Json.Str(s.copy())}"
+}
+
+fn or_null(s: String?) -> String {
+    if let t = s {
+        return t.copy()
+    }
+    return String("null")
+}
+
+/// The lists a guild arrives with, kept apart from it.
+const GUILD_LISTS: [str; 13] = ["channels", "threads", "roles", "members", "presences", "voice_states", "stage_instances", "guild_scheduled_events", "activity_instances", "soundboard_sounds", "embedded_activities", "application_command_counts", "properties"]
+
+/// A guild's own fields. This client gets some of them under
+/// `properties`, which are put at the top as other clients get them.
+fn guild_fields(g: Json) -> Json {
+    let Json.Object(m) = g else return Json.Null
+    var out = m.copy()
+    if let props = m.find("properties") {
+        if let Json.Object(p) = props {
+            for (k, v) in p {
+                if not out.contains(k) {
+                    out.insert(k.copy(), v.copy())
+                }
+            }
+        }
+    }
+    for k in GUILD_LISTS {
+        _ = out.remove(String(k))
+    }
+    return Json.Object(out)
+}
+
+fn put_user(c: mut Cache, u: Json) {
+    let id = text_of(u, "id") else return
+    if not c.users.contains(id) and c.users.len() >= USERS_MAX {
+        _ = c.users.pop_first()
+    }
+    c.users.insert(id, "{u}")
+}
+
+fn put_channel(c: mut Cache, guild: String?, ch: Json) -> String? {
+    let id = text_of(ch, "id") else return none
+    var full = ch.copy()
+    if let g = guild {
+        if text_of(ch, "guild_id") == none {
+            full = with_field(ch, "guild_id", g.copy())
+        }
+    }
+    let text = "{full}"
+    c.channels.insert(id, text.copy())
+    return some(text)
+}
+
+fn put_role(c: mut Cache, guild: String, role: Json) -> String? {
+    let id = text_of(role, "id") else return none
+    let text = "{with_field(role, "guild_id", guild.copy())}"
+    c.roles.insert("{guild}/{id}", text.copy())
+    return some(text)
+}
+
+/// A member's user id: from its `user`, or `user_id` as READY's merged
+/// members have it.
+fn member_user(m: Json) -> String? {
+    if let u = m.get("user") {
+        if let id = text_of(u, "id") {
+            return some(id)
+        }
+    }
+    return text_of(m, "user_id")
+}
+
+fn put_member(c: mut Cache, guild: String, m: Json) -> String? {
+    let uid = member_user(m) else return none
+    if let u = m.get("user") {
+        put_user(mut c, u)
+    }
+    let key = "{guild}/{uid}"
+    var full = with_field(m, "guild_id", guild.copy())
+    if let old = c.members.find(key) {
+        full = merged(parsed(old.copy()), full)
+    } else if c.members.len() >= MEMBERS_MAX {
+        _ = c.members.pop_first()
+    }
+    let text = "{full}"
+    c.members.insert(key, text.copy())
+    return some(text)
+}
+
+fn put_guild(c: mut Cache, g: Json) -> String? {
+    let id = text_of(g, "id") else return none
+    var fields = guild_fields(g)
+    if let old = c.guilds.find(id) {
+        fields = merged(parsed(old.copy()), fields)
+    }
+    for ch in list_of(g, "channels") {
+        _ = put_channel(mut c, some(id.copy()), ch)
+    }
+    for ch in list_of(g, "threads") {
+        _ = put_channel(mut c, some(id.copy()), ch)
+    }
+    let roles = g.get("roles") ?? Json.Null
+    if let Json.Array(rs) = roles {
+        for r in rs {
+            _ = put_role(mut c, id.copy(), r)
+        }
+    } else if let Json.Object(rm) = roles {
+        for (_, r) in rm {
+            _ = put_role(mut c, id.copy(), r)
+        }
+    }
+    for m in list_of(g, "members") {
+        _ = put_member(mut c, id.copy(), m)
+    }
+    let text = "{fields}"
+    c.guilds.insert(id, text.copy())
+    return some(text)
+}
+
+/// Forgets a guild and everything in it.
+fn drop_guild(c: mut Cache, id: String) {
+    _ = c.guilds.remove(id)
+    let prefix = "{id}/"
+    var gone = List<String>()
+    for (k, v) in c.channels {
+        if text_of(parsed(v.copy()), "guild_id") == some(id.copy()) {
+            gone.push(k.copy())
+        }
+    }
+    for k in gone {
+        _ = c.channels.remove(k)
+        _ = c.messages.remove(k)
+    }
+    var roles = List<String>()
+    for (k, _) in c.roles {
+        if k.starts_with(prefix) {
+            roles.push(k.copy())
+        }
+    }
+    for k in roles {
+        _ = c.roles.remove(k)
+    }
+    var members = List<String>()
+    for (k, _) in c.members {
+        if k.starts_with(prefix) {
+            members.push(k.copy())
+        }
+    }
+    for k in members {
+        _ = c.members.remove(k)
+    }
+}
+
+/// Whether snowflake `a` is older than `b`. Both are decimal text.
+fn older(a: String, b: String) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len()
+    }
+    for i in 0..a.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            return a.byte_at(i) < b.byte_at(i)
+        }
+    }
+    return false
+}
+
+/// Keeps message `json` in its channel, in id order. Gives what was kept
+/// for it before, if anything.
+fn put_message(c: mut Cache, channel: String, id: own String, json: own String) -> String? {
+    if c.messages.contains(channel) {
+        _ = c.messages.move_to_last(channel)
+    } else {
+        if c.messages.len() >= MESSAGE_CHANNELS {
+            _ = c.messages.pop_first()
+        }
+        c.messages.insert(channel.copy(), [])
+    }
+    let list = mut c.messages.find(channel) else return none
+    var at = list.len()
+    while at > 0 and older(id, list[at - 1].id) {
+        at -= 1
+    }
+    if at > 0 and list[at - 1].id == id {
+        let before = list[at - 1].json.copy()
+        list[at - 1].json = json
+        return some(before)
+    }
+    if list.len() >= CHANNEL_MESSAGES and at == 0 {
+        // Older than everything kept, with no room: not worth keeping.
+        return none
+    }
+    list.insert(at, Kept { id: id, json: json })
+    if list.len() > CHANNEL_MESSAGES {
+        _ = list.remove(0)
+    }
+    return none
+}
+
+fn find_message(c: Cache, channel: String, id: String) -> String? {
+    let list = c.messages.find(channel) else return none
+    for k in list {
+        if k.id == id {
+            return some(k.json.copy())
+        }
+    }
+    return none
+}
+
+/// Message `id` from whichever channel holds it.
+fn find_anywhere(c: Cache, id: String) -> String? {
+    for (_, list) in c.messages {
+        for k in list {
+            if k.id == id {
+                return some(k.json.copy())
+            }
+        }
+    }
+    return none
+}
+
+fn take_message(c: mut Cache, channel: String, id: String) -> String? {
+    let list = mut c.messages.find(channel) else return none
+    for i in 0..list.len() {
+        if list[i].id == id {
+            return some(list.remove(i).json)
+        }
+    }
+    return none
+}
+
+/// The dispatch's object and how it changed, for a `state.*` point.
+fn change(op: str, key: str, json: String) -> String {
+    return "\{\"op\":\"{op}\",\"{key}\":{json}\}"
+}
+
+/// Adds `json` for `point` to `out` if a plugin listens.
+fn say(out: mut List<(String, String)>, point: str, json: own String) {
+    out.push((String(point), json))
+}
+
+fn message_change(op: str, channel: String, id: String, before: String?, after: String?) -> String {
+    return "\{\"op\":\"{op}\",\"channel_id\":{quoted(channel)},\"id\":{quoted(id)},\"before\":{or_null(before)},\"after\":{or_null(after)}\}"
+}
+
+/// Applies one gateway payload, `{"t":...,"s":...,"op":0,"d":...}`. Gives
+/// the points to tell plugins about, with their JSON, built only for points
+/// that have subscribers.
+pub fn apply(c: mut Cache, payload: String) -> List<(String, String)> {
+    var out = List<(String, String)>()
+    let j = parsed(payload)
+    let t = text_of(j, "t") else return out
+    let d = j.get("d") ?? Json.Null
+    if t == "READY" {
+        ready(mut c, d)
+        if bus.wants("state.ready") {
+            say(mut out, "state.ready", "\{\"complete\":true,\"user\":{if c.user.is_empty() { String("null") } else { c.user.copy() }},\"guilds\":{c.guilds.len()},\"channels\":{c.channels.len()},\"relationships\":{c.relationships.len()}\}")
+        }
+    } else if t == "READY_SUPPLEMENT" {
+        let guilds = list_of(d, "guilds")
+        for (i, list) in list_of(d, "merged_members").enumerate() {
+            let gid = text_of(if i < guilds.len() { guilds[i].copy() } else { Json.Null }, "id") else continue
+            if let Json.Array(ms) = list {
+                for m in ms {
+                    _ = put_member(mut c, gid.copy(), m)
+                }
+            }
+        }
+    } else if t == "GUILD_CREATE" or t == "GUILD_UPDATE" {
+        if let g = put_guild(mut c, d) {
+            if bus.wants("state.guild") {
+                say(mut out, "state.guild", change(if t == "GUILD_CREATE" { "create" } else { "update" }, "guild", g))
+            }
+        }
+    } else if t == "GUILD_DELETE" {
+        let id = text_of(d, "id") else return out
+        if (d.get("unavailable") ?? Json.Null).as_bool() == some(true) {
+            // An outage, not a guild the account left: keep it, marked.
+            if let old = copy_of(c.guilds, id.copy()) {
+                c.guilds.insert(id.copy(), "{merged(parsed(old), d)}")
+            }
+        } else {
+            let before = copy_of(c.guilds, id.copy())
+            drop_guild(mut c, id.copy())
+            if bus.wants("state.guild") {
+                say(mut out, "state.guild", change("delete", "guild", before ?? "{d}"))
+            }
+        }
+    } else if t == "CHANNEL_CREATE" or t == "CHANNEL_UPDATE" or t == "THREAD_CREATE" or t == "THREAD_UPDATE" {
+        if let ch = put_channel(mut c, text_of(d, "guild_id"), d) {
+            if bus.wants("state.channel") {
+                say(mut out, "state.channel", change(if t.ends_with("_CREATE") { "create" } else { "update" }, "channel", ch))
+            }
+        }
+    } else if t == "CHANNEL_DELETE" or t == "THREAD_DELETE" {
+        let id = text_of(d, "id") else return out
+        let before = c.channels.remove(id.copy())
+        _ = c.messages.remove(id)
+        if bus.wants("state.channel") {
+            say(mut out, "state.channel", change("delete", "channel", before ?? "{d}"))
+        }
+    } else if t == "GUILD_ROLE_CREATE" or t == "GUILD_ROLE_UPDATE" {
+        let gid = text_of(d, "guild_id") else return out
+        if let r = put_role(mut c, gid.copy(), d.get("role") ?? Json.Null) {
+            if bus.wants("state.role") {
+                say(mut out, "state.role", change(if t == "GUILD_ROLE_CREATE" { "create" } else { "update" }, "role", r))
+            }
+        }
+    } else if t == "GUILD_ROLE_DELETE" {
+        let gid = text_of(d, "guild_id") else return out
+        let rid = text_of(d, "role_id") else return out
+        let before = c.roles.remove("{gid}/{rid}")
+        if bus.wants("state.role") {
+            say(mut out, "state.role", change("delete", "role", before ?? "{d}"))
+        }
+    } else if t == "GUILD_MEMBER_ADD" or t == "GUILD_MEMBER_UPDATE" {
+        let gid = text_of(d, "guild_id") else return out
+        if let m = put_member(mut c, gid.copy(), d) {
+            if bus.wants("state.member") {
+                say(mut out, "state.member", change(if t == "GUILD_MEMBER_ADD" { "add" } else { "update" }, "member", m))
+            }
+        }
+    } else if t == "GUILD_MEMBER_REMOVE" {
+        let gid = text_of(d, "guild_id") else return out
+        let uid = member_user(d) else return out
+        let before = c.members.remove("{gid}/{uid}")
+        if bus.wants("state.member") {
+            say(mut out, "state.member", change("remove", "member", before ?? "{d}"))
+        }
+    } else if t == "GUILD_MEMBERS_CHUNK" {
+        let gid = text_of(d, "guild_id") else return out
+        for m in list_of(d, "members") {
+            _ = put_member(mut c, gid.copy(), m)
+        }
+    } else if t == "RELATIONSHIP_ADD" or t == "RELATIONSHIP_UPDATE" {
+        let id = text_of(d, "id") else return out
+        if let u = d.get("user") {
+            put_user(mut c, u)
+        }
+        var full = d.copy()
+        if let old = c.relationships.find(id) {
+            full = merged(parsed(old.copy()), d)
+        }
+        let text = "{full}"
+        c.relationships.insert(id, text.copy())
+        if bus.wants("state.relationship") {
+            say(mut out, "state.relationship", change(if t == "RELATIONSHIP_ADD" { "add" } else { "update" }, "relationship", text))
+        }
+    } else if t == "RELATIONSHIP_REMOVE" {
+        let id = text_of(d, "id") else return out
+        let before = c.relationships.remove(id)
+        if bus.wants("state.relationship") {
+            say(mut out, "state.relationship", change("remove", "relationship", before ?? "{d}"))
+        }
+    } else if t == "USER_UPDATE" {
+        let user = merged(parsed(c.user.copy()), d)
+        c.user = "{user}"
+        if bus.wants("state.user") {
+            say(mut out, "state.user", "\{\"user\":{c.user}\}")
+        }
+    } else if t == "MESSAGE_CREATE" {
+        let id = text_of(d, "id") else return out
+        let channel = text_of(d, "channel_id") else return out
+        let json = "{d}"
+        _ = put_message(mut c, channel.copy(), id.copy(), json.copy())
+        if let gid = text_of(d, "guild_id") {
+            if let m = d.get("member") {
+                if let u = d.get("author") {
+                    var full = m.copy()
+                    if let Json.Object(mm) = m {
+                        var o = mm.copy()
+                        o.insert("user", u.copy())
+                        full = Json.Object(o)
+                    }
+                    _ = put_member(mut c, gid, full)
+                }
+            }
+        }
+        if bus.wants("state.message") {
+            say(mut out, "state.message", message_change("create", channel, id, none, some(json)))
+        }
+    } else if t == "MESSAGE_UPDATE" {
+        let id = text_of(d, "id") else return out
+        let channel = text_of(d, "channel_id") else return out
+        let before = find_message(c, channel, id)
+        let after = if let b = before { "{merged(parsed(b.copy()), d)}" } else { "{d}" }
+        _ = put_message(mut c, channel.copy(), id.copy(), after.copy())
+        if bus.wants("state.message") {
+            say(mut out, "state.message", message_change("update", channel, id, before, some(after)))
+        }
+    } else if t == "MESSAGE_DELETE" {
+        let id = text_of(d, "id") else return out
+        let channel = text_of(d, "channel_id") else return out
+        let before = take_message(mut c, channel, id)
+        if bus.wants("state.message") {
+            say(mut out, "state.message", message_change("delete", channel, id, before, none))
+        }
+    } else if t == "MESSAGE_DELETE_BULK" {
+        let channel = text_of(d, "channel_id") else return out
+        for v in list_of(d, "ids") {
+            let id = v.as_str() else continue
+            let before = take_message(mut c, channel, id)
+            if bus.wants("state.message") {
+                say(mut out, "state.message", message_change("delete", channel.copy(), id, before, none))
+            }
+        }
+    }
+    return out
+}
+
+fn ready(c: mut Cache, d: Json) {
+    c.complete = true
+    c.user = "{d.get("user") ?? Json.Null}"
+    c.guilds.clear()
+    c.channels.clear()
+    c.roles.clear()
+    c.members.clear()
+    c.users.clear()
+    c.relationships.clear()
+    c.messages.clear()
+    for u in list_of(d, "users") {
+        put_user(mut c, u)
+    }
+    let guilds = list_of(d, "guilds")
+    for g in guilds {
+        _ = put_guild(mut c, g)
+    }
+    // READY's members are the account's own in each guild, a list per
+    // guild in the order of `guilds`.
+    for (i, list) in list_of(d, "merged_members").enumerate() {
+        let gid = text_of(if i < guilds.len() { guilds[i].copy() } else { Json.Null }, "id") else continue
+        if let Json.Array(ms) = list {
+            for m in ms {
+                _ = put_member(mut c, gid.copy(), m)
+            }
+        }
+    }
+    for ch in list_of(d, "private_channels") {
+        _ = put_channel(mut c, none, ch)
+    }
+    for r in list_of(d, "relationships") {
+        let id = text_of(r, "id") else continue
+        if let u = r.get("user") {
+            put_user(mut c, u)
+        }
+        c.relationships.insert(id, "{r}")
+    }
+}
+
+/// The channel a message history request is for:
+/// `.../channels/<id>/messages`, with or without a query.
+pub fn history_channel(url: String) -> String? {
+    let path = (url.split_once("?") ?? (url.copy(), String())).0
+    let at = path.find("/channels/") else return none
+    let rest = path[at + 10..]
+    let (id, tail) = rest.split_once("/") else return none
+    if tail != "messages" or id.is_empty() {
+        return none
+    }
+    for b in id.to_bytes() {
+        if b < 48 or b > 57 {
+            return none
+        }
+    }
+    return some(id.copy())
+}
+
+/// Keeps the messages of a message history response. History isn't news,
+/// so no plugin is told.
+pub fn apply_history(c: mut Cache, url: String, body: String) -> List<(String, String)> {
+    let channel = history_channel(url) else return []
+    if let Json.Array(ms) = parsed(body) {
+        for m in ms {
+            let id = text_of(m, "id") else continue
+            _ = put_message(mut c, channel.copy(), id, "{m}")
+        }
+    }
+    return []
+}
+
+/// Whether READY filled the cache. One turned on after it lacks what READY
+/// had until Discord restarts.
+pub fn cache_complete() -> bool {
+    let c = cache_read() else return false
+    let complete = c.value.complete
+    cache_unread(c)
+    return complete
+}
+
+/// The account's relationships, from `/users/@me/relationships`, for a
+/// cache turned on after READY: each one it lacks goes in, and plugins get
+/// a `state.relationship` `add` for it. A cache READY filled is left as it
+/// is. Gives how many went in.
+pub fn backfill_relationships(items: List<Json>) -> usize {
+    var c = cache_write()
+    var said = List<(String, String)>()
+    var n: usize = 0
+    if not c.value.complete {
+        for r in items {
+            let id = text_of(r, "id") else continue
+            if c.value.relationships.contains(id.copy()) {
+                continue
+            }
+            if let u = r.get("user") {
+                put_user(mut c.value, u)
+            }
+            let text = "{r}"
+            c.value.relationships.insert(id, text.copy())
+            n += 1
+            if bus.wants("state.relationship") {
+                say(mut said, "state.relationship", change("add", "relationship", text))
+            }
+        }
+    }
+    cache_unwrite(c)
+    for p in said {
+        bus.emit(p.0, p.1.copy())
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// The capabilities.
+
+/// The answer to a question the cache can't answer whole: it's just been
+/// turned on, or it's still empty.
+fn not_yet(items: bool) -> Reply {
+    if items {
+        return Reply.Done(#"{"complete":false,"items":[]}"#)
+    }
+    return Reply.Done(#"{"complete":false,"value":null}"#)
+}
+
+fn args_of(c: Call) -> Json ! String {
+    return match parse(c.json.copy()) {
+        ok(j) => j,
+        err(_) => fail "{c.name} takes a JSON object",
+    }
+}
+
+/// `state.get`: `{"kind", "id", "guild_id"}` gives `{"complete", "value"}`.
+pub fn state_get(call: Call) -> Reply {
+    let args = match args_of(call) {
+        ok(j) => j,
+        err(e) => return Reply.Failed(e),
+    }
+    let kind = text_of(args, "kind") ?? String()
+    let id = text_of(args, "id") ?? String()
+    let guild = text_of(args, "guild_id") ?? String()
+    if kind != "user" and id.is_empty() {
+        return Reply.Failed("state.get needs an id")
+    }
+    if (kind == "member" or kind == "role") and guild.is_empty() {
+        return Reply.Failed("state.get needs a guild_id for a {kind}")
+    }
+    if not ["user", "guild", "channel", "member", "role", "relationship"].any(|k| k == kind) {
+        return Reply.Failed("state.get knows user, guild, channel, member, role and relationship")
+    }
+    if cache_on() {
+        return not_yet(false)
+    }
+    let c = cache_read() else return not_yet(false)
+    var found: String? = none
+    if kind == "user" {
+        if id.is_empty() or (not c.value.user.is_empty() and text_of(parsed(c.value.user.copy()), "id") == some(id.copy())) {
+            found = if c.value.user.is_empty() { none } else { some(c.value.user.copy()) }
+        } else {
+            found = copy_of(c.value.users, id.copy())
+        }
+    } else if kind == "guild" {
+        found = copy_of(c.value.guilds, id.copy())
+    } else if kind == "channel" {
+        found = copy_of(c.value.channels, id.copy())
+    } else if kind == "member" {
+        found = copy_of(c.value.members, "{guild}/{id}")
+    } else if kind == "role" {
+        found = copy_of(c.value.roles, "{guild}/{id}")
+    } else {
+        found = copy_of(c.value.relationships, id.copy())
+    }
+    let complete = c.value.complete
+    cache_unread(c)
+    return Reply.Done("\{\"complete\":{complete},\"value\":{or_null(found)}\}")
+}
+
+/// `state.list`: `{"kind", "guild_id"}` gives `{"complete", "items"}`.
+/// Channels without a guild_id are the DMs and group DMs.
+pub fn state_list(call: Call) -> Reply {
+    let args = match args_of(call) {
+        ok(j) => j,
+        err(e) => return Reply.Failed(e),
+    }
+    let kind = text_of(args, "kind") ?? String()
+    let guild = text_of(args, "guild_id") ?? String()
+    if not ["guilds", "channels", "members", "roles", "relationships"].any(|k| k == kind) {
+        return Reply.Failed("state.list knows guilds, channels, members, roles and relationships")
+    }
+    if (kind == "members" or kind == "roles") and guild.is_empty() {
+        return Reply.Failed("state.list needs a guild_id for {kind}")
+    }
+    if cache_on() {
+        return not_yet(true)
+    }
+    let c = cache_read() else return not_yet(true)
+    var items = List<String>()
+    if kind == "guilds" {
+        for (_, v) in c.value.guilds {
+            items.push(v.copy())
+        }
+    } else if kind == "relationships" {
+        for (_, v) in c.value.relationships {
+            items.push(v.copy())
+        }
+    } else if kind == "channels" {
+        for (_, v) in c.value.channels {
+            let g = text_of(parsed(v.copy()), "guild_id") ?? String()
+            if g == guild {
+                items.push(v.copy())
+            }
+        }
+    } else {
+        let prefix = "{guild}/"
+        let from = if kind == "members" { c.value.members.copy() } else { c.value.roles.copy() }
+        for (k, v) in from {
+            if k.starts_with(prefix) {
+                items.push(v.copy())
+            }
+        }
+    }
+    let complete = c.value.complete
+    cache_unread(c)
+    return Reply.Done("\{\"complete\":{complete},\"items\":[{items.join(",")}]\}")
+}
+
+/// `state.messages`: `{"channel_id", "id", "limit"}` gives the message with
+/// that id as `value`, or the newest `limit` (50 if not given) as `items`,
+/// oldest first.
+pub fn state_messages(call: Call) -> Reply {
+    let args = match args_of(call) {
+        ok(j) => j,
+        err(e) => return Reply.Failed(e),
+    }
+    let id = text_of(args, "id")
+    // With an id and no channel, any channel's message with that id.
+    let channel = text_of(args, "channel_id") ?? String()
+    if channel.is_empty() and id == none {
+        return Reply.Failed("state.messages needs a channel_id")
+    }
+    let limit = usize.wrap((args.get("limit") ?? Json.Int(50)).as_i64() ?? 50)
+    if limit < 1 or limit > CHANNEL_MESSAGES {
+        return Reply.Failed("state.messages takes a limit from 1 to {CHANNEL_MESSAGES}")
+    }
+    if cache_on() {
+        return not_yet(id == none)
+    }
+    let c = cache_read() else return not_yet(id == none)
+    let complete = c.value.complete
+    if let one = id {
+        let found = if channel.is_empty() { find_anywhere(c.value, one) } else { find_message(c.value, channel, one) }
+        cache_unread(c)
+        return Reply.Done("\{\"complete\":{complete},\"value\":{or_null(found)}\}")
+    }
+    var items = List<String>()
+    if let list = c.value.messages.find(channel) {
+        let from = if list.len() > limit { list.len() - limit } else { 0 }
+        for k in list[from..] {
+            items.push(k.json.copy())
+        }
+    }
+    cache_unread(c)
+    return Reply.Done("\{\"complete\":{complete},\"items\":[{items.join(",")}]\}")
+}
+
+// ---------------------------------------------------------------------------
+
+@test
+fn snowflakes_and_history_urls() {
+    assert(older("99", "100") and older("123", "124") and not older("124", "123") and not older("5", "5"))
+    assert(history_channel("https://discord.com/api/v9/channels/1234/messages?limit=50") == some(String("1234")))
+    assert(history_channel("https://discord.com/api/v9/channels/1234/messages") == some(String("1234")))
+    assert(history_channel("https://discord.com/api/v9/channels/1234/messages/55") == none)
+    assert(history_channel("https://discord.com/api/v9/channels/12a4/messages") == none)
+    assert(history_channel("https://discord.com/api/v9/guilds/1/channels") == none)
+}
+
+const READY: str = #"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"10","username":"me"},"users":[{"id":"20","username":"friend"}],"guilds":[{"id":"1","properties":{"name":"Home","owner_id":"10"},"channels":[{"id":"100","name":"general","type":0}],"roles":[{"id":"1","name":"@everyone"}],"threads":[]}],"merged_members":[[{"user_id":"10","nick":"Me","roles":[]}]],"private_channels":[{"id":"200","type":1,"recipient_ids":["20"]}],"relationships":[{"id":"20","type":1,"user_id":"20"}]}}"#
+
+@test
+fn ready_and_changes() {
+    var c = empty_cache(false)
+    _ = apply(mut c, READY)
+    assert(c.complete)
+    assert(text_of(parsed(c.user.copy()), "username") == some(String("me")))
+    assert(c.guilds.len() == 1 and c.channels.len() == 2 and c.roles.len() == 1 and c.members.len() == 1)
+    let g = parsed(copy_of(c.guilds, "1") ?? String())
+    assert(text_of(g, "name") == some(String("Home")) and g.get("channels") == none and g.get("properties") == none)
+    assert(text_of(parsed(copy_of(c.channels, "100") ?? String()), "guild_id") == some(String("1")))
+    assert(text_of(parsed(copy_of(c.channels, "200") ?? String()), "guild_id") == none)
+    assert(text_of(parsed(copy_of(c.members, "1/10") ?? String()), "nick") == some(String("Me")))
+    assert(c.relationships.contains("20") and c.users.contains("20"))
+
+    _ = apply(mut c, #"{"t":"CHANNEL_CREATE","s":2,"op":0,"d":{"id":"101","guild_id":"1","name":"memes","type":0}}"#)
+    _ = apply(mut c, #"{"t":"GUILD_MEMBER_UPDATE","s":3,"op":0,"d":{"guild_id":"1","user":{"id":"10","username":"me"},"nick":"Still me","roles":[]}}"#)
+    _ = apply(mut c, #"{"t":"GUILD_ROLE_DELETE","s":4,"op":0,"d":{"guild_id":"1","role_id":"1"}}"#)
+    assert(c.channels.contains("101") and c.roles.is_empty())
+    assert(text_of(parsed(copy_of(c.members, "1/10") ?? String()), "nick") == some(String("Still me")))
+    _ = apply(mut c, #"{"t":"GUILD_DELETE","s":5,"op":0,"d":{"id":"1"}}"#)
+    assert(c.guilds.is_empty() and c.channels.len() == 1 and c.members.is_empty())
+}
+
+@test
+fn messages_before_and_after() {
+    var c = empty_cache(true)
+    _ = apply(mut c, #"{"t":"MESSAGE_CREATE","s":1,"op":0,"d":{"id":"500","channel_id":"200","content":"hello","author":{"id":"20"}}}"#)
+    _ = apply(mut c, #"{"t":"MESSAGE_UPDATE","s":2,"op":0,"d":{"id":"500","channel_id":"200","content":"hello there","edited_timestamp":"2026-12-17T10:00:00Z"}}"#)
+    let after = parsed(find_message(c, "200", "500") ?? String())
+    assert(text_of(after, "content") == some(String("hello there")))
+    assert(text_of(after.get("author") ?? Json.Null, "id") == some(String("20")))
+    _ = apply(mut c, #"{"t":"MESSAGE_DELETE","s":3,"op":0,"d":{"id":"500","channel_id":"200"}}"#)
+    assert(find_message(c, "200", "500") == none)
+
+    // History fills in older messages in order, and a channel keeps at most
+    // CHANNEL_MESSAGES.
+    var body = List<String>()
+    for i in 0..150 {
+        body.push(#"{"id":"#{1000 + i}","channel_id":"300","content":"m#{i}"}"#)
+    }
+    _ = apply_history(mut c, "https://discord.com/api/v9/channels/300/messages?limit=150", "[{body.join(",")}]")
+    let list = c.messages.find("300") else panic("no messages kept")
+    assert(list.len() == CHANNEL_MESSAGES)
+    assert(list[0].id == "1050" and list[CHANNEL_MESSAGES - 1].id == "1149")
+}
+
+@test
+fn capabilities_answer() {
+    cache_reset()
+    let first = state_get(Call { plugin: String("P"), name: String("state.get"), json: String(#"{"kind":"user"}"#) })
+    assert(match first {
+        Done(t) => t == #"{"complete":false,"value":null}"#,
+        Failed(_) => false,
+    })
+    update(Feed { kind: FEED_GATEWAY, text: String(READY), url: String() })
+    let user = state_get(Call { plugin: String("P"), name: String("state.get"), json: String(#"{"kind":"user"}"#) })
+    assert(match user {
+        Done(t) => t == #"{"complete":true,"value":{"id":"10","username":"me"}}"#,
+        Failed(_) => false,
+    })
+    let dms = state_list(Call { plugin: String("P"), name: String("state.list"), json: String(#"{"kind":"channels"}"#) })
+    assert(match dms {
+        Done(t) => t == #"{"complete":true,"items":[{"id":"200","type":1,"recipient_ids":["20"]}]}"#,
+        Failed(_) => false,
+    })
+    let bad = state_list(Call { plugin: String("P"), name: String("state.list"), json: String(#"{"kind":"members"}"#) })
+    assert(match bad {
+        Done(_) => false,
+        Failed(e) => e == "state.list needs a guild_id for members",
+    })
+    update(Feed { kind: FEED_GATEWAY, text: String(#"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"7","channel_id":"200","content":"hi"}}"#), url: String() })
+    let msgs = state_messages(Call { plugin: String("P"), name: String("state.messages"), json: String(#"{"channel_id":"200"}"#) })
+    assert(match msgs {
+        Done(t) => t == #"{"complete":true,"items":[{"id":"7","channel_id":"200","content":"hi"}]}"#,
+        Failed(_) => false,
+    })
+    cache_reset()
+}
+
+@test
+fn relationships_backfilled() {
+    cache_reset()
+    _ = cache_on()
+    assert(not cache_complete())
+    let fetched = parsed(String(#"[{"id":"30","type":2,"user":{"id":"30","username":"x"}},{"id":"20","type":1,"user":{"id":"20","username":"friend"}},{"type":1}]"#))
+    let Json.Array(items) = fetched else {
+        panic("not a list")
+    }
+    // A cache turned on after READY takes them in, once.
+    assert(backfill_relationships(items.copy()) == 2)
+    assert(backfill_relationships(items.copy()) == 0)
+    let listed = state_list(Call { plugin: String("P"), name: String("state.list"), json: String(#"{"kind":"relationships"}"#) })
+    assert(match listed {
+        Done(t) => t == #"{"complete":false,"items":[{"id":"30","type":2,"user":{"id":"30","username":"x"}},{"id":"20","type":1,"user":{"id":"20","username":"friend"}}]}"#,
+        Failed(_) => false,
+    })
+    let user = state_get(Call { plugin: String("P"), name: String("state.get"), json: String(#"{"kind":"user","id":"30"}"#) })
+    assert(match user {
+        Done(t) => t.contains(#""username":"x""#),
+        Failed(_) => false,
+    })
+    // One READY filled is left as it is.
+    update(Feed { kind: FEED_GATEWAY, text: String(READY), url: String() })
+    assert(cache_complete())
+    assert(backfill_relationships(items) == 0)
+    let after = state_list(Call { plugin: String("P"), name: String("state.list"), json: String(#"{"kind":"relationships"}"#) })
+    assert(match after {
+        Done(t) => t == #"{"complete":true,"items":[{"id":"20","type":1,"user_id":"20"}]}"#,
+        Failed(_) => false,
+    })
+    cache_reset()
+}
+
+@test
+fn finds_a_message_by_id_alone() {
+    var c = empty_cache(true)
+    _ = put_message(mut c, String("100"), String("1300000000000000001"), String(#"{"id":"1300000000000000001","channel_id":"100"}"#))
+    _ = put_message(mut c, String("200"), String("1300000000000000002"), String(#"{"id":"1300000000000000002","channel_id":"200"}"#))
+    assert(find_anywhere(c, String("1300000000000000002")) == some(String(#"{"id":"1300000000000000002","channel_id":"200"}"#)))
+    assert(find_anywhere(c, String("1300000000000000003")) == none)
+}

@@ -1,0 +1,378 @@
+module tests.install
+
+// `cinder install`, `update`, `uninstall`, `status` and site/install.sh, run
+// from packed debug builds (make test-install) in a home folder of their own.
+import std.bytes.{hex}
+import std.fs
+import std.hash.{Algorithm, file_digest}
+import std.http.server.{Server, from_dir}
+import std.process.{Command, Output, Stdio}
+import std.thread.{sleep}
+
+const NAME: str = "cinder-linux-x86_64"
+const PAYLOAD: [str; 8] = ["libcinder.so", "build/runner", "build/libwasmtime.so", "build/cinder_accent.wasm", "examples/cinder_accent.toml", "cinder.svg", "LICENSE", "Wasmtime-LICENSE"]
+
+/// What a run printed, both streams, and whether it succeeded.
+struct Ran {
+    ok: bool
+    text: String
+}
+
+fn ran(out: Output) -> Ran {
+    return Ran { ok: out.status.success(), text: "{out.text()}\n{out.error_text()}" }
+}
+
+fn check(cond: bool, what: String) ! Error {
+    if not cond {
+        fail what.copy()
+    }
+}
+
+fn build(version: String) -> String ! Error {
+    return try fs.absolute("build/install-test/{version}/{NAME}")
+}
+
+/// A home folder with Phoenix 2.0.1 installed and none running.
+fn home_with_phoenix() -> String ! Error {
+    let home = try fs.temp_dir()
+    let dir = "{home}/.config/discord/phoenix-2.0.1"
+    try fs.make_dir_all("{home}/.config/discord/install-state")
+    try fs.write_text("{home}/.config/discord/install-state/phoenix.toml", "next = '2.0.1'\n")
+    try fs.make_dir_all("{dir}/bin")
+    try fs.write_text("{dir}/Discord", "#!/bin/sh\n")
+    try fs.write_text("{dir}/bin/discord-phoenix", "#!/bin/sh\n\{ echo \"ARGS=$*\"; env; \} > \"$HOME/launched.part\" && mv \"$HOME/launched.part\" \"$HOME/launched\"\n")
+    try fs.set_mode("{dir}/bin/discord-phoenix", 0o755)
+    try fs.make_dir_all("{home}/bin")
+    try fs.make_link("/usr/bin/false", "{home}/bin/pgrep")
+    try fs.make_link("/usr/bin/true", "{home}/bin/notify-send")
+    try fs.make_dir("{home}/tmp")
+    return home
+}
+
+fn cinder(home: String, exe: String) -> Command {
+    let path = "{home}/.local/bin:{home}/bin:/usr/bin:/bin"
+    return Command.new(exe).dir(home).env_clear().env("HOME", home).env("PATH", path).env("TMPDIR", "{home}/tmp").stdin(Stdio.Null).timeout(120000)
+}
+
+fn run(cmd: Command) -> Ran ! Error {
+    return ran(try cmd.output())
+}
+
+/// Runs `cmd` with CINDER_RELEASE_BASE set to a server for the folder `dir`.
+fn served(dir: String, cmd: own Command) -> Ran ! Error {
+    var server = try Server.listen(0)
+    server.log = false
+    let child = try cmd.env("CINDER_RELEASE_BASE", server.url()).stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()
+    var out = List<u8>()
+    for _ in 0..12000 {
+        if let req = server.next(10) {
+            server.respond(req, from_dir(dir, req))
+        }
+        out.extend(child.read(0))
+        out.extend(child.read_errors(0))
+        if let status = child.try_wait() {
+            while not child.ended() {
+                out.extend(child.read(100))
+            }
+            out.extend(child.read_errors(0))
+            return Ran { ok: status.success(), text: String.from_utf8(out) ?? String() }
+        }
+    }
+    child.kill()
+    fail "Timed out: {String.from_utf8(out) ?? String()}"
+}
+
+/// A folder with `file` as this system's release, and SHA256SUMS listing `listed` with `hash`.
+fn release_dir(file: String?, listed: String, hash: String) -> String ! Error {
+    let dir = try fs.temp_dir()
+    if let f = file {
+        try fs.copy(f, "{dir}/{NAME}")
+    }
+    try fs.write_text("{dir}/SHA256SUMS", "{hash}  {listed}\n")
+    return dir
+}
+
+fn sha256_of(path: String) -> String ! Error {
+    return hex(try file_digest(Algorithm.Sha256, path))
+}
+
+fn launched(home: String) -> String ! Error {
+    for _ in 0..100 {
+        if not fs.is_file("{home}/launched") {
+            unsafe { sleep(20000000) }
+            continue
+        }
+        if let text = try fs.read_text("{home}/launched") {
+            if text.contains("CINDER_TOOL=") and text.ends_with("\n") {
+                try fs.remove_file("{home}/launched")
+                return text
+            }
+        }
+        unsafe { sleep(20000000) }
+    }
+    fail "Discord didn't start."
+}
+
+fn data(home: String) -> String {
+    return "{home}/.local/share/cinder"
+}
+
+fn current(home: String) -> String ! Error {
+    return try fs.real_path("{data(home)}/current")
+}
+
+fn install_uninstall(home: String) ! Error {
+    let v1 = try build("v1")
+    let first = try run(cinder(home, v1).arg("install"))
+    try check(first.ok and first.text.contains("Cinder 1.0.0-test is installed."), first.text)
+    let release = try current(home)
+    try check(release.starts_with("{data(home)}/releases/1.0.0-test-"), release)
+    try check(fs.is_file("{release}/cinder"), "no program")
+    for name in PAYLOAD {
+        try check(fs.is_file("{release}/{name}"), "missing {name}")
+    }
+    let command = "{home}/.local/bin/cinder"
+    try check((try fs.real_path(command)) == "{release}/cinder", "command")
+    let entry = "{home}/.local/share/applications/dev.ellipog.Cinder.desktop"
+    let text = try fs.read_text(entry) else fail "no launcher entry"
+    try check(text.contains("Exec=\"{data(home)}/current/cinder\"\n"), text)
+    let discord = "{home}/.local/share/applications/discord.desktop"
+    let discord_text = try fs.read_text(discord) else fail "no Discord entry"
+    try check(discord_text.contains("Exec=\"{data(home)}/current/cinder\" launch --url -- %u\n"), discord_text)
+    try check((try fs.list("{home}/tmp")).is_empty(), "left temporary files")
+
+    // The same program again changes nothing, and the installed copy works.
+    let again = try run(cinder(home, command).arg("install"))
+    try check(again.ok and again.text.contains("Cinder 1.0.0-test is already installed.") and not again.text.contains("Adding"), again.text)
+    try check((try fs.list("{data(home)}/releases")).len() == 1, "made another release")
+    let status = try run(cinder(home, command).arg("status"))
+    try check(status.ok and status.text.contains("1.0.0-test in ~/.local/share/cinder/releases/1.0.0-test-") and status.text.contains("2.0.1"), status.text)
+    let version = try run(cinder(home, command).arg("version"))
+    try check(version.text.starts_with("cinder 1.0.0-test"), version.text)
+    let plugins = try run(cinder(home, command).arg("--plugins"))
+    try check(plugins.ok and plugins.text.contains("Cinder"), plugins.text)
+
+    // The Discord entry's command, with no link and with one.
+    let launch = try run(cinder(home, command).args(["launch", "--url", "--"]))
+    try check(launch.ok, launch.text)
+    let env = try launched(home)
+    try check(env.starts_with("ARGS=\n") and env.contains("LD_PRELOAD={release}/libcinder.so") and env.contains("CINDER_TOOL={release}/cinder"), env)
+    let link = try run(cinder(home, command).args(["launch", "--url", "--", "discord://-/channels/@me"]))
+    try check(link.ok, link.text)
+    let link_env = try launched(home)
+    try check(link_env.starts_with("ARGS=--url -- discord://-/channels/@me\n"), link_env)
+    // The downloaded copy starts the installed release.
+    let loose = try run(cinder(home, v1).arg("launch"))
+    try check(loose.ok, loose.text)
+    let loose_env = try launched(home)
+    try check(loose_env.contains("LD_PRELOAD={release}/libcinder.so") and loose_env.contains("CINDER_TOOL={release}/cinder"), loose_env)
+
+    // A missing file is put back.
+    try fs.remove_file("{release}/build/runner")
+    let repair = try run(cinder(home, command).arg("install"))
+    try check(repair.ok and fs.is_file("{try current(home)}/build/runner"), repair.text)
+
+    // Uninstall keeps the config unless --purge.
+    try fs.make_dir_all("{home}/.config/cinder")
+    try fs.write_text("{home}/.config/cinder/settings.toml", "accents = []\n")
+    let removed = try run(cinder(home, command).arg("uninstall"))
+    try check(removed.ok and removed.text.contains("Cinder is uninstalled."), removed.text)
+    for path in [data(home), command, entry, discord] {
+        try check((try fs.kind(path)) == none, "left {path}")
+    }
+    try check(fs.is_file("{home}/.config/cinder/settings.toml"), "removed the config")
+    let none_left = try run(cinder(home, v1).arg("uninstall"))
+    try check(none_left.ok and none_left.text.contains("Cinder isn't installed."), none_left.text)
+    let purged = try run(cinder(home, v1).args(["uninstall", "--purge"]))
+    try check(purged.ok and (try fs.kind("{home}/.config/cinder")) == none, purged.text)
+    try check(fs.is_dir("{home}/.config/discord/phoenix-2.0.1"), "touched Phoenix")
+}
+
+@test
+fn installs_repairs_and_uninstalls() ! Error {
+    let home = try home_with_phoenix()
+    let failure: String? = match install_uninstall(home) {
+        ok => none,
+        err(reason) => some("{reason}"),
+    }
+    try fs.remove_dir_all(home)
+    if let reason = failure {
+        fail reason
+    }
+}
+
+fn quiet_install(home: String) ! Error {
+    // Without a terminal and with no window yet: install, then open Discord.
+    let first = try run(cinder(home, try build("v1")))
+    try check(first.ok, first.text)
+    let release = try current(home)
+    let env = try launched(home)
+    try check(env.contains("LD_PRELOAD={release}/libcinder.so"), env)
+    let bad = try run(cinder(home, try build("v1")).arg("--bogus"))
+    try check(not bad.ok, bad.text)
+    let flag = try run(cinder(home, try build("v1")).args(["install", "--purge"]))
+    try check(not flag.ok and flag.text.contains("Unknown option"), flag.text)
+}
+
+@test
+fn no_arguments_without_a_terminal_opens_discord() ! Error {
+    let home = try home_with_phoenix()
+    let failure: String? = match quiet_install(home) {
+        ok => none,
+        err(reason) => some("{reason}"),
+    }
+    try fs.remove_dir_all(home)
+    if let reason = failure {
+        fail reason
+    }
+}
+
+fn close_phoenix(home: String) ! Error {
+    let client = "{home}/.config/discord/phoenix-2.0.1/bin/discord-phoenix"
+    try fs.remove_file(client)
+    try fs.copy("/usr/bin/sleep", client)
+    try fs.set_mode(client, 0o755)
+    try fs.remove_file("{home}/bin/pgrep")
+    try fs.make_link(try fs.absolute("build/install-test/pgrep"), "{home}/bin/pgrep")
+    var phoenix = try Command.new(client).arg("120").stdin(Stdio.Null).spawn()
+    let cmd = cinder(home, try build("v1")).env("FIXTURE_PID", "{phoenix.id()}")
+    let failure: String? = match closes(cmd, phoenix.id()) {
+        ok => none,
+        err(reason) => some("{reason}"),
+    }
+    let ended = phoenix.wait_timeout(5000) != none
+    if not ended {
+        phoenix.kill()
+        _ = phoenix.wait()
+    }
+    if let reason = failure {
+        fail reason
+    }
+    try check(ended, "Phoenix is still running")
+}
+
+fn closes(cmd: Command, pid: u32) ! Error {
+    let kept = try run(cmd.copy().arg("install"))
+    try check(kept.ok and kept.text.contains("Discord is open without this Cinder."), kept.text)
+    let status = try run(cmd.copy().arg("status"))
+    try check(status.text.contains("yes, without Cinder"), status.text)
+    try check(fs.is_dir("/proc/{pid}"), "closed Phoenix without asking")
+    let closed = try run(cmd.copy().args(["install", "--yes"]))
+    try check(closed.ok and closed.text.contains("Closing Phoenix") and closed.text.contains("is already installed."), closed.text)
+}
+
+@test
+fn closes_phoenix_only_with_yes() ! Error {
+    let home = try home_with_phoenix()
+    let failure: String? = match close_phoenix(home) {
+        ok => none,
+        err(reason) => some("{reason}"),
+    }
+    try fs.remove_dir_all(home)
+    if let reason = failure {
+        fail reason
+    }
+}
+
+fn updates(home: String, dirs: List<String>) ! Error {
+    let v1 = try build("v1")
+    let v2 = try build("v2")
+    try check((try run(cinder(home, v1).arg("install"))).ok, "install")
+    let old = try current(home)
+    let command = "{home}/.local/bin/cinder"
+
+    // A damaged download changes nothing.
+    let bad = try served(dirs[0], cinder(home, command).arg("update"))
+    try check(not bad.ok and bad.text.contains("doesn't match SHA256SUMS"), bad.text)
+    try check((try current(home)) == old and (try fs.kind("{data(home)}/downloads")) == none, "changed the install")
+
+    // Not built for this system yet.
+    let missing = try served(dirs[1], cinder(home, command).arg("update"))
+    try check(not missing.ok and missing.text.contains("isn't available for linux-x86_64 yet"), missing.text)
+    let gone = try served(dirs[2], cinder(home, command).arg("update"))
+    try check(not gone.ok and gone.text.contains("isn't available for linux-x86_64 yet"), gone.text)
+    let empty = try served(dirs[4], cinder(home, command).arg("update"))
+    try check(not empty.ok and empty.text.contains("No Cinder release found"), empty.text)
+
+    let updated = try served(dirs[3], cinder(home, command).arg("update"))
+    try check(updated.ok and updated.text.contains("Cinder 1.0.1-test is installed."), updated.text)
+    let new = try current(home)
+    try check(new.starts_with("{data(home)}/releases/1.0.1-test-") and fs.is_dir(old), new)
+    try check((try fs.kind("{data(home)}/downloads")) == none, "left downloads")
+    let latest = try served(dirs[3], cinder(home, command).arg("update"))
+    try check(latest.ok and latest.text.contains("Cinder 1.0.1-test is the latest release."), latest.text)
+
+    // A copy outside the install replaces itself too.
+    let loose = "{home}/cinder-linux-x86_64"
+    try fs.copy(v1, loose)
+    let replaced = try served(dirs[3], cinder(home, loose).arg("update"))
+    try check(replaced.ok and (try sha256_of(loose)) == (try sha256_of(v2)), replaced.text)
+}
+
+@test
+fn updates_from_the_latest_release() ! Error {
+    let home = try home_with_phoenix()
+    let v2 = try build("v2")
+    let hash = try sha256_of(v2)
+    var dirs = List<String>()
+    dirs.push(try release_dir(some(v2.copy()), NAME, "0".repeat(64)))
+    dirs.push(try release_dir(some(v2.copy()), "cinder-windows-x86_64.exe", hash.copy()))
+    dirs.push(try release_dir(none, NAME, hash.copy()))
+    dirs.push(try release_dir(some(v2.copy()), NAME, hash.copy()))
+    dirs.push(try fs.temp_dir())
+    let failure: String? = match updates(home, dirs) {
+        ok => none,
+        err(reason) => some("{reason}"),
+    }
+    try fs.remove_dir_all(home)
+    for dir in dirs {
+        try fs.remove_dir_all(dir)
+    }
+    if let reason = failure {
+        fail reason
+    }
+}
+
+/// A `uname` that answers `system` and `machine`.
+fn fake_uname(home: String, system: String, machine: String) ! Error {
+    let path = "{home}/bin/uname"
+    try fs.write_text(path, "#!/bin/sh\ncase \"$1\" in -s) echo {system} ;; -m) echo {machine} ;; *) exit 1 ;; esac\n")
+    try fs.set_mode(path, 0o755)
+}
+
+fn script(home: String, dir: String) ! Error {
+    let sh = try fs.absolute("site/install.sh")
+    let installed = try served(dir, cinder(home, "/bin/sh").arg(sh))
+    try check(installed.ok and installed.text.contains("Cinder 1.0.0-test is installed."), installed.text)
+    try check((try fs.list("{home}/tmp")).is_empty(), "left temporary files")
+    try check((try current(home)).starts_with("{data(home)}/releases/1.0.0-test-"), "not installed")
+    let removed = try run(cinder(home, "{home}/.local/bin/cinder").arg("uninstall"))
+    try check(removed.ok, removed.text)
+
+    try fake_uname(home, String("Darwin"), String("arm64"))
+    let mac = try served(dir, cinder(home, "/bin/sh").arg(sh.copy()))
+    try check(not mac.ok and mac.text.contains("Cinder isn't available for macOS on arm64 yet."), mac.text)
+    try fake_uname(home, String("FreeBSD"), String("amd64"))
+    let bsd = try served(dir, cinder(home, "/bin/sh").arg(sh.copy()))
+    try check(not bsd.ok and bsd.text.contains("Cinder doesn't support FreeBSD."), bsd.text)
+    try fake_uname(home, String("Linux"), String("riscv64"))
+    let risc = try served(dir, cinder(home, "/bin/sh").arg(sh.copy()))
+    try check(not risc.ok and risc.text.contains("Cinder doesn't support riscv64 processors."), risc.text)
+    try check((try fs.list("{home}/tmp")).is_empty(), "left temporary files")
+}
+
+@test
+fn install_script_downloads_and_installs() ! Error {
+    let home = try home_with_phoenix()
+    let v1 = try build("v1")
+    let dir = try release_dir(some(v1.copy()), NAME, try sha256_of(v1))
+    let failure: String? = match script(home, dir) {
+        ok => none,
+        err(reason) => some("{reason}"),
+    }
+    try fs.remove_dir_all(home)
+    try fs.remove_dir_all(dir)
+    if let reason = failure {
+        fail reason
+    }
+}

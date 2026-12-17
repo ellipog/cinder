@@ -1,0 +1,257 @@
+// What Cinder does differently on each system: where it installs, its
+// launcher entry and command, finding and closing Phoenix, and how `launch`
+// loads Cinder into it. Calx builds every branch for every system and picks
+// one by `os()` as the program runs. Only Linux is implemented.
+import platform.linux
+import platform.macos
+import platform.paths.{Paths, Placed}
+import platform.windows
+import std.env.{arch, os}
+import std.process.{Process}
+
+/// The system's name, as people know it.
+pub fn system_name() -> String {
+    let name = os()
+    return if name == "linux" {
+        String("Linux")
+    } else if name == "windows" {
+        String("Windows")
+    } else if name == "macos" {
+        String("macOS")
+    } else {
+        name
+    }
+}
+
+/// The system and processor, as release files name them: `linux-x86_64`,
+/// `windows-arm64`.
+pub fn target() -> String {
+    let cpu = if arch() == "aarch64" { String("arm64") } else { arch() }
+    return "{os()}-{cpu}"
+}
+
+/// The release file this system downloads.
+pub fn asset() -> String {
+    let suffix = if os() == "windows" { ".exe" } else { "" }
+    return "cinder-{target()}{suffix}"
+}
+
+fn not_yet() -> String {
+    return "Cinder isn't available for {system_name()} yet. Its Discord hooks only work on Linux for now."
+}
+
+/// Fails with a clear message where Cinder can't install or run yet.
+pub fn check_supported() ! Error {
+    if os() != "linux" {
+        fail not_yet()
+    }
+    if arch() != "x86_64" {
+        fail "Cinder isn't available for {target()} yet. It runs on Linux x86_64 for now."
+    }
+}
+
+pub fn paths() -> Paths ! Error {
+    if os() == "linux" {
+        return try linux.paths()
+    }
+    if os() == "windows" {
+        return try windows.paths()
+    }
+    if os() == "macos" {
+        return try macos.paths()
+    }
+    fail not_yet()
+}
+
+/// The folder separator in PATH.
+pub fn path_separator() -> String {
+    return if os() == "windows" { String(";") } else { String(":") }
+}
+
+/// Adds the launcher entry, or brings it up to date.
+pub fn add_launcher(p: Paths) -> Placed ! Error {
+    if os() == "linux" {
+        return try linux.add_launcher(p)
+    }
+    if os() == "macos" {
+        return try macos.add_launcher(p)
+    }
+    fail not_yet()
+}
+
+/// Removes the launcher entry if it's Cinder's. Gives whether it did.
+pub fn remove_launcher(p: Paths) -> bool ! Error {
+    if os() == "linux" {
+        return try linux.remove_launcher(p)
+    }
+    if os() == "macos" {
+        return try macos.remove_launcher(p)
+    }
+    fail not_yet()
+}
+
+/// Puts the `cinder` command in place.
+pub fn add_command(p: Paths) -> Placed ! Error {
+    if os() == "linux" {
+        return try linux.add_command(p)
+    }
+    if os() == "macos" {
+        return try macos.add_command(p)
+    }
+    fail not_yet()
+}
+
+/// Removes the `cinder` command if it's Cinder's. Gives whether it did.
+pub fn remove_command(p: Paths) -> bool ! Error {
+    if os() == "linux" {
+        return try linux.remove_command(p)
+    }
+    if os() == "macos" {
+        return try macos.remove_command(p)
+    }
+    fail not_yet()
+}
+
+/// The installed Phoenix version that starts next.
+pub fn phoenix_version(home: String) -> String ! Error {
+    if os() == "linux" {
+        return try linux.phoenix_version(home)
+    }
+    if os() == "windows" {
+        return try windows.phoenix_version()
+    }
+    if os() == "macos" {
+        return try macos.phoenix_version(home)
+    }
+    fail not_yet()
+}
+
+/// The installed Phoenix's executable, where Cinder reads Discord's UI
+/// from it ahead of its start: Linux only for now.
+pub fn phoenix_exe(home: String) -> String? {
+    if os() != "linux" {
+        return none
+    }
+    return match linux.phoenix_exe(home) {
+        ok(exe) => some(exe),
+        err(_) => none,
+    }
+}
+
+/// The Phoenix client that's running, if one is.
+pub fn running_phoenix(home: String) -> Process? ! Error {
+    if os() == "linux" {
+        return try linux.running_phoenix(home)
+    }
+    if os() == "macos" {
+        return try macos.running_phoenix(home)
+    }
+    fail not_yet()
+}
+
+/// The folder of the Cinder release the process `pid` loaded, if any.
+pub fn loaded_release(pid: u32) -> String? {
+    if os() == "linux" {
+        return linux.loaded_release(pid)
+    }
+    if os() == "macos" {
+        return macos.loaded_release(pid)
+    }
+    return none
+}
+
+/// Asks Phoenix to quit and waits for it to. Never forces it.
+pub fn close_phoenix(home: String, client: Process) ! Error {
+    if os() == "linux" {
+        try linux.close_phoenix(home, client)
+        return
+    }
+    if os() == "macos" {
+        try macos.close_phoenix(home, client)
+        return
+    }
+    fail not_yet()
+}
+
+/// Starts Phoenix with the Cinder release this program is in.
+pub fn launch(home: String) ! Error {
+    if os() == "linux" {
+        try linux.launch(home)
+        return
+    }
+    if os() == "windows" {
+        try windows.launch()
+        return
+    }
+    if os() == "macos" {
+        try macos.launch(home)
+        return
+    }
+    fail not_yet()
+}
+
+/// `launch`, passing a discord:// link on to Phoenix. Where links can't be
+/// passed on yet, it starts Phoenix without it.
+pub fn launch_url(home: String, url: String) ! Error {
+    if os() == "linux" {
+        try linux.launch_args(home, ["--url", "--", url.copy()])
+        return
+    }
+    try launch(home)
+}
+
+/// Puts Cinder's Discord entry in place of Discord's, so opening Discord
+/// opens it with Cinder. Gives what it did, and whether it moved a Discord
+/// entry the user made (to `discord_backup`). Only Linux has one.
+pub fn add_discord_entry(p: Paths) -> (Placed, bool) ! Error {
+    if os() == "linux" {
+        return try linux.add_discord_entry(p)
+    }
+    return (Placed.Kept, false)
+}
+
+/// Removes Cinder's Discord entry and puts back the user's, if Cinder moved
+/// one. Gives whether it changed anything.
+pub fn remove_discord_entry(p: Paths) -> bool ! Error {
+    if os() == "linux" {
+        return try linux.remove_discord_entry(p)
+    }
+    return false
+}
+
+/// Where Cinder's Discord entry goes, or "" where there's none.
+pub fn discord_entry(p: Paths) -> String {
+    return if os() == "linux" { linux.discord_entry(p) } else { String() }
+}
+
+/// Where the user's own Discord entry is kept while Cinder's is in its place.
+pub fn discord_backup(p: Paths) -> String {
+    return if os() == "linux" { linux.discord_backup(p) } else { String() }
+}
+
+/// Tells the user something when there's no terminal to print it in.
+pub fn notify(text: String) {
+    if os() == "linux" {
+        linux.notify(text)
+    } else if os() == "macos" {
+        macos.notify(text)
+    }
+}
+
+/// Makes Cinder's copy of Phoenix for the installed release, where Cinder
+/// runs in one (macOS). Gives a note for the user when it couldn't.
+pub fn prepare_phoenix(p: Paths) -> String? {
+    return if os() == "macos" { macos.prepare(p) } else { none }
+}
+
+/// The folder with Cinder's copies of Phoenix, if there is one.
+pub fn phoenix_copies(p: Paths) -> String? {
+    return if os() == "macos" { macos.copy_folder(p) } else { none }
+}
+
+/// Removes Cinder's copies of Phoenix. Refuses while Discord runs from one.
+pub fn remove_phoenix_copies(p: Paths) ! Error {
+    if os() == "macos" {
+        try macos.remove_copies(p)
+    }
+}

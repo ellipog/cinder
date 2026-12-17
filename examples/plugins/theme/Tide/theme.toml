@@ -1,0 +1,57 @@
+# Every theme: the accent.
+[colors]
+background-brand = "#14a38b"
+text-brand = "#3cc7ae"
+icon-brand = "#3cc7ae"
+control-brand-foreground = "#14a38b"
+control-brand-foreground-new = "#14a38b"
+control-primary-background-default = "#14a38b"
+control-primary-background-hover = "#118c77"
+control-primary-background-active = "#0f7a68"
+control-primary-border-default = "control-primary-background-default"
+control-primary-border-hover = "control-primary-background-hover"
+control-primary-border-active = "control-primary-background-active"
+interactive-accent-background-hover = "#14a38b"
+interactive-accent-background-selected = "#14a38b"
+input-border-active = "#14a38b"
+checkbox-background-selected-default = "#14a38b"
+radio-background-selected-default = "#14a38b"
+radio-foreground-active = "#14a38b"
+progressbar-indicator-background = "#14a38b"
+chat-input-send-button-active-background = "#14a38b"
+button-outline-brand-background-hover = "#14a38b"
+button-outline-brand-border-active = "#0f7a68"
+badge-primary-background = "#14a38b"
+badge-primary-border = "#14a38b"
+mention-background = "#14a38b3d"
+mention-foreground = "#3cc7ae"
+reaction-border-reacted-default = "#14a38b"
+reaction-background-reacted-default = "#14a38b3d"
+reaction-background-reacted-hover = "#14a38b3d"
+
+# Dark, Midnight and Darker: green-gray backgrounds.
+[dark]
+app-frame-background = "#0f1716"
+background-base-lowest = "#121c1b"
+background-base-lower = "#16211f"
+background-base-low = "#1a2624"
+chat-background = "#16211f"
+background-surface-high = "#1d2a28"
+background-surface-higher = "#21302d"
+background-surface-highest = "#253532"
+bg-surface-raised = "#1d2a28"
+
+# Light.
+[light]
+app-frame-background = "#e3ebe9"
+background-base-lowest = "#edf3f1"
+background-base-lower = "#f4f8f7"
+background-base-low = "#f4f8f7"
+chat-background = "#fbfdfc"
+bg-surface-raised = "#fbfdfc"
+
+[fonts]
+text = "Roboto"
+display = "Roboto"
+mono = "Roboto Mono"
+files = ["Roboto-Regular.ttf", "Roboto-Bold.ttf", "RobotoMono-Regular.ttf"]

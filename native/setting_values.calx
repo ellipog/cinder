@@ -1,0 +1,213 @@
+module native.setting_values
+
+// A plugin's settings as the Plugins page's dialog shows and changes them:
+// each setting's value from what settings.get gave, and the value a click
+// on its control makes. Cinder's settings.set checks each value again
+// before it's saved.
+import manifest.{Choice, Setting}
+import std.json.{Json}
+
+/// Setting `s`'s value in `values` (settings.get's answer), or its default.
+pub fn setting_now(s: Setting, values: Json) -> Json {
+    return values.get(s.key) ?? s.default.copy()
+}
+
+/// `x` as a setting shows it: whole numbers without a point.
+pub fn number_text(x: f64) -> String {
+    if x == x.floor() and x.abs() < 1000000000000000.0 {
+        return "{i64.saturate(x)}"
+    }
+    return "{Json.Float(x)}"
+}
+
+/// A number as JSON: whole numbers as integers.
+fn number_json(x: f64) -> Json {
+    if x == x.floor() and x.abs() < 1000000000000000.0 {
+        return Json.Int(i64.saturate(x))
+    }
+    return Json.Float(x)
+}
+
+/// A text, color, number or shortcut setting's value as its field shows it.
+pub fn setting_text(now: Json) -> String {
+    if let t = now.as_str() {
+        return t.copy()
+    }
+    if let x = now.as_f64() {
+        return number_text(x)
+    }
+    return String()
+}
+
+/// Number setting `s` one step up or down from `now`, kept in its range.
+pub fn stepped(s: Setting, now: Json, up: bool) -> Json {
+    var step: f64 = 1.0
+    if let st = s.step {
+        if st > 0.0 {
+            step = st
+        }
+    }
+    var x = (now.as_f64() ?? 0.0) + (if up { step } else { 0.0 - step })
+    if let lo = s.min {
+        if x < lo {
+            x = lo
+        }
+    }
+    if let hi = s.max {
+        if x > hi {
+            x = hi
+        }
+    }
+    return number_json(x)
+}
+
+/// Whether number setting `s` can go a step further up or down from `now`.
+pub fn can_step(s: Setting, now: Json, up: bool) -> bool {
+    let x = now.as_f64() ?? 0.0
+    if up {
+        if let hi = s.max {
+            return x < hi
+        }
+        return true
+    }
+    if let lo = s.min {
+        return x > lo
+    }
+    return true
+}
+
+/// Whether choice `v` is picked in select setting `s`'s value `now`.
+pub fn is_picked(s: Setting, now: Json, v: String) -> bool {
+    if s.multiple {
+        if let Json.Array(items) = now {
+            return items.any(|i| (i.as_str() ?? String()) == v)
+        }
+        return false
+    }
+    return (now.as_str() ?? String()) == v
+}
+
+/// Multiple-choice setting `s`'s value with choice `v` picked, or unpicked
+/// when it was, in the order of its choices.
+pub fn toggle_pick(s: Setting, now: Json, v: String) -> Json {
+    let was = is_picked(s, now.copy(), v.copy())
+    var out: List<Json> = []
+    for c in s.options {
+        let keep = if c.value == v { not was } else { is_picked(s, now.copy(), c.value.copy()) }
+        if keep {
+            out.push(Json.Str(c.value.copy()))
+        }
+    }
+    return Json.Array(out)
+}
+
+/// The items of list setting value `now`.
+pub fn list_items(now: Json) -> List<String> {
+    var out: List<String> = []
+    if let Json.Array(items) = now {
+        for i in items {
+            if let t = i.as_str() {
+                out.push(t.copy())
+            }
+        }
+    }
+    return out
+}
+
+/// List value `now` with `item` at its end; unchanged for an empty item.
+pub fn with_item(now: Json, item: String) -> Json {
+    var items: List<Json> = []
+    for i in list_items(now) {
+        items.push(Json.Str(i.copy()))
+    }
+    let t = item.trim()
+    if not t.is_empty() {
+        items.push(Json.Str(t.copy()))
+    }
+    return Json.Array(items)
+}
+
+/// List value `now` without its item at `at`.
+pub fn without_item(now: Json, at: usize) -> Json {
+    var out: List<Json> = []
+    for (i, t) in list_items(now).enumerate() {
+        if i != at {
+            out.push(Json.Str(t.copy()))
+        }
+    }
+    return Json.Array(out)
+}
+
+fn hex_digit(c: u8) -> u32? {
+    if c >= 0x30 and c <= 0x39 {
+        return some(u32(c - 0x30))
+    }
+    if c >= 0x61 and c <= 0x66 {
+        return some(u32(c - 0x57))
+    }
+    if c >= 0x41 and c <= 0x46 {
+        return some(u32(c - 0x37))
+    }
+    return none
+}
+
+/// The colour `t` names as `#rrggbb`, as a number.
+pub fn color_value(t: String) -> u32? {
+    if t.len() != 7 or not t.starts_with("#") {
+        return none
+    }
+    var n: u32 = 0
+    for c in t[1..].to_bytes() {
+        let d = hex_digit(c) else return none
+        n = n * 16 + d
+    }
+    return some(n)
+}
+
+/// The label choice `v` of select setting `s` shows.
+pub fn choice_label(s: Setting, v: String) -> String {
+    for c in s.options {
+        if c.value == v {
+            return if c.label.is_empty() { c.value.copy() } else { c.label.copy() }
+        }
+    }
+    return v.copy()
+}
+
+fn setting(key: str, kind: str, default: own Json) -> Setting {
+    return Setting { key: String(key), kind: String(kind), label: String(key), description: String(), default: default, options: [], multiple: false, min: none, max: none, step: none, placeholder: String(), max_length: 1000, multiline: false, max_items: 100 }
+}
+
+@test
+fn values_change() {
+    var volume = setting("volume", "number", Json.Int(50))
+    volume.min = some(0.0)
+    volume.max = some(100.0)
+    volume.step = some(5.0)
+    var saved = LinkedMap<String, Json>()
+    assert(setting_now(volume, Json.Object(saved.copy())) == Json.Int(50))
+    saved.insert(String("volume"), Json.Int(70))
+    assert(setting_now(volume, Json.Object(saved)) == Json.Int(70))
+    assert(stepped(volume, Json.Int(50), true) == Json.Int(55))
+    assert(stepped(volume, Json.Int(100), true) == Json.Int(100))
+    assert(stepped(volume, Json.Int(2), false) == Json.Int(0))
+    assert(not can_step(volume, Json.Int(100), true) and can_step(volume, Json.Int(100), false))
+    assert(stepped(setting("half", "number", Json.Float(0.5)), Json.Float(0.5), true) == Json.Float(1.5))
+    assert(number_text(55.0) == "55" and number_text(2.5) == "2.5")
+    var size = setting("size", "select", Json.Array([]))
+    size.multiple = true
+    size.options = [Choice { value: String("s"), label: String("Small") }, Choice { value: String("m"), label: String("Medium") }, Choice { value: String("l"), label: String() }]
+    let picked = toggle_pick(size, Json.Array([Json.Str("l")]), String("s"))
+    assert(picked == Json.Array([Json.Str("s"), Json.Str("l")]))
+    assert(is_picked(size, picked.copy(), String("l")) and not is_picked(size, picked.copy(), String("m")))
+    assert(toggle_pick(size, picked.copy(), String("l")) == Json.Array([Json.Str("s")]))
+    assert(choice_label(size, String("m")) == "Medium" and choice_label(size, String("l")) == "l")
+    let words = with_item(Json.Array([Json.Str("a")]), String("  b "))
+    assert(words == Json.Array([Json.Str("a"), Json.Str("b")]))
+    assert(with_item(words.copy(), String("  ")) == words)
+    assert(without_item(words.copy(), 0) == Json.Array([Json.Str("b")]))
+    assert(list_items(Json.Null).is_empty())
+    assert(setting_text(Json.Str("Ctrl+K")) == "Ctrl+K" and setting_text(Json.Int(3)) == "3")
+    assert(color_value("#5865f2") == some(0x5865f2u32) and color_value("#5865F2") == some(0x5865f2u32))
+    assert(color_value("5865f2") == none and color_value("#5865g2") == none)
+}

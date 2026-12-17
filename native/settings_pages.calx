@@ -1,0 +1,1208 @@
+module native.settings_pages
+
+// Cinder's two settings pages, drawn from what they show: the Cinder page
+// (the profile card, then rows for plugins, experiments, updates and the
+// plugins folder) and the Plugins page (a search field, then the installed
+// plugins and the store's as foldable lists of one-line rows, the review
+// queue and the development folders). A row opens its plugin's dialog over
+// the page, with what it does, what it may do and its settings. Every
+// control's click comes back as a command, a string `Ui.act` numbers, which
+// native/store_page.calx runs.
+import manifest.{Setting}
+import native.discord.{Element, Text}
+import native.hook.{Statics}
+import native.setting_values.{can_step, choice_label, color_value, is_picked, list_items, setting_now, setting_text}
+import native.settings_art.{AVATAR_ART, BANNER_COLD, BANNER_FLARE, BANNER_H, BANNER_OK, BANNER_W, CHECK, CHECK_WHITE, CHEVRON_DOWN, CHEVRON_RIGHT, CLOSE, COAL_COLD, COAL_FLARE, COAL_OK, COLD, EXTERNAL, FLARE, GITHUB_DARK, GITHUB_LIGHT, MARK_DARK, MARK_LIGHT, MINUS, PLUS, REFRESH, SEARCH, WORDMARK_DARK, WORDMARK_H, WORDMARK_LIGHT, WORDMARK_W}
+import native.settings_kit.{BODY_MD, BODY_MD_MEDIUM, BODY_MD_SEMIBOLD, BODY_SM, BODY_SM_MEDIUM, BODY_SM_SEMIBOLD, BODY_XS, BODY_XS_SEMIBOLD, Block, CRITICAL, HEADING_LG_SEMIBOLD, HEADING_SM_SEMIBOLD, Handler, Hsla, Kit, MEDIUM, MONO, PRIMARY, SECONDARY, TONE_DEFAULT, TONE_MUTED, TONE_STRONG, rgb}
+import native.tile_art.{tile_path}
+import std.fs.{append_text}
+import std.json.{Json}
+
+/// Click numbers from here up are the pages' commands; lower ones are
+/// Cinder's older buttons.
+pub const ACTIONS: u64 = 1 << 32
+/// The static memory the pages' texts take, which is never freed.
+const TEXT_BYTES: u64 = 1 << 20
+
+/// The Plugins page's tabs.
+pub const INSTALLED: u8 = 0
+pub const DISCOVER: u8 = 1
+pub const REVIEW: u8 = 2
+pub const DEVELOPMENT: u8 = 3
+
+/// A plugin dialog's tabs.
+pub const ABOUT: u8 = 0
+pub const SETTINGS: u8 = 1
+
+/// How tall the Plugins page is at least while a dialog shows. The page
+/// shrinks to the dialog, so a page scrolled down scrolls back to it.
+const DIALOG_ROOM: f32 = 560.0
+const DIALOG_W: f32 = 600.0
+/// Over the whole window: the dialog's width at most, the least room
+/// around it, and how dark the window behind it gets.
+const LAYER_W: f32 = 720.0
+const LAYER_ROOM: f32 = 40.0
+const SCRIM: f32 = 0.7
+
+/// Where Cinder's own update is.
+pub const UPDATE_UNKNOWN: u8 = 0
+pub const UPDATE_CHECKING: u8 = 1
+pub const UPDATE_LATEST: u8 = 2
+pub const UPDATE_AVAILABLE: u8 = 3
+pub const UPDATE_UPDATING: u8 = 4
+pub const UPDATE_READY: u8 = 5
+
+pub const REPORT_URL: str = "https://github.com/ellipog/cinder/issues/new"
+pub const GITHUB_URL: str = "https://github.com/ellipog/cinder"
+pub const SITE_URL: str = "https://cinder.moe"
+
+/// The texts the pages show, in static memory made once for each, and the
+/// commands their controls run, numbered from `ACTIONS`.
+pub struct Ui {
+    statics: Statics
+    texts: Map<String, Text>
+    full: bool
+    log: String
+    commands: List<String>
+    labels: List<String>
+    /// What a control's payload holds: the address of Cinder's state, and
+    /// the vtable Discord calls its handler through.
+    pub state: u64
+    pub vtable: u64
+    /// Controls drawn now do nothing: the page behind a dialog.
+    pub inert: bool
+}
+
+impl Ui {
+    pub fn new(log: own String) -> Ui ! String {
+        return Ui { statics: try Statics.new(TEXT_BYTES), texts: Map(), full: false, log: log, commands: [], labels: [], state: 0, vtable: 0, inert: false }
+    }
+
+    /// `s` in static memory.
+    pub fn t(mut self, s: String) -> Text {
+        if let t = self.texts.get(s) {
+            return t
+        }
+        let bytes = s.to_bytes()
+        match self.statics.put(bytes.copy()) {
+            ok(ptr) => {
+                let t = Text { ptr: ptr, len: u64(bytes.len()) }
+                self.texts.insert(s.copy(), t)
+                return t
+            },
+            err(e) => {
+                if not self.full {
+                    self.full = true
+                    if let err(_) = append_text(self.log.copy(), "settings: {e}\n") {
+                        return Text { ptr: self.statics.start, len: 0 }
+                    }
+                }
+                return Text { ptr: self.statics.start, len: 0 }
+            },
+        }
+    }
+
+    /// The handler that runs `cmd`, with `busy` saying what's running while
+    /// it does. While the page is inert, it runs nothing.
+    pub fn act(mut self, cmd: String, busy: String) -> Handler {
+        let n = if self.inert { self.number(String("noop"), String()) } else { self.number(cmd, busy) }
+        return Handler { state: self.state, index: ACTIONS + n, vtable: self.vtable }
+    }
+
+    fn number(mut self, cmd: String, busy: String) -> u64 {
+        for (k, c) in self.commands.enumerate() {
+            if c == cmd {
+                self.labels[k] = busy.copy()
+                return u64(k)
+            }
+        }
+        self.commands.push(cmd.copy())
+        self.labels.push(busy.copy())
+        return u64(self.commands.len() - 1)
+    }
+
+    /// The command click number `index` runs and what it says while it runs.
+    pub fn command(self, index: u64) -> (String, String)? {
+        if index < ACTIONS {
+            return none
+        }
+        let k = usize.wrap(index - ACTIONS)
+        if k >= self.commands.len() {
+            return none
+        }
+        return some((self.commands[k].copy(), self.labels[k].copy()))
+    }
+}
+
+/// A button: its label, the command it runs and what's said while it does.
+pub struct Btn {
+    pub label: String
+    pub cmd: String
+    pub busy: String
+    pub variant: u8
+}
+
+/// One line of a plugin's Permissions list.
+pub struct Asks {
+    pub text: String
+    pub high: bool
+}
+
+/// One plugin's row.
+pub struct Card {
+    /// Unique among the rows, for the controls' ids.
+    pub key: String
+    /// Its id, which picks its tile.
+    pub name: String
+    /// The name people see: its manifest's title, else its id.
+    pub title: String
+    /// Its authors, or a dev plugin's version.
+    pub by: String
+    /// What it does, cut to a line in the row.
+    pub body: String
+    /// The body is a path, in monospace.
+    pub mono: bool
+    pub version: String
+    /// Drawn dimmed: an installed plugin that's off.
+    pub off: bool
+    /// The switch's command, or empty for no switch.
+    pub toggle: String
+    pub on: bool
+    pub native: bool
+    /// A line about its state under the body, or empty.
+    pub note: String
+    pub buttons: List<Btn>
+    /// What a click on the row runs, opening its dialog; empty for nothing.
+    pub open: String
+    /// From the store: installed already.
+    pub installed: bool
+}
+
+/// What a plugin's dialog shows.
+pub struct Detail {
+    /// Its id, for the commands and its tile.
+    pub name: String
+    /// The name people see.
+    pub title: String
+    pub version: String
+    pub by: String
+    pub description: String
+    pub native: bool
+    pub installed: bool
+    pub on: bool
+    /// The command that turns it on or off, or empty when it can't be.
+    pub toggle: String
+    pub note: String
+    /// What's wrong with its manifest, or empty.
+    pub problem: String
+    pub asks: List<Asks>
+    /// While turning it on waits for a yes: the high-risk things it may
+    /// do. Empty otherwise.
+    pub confirm: List<String>
+    pub buttons: List<Btn>
+    /// The Remove button's command, or empty for none.
+    pub remove: String
+    /// The settings its manifest declares, drawn on the Settings tab.
+    pub settings: List<Setting>
+    /// It has a Settings tab: declared settings, or its own at `ui.settings`.
+    pub has_settings: bool
+}
+
+/// One submission waiting for review.
+pub struct Review {
+    pub key: String
+    pub title: String
+    pub built: bool
+    pub state: String
+    pub meta: String
+    pub source: String
+    pub approve: String
+    pub reject: String
+}
+
+/// What the Cinder page shows.
+pub struct Home {
+    pub dark: bool
+    pub look: u8
+    pub version: String
+    pub status: String
+    /// What went wrong with the last check or update, or empty.
+    pub problem: String
+    pub update: Btn
+    pub update_off: bool
+    /// "What's new in X" and its lines; no box when there are none.
+    pub notes_title: String
+    pub notes: List<String>
+    pub installed: u64
+    pub on: u64
+    pub updates: u64
+    /// The Experiments row's counts, or none to show the row without them.
+    pub experiments_on: u64?
+    pub experiments_overridden: u64
+    pub check_on_start: bool
+    pub folder: String
+}
+
+/// What the Plugins page shows.
+pub struct Plugins {
+    pub dark: bool
+    pub tab: u8
+    pub installed: u64
+    pub reviews: u64
+    pub show_review: bool
+    pub show_dev: bool
+    /// Updates for installed plugins, for the strip over them.
+    pub updates: u64
+    /// A plugin turns on or off only once Discord restarts.
+    pub restart: bool
+    /// What's running, as one line, or empty.
+    pub busy: String
+    /// What went wrong, as a sentence and a detail, or empty.
+    pub problem: String
+    pub detail: String
+    /// The installed plugins on the Plugins tab, as the search leaves
+    /// them; the folders on the Development tab.
+    pub cards: List<Card>
+    /// The store's plugins that aren't installed, as the search leaves them.
+    pub store: List<Card>
+    pub queue: List<Review>
+    /// The line shown when `cards` is empty, and when `store` is.
+    pub empty: String
+    pub store_empty: String
+    /// The search field: what's typed, whether it has the keyboard, and
+    /// whether its caret shows.
+    pub query: String
+    pub focused: bool
+    pub caret: bool
+    /// The lists folded away on the Plugins tab.
+    pub fold_installed: bool
+    pub fold_store: bool
+    /// The plugin whose dialog is open, and the tab it shows.
+    pub dialog: Detail?
+    pub dialog_tab: u8
+    /// The open plugin's settings as settings.get gave them, once it has.
+    pub values: Json
+    pub values_ready: bool
+    /// The setting being typed in or given a shortcut, or empty; what's
+    /// typed, whether its field has the keyboard and whether its caret shows.
+    pub editing: String
+    pub edit_text: String
+    pub edit_focused: bool
+    pub edit_caret: bool
+    /// Why the last change to a setting wasn't saved, or empty.
+    pub setting_problem: String
+}
+
+// Colours. Greys see through to the page, so they read in light and dark.
+
+fn grey(a: f32) -> Hsla {
+    return rgb(0x808080, a)
+}
+
+pub fn line() -> Hsla {
+    return grey(0.18)
+}
+
+pub fn cardline() -> Hsla {
+    return grey(0.24)
+}
+
+pub fn field() -> Hsla {
+    return grey(0.12)
+}
+
+pub fn card_bg() -> Hsla {
+    return rgb(0xffffff, 0.025)
+}
+
+fn blurple() -> Hsla {
+    return rgb(0x5865f2, 1.0)
+}
+
+fn green() -> Hsla {
+    return rgb(0x23a55a, 1.0)
+}
+
+fn red() -> Hsla {
+    return rgb(0xda373c, 1.0)
+}
+
+fn quiet_grey() -> Hsla {
+    return rgb(0x80848e, 1.0)
+}
+
+/// The profile card and a dialog: solid, so nothing shows through.
+fn profile_bg(dark: bool) -> Hsla {
+    return if dark { rgb(0x202024, 1.0) } else { rgb(0xffffff, 1.0) }
+}
+
+fn off_dot(dark: bool) -> Hsla {
+    return if dark { rgb(0x4e5058, 1.0) } else { rgb(0x80848e, 1.0) }
+}
+
+pub fn chip_blurple(dark: bool) -> Hsla {
+    return if dark { rgb(0x949cf7, 1.0) } else { rgb(0x5865f2, 1.0) }
+}
+
+pub fn chip_blurple_bg(dark: bool) -> Hsla {
+    return rgb(0x5865f2, if dark { 0.18 } else { 0.12 })
+}
+
+pub fn tab_on(dark: bool) -> Hsla {
+    return if dark { rgb(0x2e2f35, 1.0) } else { rgb(0xffffff, 1.0) }
+}
+
+// Small pieces.
+
+fn txt(k: Kit, ui: mut Ui, s: String, variant: u16, tone: u32) -> Element {
+    return k.text(ui.t(s), variant, tone)
+}
+
+fn button(k: Kit, ui: mut Ui, b: Btn, size: u8) -> Element {
+    // No command: drawn greyed out, taking no clicks.
+    if b.cmd.is_empty() {
+        let h: f32 = if size == MEDIUM { 32.0 } else if size > MEDIUM { 40.0 } else { 24.0 }
+        let label = txt(k, mut ui, b.label.copy(), BODY_SM_MEDIUM, TONE_MUTED)
+        return k.row().h(h).pad2(0.0, 16.0).radius(8.0).bg(field()).items(4).justify(4).fixed().opacity(0.6).child(label).done()
+    }
+    let id = ui.t("cinder-btn-{b.cmd}")
+    let label = ui.t(b.label.copy())
+    let h = ui.act(b.cmd.copy(), b.busy.copy())
+    return k.button_sized(id, label, b.variant, size, h)
+}
+
+fn btn(label: str, cmd: own String, busy: own String, variant: u8) -> Btn {
+    return Btn { label: String(label), cmd: cmd, busy: busy, variant: variant }
+}
+
+fn switch(k: Kit, ui: mut Ui, key: String, on: bool, cmd: String) -> Element {
+    let id = ui.t("cinder-switch-{key}")
+    let h = ui.act(cmd, String())
+    return k.switch(id, on, h)
+}
+
+fn chip(k: Kit, ui: mut Ui, s: String, fg: Hsla, bg: Hsla) -> Element {
+    return k.row().pad2(2.0, 7.0).radius(6.0).bg(bg).fixed().child(k.text_in(ui.t(s), BODY_XS_SEMIBOLD, fg)).done()
+}
+
+/// The Native chip beside a plugin's name in its row, a pixel up: the row
+/// lines its text up by baseline, which leaves the chip a little low.
+fn native_chip(k: Kit, ui: mut Ui) -> Element {
+    return k.row().pad2(2.0, 7.0).radius(6.0).bg(field()).fixed().nudge(-1.0).child(k.text_in(ui.t(String("Native")), BODY_XS_SEMIBOLD, quiet_grey())).done()
+}
+
+fn img(k: Kit, ui: mut Ui, path: str, w: f32, h: f32) -> Element {
+    return k.img(ui.t(String(path)), w, h)
+}
+
+/// A muted line, for empty tabs and what's running.
+fn quiet(k: Kit, ui: mut Ui, s: String) -> Element {
+    return k.row().pad2(10.0, 0.0).child(txt(k, mut ui, s, BODY_SM, TONE_MUTED)).done()
+}
+
+/// `b` runs `cmd` when it's clicked, saying `busy` while it does; behind a
+/// dialog it takes no clicks. Call it before giving `b` its children.
+fn tap(b: own Block, ui: mut Ui, id: String, cmd: String, busy: String) -> Block {
+    if ui.inert {
+        return b
+    }
+    let t = ui.t(id)
+    let h = ui.act(cmd, busy)
+    return b.click(t, h)
+}
+
+/// The red bar across the Plugins page that restarts Discord, for plugins
+/// that turn on or off only then. Mana's buttons keep to their label's
+/// width, so it's drawn as Discord draws a large critical one.
+fn restart_bar(k: Kit, ui: mut Ui) -> Element {
+    let b = tap(k.row().w_full().h(40.0).radius(8.0).bg(red()).items(4).justify(4).mb(16.0), mut ui, String("cinder-restart"), String("restart plugins"), String())
+    return b.child(k.text_in(ui.t(String("Restart Discord")), BODY_MD_SEMIBOLD, rgb(0xffffff, 1.0))).done()
+}
+
+/// A square button with an icon, as Discord draws its secondary ones.
+fn icon_button(k: Kit, ui: mut Ui, id: String, icon: str, box: f32, size: f32, cmd: String, busy: String) -> Element {
+    let b = tap(k.row().size(box).radius(box / 4.0).bg(field()).justify(4).fixed(), mut ui, id, cmd, busy)
+    return b.child(img(k, mut ui, icon, size, size)).done()
+}
+
+/// A plugin's picture: the first letter of `name` in Cinder Cut on a tile
+/// whose look comes from the name (native/tile_art.calx).
+fn tile(k: Kit, ui: mut Ui, name: String, size: f32) -> Element {
+    return k.img(ui.t(tile_path(name)), size, size)
+}
+
+// The Cinder page.
+
+/// The status line, the profile card's look and the update button, from
+/// where Cinder's update is and whether it works with this Discord.
+pub fn home_state(update: u8, latest: String, phoenix: String, supported: bool) -> (u8, String, Btn, bool) {
+    let discord = if phoenix.is_empty() { String("Discord") } else { "Discord {phoenix}" }
+    var look: u8 = 0
+    var status = if update == UPDATE_LATEST { "Up to date, and it works with {discord}" } else { "Works with {discord}" }
+    if not supported {
+        look = COLD
+        status = "{discord} is newer than this Cinder supports, so plugins are off until Cinder updates."
+    }
+    if update == UPDATE_AVAILABLE or update == UPDATE_UPDATING {
+        look = if supported { FLARE } else { COLD }
+        if supported {
+            status = "Cinder {latest} is out"
+        }
+    }
+    if update == UPDATE_READY {
+        look = FLARE
+        status = "Cinder {latest} is ready. Restart Discord to use it."
+    }
+    let b = match update {
+        UPDATE_CHECKING => btn("Checking", "noop", String(), SECONDARY),
+        UPDATE_AVAILABLE => Btn { label: "Update to {latest}", cmd: String("update"), busy: "Updating to {latest}", variant: PRIMARY },
+        UPDATE_UPDATING => btn("Updating", "noop", String(), PRIMARY),
+        UPDATE_READY => btn("Restart Discord", "restart", String(), PRIMARY),
+        _ => btn("Check for updates", "check", String("Checking"), SECONDARY),
+    }
+    let off = update == UPDATE_CHECKING or update == UPDATE_UPDATING
+    return (look, status, b, off)
+}
+
+/// "N installed, M on" with the numbers strong.
+fn counts(k: Kit, ui: mut Ui, parts: List<(String, String)>) -> Element {
+    var b = k.row().items(5)
+    for (n, rest) in parts {
+        b = b.child(txt(k, mut ui, n, BODY_SM_SEMIBOLD, TONE_STRONG))
+        b = b.child(txt(k, mut ui, rest, BODY_SM, TONE_MUTED))
+    }
+    return b.done()
+}
+
+/// A row of the Cinder page's list: what's on the left, and the control.
+fn list_row(k: Kit, first: bool, left: Element, control: Element) -> Element {
+    var b = k.row().justify(6).gap(12.0).pad2(10.0, 0.0)
+    if not first {
+        b = b.border_top(1.0, line())
+    }
+    return b.child(k.col().gap(3.0).grow().min_w(0.0).child(left).done()).child(control).done()
+}
+
+fn link_tile(k: Kit, ui: mut Ui, dark: bool, key: str, icon_light: str, icon_dark: str, title: str, small: str, url: str) -> Element {
+    let label = k.col().gap(1.0).grow().child(txt(k, mut ui, String(title), BODY_SM_MEDIUM, TONE_STRONG)).child(txt(k, mut ui, String(small), BODY_XS, TONE_MUTED)).done()
+    let id = ui.t("cinder-link-{key}")
+    let h = ui.act("open {url}", String())
+    return k.row().gap(10.0).pad2(10.0, 12.0).radius(10.0).border(1.0, cardline()).grow().click(id, h).child(img(k, mut ui, if dark { icon_dark } else { icon_light }, 20.0, 20.0)).child(label).child(img(k, mut ui, EXTERNAL, 14.0, 14.0)).done()
+}
+
+pub fn home_page(k: Kit, ui: mut Ui, h: Home) -> Element {
+    let ring = profile_bg(h.dark)
+    let banner_path = match h.look {
+        FLARE => BANNER_FLARE,
+        COLD => BANNER_COLD,
+        _ => BANNER_OK,
+    }
+    let coal_path = match h.look {
+        FLARE => COAL_FLARE,
+        COLD => COAL_COLD,
+        _ => COAL_OK,
+    }
+    let dot = match h.look {
+        FLARE => blurple(),
+        COLD => off_dot(h.dark),
+        _ => green(),
+    }
+    let banner = k.row().h(BANNER_H).w_full().clip().child(img(k, mut ui, banner_path, BANNER_W, BANNER_H)).done()
+    // The ring is the avatar's background, not a border: GPUI paints a
+    // border over the children, so it would cut across the presence dot.
+    let presence = k.row().at_corner(4.0, 4.0).size(22.0).radius(11.0).bg(ring).items(4).justify(4).child(k.row().size(12.0).radius(6.0).bg(dot).done()).done()
+    let avatar = k.row().at_pos(-48.0, 16.0).size(92.0).radius(46.0).bg(ring).items(4).justify(4).child(img(k, mut ui, coal_path, AVATAR_ART, AVATAR_ART)).child(presence).done()
+
+    var update = button(k, mut ui, h.update.copy(), MEDIUM)
+    if h.update_off {
+        update = k.row().opacity(0.55).child(update).done()
+    }
+    let actions = k.row().justify(1).gap(8.0).pad4(12.0, 0.0, 0.0, 0.0).min_h(46.0).child(button(k, mut ui, btn("Report a problem", "open {REPORT_URL}", String(), SECONDARY), MEDIUM)).child(update).done()
+
+    let version = k.row().items(5).mt(6.0).child(txt(k, mut ui, "Version ", BODY_SM, TONE_MUTED)).child(txt(k, mut ui, h.version.copy(), BODY_SM_SEMIBOLD, TONE_STRONG)).done()
+    let who = k.col().mt(18.0).child(img(k, mut ui, if h.dark { WORDMARK_DARK } else { WORDMARK_LIGHT }, WORDMARK_W, WORDMARK_H)).child(version).done()
+
+    let status = k.row().mt(12.0).child(k.col().grow().child(txt(k, mut ui, h.status.copy(), BODY_SM, TONE_DEFAULT)).done()).done()
+
+    var body = k.col().pad4(0.0, 18.0, 18.0, 18.0).child(avatar).child(actions).child(who).child(status)
+    if not h.problem.is_empty() {
+        body = body.child(k.row().mt(4.0).child(txt(k, mut ui, h.problem.copy(), BODY_XS, TONE_MUTED)).done())
+    }
+    if not h.notes.is_empty() {
+        var list = k.col().gap(5.0).mt(8.0)
+        for n in h.notes {
+            list = list.child(k.row().gap(8.0).items(2).child(txt(k, mut ui, "•", BODY_SM, TONE_MUTED)).child(k.col().grow().child(txt(k, mut ui, n.copy(), BODY_SM, TONE_DEFAULT)).done()).done())
+        }
+        body = body.child(k.col().mt(16.0).pad(14.0).radius(10.0).bg(field()).child(txt(k, mut ui, h.notes_title.copy(), BODY_XS_SEMIBOLD, TONE_STRONG)).child(list.done()).done())
+    }
+    let links = k.row().gap(8.0).mt(10.0).child(link_tile(k, mut ui, h.dark, "github", GITHUB_LIGHT, GITHUB_DARK, "GitHub", "ellipog/cinder", GITHUB_URL)).child(link_tile(k, mut ui, h.dark, "site", MARK_LIGHT, MARK_DARK, "Website", "cinder.moe", SITE_URL)).done()
+    body = body.child(links)
+
+    let profile = k.col().border(1.0, cardline()).bg(ring).radius(14.0).clip().child(banner).child(body.done()).done()
+
+    // The rows under the card.
+    var plugin_counts: List<(String, String)> = [("{h.installed}", String(" installed, ")), ("{h.on}", String(" on"))]
+    var plugin_line = k.row().gap(8.0).child(counts(k, mut ui, plugin_counts.copy()))
+    if h.updates > 0 {
+        plugin_line = plugin_line.child(chip(k, mut ui, if h.updates == 1 { String("1 update") } else { "{h.updates} updates" }, chip_blurple(h.dark), chip_blurple_bg(h.dark)))
+    }
+    let plugins_left = k.col().gap(3.0).child(txt(k, mut ui, "Plugins", BODY_SM_MEDIUM, TONE_STRONG)).child(plugin_line.done()).done()
+    var rows = k.col().mt(28.0).child(list_row(k, true, plugins_left, button(k, mut ui, btn("Manage", String("page plugins"), String(), SECONDARY), MEDIUM)))
+
+    var experiments_left = k.col().gap(3.0).child(txt(k, mut ui, "Experiments", BODY_SM_MEDIUM, TONE_STRONG))
+    if let n = h.experiments_on {
+        plugin_counts = [("{n}", String(" on"))]
+        if h.experiments_overridden > 0 {
+            plugin_counts = [("{n}", String(" on, ")), ("{h.experiments_overridden}", String(" overridden"))]
+        }
+        experiments_left = experiments_left.child(counts(k, mut ui, plugin_counts.copy()))
+    }
+    rows = rows.child(list_row(k, false, experiments_left.done(), button(k, mut ui, btn("Open", String("page experiments"), String(), SECONDARY), MEDIUM)))
+    rows = rows.child(list_row(k, false, txt(k, mut ui, "Check for updates when Discord starts", BODY_SM_MEDIUM, TONE_STRONG), switch(k, mut ui, "check-on-start", h.check_on_start, "toggle-check")))
+    let folder_left = k.col().gap(3.0).child(txt(k, mut ui, "Plugins folder", BODY_SM_MEDIUM, TONE_STRONG)).child(txt(k, mut ui, h.folder.copy(), MONO, TONE_MUTED)).done()
+    rows = rows.child(list_row(k, false, folder_left, button(k, mut ui, btn("Open", String("open-folder"), String(), SECONDARY), MEDIUM)))
+
+    return k.col().w_full().child(profile).child(rows.done()).done()
+}
+
+// The Plugins page.
+
+fn tab(k: Kit, ui: mut Ui, dark: bool, cmd: String, label: str, count: u64?, selected: bool) -> Element {
+    var b = k.row().gap(5.0).pad2(6.0, 12.0).radius(8.0).items(5)
+    if selected {
+        b = b.bg(tab_on(dark))
+    }
+    b = tap(b, mut ui, "cinder-tab-{cmd}", cmd, String())
+    b = b.child(txt(k, mut ui, String(label), BODY_SM_MEDIUM, if selected { TONE_STRONG } else { TONE_MUTED }))
+    if let n = count {
+        b = b.child(txt(k, mut ui, "{n}", BODY_SM, TONE_MUTED))
+    }
+    return b.done()
+}
+
+/// One plugin's row: its picture, name, version and what it does on one
+/// line, then its buttons, its cog and its switch. A click anywhere else
+/// on it opens its dialog.
+fn plugin_row(k: Kit, ui: mut Ui, c: Card, first: bool) -> Element {
+    var title = k.row().gap(8.0).items(5).child(txt(k, mut ui, c.title.copy(), BODY_MD_SEMIBOLD, if c.off { TONE_MUTED } else { TONE_STRONG }))
+    if not c.version.is_empty() {
+        title = title.child(txt(k, mut ui, c.version.copy(), BODY_XS, TONE_MUTED))
+    }
+    if c.native {
+        title = title.child(native_chip(k, mut ui))
+    }
+    // No narrower than its content would let a long line push the
+    // controls out of the row.
+    var words = k.col().gap(2.0).grow().min_w(0.0).clip().child(title.done())
+    if not c.body.is_empty() {
+        words = words.child(k.text_clamped(ui.t(c.body.copy()), if c.mono { MONO } else { BODY_SM }, if c.off or c.mono { TONE_MUTED } else { TONE_DEFAULT }, 1))
+    }
+    if not c.note.is_empty() {
+        words = words.child(k.text_clamped(ui.t(c.note.copy()), BODY_XS, TONE_MUTED, 1))
+    }
+    var left = k.row().gap(14.0).items(4).grow().min_w(0.0)
+    if not c.open.is_empty() {
+        left = tap(left, mut ui, "cinder-open-{c.key}", c.open.copy(), String())
+    }
+    left = left.child(tile(k, mut ui, c.name.copy(), 40.0)).child(words.done())
+
+    var controls = k.row().gap(8.0).items(4).fixed()
+    for x in c.buttons {
+        controls = controls.child(button(k, mut ui, x.copy(), MEDIUM))
+    }
+    if c.installed and c.toggle.is_empty() and c.buttons.is_empty() {
+        controls = controls.child(k.row().gap(4.0).items(4).child(img(k, mut ui, CHECK, 14.0, 14.0)).child(txt(k, mut ui, "Installed", BODY_SM, TONE_MUTED)).done())
+    }
+    if not c.toggle.is_empty() {
+        controls = controls.child(switch(k, mut ui, c.key.copy(), c.on, c.toggle.copy()))
+    }
+
+    var b = k.row().gap(16.0).pad2(12.0, 16.0).items(4).min_h(64.0)
+    if not first {
+        b = b.border_top(1.0, line())
+    }
+    return b.child(left.done()).child(controls.done()).done()
+}
+
+/// Plugins as rows in one box.
+fn plugin_list(k: Kit, ui: mut Ui, cards: List<Card>) -> Element {
+    var out = k.col().w_full().border(1.0, cardline()).radius(12.0).bg(card_bg()).clip()
+    for (i, c) in cards.enumerate() {
+        out = out.child(plugin_row(k, mut ui, c.copy(), i == 0))
+    }
+    return out.done()
+}
+
+/// A list's heading, with how many it holds and, at the end, `extra`. With
+/// a `fold` name, a click on it folds the list away or back.
+fn section(k: Kit, ui: mut Ui, title: str, count: usize, first: bool, fold: str, folded: bool, extra: Element?) -> Element {
+    var names = k.row().gap(8.0).items(4)
+    if not fold.is_empty() {
+        names = tap(names, mut ui, "cinder-fold-{fold}", "fold {fold}", String())
+        names = names.child(img(k, mut ui, if folded { CHEVRON_RIGHT } else { CHEVRON_DOWN }, 16.0, 16.0))
+    }
+    names = names.child(txt(k, mut ui, String(title), BODY_MD_SEMIBOLD, TONE_STRONG)).child(txt(k, mut ui, "{count}", BODY_SM, TONE_MUTED))
+    var b = k.row().justify(6).items(4).gap(10.0).min_h(32.0).mt(if first { 0.0 } else { 20.0 }).mb(if folded { 0.0 } else { 10.0 }).child(names.done())
+    if let e = extra {
+        b = b.child(e)
+    }
+    return b.done()
+}
+
+/// A search field as the pages draw it, with its texts in static memory.
+pub struct Search {
+    /// What's typed, or the placeholder when nothing is.
+    pub shown: Text
+    pub typed: bool
+    pub focused: bool
+    pub caret: bool
+    /// The field's click gives it the keyboard (native/app.calx), the
+    /// cross's empties it.
+    pub id: Text
+    pub focus: Handler
+    pub clear_id: Text
+    pub clear: Handler
+    /// The magnifier's and the cross's pictures.
+    pub icon: Text
+    pub cross: Text
+}
+
+pub fn search_box(k: Kit, s: Search) -> Element {
+    let edge = if s.focused { blurple() } else { rgb(0x000000, 0.0) }
+    var b = k.row().gap(8.0).pad2(0.0, 12.0).h(36.0).radius(8.0).items(4).grow().bg(field()).border(1.0, edge)
+    b = b.click(s.id, s.focus)
+    b = b.child(k.img(s.icon, 16.0, 16.0))
+    // The caret keeps its room while it blinks off, so the text stays put.
+    var caret = k.row().w(1.0).h(18.0).fixed()
+    if s.focused and s.caret {
+        caret = caret.bg(blurple())
+    }
+    var text = k.row().items(4).grow().clip()
+    if s.typed {
+        text = text.child(k.text(s.shown, BODY_SM, TONE_STRONG)).child(caret.done())
+    } else {
+        text = text.child(caret.done()).child(k.text(s.shown, BODY_SM, TONE_MUTED))
+    }
+    b = b.child(text.done())
+    if s.typed {
+        b = b.child(k.row().size(24.0).radius(6.0).items(4).justify(4).fixed().click(s.clear_id, s.clear).child(k.img(s.cross, 14.0, 14.0)).done())
+    }
+    return b.done()
+}
+
+/// A search that found nothing, with a button that clears it.
+fn no_match(k: Kit, ui: mut Ui, query: String) -> Element {
+    let clear = button(k, mut ui, btn("Clear search", String("search clear"), String(), SECONDARY), MEDIUM)
+    return k.row().items(4).gap(12.0).pad2(10.0, 0.0).child(txt(k, mut ui, "No plugins match \"{query.trim()}\"", BODY_SM, TONE_MUTED)).child(clear).done()
+}
+
+fn search_field(k: Kit, ui: mut Ui, p: Plugins) -> Element {
+    let typed = not p.query.is_empty()
+    let s = Search {
+        shown: ui.t(if typed { p.query.copy() } else { String("Search plugins") }),
+        typed: typed,
+        focused: p.focused,
+        caret: p.caret,
+        id: ui.t(String("cinder-search")),
+        focus: ui.act(String("search"), String()),
+        clear_id: ui.t(String("cinder-search-clear")),
+        clear: ui.act(String("search clear"), String()),
+        icon: ui.t(String(SEARCH)),
+        cross: ui.t(String(CLOSE)),
+    }
+    return search_box(k, s)
+}
+
+fn review_card(k: Kit, ui: mut Ui, r: Review) -> Element {
+    let state = if r.built { chip(k, mut ui, r.state.copy(), green(), rgb(0x23a55a, 0.13)) } else { chip(k, mut ui, r.state.copy(), quiet_grey(), field()) }
+    let head = k.row().justify(6).gap(10.0).items(5).child(txt(k, mut ui, r.title.copy(), HEADING_SM_SEMIBOLD, TONE_STRONG)).child(state).done()
+    var buttons = k.row().gap(8.0).mt(12.0).child(button(k, mut ui, btn("Source", r.source.copy(), "Opening the source of {r.title}", SECONDARY), MEDIUM))
+    if r.built {
+        buttons = buttons.child(button(k, mut ui, btn("Approve", r.approve.copy(), "Approving {r.title}", PRIMARY), MEDIUM))
+    }
+    buttons = buttons.child(button(k, mut ui, btn("Reject", r.reject.copy(), "Rejecting {r.title}", CRITICAL), MEDIUM))
+    return k.col().border(1.0, cardline()).bg(card_bg()).radius(12.0).pad(14.0).child(head).child(k.row().mt(3.0).child(txt(k, mut ui, r.meta.copy(), BODY_XS, TONE_MUTED)).done()).child(buttons.done()).done()
+}
+
+/// What went wrong, as a sentence and a detail, in a box.
+fn problem_box(k: Kit, ui: mut Ui, said: String, detail: String) -> Element {
+    var b = k.col().gap(2.0).pad2(10.0, 14.0).radius(10.0).border(1.0, cardline()).child(txt(k, mut ui, said, BODY_SM_MEDIUM, TONE_STRONG))
+    if not detail.is_empty() {
+        b = b.child(txt(k, mut ui, detail, BODY_XS, TONE_MUTED))
+    }
+    return b.done()
+}
+
+/// The Plugins page. While a plugin's dialog is open, the page shows dimmed
+/// behind it; `settings` is what that plugin adds to its settings, if any.
+pub fn plugins_page(k: Kit, ui: mut Ui, p: Plugins, settings: Element?) -> Element {
+    let d = p.dialog.copy() else return page_body(k, mut ui, p)
+    ui.inert = true
+    let behind = page_body(k, mut ui, p.copy())
+    ui.inert = false
+    let shown = dialog(k, mut ui, p, d, settings, false)
+    // The page behind is out of the flow, so the page is as tall as the
+    // dialog and scrolls back to it.
+    let back = k.col().fill().clip().opacity(0.3).child(behind).done()
+    return k.col().w_full().min_h(DIALOG_ROOM).child(back).child(around(k, mut ui, shown, 16.0)).done()
+}
+
+/// The Plugins page with plugin `d`'s dialog over the whole window
+/// (native/views.calx `draw_layer`): the page, whose controls do nothing
+/// while the dialog is open, and the layer, the window dimmed with the
+/// dialog in its middle. Clicking around the dialog closes it, and what
+/// doesn't fit in the window's height scrolls.
+pub fn plugins_layered(k: Kit, ui: mut Ui, p: Plugins, d: Detail, settings: Element?) -> (Element, Element) {
+    ui.inert = true
+    let page = page_body(k, mut ui, p.copy())
+    ui.inert = false
+    let shown = dialog(k, mut ui, p, d, settings, true)
+    // Its root is sized to the window as it's drawn. The bands above and
+    // below share what the dialog leaves, so it sits in the middle; when
+    // it's taller than the window, the middle shrinks and the dialog's
+    // body scrolls.
+    let above = band(mut ui, "above", k.col().w_full().grow().min_h(LAYER_ROOM))
+    let below = band(mut ui, "below", k.col().w_full().grow().min_h(LAYER_ROOM))
+    let left = band(mut ui, "left", k.col().grow().min_w(LAYER_ROOM))
+    let right = band(mut ui, "right", k.col().grow().min_w(LAYER_ROOM))
+    let box = k.col().w_full().max_w(LAYER_W).min_w(0.0).child(shown).done()
+    let middle = k.row().w_full().items(6).min_h(0.0).child(left).child(box).child(right).done()
+    let layer = k.col().bg(rgb(0x000000, SCRIM)).child(above).child(middle).child(below).done()
+    return (page, layer)
+}
+
+/// The dialog `shown` with room around it that closes it when clicked: a band above,
+/// one each side and the rest below. GPUI hands a click to every box under
+/// the pointer, so the bands surround the dialog rather than lie under it.
+fn around(k: Kit, ui: mut Ui, shown: Element, top: f32) -> Element {
+    let above = band(mut ui, "above", k.col().w_full().h(top).fixed())
+    let left = band(mut ui, "left", k.col().grow())
+    let right = band(mut ui, "right", k.col().grow())
+    let below = band(mut ui, "below", k.col().w_full().grow().min_h(24.0))
+    let middle = k.row().w_full().items(6).fixed().child(left).child(k.col().w_full().max_w(DIALOG_W).fixed().child(shown).done()).child(right).done()
+    return k.col().w_full().grow().child(above).child(middle).child(below).done()
+}
+
+fn band(ui: mut Ui, side: str, b: own Block) -> Element {
+    return tap(b, mut ui, "cinder-dialog-{side}", String("close"), String()).arrow().done()
+}
+
+fn page_body(k: Kit, ui: mut Ui, p: Plugins) -> Element {
+    var page = k.col().w_full()
+    // Discover is part of the Plugins tab, so the tabs show only for Review
+    // and Development.
+    let main = p.tab == INSTALLED or p.tab == DISCOVER
+    let searching = not p.query.trim().is_empty()
+    var head = k.row().items(4).gap(10.0).mt(4.0).mb(16.0).child(search_field(k, mut ui, p.copy()))
+    if p.show_review or p.show_dev {
+        var tabs = k.row().gap(2.0).pad(3.0).radius(10.0).bg(field()).fixed()
+        tabs = tabs.child(tab(k, mut ui, p.dark, "tab {INSTALLED}", "Plugins", none, main))
+        if p.show_review {
+            tabs = tabs.child(tab(k, mut ui, p.dark, "tab {REVIEW}", "Review", if p.reviews > 0 { some(p.reviews) } else { none }, p.tab == REVIEW))
+        }
+        if p.show_dev {
+            tabs = tabs.child(tab(k, mut ui, p.dark, "tab {DEVELOPMENT}", "Development", none, p.tab == DEVELOPMENT))
+        }
+        head = head.child(tabs.done())
+    }
+    page = page.child(head.done())
+
+    if main and p.restart {
+        page = page.child(restart_bar(k, mut ui))
+    }
+    if not p.problem.is_empty() {
+        page = page.child(k.col().mb(12.0).child(problem_box(k, mut ui, p.problem.copy(), p.detail.copy())).done())
+    }
+    if not p.busy.is_empty() {
+        page = page.child(k.row().mb(8.0).child(txt(k, mut ui, p.busy.copy(), BODY_SM, TONE_MUTED)).done())
+    }
+    if main and p.updates > 0 {
+        let label = if p.updates == 1 { String("1 update") } else { "{p.updates} updates" }
+        page = page.child(k.row().justify(6).items(4).gap(10.0).pad4(10.0, 12.0, 10.0, 16.0).radius(10.0).mb(16.0).bg(field()).child(txt(k, mut ui, label, BODY_SM_MEDIUM, TONE_STRONG)).child(button(k, mut ui, btn("Update all", String("store update"), String("Updating all"), PRIMARY), MEDIUM)).done())
+    }
+    if p.tab == REVIEW {
+        if p.queue.is_empty() {
+            return page.child(if searching { no_match(k, mut ui, p.query.copy()) } else { quiet(k, mut ui, p.empty.copy()) }).done()
+        }
+        var list = k.col().gap(10.0)
+        for r in p.queue {
+            list = list.child(review_card(k, mut ui, r.copy()))
+        }
+        return page.child(list.done()).done()
+    }
+    if not main {
+        if p.cards.is_empty() {
+            return page.child(if searching { no_match(k, mut ui, p.query.copy()) } else { quiet(k, mut ui, p.empty.copy()) }).done()
+        }
+        return page.child(plugin_list(k, mut ui, p.cards.copy())).done()
+    }
+
+    // The Plugins tab: what's installed, then what the store has. A search
+    // leaves out the lists it finds nothing in, and shows folded ones.
+    if searching and p.cards.is_empty() and p.store.is_empty() {
+        return page.child(no_match(k, mut ui, p.query.copy())).done()
+    }
+    var first = true
+    if not searching or not p.cards.is_empty() {
+        let folded = p.fold_installed and not searching
+        page = page.child(section(k, mut ui, "Installed", p.cards.len(), first, if searching { "" } else { "installed" }, folded, none))
+        if not folded {
+            page = page.child(if p.cards.is_empty() { quiet(k, mut ui, p.empty.copy()) } else { plugin_list(k, mut ui, p.cards.copy()) })
+        }
+        first = false
+    }
+    if not searching or not p.store.is_empty() {
+        let folded = p.fold_store and not searching
+        let refresh = icon_button(k, mut ui, String("cinder-store-refresh"), REFRESH, 24.0, 14.0, String("store refresh"), String("Refreshing"))
+        page = page.child(section(k, mut ui, "Discover", p.store.len(), first, if searching { "" } else { "store" }, folded, some(refresh)))
+        if not folded {
+            page = page.child(if p.store.is_empty() { quiet(k, mut ui, p.store_empty.copy()) } else { plugin_list(k, mut ui, p.store.copy()) })
+        }
+    }
+    return page.done()
+}
+
+// A plugin's dialog.
+
+/// A plugin's dialog. `scroll` lets its body shrink and scroll when the
+/// dialog's held to less than its height, over the whole window.
+fn dialog(k: Kit, ui: mut Ui, p: Plugins, d: Detail, settings: Element?, scroll: bool) -> Element {
+    var names = k.row().gap(10.0).items(4).child(txt(k, mut ui, d.title.copy(), HEADING_LG_SEMIBOLD, TONE_STRONG))
+    if d.native {
+        names = names.child(chip(k, mut ui, "Native", quiet_grey(), field()))
+    }
+    var sub = k.row().gap(10.0).items(4)
+    if not d.version.is_empty() {
+        sub = sub.child(txt(k, mut ui, d.version.copy(), BODY_SM, TONE_MUTED))
+    }
+    if not d.by.is_empty() {
+        sub = sub.child(txt(k, mut ui, d.by.copy(), BODY_SM, TONE_MUTED))
+    }
+    let who = k.col().gap(4.0).grow().min_w(0.0).child(names.done()).child(sub.done()).done()
+    let close = tap(k.row().size(32.0).radius(8.0).justify(4).fixed(), mut ui, String("cinder-dialog-close"), String("close"), String()).child(img(k, mut ui, CLOSE, 18.0, 18.0)).done()
+    let head = k.row().gap(16.0).items(4).pad4(20.0, 16.0, 16.0, 24.0).fixed().child(tile(k, mut ui, d.name.copy(), 56.0)).child(who).child(close).done()
+
+    var out = k.col().w_full().radius(12.0).bg(profile_bg(p.dark)).border(1.0, cardline()).clip().child(head)
+    let on_settings = d.has_settings and p.dialog_tab == SETTINGS
+    if d.has_settings {
+        var tabs = k.row().gap(2.0).pad(3.0).radius(10.0).bg(field()).fixed()
+        tabs = tabs.child(tab(k, mut ui, p.dark, "dtab {ABOUT}", "About", none, not on_settings))
+        tabs = tabs.child(tab(k, mut ui, p.dark, "dtab {SETTINGS}", "Settings", none, on_settings))
+        out = out.child(k.row().pad4(0.0, 24.0, 4.0, 24.0).fixed().child(tabs.done()).done())
+    }
+    let body = if on_settings { settings_tab(k, mut ui, p.copy(), d.copy(), settings) } else { about_tab(k, mut ui, p.copy(), d.copy()) }
+    if scroll {
+        // The tab's own id, so each tab keeps where it was scrolled to.
+        let id = ui.t(if on_settings { String("cinder-dialog-settings") } else { String("cinder-dialog-about") })
+        out = out.child(k.col().min_h(0.0).scroll_y(id).child(body).done())
+    } else {
+        out = out.child(body)
+    }
+    return out.child(dialog_footer(k, mut ui, p, d)).done()
+}
+
+fn about_tab(k: Kit, ui: mut Ui, p: Plugins, d: Detail) -> Element {
+    var b = k.col().gap(18.0).pad4(12.0, 24.0, 24.0, 24.0)
+    if not p.problem.is_empty() {
+        b = b.child(problem_box(k, mut ui, p.problem.copy(), p.detail.copy()))
+    }
+    if not d.problem.is_empty() {
+        b = b.child(problem_box(k, mut ui, String("Its manifest has a problem"), d.problem.copy()))
+    }
+    if not d.description.is_empty() {
+        b = b.child(k.col().child(txt(k, mut ui, d.description.copy(), BODY_MD, TONE_DEFAULT)).done())
+    }
+    if not d.note.is_empty() {
+        b = b.child(txt(k, mut ui, d.note.copy(), BODY_SM, TONE_MUTED))
+    }
+    if not d.confirm.is_empty() {
+        var ask = k.col().gap(6.0).pad(16.0).radius(10.0).bg(field()).child(txt(k, mut ui, "Turn on {d.title}? It can:", BODY_SM_SEMIBOLD, TONE_STRONG))
+        for said in d.confirm {
+            ask = ask.child(k.row().gap(8.0).items(2).child(txt(k, mut ui, "•", BODY_SM, TONE_MUTED)).child(k.col().grow().min_w(0.0).child(txt(k, mut ui, said.copy(), BODY_SM, TONE_DEFAULT)).done()).done())
+        }
+        let yes = button(k, mut ui, btn("Turn on", "confirm {d.name}", String(), PRIMARY), MEDIUM)
+        let no = button(k, mut ui, btn("Cancel", String("cancel"), String(), SECONDARY), MEDIUM)
+        ask = ask.child(k.row().gap(8.0).mt(6.0).child(yes).child(no).done())
+        b = b.child(ask.done())
+    }
+    // A store plugin that isn't installed shows its permissions when it
+    // has any, so a native one says what it gets before it's installed.
+    if (d.installed or not d.asks.is_empty()) and d.problem.is_empty() {
+        var perms = k.col().gap(10.0).child(txt(k, mut ui, "Permissions", BODY_SM_SEMIBOLD, TONE_STRONG))
+        if d.asks.is_empty() {
+            perms = perms.child(txt(k, mut ui, "None", BODY_SM, TONE_MUTED))
+        } else {
+            var list = k.col().radius(10.0).border(1.0, cardline()).clip()
+            for (i, a) in d.asks.enumerate() {
+                var r = k.row().gap(12.0).items(4).pad2(10.0, 14.0)
+                if i > 0 {
+                    r = r.border_top(1.0, line())
+                }
+                r = r.child(k.col().grow().min_w(0.0).child(txt(k, mut ui, a.text.copy(), BODY_SM, TONE_DEFAULT)).done())
+                if a.high {
+                    r = r.child(chip(k, mut ui, "High risk", red(), rgb(0xda373c, 0.1)))
+                }
+                list = list.child(r.done())
+            }
+            perms = perms.child(list.done())
+        }
+        b = b.child(perms.done())
+    }
+    return b.done()
+}
+
+/// The dialog's foot: Remove on the left, or what's running; the plugin's
+/// buttons and its on and off on the right.
+fn dialog_footer(k: Kit, ui: mut Ui, p: Plugins, d: Detail) -> Element {
+    var left = k.row().gap(8.0).items(4).grow().min_w(0.0)
+    if not p.busy.is_empty() {
+        left = left.child(k.text_clamped(ui.t(p.busy.copy()), BODY_SM, TONE_MUTED, 1))
+    } else if not d.remove.is_empty() {
+        left = left.child(button(k, mut ui, btn("Remove", d.remove.copy(), "Removing {d.title}", CRITICAL), MEDIUM))
+    }
+    var right = k.row().gap(8.0).items(4).fixed()
+    for x in d.buttons {
+        right = right.child(button(k, mut ui, x.copy(), MEDIUM))
+    }
+    if not d.toggle.is_empty() and d.confirm.is_empty() {
+        right = right.child(button(k, mut ui, if d.on { btn("Turn off", d.toggle.copy(), String(), SECONDARY) } else { btn("Turn on", d.toggle.copy(), String(), PRIMARY) }, MEDIUM))
+    }
+    return k.row().gap(12.0).items(4).justify(6).pad2(14.0, 24.0).min_h(60.0).fixed().border_top(1.0, line()).bg(grey(0.06)).child(left.done()).child(right.done()).done()
+}
+
+// The dialog's Settings tab: a control for each setting the manifest
+// declares, then what the plugin adds at `ui.settings`.
+
+fn settings_tab(k: Kit, ui: mut Ui, p: Plugins, d: Detail, added: Element?) -> Element {
+    var b = k.col().pad4(8.0, 24.0, 20.0, 24.0)
+    if not p.setting_problem.is_empty() {
+        b = b.child(k.col().mb(8.0).child(problem_box(k, mut ui, String("That setting wasn't saved"), p.setting_problem.copy())).done())
+    }
+    if not p.values_ready {
+        return b.child(quiet(k, mut ui, String("Loading"))).done()
+    }
+    var first = true
+    for (i, s) in d.settings.enumerate() {
+        b = b.child(setting_field(k, mut ui, p.copy(), s.copy(), first, i == 0))
+        first = s.kind == "section"
+    }
+    if let e = added {
+        b = b.child(k.col().mt(if d.settings.is_empty() { 0.0 } else { 12.0 }).child(e).done())
+    } else if d.settings.is_empty() {
+        b = b.child(quiet(k, mut ui, String("Nothing to set")))
+    }
+    return b.done()
+}
+
+fn setting_label(s: Setting) -> String {
+    return if s.label.is_empty() { s.key.copy() } else { s.label.copy() }
+}
+
+/// One setting: its label and description, and its control beside them for
+/// a switch, or under them. `first` leaves out the line above it.
+fn setting_field(k: Kit, ui: mut Ui, p: Plugins, s: Setting, first: bool, top: bool) -> Element {
+    if s.kind == "section" {
+        var h = k.col().gap(2.0).pad4(if top { 4.0 } else { 22.0 }, 0.0, 4.0, 0.0).child(txt(k, mut ui, setting_label(s), BODY_MD_SEMIBOLD, TONE_STRONG))
+        if not s.description.is_empty() {
+            h = h.child(txt(k, mut ui, s.description.copy(), BODY_SM, TONE_MUTED))
+        }
+        return h.done()
+    }
+    let now = setting_now(s, p.values.copy())
+    var words = k.col().gap(2.0).grow().min_w(0.0).child(txt(k, mut ui, setting_label(s), BODY_MD_MEDIUM, TONE_STRONG))
+    if not s.description.is_empty() {
+        words = words.child(txt(k, mut ui, s.description.copy(), BODY_SM, TONE_MUTED))
+    }
+    var b = k.col().gap(10.0).pad2(14.0, 0.0)
+    if not first {
+        b = b.border_top(1.0, line())
+    }
+    if s.kind == "switch" {
+        let on = now.as_bool() ?? false
+        let sw = switch(k, mut ui, "set-{s.key}", on, "setting {s.key} {if on { "false" } else { "true" }}")
+        return b.child(k.row().justify(6).items(4).gap(16.0).child(words.done()).child(sw).done()).done()
+    }
+    b = b.child(words.done())
+    let control = match s.kind.copy() {
+        "select" => select_control(k, mut ui, p.dark, s.copy(), now.copy()),
+        "number" => number_control(k, mut ui, s.copy(), now.copy()),
+        "keybind" => keybind_control(k, mut ui, p.copy(), s.copy(), now.copy()),
+        "list" => list_control(k, mut ui, p.copy(), s.copy(), now.copy()),
+        "color" => text_input(k, mut ui, p.copy(), s.key.copy(), setting_text(now.copy()), String("#5865f2"), true),
+        _ => text_input(k, mut ui, p.copy(), s.key.copy(), setting_text(now.copy()), s.placeholder.copy(), false),
+    }
+    return b.child(control).done()
+}
+
+/// A select: a few single choices side by side, or else a list of them
+/// with a radio or, when several can be picked, a check box.
+fn select_control(k: Kit, ui: mut Ui, dark: bool, s: Setting, now: Json) -> Element {
+    if not s.multiple and s.options.len() > 0 and s.options.len() <= 4 {
+        var track = k.row().gap(2.0).pad(3.0).radius(10.0).bg(field())
+        for c in s.options {
+            let on = is_picked(s, now.copy(), c.value.copy())
+            var o = k.row().grow().justify(4).pad2(7.0, 12.0).radius(8.0)
+            if on {
+                o = o.bg(tab_on(dark))
+            }
+            o = tap(o, mut ui, "cinder-set-{s.key}-{c.value}", "setting {s.key} {Json.Str(c.value.copy())}", String())
+            o = o.child(txt(k, mut ui, choice_label(s, c.value.copy()), BODY_SM_MEDIUM, if on { TONE_STRONG } else { TONE_MUTED }))
+            track = track.child(o.done())
+        }
+        return track.done()
+    }
+    var list = k.col().gap(2.0)
+    for c in s.options {
+        let on = is_picked(s, now.copy(), c.value.copy())
+        var o = k.row().gap(12.0).items(4).pad2(8.0, 10.0).radius(8.0)
+        if on {
+            o = o.bg(field())
+        }
+        let cmd = if s.multiple { "pick {s.key} {c.value}" } else { "setting {s.key} {Json.Str(c.value.copy())}" }
+        o = tap(o, mut ui, "cinder-set-{s.key}-{c.value}", cmd, String())
+        o = o.child(if s.multiple { checkbox(k, mut ui, on) } else { radio(k, on) }).child(txt(k, mut ui, choice_label(s, c.value.copy()), BODY_SM_MEDIUM, if on { TONE_STRONG } else { TONE_DEFAULT }))
+        list = list.child(o.done())
+    }
+    return list.done()
+}
+
+fn radio(k: Kit, on: bool) -> Element {
+    var r = k.row().size(20.0).radius(10.0).justify(4).fixed().border(2.0, if on { blurple() } else { quiet_grey() })
+    if on {
+        r = r.child(k.row().size(10.0).radius(5.0).bg(blurple()).done())
+    }
+    return r.done()
+}
+
+fn checkbox(k: Kit, ui: mut Ui, on: bool) -> Element {
+    if on {
+        return k.row().size(20.0).radius(5.0).bg(blurple()).justify(4).fixed().child(img(k, mut ui, CHECK_WHITE, 14.0, 14.0)).done()
+    }
+    return k.row().size(20.0).radius(5.0).fixed().border(2.0, quiet_grey()).done()
+}
+
+/// A number with a step down and a step up, and its range.
+fn number_control(k: Kit, ui: mut Ui, s: Setting, now: Json) -> Element {
+    let down = step_button(k, mut ui, s.key.copy(), MINUS, "-1", can_step(s, now.copy(), false))
+    let up = step_button(k, mut ui, s.key.copy(), PLUS, "1", can_step(s, now.copy(), true))
+    let value = k.row().h(32.0).min_w(72.0).pad2(0.0, 12.0).radius(8.0).bg(field()).justify(4).child(txt(k, mut ui, setting_text(now.copy()), BODY_SM_SEMIBOLD, TONE_STRONG)).done()
+    var r = k.row().gap(8.0).items(4).child(down).child(value).child(up)
+    if let lo = s.min {
+        if let hi = s.max {
+            r = r.child(k.row().pad4(0.0, 0.0, 0.0, 8.0).child(txt(k, mut ui, "{setting_text(Json.Float(lo))} to {setting_text(Json.Float(hi))}", BODY_SM, TONE_MUTED)).done())
+        }
+    }
+    return r.done()
+}
+
+fn step_button(k: Kit, ui: mut Ui, key: String, icon: str, by: str, can: bool) -> Element {
+    var b = k.row().size(32.0).radius(8.0).bg(field()).justify(4).fixed()
+    if can {
+        b = tap(b, mut ui, "cinder-step-{key}-{by}", "step {key} {by}", String())
+    } else {
+        b = b.opacity(0.4)
+    }
+    return b.child(img(k, mut ui, icon, 16.0, 16.0)).done()
+}
+
+/// A field to type a setting into: a click gives it the keyboard, Enter or
+/// a click on another control saves what's typed, Escape leaves it as it was.
+/// A colour's field shows the colour typed.
+fn text_input(k: Kit, ui: mut Ui, p: Plugins, key: String, shown: String, placeholder: String, color: bool) -> Element {
+    let editing = p.editing == key
+    let focused = editing and p.edit_focused
+    let text = if editing { p.edit_text.copy() } else { shown.copy() }
+    var b = k.row().gap(10.0).pad2(0.0, 12.0).h(40.0).radius(8.0).items(4).bg(field()).border(1.0, if focused { blurple() } else { rgb(0x000000, 0.0) })
+    b = tap(b, mut ui, "cinder-edit-{key}", "edit {key}", String())
+    if color {
+        if let c = color_value(text.copy()) {
+            b = b.child(k.row().size(20.0).radius(5.0).bg(rgb(c, 1.0)).border(1.0, cardline()).fixed().done())
+        }
+    }
+    // The caret keeps its room while it blinks off, so the text stays put.
+    var caret = k.row().w(1.0).h(18.0).fixed()
+    if focused and p.edit_caret {
+        caret = caret.bg(blurple())
+    }
+    var t = k.row().items(4).grow().min_w(0.0).clip()
+    if text.is_empty() {
+        t = t.child(caret.done())
+        if not placeholder.is_empty() {
+            t = t.child(txt(k, mut ui, placeholder, BODY_SM, TONE_MUTED))
+        }
+    } else {
+        t = t.child(txt(k, mut ui, text, BODY_SM, TONE_STRONG)).child(caret.done())
+    }
+    return b.child(t.done()).done()
+}
+
+/// A shortcut: a click waits for the next key pressed, which becomes it.
+fn keybind_control(k: Kit, ui: mut Ui, p: Plugins, s: Setting, now: Json) -> Element {
+    let waiting = p.editing == s.key and p.edit_focused
+    let value = setting_text(now)
+    var b = k.row().gap(10.0).pad2(0.0, 12.0).h(40.0).radius(8.0).items(4).grow().bg(field()).border(1.0, if waiting { blurple() } else { rgb(0x000000, 0.0) })
+    b = tap(b, mut ui, "cinder-keys-{s.key}", "keys {s.key}", String())
+    if waiting {
+        b = b.child(txt(k, mut ui, String("Press a shortcut"), BODY_SM, TONE_MUTED))
+    } else if value.is_empty() {
+        b = b.child(txt(k, mut ui, String("None"), BODY_SM, TONE_MUTED))
+    } else {
+        b = b.child(k.row().pad2(3.0, 8.0).radius(6.0).bg(tab_on(p.dark)).border(1.0, cardline()).child(txt(k, mut ui, value.copy(), BODY_SM_SEMIBOLD, TONE_STRONG)).done())
+    }
+    var r = k.row().gap(8.0).items(4).child(b.done())
+    if not value.is_empty() and not waiting {
+        r = r.child(icon_button(k, mut ui, "cinder-unkey-{s.key}", CLOSE, 32.0, 14.0, "setting {s.key} \"\"", String()))
+    }
+    return r.done()
+}
+
+/// A list: its items, each with a cross, and a field that adds one.
+fn list_control(k: Kit, ui: mut Ui, p: Plugins, s: Setting, now: Json) -> Element {
+    var b = k.col().gap(6.0)
+    let items = list_items(now)
+    for (i, item) in items.enumerate() {
+        let cross = tap(k.row().size(28.0).radius(6.0).justify(4).fixed(), mut ui, "cinder-unlist-{s.key}-{i}", "unlist {s.key} {i}", String()).child(img(k, mut ui, CLOSE, 12.0, 12.0)).done()
+        let words = k.row().grow().min_w(0.0).clip().child(txt(k, mut ui, item.copy(), BODY_SM, TONE_STRONG)).done()
+        b = b.child(k.row().gap(8.0).items(4).pad4(4.0, 6.0, 4.0, 12.0).min_h(36.0).radius(8.0).bg(field()).child(words).child(cross).done())
+    }
+    if i64.wrap(items.len()) < s.max_items {
+        b = b.child(text_input(k, mut ui, p, s.key.copy(), String(), if s.placeholder.is_empty() { String("Add an item") } else { s.placeholder.copy() }, false))
+    }
+    return b.done()
+}
+
+@test
+fn status_lines() {
+    let first = home_state(UPDATE_UNKNOWN, String(), "2.0.101652", true)
+    assert(first.0 == 0 and first.1 == "Works with Discord 2.0.101652" and first.2.cmd == "check" and not first.3)
+    let latest = home_state(UPDATE_LATEST, String(), "2.0.101652", true)
+    assert(latest.1 == "Up to date, and it works with Discord 2.0.101652")
+    let out = home_state(UPDATE_AVAILABLE, "0.2.0", "2.0.1", true)
+    assert(out.0 == FLARE and out.1 == "Cinder 0.2.0 is out" and out.2.label == "Update to 0.2.0" and out.2.variant == PRIMARY)
+    let busy = home_state(UPDATE_UPDATING, "0.2.0", "2.0.1", true)
+    assert(busy.3 and busy.2.label == "Updating")
+    let ready = home_state(UPDATE_READY, "0.2.0", "2.0.1", true)
+    assert(ready.0 == FLARE and ready.1 == "Cinder 0.2.0 is ready. Restart Discord to use it." and ready.2.cmd == "restart")
+    let cold = home_state(UPDATE_UNKNOWN, String(), "2.0.9", false)
+    assert(cold.0 == COLD and cold.1 == "Discord 2.0.9 is newer than this Cinder supports, so plugins are off until Cinder updates.")
+    assert(home_state(UPDATE_LATEST, String(), String(), true).1 == "Up to date, and it works with Discord")
+}
+
+@test
+fn commands_keep_their_numbers() ! String {
+    var ui = try Ui.new("/dev/null")
+    let a = ui.act("store refresh", "Refreshing")
+    let b = ui.act("tab 1", "")
+    let c = ui.act("store refresh", "Refreshing again")
+    assert(a.index == ACTIONS and b.index == ACTIONS + 1 and c.index == a.index)
+    assert(ui.command(a.index) == some((String("store refresh"), String("Refreshing again"))))
+    assert(ui.command(5) == none)
+    assert(ui.command(ACTIONS + 9) == none)
+    assert(ui.t("x").len == 1 and ui.t("x").ptr == ui.t("x").ptr)
+    // Behind a dialog, every control runs nothing.
+    ui.inert = true
+    let d = ui.act("store update", "Updating all")
+    assert(ui.command(d.index) == some((String("noop"), String())))
+    ui.inert = false
+    assert(ui.act("store refresh", "").index == a.index)
+}

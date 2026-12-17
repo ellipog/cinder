@@ -1,0 +1,8 @@
+#!/bin/sh
+# Builds and runs the debug cinder from this checkout.
+set -eu
+cd -- "$(dirname -- "$0")" || exit 1
+make -s app
+CINDER_LIB="$(make -s libdir)"
+export CINDER_LIB
+exec ./build/plugin-test/cinder "$@"

@@ -1,0 +1,823 @@
+module native.composer
+
+import manifest.{native_plugins}
+import native.config.{config_dir, plugin_on}
+import native.discord.{ButtonSpec, Menu, PAYLOAD_WORDS, Scratch, Text, call2, call3, call4, static_text}
+import native.hook.{CTX_RAX, Statics, copy_mem, ctx_get, ctx_set, peek, poke}
+import std.env.{variable}
+import std.fs.{append_text}
+import std.process.{Command}
+import std.toml.{Toml}
+
+extern "C" fn cinder_ptr(addr: u64) -> *u8
+
+/// What Cinder's composer menu needs from Discord, by absolute address and
+/// offset, from the plan's `[composer]` table; its items; and the vtables
+/// Discord calls Cinder through. Written once at start, then only read.
+pub struct Composer {
+    log: String
+    update: u64
+    upgrade: u64
+    entity_drop: u64
+    weak_clone: u64
+    weak_drop: u64
+    pane_name: u64
+    pane_name_len: u64
+    editor_name: u64
+    editor_name_len: u64
+    editor: u64
+    insert_text: u64
+    focus: u64
+    toggle: u64
+    close: u64
+    state: u64
+    kind: u64
+    anchor: u64
+    channel: u64
+    rc_drop: u64
+    toast: u64
+    menu: Menu
+    items: List<Item>
+    button_vtable: u64
+    pane_vtable: u64
+    editor_vtable: u64
+    /// Words that change while Discord runs, at the `W_*` offsets.
+    words: u64
+}
+
+/// One item of Cinder's composer menu, from a plugin.
+struct Item {
+    label: Text
+    id: Text
+    icon: u64?
+    /// The plugin that makes its text and the plugin's function.
+    plugin: String
+    export: String
+}
+
+/// 1 while the pane's attach menu is Cinder's menu.
+const W_ACTIVE: u64 = 0
+/// The chat pane that has it open.
+const W_PANE: u64 = 8
+/// 1 when `W_WEAK` holds a `WeakEntity<ChatPaneView>` for that pane.
+const W_HAS_WEAK: u64 = 16
+const W_WEAK: u64 = 24
+const W_CHANNEL: u64 = 56
+/// The Cinder button's bounds from its last click, four f32.
+const W_BOUNDS: u64 = 64
+/// The "+" button's bounds while the popover is built with Cinder's.
+const W_SAVED: u64 = 80
+/// The anchor cell holding Cinder's bounds, or 0.
+const W_CELL: u64 = 96
+/// 1 while Discord builds the attach menu for Cinder's menu.
+const W_BUILDING: u64 = 104
+/// Which items are on, bit k for item k.
+const W_MASK: u64 = 112
+const W_REFUSED: u64 = 120
+const W_CLICKS: u64 = 128
+const W_BUILDS: u64 = 136
+/// 1 while Cinder calls the toggle itself.
+const W_IN_TOGGLE: u64 = 144
+/// 1 while the open menu holds a plugin's items (`W_ITEMS`) rather than
+/// the ABI 2 items.
+const W_PLUGIN: u64 = 152
+/// The plugin's items, a `Box<PluginMenu>`, or 0.
+const W_ITEMS: u64 = 160
+/// Which plugin button the open plugin menu belongs to.
+const W_OWNER: u64 = 168
+/// The owner of the plugin menu the next pane update opens.
+const W_NEXT_OWNER: u64 = 176
+const WORDS: u64 = 184
+
+/// What a pane update does.
+const OP_TOGGLE: u64 = 1
+const OP_INSERT: u64 = 2
+const OP_CLOSE: u64 = 3
+/// Opens the plugin menu at `W_ITEMS`, closing any attach menu first.
+const OP_OPEN: u64 = 4
+/// `OP_OPEN`, but when the same button's plugin menu is open it only closes.
+const OP_FLIP: u64 = 5
+
+/// The third payload word of a plugin's composer menu item, so Cinder's
+/// plugin UI knows to close the menu after the click.
+pub const FROM_COMPOSER: u64 = 1
+
+/// An item of a plugin's composer menu.
+pub struct PluginItem {
+    pub label: String
+    pub id: Text
+    pub icon: u64?
+    /// The plugin UI's handler slot for it.
+    pub slot: u64
+    pub separator: bool
+}
+
+/// A plugin's composer menu: its items, made with `menu`, whose item
+/// vtable sends clicks to Cinder's plugin UI with `magic` and the slot.
+pub struct PluginMenu {
+    pub menu: Menu
+    pub magic: u64
+    pub items: List<PluginItem>
+}
+
+/// The toast kind Discord's "Copied to clipboard" uses.
+const TOAST_KIND: u32 = 1
+
+fn log_line(path: String, text: String) {
+    if let err(_) = append_text(path, "{text}\n") {
+        return
+    }
+}
+
+fn word(t: Toml, key: str) -> u64 {
+    let v = t.get(key) else return 0
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+/// A copy of the composer state at `addr`, so no view of it stays open
+/// while Discord runs code that calls back into Cinder.
+fn read(addr: u64) -> Composer {
+    unsafe {
+        let b = cinder_ptr(addr).cast<Composer>().to_box()
+        let c = b.value.copy()
+        _ = b.into_ptr()
+        return c
+    }
+}
+
+fn call1(f: u64, a: u64) -> u64 {
+    unsafe {
+        let g = cinder_ptr(f).to_fn<extern "C" fn(u64) -> u64>()
+        return g(a)
+    }
+}
+
+fn call5(f: u64, a: u64, b: u64, c: u64, d: u64, e: u32) -> u64 {
+    unsafe {
+        let g = cinder_ptr(f).to_fn<extern "C" fn(u64, u64, u64, u64, u32) -> u64>()
+        return g(a, b, c, d, e)
+    }
+}
+
+fn call6(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g6: u64) -> u64 {
+    unsafe {
+        let g = cinder_ptr(f).to_fn<extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64>()
+        return g(a, b, c, d, e, g6)
+    }
+}
+
+fn u32_at(addr: u64) -> u64 {
+    return peek(addr) & 0xFFFFFFFF
+}
+
+/// Whether the pane's attach menu is open: its state isn't 2 (closed) and
+/// its kind is 0 (the attach menu).
+fn attach_open(c: Composer, pane: u64) -> bool {
+    return u32_at(pane + c.state) != 2 and peek(pane + c.kind) == 0
+}
+
+/// Forgets the pane Cinder's menu was open in.
+fn forget(c: Composer) {
+    let w = c.words
+    if peek(w + W_HAS_WEAK) != 0 {
+        poke(w + W_HAS_WEAK, 0)
+        _ = call1(c.weak_drop, w + W_WEAK + 8)
+    }
+    poke(w + W_ACTIVE, 0)
+    poke(w + W_PANE, 0)
+    poke(w + W_PLUGIN, 0)
+    poke(w + W_OWNER, 0)
+}
+
+/// Shows `text` in a Discord toast, the way its "Copied" toast shows.
+fn toast(c: Composer, window: u64, app: u64, text: String) {
+    log_line(c.log.copy(), "composer: {text}")
+    if c.toast == 0 {
+        return
+    }
+    let bytes = text.to_bytes()
+    var msg = Scratch.new(24)
+    var pair = Scratch.new(16)
+    unsafe {
+        _ = call3(c.menu.smol_new, msg.at(), u64(bytes.as_ptr().addr()), u64(bytes.len()))
+    }
+    _ = call4(c.menu.pair, c.menu.toasts, window, app, pair.at())
+    _ = call5(c.toast, peek(pair.at()), peek(pair.at() + 8), app, msg.at(), TOAST_KIND)
+}
+
+/// Bit k is set when item k's plugin is on, from the settings saved now.
+fn enabled_mask(c: Composer) -> u64 {
+    var mask: u64 = 0
+    for (k, it) in c.items.enumerate() {
+        if k < 64 and plugin_on(it.plugin.copy()) {
+            mask = mask | (1u64 << u64(k))
+        }
+    }
+    return mask
+}
+
+/// The text item `it` inserts: what its plugin's function gives for the channel.
+fn item_text(it: Item, channel: u64) -> String ! String {
+    if channel == 0 {
+        fail "{it.plugin}: this pane has no channel"
+    }
+    let tool = variable("CINDER_TOOL") else fail "Cinder's tool isn't known"
+    let out = match Command.new(tool.copy()).args(["action", it.plugin.copy(), it.export.copy(), "{channel}", "0"]).timeout(5000).output() {
+        ok(o) => o,
+        err(_) => fail "cannot run {tool}",
+    }
+    if not out.status.success() {
+        fail "{it.plugin}: {out.error_text().trim()}"
+    }
+    let text = out.text().trim()
+    if text.is_empty() {
+        fail "{it.plugin} gave no text"
+    }
+    return text
+}
+
+/// Runs `op` on the chat pane behind `weak` inside Discord's update of it.
+/// Gives false when the pane is gone or Discord didn't run the update.
+fn update_pane(c: Composer, addr: u64, weak: u64, op: u64, window: u64, app: u64, text: List<u8>) -> bool {
+    var ent = Scratch.new(0x20)
+    _ = call2(c.upgrade, ent.at(), weak)
+    if u32_at(ent.at()) == 0 {
+        return false
+    }
+    var clos = Scratch.new(0x40)
+    let p = clos.at()
+    poke(p, addr)
+    poke(p + 8, op)
+    poke(p + 16, window)
+    poke(p + 24, ent.at())
+    unsafe {
+        poke(p + 32, u64(text.as_ptr().addr()))
+    }
+    poke(p + 40, u64(text.len()))
+    poke(p + 48, 0)
+    _ = call6(c.update, app, ent.at(), c.pane_name, c.pane_name_len, p, c.pane_vtable)
+    _ = call1(c.entity_drop, ent.at())
+    return peek(p + 48) != 0
+}
+
+/// The Cinder button was clicked. `data` is its `Rc`'s payload: the
+/// composer state, then a `WeakEntity<ChatPaneView>`.
+@export_c("cinder_composer_click", on_panic: 0)
+fn composer_click(data: u64, event: u64, window: u64, app: u64) -> i32 {
+    let addr = peek(data)
+    let c = read(addr)
+    let w = c.words
+    let n = peek(w + W_CLICKS) + 1
+    poke(w + W_CLICKS, n)
+    let b0 = f32.from_bits(u32.wrap(peek(event)))
+    let b1 = f32.from_bits(u32.wrap(peek(event) >> 32))
+    let b2 = f32.from_bits(u32.wrap(peek(event + 8)))
+    let b3 = f32.from_bits(u32.wrap(peek(event + 8) >> 32))
+    if n <= 3 {
+        log_line(c.log.copy(), "composer: Cinder button clicked at {b0} {b1} {b2} {b3}")
+    }
+    let mask = enabled_mask(c)
+    poke(w + W_MASK, mask)
+    if mask == 0 {
+        toast(c, window, app, "The plugins with composer items are off")
+        return 0
+    }
+    copy_mem(w + W_BOUNDS, event, 16)
+    poke(w + W_REFUSED, 0)
+    if not update_pane(c, addr, data + 8, OP_TOGGLE, window, app, []) {
+        log_line(c.log.copy(), "composer: the chat pane didn't update")
+        return 0
+    }
+    if peek(w + W_REFUSED) != 0 {
+        toast(c, window, app, "Cinder's menu can't open in this channel")
+    }
+    return 0
+}
+
+/// Drops the button's `Rc` payload: its weak pane handle.
+@export_c("cinder_composer_drop", on_panic: 0)
+fn composer_drop(data: u64) -> i32 {
+    let c = read(peek(data))
+    _ = call1(c.weak_drop, data + 16)
+    return 0
+}
+
+@export_c("cinder_composer_noop", on_panic: 0)
+fn composer_noop(data: u64) -> i32 {
+    _ = data
+    return 0
+}
+
+/// Discord's update of a chat pane, from `update_pane`. `clos` holds the
+/// state, the op, the window, the pane's entity and the text to insert,
+/// and a word set to 1 when this ran.
+@export_c("cinder_composer_pane", on_panic: 0)
+fn composer_pane(clos: u64, pane: u64, any_vtable: u64, app: u64) -> i32 {
+    _ = any_vtable
+    let addr = peek(clos)
+    let op = peek(clos + 8)
+    let window = peek(clos + 16)
+    let entity = peek(clos + 24)
+    poke(clos + 48, 1)
+    let c = read(addr)
+    let w = c.words
+    var ctx = Scratch.new(0x28)
+    let cx = ctx.at()
+    poke(cx, app)
+    _ = call2(c.weak_clone, cx + 8, entity)
+    let ours = peek(w + W_ACTIVE) != 0 and peek(w + W_PANE) == pane
+    let plugin = op == OP_OPEN or op == OP_FLIP
+    if op == OP_TOGGLE or plugin {
+        // The menu this click would open is the one open: it closes.
+        let same = if plugin { op == OP_FLIP and peek(w + W_PLUGIN) != 0 and peek(w + W_OWNER) == peek(w + W_NEXT_OWNER) } else { peek(w + W_PLUGIN) == 0 }
+        if attach_open(c, pane) and ours and same {
+            _ = call2(c.close, pane, cx)
+            forget(c)
+        } else {
+            if attach_open(c, pane) {
+                // Discord's own "+" menu, or another of Cinder's: close it
+                // so the toggle opens this one.
+                _ = call2(c.close, pane, cx)
+            }
+            forget(c)
+            poke(w + W_ACTIVE, 1)
+            poke(w + W_PANE, pane)
+            _ = call2(c.weak_clone, w + W_WEAK, entity)
+            poke(w + W_HAS_WEAK, 1)
+            poke(w + W_CHANNEL, if u32_at(pane) == 1 { peek(pane + c.channel) } else { 0 })
+            poke(w + W_PLUGIN, if plugin { 1 } else { 0 })
+            poke(w + W_OWNER, if plugin { peek(w + W_NEXT_OWNER) } else { 0 })
+            poke(w + W_IN_TOGGLE, 1)
+            _ = call4(c.toggle, pane, 1, window, cx)
+            poke(w + W_IN_TOGGLE, 0)
+            if not attach_open(c, pane) {
+                forget(c)
+                poke(w + W_REFUSED, 1)
+            }
+        }
+    } else {
+        if attach_open(c, pane) and ours {
+            _ = call2(c.close, pane, cx)
+        }
+        if ours {
+            forget(c)
+        }
+        if op == OP_INSERT {
+            var eclos = Scratch.new(0x28)
+            let e = eclos.at()
+            poke(e, addr)
+            poke(e + 8, peek(clos + 32))
+            poke(e + 16, peek(clos + 40))
+            poke(e + 24, window)
+            poke(e + 32, pane + c.editor)
+            _ = call6(c.update, app, pane + c.editor, c.editor_name, c.editor_name_len, e, c.editor_vtable)
+        }
+    }
+    _ = call1(c.weak_drop, cx + 16)
+    return 0
+}
+
+/// Discord's update of the composer's editor: inserts the text at the
+/// caret and focuses the editor, as Discord's "Mention" action does.
+@export_c("cinder_composer_editor", on_panic: 0)
+fn composer_editor(clos: u64, editor: u64, any_vtable: u64, app: u64) -> i32 {
+    _ = any_vtable
+    let c = read(peek(clos))
+    var ctx = Scratch.new(0x28)
+    let cx = ctx.at()
+    poke(cx, app)
+    _ = call2(c.weak_clone, cx + 8, peek(clos + 32))
+    _ = call4(c.insert_text, editor, peek(clos + 8), peek(clos + 16), cx)
+    _ = call3(c.focus, editor, peek(clos + 24), app)
+    _ = call1(c.weak_drop, cx + 16)
+    return 0
+}
+
+/// An item of Cinder's composer menu was clicked: `data` holds the state
+/// and the item's index.
+@export_c("cinder_composer_item", on_panic: 0)
+fn composer_item(data: u64, event: u64, window: u64, cx: u64) -> i32 {
+    _ = event
+    let addr = peek(data)
+    let k = usize.wrap(peek(data + 8))
+    let app = peek(cx)
+    let c = read(addr)
+    let w = c.words
+    if k >= c.items.len() or peek(w + W_HAS_WEAK) == 0 {
+        return 0
+    }
+    // The weak handle goes away when the update closes the menu.
+    var weak = Scratch.new(0x20)
+    _ = call2(c.weak_clone, weak.at(), w + W_WEAK)
+    let it = c.items[k].copy()
+    match item_text(it, peek(w + W_CHANNEL)) {
+        ok(text) => {
+            let bytes = text.to_bytes()
+            if update_pane(c, addr, weak.at(), OP_INSERT, window, app, bytes) {
+                log_line(c.log.copy(), "composer: inserted {bytes.len()} bytes")
+            } else {
+                log_line(c.log.copy(), "composer: the chat pane didn't update")
+            }
+        },
+        err(e) => {
+            _ = update_pane(c, addr, weak.at(), OP_CLOSE, window, app, [])
+            toast(c, window, app, e)
+        },
+    }
+    _ = call1(c.weak_drop, weak.at() + 8)
+    return 0
+}
+
+/// The `Rc<dyn Fn>` for Cinder's button in the composer of the pane whose
+/// `Context<ChatPaneView>` is at `cx`: Discord frees it with the frame.
+/// Gives `spec` with it, or none when Discord's allocator failed.
+pub fn composer_button_spec(addr: u64, spec: ButtonSpec, cx: u64) -> ButtonSpec? {
+    let c = read(addr)
+    let rc = call2(c.menu.alloc, 16 + 0x28, 8)
+    if rc == 0 {
+        return none
+    }
+    poke(rc, 1)
+    poke(rc + 8, 1)
+    poke(rc + 16, addr)
+    _ = call2(c.weak_clone, rc + 24, cx + 8)
+    return some(ButtonSpec { id: spec.id, element_id: spec.element_id, label: spec.label, icon: spec.icon, rc: rc, vtable: c.button_vtable })
+}
+
+/// Releases a button `Rc` from `composer_button_spec` that Discord never took.
+pub fn composer_button_unused(addr: u64, rc: u64) {
+    let c = read(addr)
+    _ = call1(c.weak_drop, rc + 32)
+}
+
+/// The pane menu hooks, by the role the plan gives them.
+const R_BUILDER: u64 = 1
+const R_ITEMS: u64 = 2
+const R_POPOVER: u64 = 3
+const R_TOGGLE: u64 = 4
+
+fn role_code(role: String) -> u64 {
+    if role == "pane_menu_toggle" {
+        return R_TOGGLE
+    }
+    if role == "pane_menu_builder" {
+        return R_BUILDER
+    }
+    if role == "pane_menu_items" {
+        return R_ITEMS
+    }
+    if role == "pane_menu_popover" {
+        return R_POPOVER
+    }
+    return 0
+}
+
+/// Before one of the pane menu hooks. `block` holds the composer state, the
+/// hook's role and the function it hooks: the attach menu builder
+/// `(out, pane, cx)`, its `Rc::new(&items)` call, or the popover
+/// `(out, pane, cx)`. Gives 1 when it called Discord's function itself.
+@export_c("cinder_composer_pre", on_panic: 0)
+fn composer_pre(id: u64, ctx: *u64, block: *u8) -> i32 {
+    _ = id
+    let b = unsafe { u64(block.addr()) }
+    let addr = peek(b)
+    let role = peek(b + 8)
+    let c = read(addr)
+    let w = c.words
+    let a0 = unsafe { ctx_get(ctx, 0) }
+    let pane = unsafe { ctx_get(ctx, 1) }
+    if role == R_BUILDER {
+        let mine = peek(w + W_ACTIVE) != 0 and peek(w + W_PANE) == pane and attach_open(c, pane)
+        poke(w + W_BUILDING, if mine { 1 } else { 0 })
+    } else if role == R_ITEMS and peek(w + W_BUILDING) != 0 {
+        let rc = items_rc(c, addr, peek(b + 16), a0)
+        if rc != 0 {
+            unsafe { ctx_set(ctx, CTX_RAX, rc) }
+            return 1
+        }
+    } else if role == R_TOGGLE and peek(w + W_IN_TOGGLE) == 0 and peek(w + W_ACTIVE) != 0 {
+        // Discord's "+" button: whatever it opens is Discord's menu.
+        forget(c)
+    } else if role == R_POPOVER and peek(w + W_ACTIVE) != 0 and peek(w + W_PANE) == pane {
+        if not attach_open(c, pane) {
+            forget(c)
+        } else {
+            // Discord anchors the attach menu at the bounds of the "+"
+            // button it keeps in this cell; Cinder's menu goes at Cinder's.
+            let cell = peek(pane + c.anchor) + 16
+            copy_mem(w + W_SAVED, cell, 16)
+            copy_mem(cell, w + W_BOUNDS, 16)
+            poke(w + W_CELL, cell)
+        }
+    }
+    return 0
+}
+
+@export_c("cinder_composer_post", on_panic: 0)
+fn composer_post(id: u64, ctx: *u64, block: *u8) -> i32 {
+    _ = id
+    unsafe {
+        _ = ctx
+    }
+    let b = unsafe { u64(block.addr()) }
+    let c = read(peek(b))
+    let w = c.words
+    let role = peek(b + 8)
+    if role == R_BUILDER {
+        poke(w + W_BUILDING, 0)
+    } else if role == R_POPOVER and peek(w + W_CELL) != 0 {
+        copy_mem(peek(w + W_CELL), w + W_SAVED, 16)
+        poke(w + W_CELL, 0)
+    }
+    return 0
+}
+
+/// Cinder's items in place of the attach menu's: makes Discord's
+/// `Rc<Vec<MenuItem>>` from Cinder's items with `rc_new` and frees the
+/// items Discord built at `theirs`. Gives 0, and leaves Discord's items
+/// alone, when Cinder has none to show.
+fn items_rc(c: Composer, addr: u64, rc_new: u64, theirs: u64) -> u64 {
+    let w = c.words
+    let mask = peek(w + W_MASK)
+    var vec = Scratch.new(24)
+    let v = vec.at()
+    poke(v, 0)
+    poke(v + 8, 8)
+    poke(v + 16, 0)
+    if peek(w + W_PLUGIN) != 0 {
+        plugin_items(c, v)
+    } else {
+        for (k, it) in c.items.enumerate() {
+            if k >= 64 or (mask & (1u64 << u64(k))) == 0 {
+                continue
+            }
+            if not c.menu.push_action(v, it.label, it.id, it.icon, [addr, u64(k), 0, 0]) {
+                log_line(c.log.copy(), "composer: Discord's allocator failed")
+                break
+            }
+        }
+    }
+    if peek(v + 16) == 0 {
+        return 0
+    }
+    // Discord's items go into an Rc of their own, which is dropped here.
+    let old = call1(rc_new, theirs)
+    var slot = Scratch.new(8)
+    poke(slot.at(), old)
+    let strong = peek(old) - 1
+    poke(old, strong)
+    if strong == 0 {
+        _ = call1(c.rc_drop, slot.at())
+    }
+    let n = peek(w + W_BUILDS) + 1
+    poke(w + W_BUILDS, n)
+    if n == 1 {
+        log_line(c.log.copy(), "composer: Cinder's menu built with {peek(v + 16)} items")
+    }
+    return call1(rc_new, v)
+}
+
+// ---------------------------------------------------------------------------
+// Plugins' composer menus (`composer.open_menu`, native/ui_mount.calx)
+
+/// Bytes after the counts in a plugin composer button's `Rc`.
+pub const PLUGIN_RC_DATA: u64 = 0x38
+
+/// A copy of the plugin menu at `at`, the `Box<PluginMenu>` in `W_ITEMS`.
+fn read_items(at: u64) -> PluginMenu {
+    unsafe {
+        let b = cinder_ptr(at).cast<PluginMenu>().to_box()
+        let pm = b.value.copy()
+        _ = b.into_ptr()
+        return pm
+    }
+}
+
+/// Adds the open plugin menu's items to the `Vec<MenuItem>` at `v`.
+fn plugin_items(c: Composer, v: u64) {
+    let at = peek(c.words + W_ITEMS)
+    if at == 0 {
+        return
+    }
+    let pm = read_items(at)
+    for it in pm.items {
+        if it.separator {
+            pm.menu.push_separator(v)
+            continue
+        }
+        let label = it.label.to_bytes()
+        let text = unsafe { Text { ptr: u64(label.as_ptr().addr()), len: u64(label.len()) } }
+        if not pm.menu.push_action(v, text, it.id, it.icon, [pm.magic, it.slot, FROM_COMPOSER, 0]) {
+            log_line(c.log.copy(), "composer: Discord's allocator failed")
+            break
+        }
+    }
+}
+
+/// The click payload for a plugin's composer button in the pane whose
+/// `Context<ChatPaneView>` is at `cx`: an `Rc` holding `magic`, the plugin
+/// UI's handler `slot`, the composer state, and a `WeakEntity` of the pane,
+/// so its click can open a menu there. Discord frees it with the frame;
+/// its vtable's drop calls `composer_drop_weak(addr, data + 24)`. Gives 0
+/// when Discord's allocator failed.
+pub fn composer_plugin_rc(addr: u64, cx: u64, magic: u64, slot: u64) -> u64 {
+    let c = read(addr)
+    let rc = call2(c.menu.alloc, 16 + PLUGIN_RC_DATA, 8)
+    if rc == 0 {
+        return 0
+    }
+    poke(rc, 1)
+    poke(rc + 8, 1)
+    poke(rc + 16, magic)
+    poke(rc + 24, slot)
+    poke(rc + 32, addr)
+    _ = call2(c.weak_clone, rc + 40, cx + 8)
+    return rc
+}
+
+/// Drops the `WeakEntity` at `at`.
+pub fn composer_drop_weak(addr: u64, at: u64) {
+    let c = read(addr)
+    _ = call1(c.weak_drop, at + 8)
+}
+
+/// Clones the `WeakEntity` of the pane whose plugin menu is open into
+/// `out` (0x20 bytes), for `composer_drop_weak`, and gives the menu's
+/// owner. Gives none, with `out` untouched, when no plugin menu is open.
+pub fn composer_menu_pane(addr: u64, out: u64) -> u64? {
+    let c = read(addr)
+    let w = c.words
+    if peek(w + W_HAS_WEAK) == 0 or peek(w + W_PLUGIN) == 0 {
+        return none
+    }
+    _ = call2(c.weak_clone, out, w + W_WEAK)
+    return some(peek(w + W_OWNER))
+}
+
+/// Opens `items` as the attach menu of the chat pane behind `weak`,
+/// anchored at `bounds` (four f32), or where the last one was when
+/// `bounds` is 0. `owner` names the button it belongs to: with `flip`, a
+/// menu of the same owner that is already open there closes instead.
+/// Gives false when the pane is gone or Discord wouldn't open the menu.
+/// On the main thread, inside a click.
+pub fn composer_open_items(addr: u64, weak: u64, bounds: u64, window: u64, app: u64, items: own PluginMenu, owner: u64, flip: bool) -> bool {
+    let c = read(addr)
+    let w = c.words
+    let old = peek(w + W_ITEMS)
+    unsafe {
+        let p = Box(items).into_ptr()
+        poke(w + W_ITEMS, u64(p.addr()))
+        if old != 0 {
+            let gone = cinder_ptr(old).cast<PluginMenu>().to_box()
+            _ = gone
+        }
+    }
+    if bounds != 0 {
+        copy_mem(w + W_BOUNDS, bounds, 16)
+    }
+    poke(w + W_NEXT_OWNER, owner)
+    poke(w + W_REFUSED, 0)
+    if not update_pane(c, addr, weak, if flip { OP_FLIP } else { OP_OPEN }, window, app, []) {
+        return false
+    }
+    return peek(w + W_REFUSED) == 0
+}
+
+/// Closes Cinder's menu in the pane behind `weak`, if it's open there.
+pub fn composer_close_items(addr: u64, weak: u64, window: u64, app: u64) -> bool {
+    return update_pane(read(addr), addr, weak, OP_CLOSE, window, app, [])
+}
+
+/// Puts `text` at the caret of the composer in the pane behind `weak` and
+/// focuses it, closing Cinder's menu there first.
+pub fn composer_insert(addr: u64, weak: u64, window: u64, app: u64, text: List<u8>) -> bool {
+    return update_pane(read(addr), addr, weak, OP_INSERT, window, app, text)
+}
+
+/// The state block, pre handler and post handler for a pane menu hook,
+/// or none for other roles. `block`'s third word gets the hooked function
+/// once the hook is in (`composer_hooked`).
+pub fn composer_handlers(addr: u64, role: String, statics: mut Statics) -> (u64, u64, u64)? {
+    let code = role_code(role)
+    if addr == 0 or code == 0 {
+        return none
+    }
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = composer_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = composer_post
+    let block = match statics.words([addr, code, 0]) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    unsafe {
+        return some((block, u64(pre_fn.addr()), u64(post_fn.addr())))
+    }
+}
+
+pub fn composer_hooked(block: u64, original: u64) {
+    poke(block + 16, original)
+}
+
+/// The plugins that add items to the composer menu at `addr`.
+pub fn composer_plugins(addr: u64) -> List<String> {
+    var out: List<String> = []
+    for it in read(addr).items {
+        if not out.contains(it.plugin) {
+            out.push(it.plugin.copy())
+        }
+    }
+    return out
+}
+
+/// Sets up Cinder's composer menu from the plan's `[composer]` table, with
+/// `menu`'s item functions. Gives the state's address for the hooks and
+/// the button.
+pub fn make_composer(plan: Toml, base: u64, menu: Menu, statics: mut Statics, log: String) -> u64 ! String {
+    let t = plan.get("composer") else fail "Discord's composer menu wasn't located"
+    let keys = ["update_entity", "upgrade", "entity_drop", "weak_clone", "weak_drop", "pane_name", "pane_name_len", "editor_name", "editor_name_len", "editor", "insert_text", "focus", "toggle", "close", "state", "kind", "anchor", "channel", "rc_drop"]
+    for k in keys {
+        if word(t, k) == 0 {
+            fail "the plan's composer table has no {k}"
+        }
+    }
+    let click_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = composer_click
+    let drop_fn: extern "C" fn(u64) -> i32 = composer_drop
+    let noop_fn: extern "C" fn(u64) -> i32 = composer_noop
+    let pane_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = composer_pane
+    let editor_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = composer_editor
+    let item_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = composer_item
+    let fns = unsafe { [u64(click_fn.addr()), u64(drop_fn.addr()), u64(noop_fn.addr()), u64(pane_fn.addr()), u64(editor_fn.addr()), u64(item_fn.addr())] }
+    let click = fns[0]
+    let noop = fns[2]
+    let button_vtable = try statics.words([fns[1], 0x28, 8, click, click, click, noop])
+    let pane_vtable = try statics.words([noop, 8, 8, fns[3], fns[3], fns[3]])
+    let editor_vtable = try statics.words([noop, 8, 8, fns[4], fns[4], fns[4]])
+    // Discord skips a null drop_in_place when it frees an item's Rc.
+    let item_vtable = try statics.words([0, PAYLOAD_WORDS * 8, 8, fns[5], fns[5], fns[5]])
+    var zeros: List<u64> = []
+    for _ in 0u64..WORDS / 8 {
+        zeros.push(0)
+    }
+    let words = try statics.words(zeros)
+    var items: List<Item> = []
+    for p in native_plugins(config_dir()) {
+        for m in p.menus {
+            if m.target == "composer" {
+                items.push(Item {
+                    label: try static_text(mut statics, m.label.copy()),
+                    id: try static_text(mut statics, "cinder-composer-{p.name}-{m.export}"),
+                    icon: none,
+                    plugin: p.name.copy(),
+                    export: m.export.copy(),
+                })
+            }
+        }
+    }
+    let toast_at = word(t, "toast")
+    let c = Composer {
+        log: log.copy(),
+        update: base + word(t, "update_entity"),
+        upgrade: base + word(t, "upgrade"),
+        entity_drop: base + word(t, "entity_drop"),
+        weak_clone: base + word(t, "weak_clone"),
+        weak_drop: base + word(t, "weak_drop"),
+        pane_name: base + word(t, "pane_name"),
+        pane_name_len: word(t, "pane_name_len"),
+        editor_name: base + word(t, "editor_name"),
+        editor_name_len: word(t, "editor_name_len"),
+        editor: word(t, "editor"),
+        insert_text: base + word(t, "insert_text"),
+        focus: base + word(t, "focus"),
+        toggle: base + word(t, "toggle"),
+        close: base + word(t, "close"),
+        state: word(t, "state"),
+        kind: word(t, "kind"),
+        anchor: word(t, "anchor"),
+        channel: word(t, "channel"),
+        rc_drop: base + word(t, "rc_drop"),
+        toast: if toast_at == 0 { 0 } else { base + toast_at },
+        menu: Menu {
+            item_size: menu.item_size,
+            props_offset: menu.props_offset,
+            props_new: menu.props_new,
+            with_id: menu.with_id,
+            with_icon: menu.with_icon,
+            smol_new: menu.smol_new,
+            alloc: menu.alloc,
+            grow_one: menu.grow_one,
+            copy_text: menu.copy_text,
+            toasts: menu.toasts,
+            pair: menu.pair,
+            vtable: item_vtable,
+        },
+        items: items,
+        button_vtable: button_vtable,
+        pane_vtable: pane_vtable,
+        editor_vtable: editor_vtable,
+        words: words,
+    }
+    log_line(log.copy(), "composer: menu ready with {c.items.len()} items")
+    unsafe {
+        let p = Box(c).into_ptr()
+        return u64(p.addr())
+    }
+}

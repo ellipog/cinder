@@ -1,0 +1,108 @@
+module plugins.media_codecs.plugin
+
+// Plays the AAC audio and the H.265 video in videos that Phoenix can't play
+// with the GStreamer a Linux system has, decoding them with the system's
+// libavcodec.
+//
+// Phoenix decodes a video's AAC audio only with gst-libav's avdec_aac or
+// fdkaac's fdkaacdec, so without either the video plays muted. It decodes
+// H.265 only with the hardware decoders it knows by name (VA-API, NVDEC,
+// Vulkan, V4L2), so without one the video doesn't play at all.
+//
+// When Phoenix loads GStreamer, this hooks gst_init_check. Once GStreamer
+// has started, the C part registers an avdec_aac of its own, in a plugin
+// named "libav", and a v4l2slh265dec, in a plugin named "v4l2codecs",
+// each only when GStreamer has nothing that does its job. See codecs.c.
+
+import sdk_native.{Api, Call, GO_ON, Hooks, callback, rust_str, watcher}
+import std.thread.{Task}
+
+@link("media_codecs")
+extern "C" {
+    fn cinder_codecs_symbol(base: u64, name: u64, len: u64) -> u64
+    fn cinder_codecs_register() -> i32
+    fn cinder_codecs_message() -> u64
+    fn cinder_codecs_message_len() -> u64
+}
+
+const GSTREAMER: str = "libgstreamer-1.0.so.0"
+
+/// What `cinder_codecs_register` gives when it has nothing new to say.
+const NOTHING_NEW: i32 = 1
+
+/// An export of the library loaded at `base`, or 0.
+fn export_of(base: u64, name: String) -> u64 {
+    return unsafe { cinder_codecs_symbol(base, u64(name.as_ptr().addr()), u64(name.len())) }
+}
+
+/// Registers the elements with the GStreamer that has started, once, and
+/// logs what came of each.
+fn register(api: Api) {
+    if unsafe { cinder_codecs_register() } == NOTHING_NEW {
+        return
+    }
+    let said = rust_str(unsafe { cinder_codecs_message() }, unsafe { cinder_codecs_message_len() })
+    for line in said.split("\n") {
+        api.log(line.copy())
+    }
+}
+
+/// After gst_init_check, which gives a gboolean.
+@export_c("media_codecs_gst_started", on_panic: 0)
+fn gst_started(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    if (c.ret() & 0xFFFFFFFF) != 0 {
+        register(Api { table: c.user() })
+    }
+    return GO_ON
+}
+
+struct Register {
+    table: u64
+}
+
+impl Task for Register {
+    fn run(own self) {
+        register(Api { table: self.table })
+    }
+}
+
+/// Called when GStreamer loads, often with the loader's lock held: it only
+/// reads the library's exports and hooks one, which doesn't load anything.
+@export_c("media_codecs_gst_loaded", on_panic: 0)
+fn gst_loaded(data: u64, base: u64, path_ptr: u64, path_len: u64) -> i32 {
+    let api = Api { table: data }
+    let init = export_of(base, "gst_init_check")
+    let ready = export_of(base, "gst_is_initialized")
+    if init == 0 or ready == 0 {
+        api.log("{rust_str(path_ptr, path_len)} has no gst_init_check")
+        return 0
+    }
+    var h = Hooks.new()
+    h.after = callback(gst_started)
+    h.user = data
+    match api.hook(init, h) {
+        ok(_) => {},
+        err(e) => api.log("cannot hook gst_init_check: {e}"),
+    }
+    // GStreamer may have started already, when the plugin is turned on
+    // while Discord runs. Registering opens libraries, so a thread does it.
+    if (api.call(ready, []) & 0xFFFFFFFF) != 0 {
+        _ = unsafe { Thread.spawn(Register { table: data }) }
+    }
+    return 0
+}
+
+@export_c("cinder_native_v1", on_panic: -1)
+fn start(table: u64) -> i32 {
+    let api = match Api.from(table) {
+        ok(a) => a,
+        err(_) => return -1,
+    }
+    if not api.on_module(GSTREAMER, watcher(gst_loaded), table) {
+        api.log("cannot watch for {GSTREAMER}")
+        return -1
+    }
+    return 0
+}

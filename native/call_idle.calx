@@ -1,0 +1,115 @@
+module native.call_idle
+
+// Discord's idle-call check on the plugin bus (docs/plugins/voice.md).
+//
+// When you're the only one left in a DM or group DM call, Discord's own
+// client arms a 3 minute timer and then leaves the call for you. Every step
+// of that asks one function which call you're alone in, and
+// native/call_idle_locate.calx finds and hooks it. It returns
+// `Option<ChannelId>`: rax 1 and the channel in rdx when you're alone (x0
+// and x1 on arm64, which the hook stub keeps in the same slots). After it,
+// when it found you alone, the hook asks the plugins on
+// `calls.idle_disconnect`; if one drops the payload, it gives "not alone",
+// so Discord doesn't arm the timer, cancels one it armed, and doesn't leave
+// when a timer fires.
+//
+// The hook runs on Discord's threads. It asks the bus only when you're
+// alone and a plugin is subscribed, which is a few times a call.
+
+import native.bus
+import native.hook.{CTX_RAX, CTX_RDX, Statics, ctx_get, ctx_set}
+
+/// The filter plugins drop to keep a call going.
+pub const POINT: str = "calls.idle_disconnect"
+/// What subscribing to it needs.
+pub const PERMISSION: str = "calls.stay"
+/// The hook's role in the plan.
+const ROLE: str = "call_idle"
+
+/// Offers `calls.idle_disconnect`. Called once from Cinder's start-up.
+pub fn start_call_idle() {
+    _ = bus.offer(String(POINT), String(PERMISSION))
+}
+
+/// The hook's block and handlers for the `call_idle` role, or none for
+/// other roles.
+pub fn call_idle_handlers(role: String, statics: mut Statics) -> (u64, u64, u64)? {
+    if role != ROLE {
+        return none
+    }
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = idle_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = idle_post
+    let block = match statics.words([1]) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    unsafe {
+        return some((block, u64(pre_fn.addr()), u64(post_fn.addr())))
+    }
+}
+
+/// What the filter gets: the call's channel.
+pub fn payload(channel: u64) -> String {
+    return "\{\"channel_id\":\"{channel}\"\}"
+}
+
+/// Whether a plugin keeps the call in `channel` going: one dropped it.
+pub fn kept(channel: u64) -> bool {
+    if not bus.wants(String(POINT)) {
+        return false
+    }
+    return bus.filter(String(POINT), payload(channel)) == none
+}
+
+/// What the hooked function gives, `(rax, rdx)`, once plugins had their
+/// say: rax 1 means you're alone in the call in rdx. A kept call gives rax 0.
+pub fn verdict(rax: u64, rdx: u64) -> u64 {
+    if rax != 1 {
+        return rax
+    }
+    return if kept(rdx) { 0 } else { 1 }
+}
+
+@export_c("cinder_call_idle_pre", on_panic: 0)
+fn idle_pre(_id: u64, _ctx: *u64, _block: *u8) -> i32 {
+    return 0
+}
+
+@export_c("cinder_call_idle_post", on_panic: 0)
+fn idle_post(_id: u64, ctx: *u64, _block: *u8) -> i32 {
+    let rax = unsafe { ctx_get(ctx, CTX_RAX) }
+    if rax != 1 {
+        return 0
+    }
+    if verdict(rax, unsafe { ctx_get(ctx, CTX_RDX) }) == 0 {
+        unsafe { ctx_set(ctx, CTX_RAX, 0) }
+    }
+    return 0
+}
+
+@test
+fn says_which_channel() {
+    assert(payload(1100000000000000001) == #"{"channel_id":"1100000000000000001"}"#)
+}
+
+@test
+fn leaves_the_check_alone_without_plugins() {
+    bus.reset()
+    assert(start_call_idle_offers())
+    // Nobody subscribed: alone stays alone, and not alone stays so.
+    assert(verdict(1, 42) == 1)
+    assert(verdict(0, 42) == 0)
+    bus.reset()
+}
+
+fn start_call_idle_offers() -> bool {
+    start_call_idle()
+    return bus.offered().any(|p| p.0 == POINT and p.1 == PERMISSION)
+}
+
+@test
+fn other_roles_get_nothing() {
+    var statics = Statics.new(0x1000)!
+    assert(call_idle_handlers(String("user_volume"), mut statics) == none)
+    assert(call_idle_handlers(String(ROLE), mut statics) != none)
+}

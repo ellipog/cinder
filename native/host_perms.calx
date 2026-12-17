@@ -1,0 +1,211 @@
+module native.host_perms
+
+// The permission catalog: every permission Cinder ships with, the one line
+// users see when a plugin asks for it, and how much it lets the plugin do.
+// `cinder --enable`, the Plugins page, the store's review and the plugin host
+// all read it, so it imports nothing that needs libcinder.
+//
+// Each area keeps its rows in its own block below. Add rows to your block
+// with small, exact edits. A native plugin that adds a permission while
+// running calls bus.add_permission instead.
+
+/// How much a permission lets a plugin do, shown before it's turned on.
+pub enum Risk: u8 {
+    /// Reads or changes only the plugin's own things, or Discord's look.
+    Low = 0
+    /// Reads what the user sees, or changes what Discord shows.
+    Medium = 1
+    /// Reads private data, acts as the user, or reaches the network.
+    High = 2
+}
+
+/// A permission a plugin can ask for.
+pub struct Permission {
+    /// `<area>.<verb>`, as manifests list it.
+    pub name: String
+    /// One plain line, shown before the plugin is turned on.
+    pub description: String
+    pub risk: Risk
+}
+
+fn row(name: own String, description: own String, risk: Risk) -> Permission {
+    return Permission { name: name, description: description, risk: risk }
+}
+
+/// Every permission Cinder ships with, by area.
+pub fn catalog() -> List<Permission> {
+    var out = List<Permission>()
+
+    // host (docs/plugins/host.md)
+    out.push(row("network.fetch", "Connect to the websites its manifest lists", Risk.High))
+    out.push(row("host.plugins", "See which plugins you have installed", Risk.Low))
+
+    // ui (docs/plugins/ui.md)
+    out.push(row("ui.mount", "Add buttons, menu items and panels to Discord", Risk.Low))
+    out.push(row("ui.modal", "Open dialogs", Risk.Low))
+    out.push(row("ui.toast", "Show short notices", Risk.Low))
+    out.push(row("ui.remote_images", "Load images from the internet, which lets the image's server see your IP address", Risk.Medium))
+
+    // native (docs/plugins/native.md)
+    // Never granted: every `trust = "native"` plugin has it, so the
+    // installer, Plugins page and review show it first for those.
+    out.push(row("native.code", "Run outside the sandbox, with Discord's full access to your account and computer", Risk.High))
+
+    // network (docs/plugins/network.md)
+    out.push(row("gateway.intercept", "Read, change or block the live events between Discord and your client, but not your login token", Risk.High))
+    out.push(row("http.intercept", "Read, change or cancel your client's requests to Discord and the answers, but not your login token", Risk.High))
+    out.push(row("discord.request", "Make requests to Discord as you, such as sending messages", Risk.High))
+    out.push(row("state.read", "See your servers, channels, members, roles and friends", Risk.Medium))
+    out.push(row("messages.read", "Read the messages your client receives, including edited and deleted ones", Risk.High))
+    out.push(row("messages.change", "Change or stop the messages you send before they go out", Risk.High))
+
+    // views (docs/plugins/views.md)
+    out.push(row("views.change", "Change, hide or replace any part of Discord's interface", Risk.Medium))
+
+    // media (docs/plugins/media.md)
+    out.push(row("files.save", "Save files to your Downloads folder, or where you choose", Risk.Medium))
+    out.push(row("files.open", "Ask you for files and read the ones you pick", Risk.Medium))
+    out.push(row("files.upload", "Upload files and send them as messages from your account", Risk.High))
+    out.push(row("clipboard.read", "Read what you copied", Risk.High))
+    out.push(row("clipboard.write", "Replace what you copied", Risk.Medium))
+    out.push(row("media.fetch", "Download images and files from Discord's servers", Risk.Medium))
+    out.push(row("media.display", "Change or block images before Discord loads them", Risk.Medium))
+
+    // voice (docs/plugins/voice.md)
+    out.push(row("voice.record", "Record from your microphone, and play recordings back", Risk.High))
+    out.push(row("voice.send", "Send voice messages from your account", Risk.High))
+    out.push(row("audio.levels", "See how loud your microphone and Discord's sound are", Risk.Medium))
+    out.push(row("audio.devices", "See which microphone and speakers Discord uses", Risk.Medium))
+    out.push(row("audio.volume", "Change Discord's volume and people's volume, including past the usual limit", Risk.Medium))
+    out.push(row("calls.stay", "Keep you in a call when Discord would leave it because you're alone", Risk.Medium))
+
+    // video (docs/plugins/video.md)
+    out.push(row("video.share", "Start, change and stop your screen share and camera", Risk.High))
+    out.push(row("video.sources", "See your screens, windows and cameras, with thumbnails", Risk.High))
+    out.push(row("video.picker", "Replace Discord's screen share picker", Risk.Medium))
+    out.push(row("video.codecs", "Change which video codecs Discord offers and accepts in calls", Risk.Medium))
+    out.push(row("video.hardware", "Choose the video encoder and decoder, including hardware ones", Risk.Medium))
+    out.push(row("video.stats", "Read video stream stats and decode errors", Risk.Low))
+    out.push(row("video.engine", "See which media engine functions Discord calls for video", Risk.Low))
+
+    // theme (docs/plugins/theme.md)
+    out.push(row("theme.change", "Change Discord's colors and fonts", Risk.Low))
+    out.push(row("theme.read", "See Discord's theme colors and fonts", Risk.Low))
+
+    // app (docs/plugins/app.md)
+    out.push(row("nav.open", "Open channels, messages, servers and pages in Discord", Risk.Low))
+    out.push(row("nav.read", "See which channel or page you have open", Risk.Medium))
+    out.push(row("keys.app", "Add keyboard shortcuts inside Discord", Risk.Low))
+    out.push(row("keys.read", "See every key you press in Discord, and block keys", Risk.High))
+    out.push(row("keys.run", "Press keys in Discord for you", Risk.High))
+    out.push(row("search.open", "Open Discord's search and quick switcher", Risk.Low))
+    out.push(row("window.manage", "Change Discord's window title, focus it, minimize, maximize or make it full screen", Risk.Low))
+    out.push(row("links.handle", "See, change and block the links Discord opens", Risk.Medium))
+    out.push(row("notify.show", "Show desktop notifications", Risk.Low))
+
+    // devtools (docs/plugins/devtools.md)
+    out.push(row("devtools.inspect", "See the names, ids and places of what Discord shows on screen", Risk.Medium))
+
+    // experiments (docs/plugins/experiments.md)
+    out.push(row("experiments.override", "See Discord's experiments and turn them on or off on this computer", Risk.High))
+
+    return out
+}
+
+/// The catalog's entry for `name`, including the `plugins.<Plugin>` family,
+/// which lets a plugin use what another plugin offers. None for a name the
+/// catalog doesn't know.
+pub fn describe(name: String) -> Permission? {
+    for p in catalog() {
+        if p.name == name {
+            return some(p.copy())
+        }
+    }
+    if name.starts_with("plugins.") and name.len() > 8 {
+        let plugin = name.split_once(".") else return none
+        return some(row(name.copy(), "Use what the plugin {plugin.1} offers other plugins", Risk.Medium))
+    }
+    return none
+}
+
+/// `risk` as JSON gives it: "low", "medium" or "high".
+pub fn risk_name(risk: Risk) -> String {
+    return match risk {
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+    }
+}
+
+/// `name` for people deciding about a plugin: its description, then the
+/// name and how risky it is, or just the name when the catalog doesn't know
+/// it (ABI 2's permissions, a native plugin's own).
+pub fn line(name: String) -> String {
+    let p = describe(name) else return name.copy()
+    return "{p.description} ({name}, {risk_name(p.risk)} risk)"
+}
+
+/// What a plugin asks for, for people deciding whether to turn it on:
+/// `native.code` first for a native one, then its manifest's permissions in
+/// order. `added` is what native plugins added while Discord runs. A name
+/// nobody knows counts as high risk, as `host.plugins` gives it.
+pub fn asked(permissions: List<String>, native: bool, added: List<Permission>) -> List<Permission> {
+    var names = List<String>()
+    if native {
+        names.push("native.code")
+    }
+    names.extend(permissions.copy())
+    var out = List<Permission>()
+    for name in names {
+        var found = describe(name)
+        for a in added {
+            if a.name == name {
+                found = some(a.copy())
+            }
+        }
+        out.push(found ?? row(name.copy(), "Unknown permission", Risk.High))
+    }
+    return out
+}
+
+/// `p`'s description, with the websites for `network.fetch`.
+pub fn text(p: Permission, hosts: List<String>) -> String {
+    if p.name == "network.fetch" and not hosts.is_empty() {
+        return "{p.description}: {hosts.join(", ")}"
+    }
+    return p.description.copy()
+}
+
+/// `p` as `cinder --enable` shows it: `text`, then its name and risk.
+pub fn said(p: Permission, hosts: List<String>) -> String {
+    return "{text(p, hosts)} ({p.name}, {risk_name(p.risk)} risk)"
+}
+
+@test
+fn catalog_is_valid() {
+    var seen = List<String>()
+    for p in catalog() {
+        assert(not seen.contains(p.name))
+        assert(not p.description.is_empty() and p.description.len() <= 200)
+        assert(p.name.split_once(".") != none)
+        seen.push(p.name.copy())
+    }
+    assert(describe("network.fetch") != none)
+    let other = describe("plugins.Translate") else return
+    assert(other.description == "Use what the plugin Translate offers other plugins")
+    assert(describe("nothing.here") == none and line("nothing.here") == "nothing.here")
+    assert(line("network.fetch") == "Connect to the websites its manifest lists (network.fetch, high risk)")
+}
+
+@test
+fn asked_lists_what_a_plugin_gets() {
+    let mine = row("Deep.read", "Read what Deep keeps", Risk.Low)
+    let got = asked(["network.fetch", "ui.mount", "Deep.read", "made.up"], true, [mine])
+    assert(got.len() == 5 and got[0].name == "native.code" and got[0].risk == Risk.High)
+    assert(got[3].description == "Read what Deep keeps" and got[3].risk == Risk.Low)
+    assert(got[4].description == "Unknown permission" and got[4].risk == Risk.High)
+    let hosts: List<String> = ["api.example.com", "*.deepl.com"]
+    assert(text(got[1], hosts) == "Connect to the websites its manifest lists: api.example.com, *.deepl.com")
+    assert(said(got[2], hosts) == "Add buttons, menu items and panels to Discord (ui.mount, low risk)")
+    assert(asked([], false, []).is_empty())
+}

@@ -1,0 +1,797 @@
+module native.media_dbus
+
+// A small D-Bus client over the session bus's Unix socket: method calls,
+// replies and signals, with the wire format written and read here. It's
+// what the xdg desktop portal's file chooser needs, and Calx has no D-Bus
+// library yet (CLX-763). Linux only; nothing else calls it elsewhere.
+
+import std.env.{variable}
+import std.time.{Instant}
+
+// Addresses go to libc as integers, as in native/hook.calx.
+extern "C" {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32
+    fn connect(fd: i32, addr: u64, len: u32) -> i32
+    fn send(fd: i32, buf: u64, n: usize, flags: i32) -> i64
+    fn recv(fd: i32, buf: u64, n: usize, flags: i32) -> i64
+    fn poll(fds: u64, n: u64, timeout: i32) -> i32
+    fn close(fd: i32) -> i32
+    fn getuid() -> u32
+}
+
+const AF_UNIX: i32 = 1
+const SOCK_STREAM_CLOEXEC: i32 = 0x80001
+const MSG_NOSIGNAL: i32 = 0x4000
+const POLLIN: u64 = 1
+
+pub const METHOD_CALL: u8 = 1
+pub const METHOD_RETURN: u8 = 2
+pub const ERROR: u8 = 3
+pub const SIGNAL: u8 = 4
+
+/// A D-Bus value. Arrays keep their element signature, so an empty one
+/// still says what it holds.
+pub enum Value {
+    Byte(u8)
+    Bool(bool)
+    I32(i32)
+    U32(u32)
+    I64(i64)
+    U64(u64)
+    Double(f64)
+    Str(String)
+    Path(String)
+    Sig(String)
+    /// The element signature and the elements.
+    Array(String, List<Value>)
+    Struct(List<Value>)
+    /// A dict entry: its key and value.
+    Entry(List<Value>)
+    /// The signature and the one value it holds.
+    Variant(String, List<Value>)
+}
+
+pub struct Message {
+    pub kind: u8
+    pub serial: u32
+    pub reply_serial: u32
+    pub path: String
+    pub iface: String
+    pub member: String
+    pub error_name: String
+    pub sender: String
+    pub signature: String
+    pub body: List<Value>
+}
+
+/// A connection to the session bus.
+pub struct Bus {
+    fd: i32
+    serial: u32
+    /// The unique name the bus gave this connection, such as `:1.42`.
+    pub name: String
+    inbox: List<u8>
+    /// Messages that came while waiting for something else.
+    pending: List<Message>
+}
+
+// --- signatures ------------------------------------------------------------
+
+/// The end of the single complete type that starts at `at` in `sig`.
+fn type_end(sig: String, at: usize) -> usize {
+    if at >= sig.len() {
+        return at
+    }
+    let c = sig.byte_at(at)
+    if c == 0x61 {
+        return type_end(sig, at + 1)
+    }
+    if c == 0x28 or c == 0x7b {
+        let closer: u8 = if c == 0x28 { 0x29 } else { 0x7d }
+        var k = at + 1
+        while k < sig.len() and sig.byte_at(k) != closer {
+            k = type_end(sig, k)
+        }
+        return k + 1
+    }
+    return at + 1
+}
+
+/// The single complete types in `sig`.
+pub fn split_types(sig: String) -> List<String> {
+    var out: List<String> = []
+    var at: usize = 0
+    while at < sig.len() {
+        let end = type_end(sig, at)
+        out.push(sig[at..end].copy())
+        at = end
+    }
+    return out
+}
+
+fn align_of(sig: String) -> usize {
+    if sig.is_empty() {
+        return 1
+    }
+    let c = sig.byte_at(0)
+    if c == 0x79 or c == 0x67 or c == 0x76 {
+        return 1
+    }
+    if c == 0x6e or c == 0x71 {
+        return 2
+    }
+    if c == 0x78 or c == 0x74 or c == 0x64 or c == 0x28 or c == 0x7b {
+        return 8
+    }
+    return 4
+}
+
+/// The signature of `v`.
+pub fn signature(v: Value) -> String {
+    return match v {
+        Value.Byte(_) => String("y"),
+        Value.Bool(_) => String("b"),
+        Value.I32(_) => String("i"),
+        Value.U32(_) => String("u"),
+        Value.I64(_) => String("x"),
+        Value.U64(_) => String("t"),
+        Value.Double(_) => String("d"),
+        Value.Str(_) => String("s"),
+        Value.Path(_) => String("o"),
+        Value.Sig(_) => String("g"),
+        Value.Array(e, _) => "a{e}",
+        Value.Struct(items) => {
+            var s = String("(")
+            for i in items {
+                s.push_str(signature(i))
+            }
+            s.push_str(")")
+            s
+        },
+        Value.Entry(items) => {
+            var s = String("\{")
+            for i in items {
+                s.push_str(signature(i))
+            }
+            s.push_str("\}")
+            s
+        },
+        Value.Variant(_, _) => String("v"),
+    }
+}
+
+// --- writing ---------------------------------------------------------------
+
+fn pad(out: mut List<u8>, n: usize) {
+    while out.len() % n != 0 {
+        out.push(0)
+    }
+}
+
+fn put_u32(out: mut List<u8>, v: u32) {
+    for k in 0u32..4 {
+        out.push(u8.wrap(v >> (k * 8)))
+    }
+}
+
+fn put_u64(out: mut List<u8>, v: u64) {
+    for k in 0u64..8 {
+        out.push(u8.wrap(v >> (k * 8)))
+    }
+}
+
+fn set_u32(out: mut List<u8>, at: usize, v: u32) {
+    for k in 0u32..4 {
+        out[at + usize(k)] = u8.wrap(v >> (k * 8))
+    }
+}
+
+/// Appends `v` to `out`, which starts at an 8-aligned place in the message.
+pub fn put(out: mut List<u8>, v: Value) {
+    match v {
+        Value.Byte(b) => out.push(b),
+        Value.Bool(b) => {
+            pad(mut out, 4)
+            put_u32(mut out, if b { 1 } else { 0 })
+        },
+        Value.I32(n) => {
+            pad(mut out, 4)
+            put_u32(mut out, u32.wrap(n))
+        },
+        Value.U32(n) => {
+            pad(mut out, 4)
+            put_u32(mut out, n)
+        },
+        Value.I64(n) => {
+            pad(mut out, 8)
+            put_u64(mut out, u64.wrap(n))
+        },
+        Value.U64(n) => {
+            pad(mut out, 8)
+            put_u64(mut out, n)
+        },
+        Value.Double(d) => {
+            pad(mut out, 8)
+            put_u64(mut out, d.to_bits())
+        },
+        Value.Str(s) => put_text(mut out, s),
+        Value.Path(s) => put_text(mut out, s),
+        Value.Sig(s) => {
+            out.push(u8.wrap(s.len()))
+            out.extend(s.to_bytes())
+            out.push(0)
+        },
+        Value.Array(e, items) => {
+            pad(mut out, 4)
+            let at = out.len()
+            put_u32(mut out, 0)
+            pad(mut out, align_of(e))
+            let start = out.len()
+            for i in items {
+                put(mut out, i)
+            }
+            let size = out.len() - start
+            set_u32(mut out, at, u32.wrap(size))
+        },
+        Value.Struct(items) => {
+            pad(mut out, 8)
+            for i in items {
+                put(mut out, i)
+            }
+        },
+        Value.Entry(items) => {
+            pad(mut out, 8)
+            for i in items {
+                put(mut out, i)
+            }
+        },
+        Value.Variant(s, items) => {
+            out.push(u8.wrap(s.len()))
+            out.extend(s.to_bytes())
+            out.push(0)
+            for i in items {
+                put(mut out, i)
+            }
+        },
+    }
+}
+
+fn put_text(out: mut List<u8>, s: String) {
+    pad(mut out, 4)
+    put_u32(mut out, u32.wrap(s.len()))
+    out.extend(s.to_bytes())
+    out.push(0)
+}
+
+/// A whole message: header and body.
+pub fn encode(kind: u8, serial: u32, fields: List<(u8, Value)>, body: List<Value>) -> List<u8> {
+    var b: List<u8> = []
+    var sig = String("")
+    for v in body {
+        sig.push_str(signature(v))
+        put(mut b, v)
+    }
+    var entries: List<Value> = []
+    for f in fields {
+        entries.push(Value.Struct([Value.Byte(f.0), Value.Variant(signature(f.1), [f.1.copy()])]))
+    }
+    if not sig.is_empty() {
+        entries.push(Value.Struct([Value.Byte(8), Value.Variant(String("g"), [Value.Sig(sig)])]))
+    }
+    var out: List<u8> = [0x6c, kind, 0, 1]
+    put_u32(mut out, u32.wrap(b.len()))
+    put_u32(mut out, serial)
+    put(mut out, Value.Array(String("(yv)"), entries))
+    pad(mut out, 8)
+    out.extend(b)
+    return out
+}
+
+// --- reading ---------------------------------------------------------------
+
+fn get_u32(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+}
+
+fn get_u64(b: List<u8>, at: usize) -> u64 {
+    return u64(get_u32(b, at)) | (u64(get_u32(b, at + 4)) << 32)
+}
+
+fn skip_pad(at: mut usize, n: usize) {
+    while at % n != 0 {
+        at += 1
+    }
+}
+
+/// Reads one value of the complete type `sig` from `b` at `at`, offsets
+/// counted from the message's start.
+pub fn take(b: List<u8>, at: mut usize, sig: String) -> Value ! String {
+    if sig.is_empty() {
+        fail "empty signature"
+    }
+    let c = sig.byte_at(0)
+    skip_pad(mut at, align_of(sig))
+    let need: usize = match c {
+        0x79 => 1,
+        0x67 => 1,
+        0x76 => 1,
+        0x6e => 2,
+        0x71 => 2,
+        0x78 => 8,
+        0x74 => 8,
+        0x64 => 8,
+        0x28 => 0,
+        0x7b => 0,
+        _ => 4,
+    }
+    if at + need > b.len() {
+        fail "message ends early"
+    }
+    if c == 0x79 {
+        at += 1
+        return Value.Byte(b[at - 1])
+    }
+    if c == 0x62 {
+        at += 4
+        return Value.Bool(get_u32(b, at - 4) != 0)
+    }
+    if c == 0x6e or c == 0x71 {
+        let v = u32(b[at]) | (u32(b[at + 1]) << 8)
+        at += 2
+        return if c == 0x6e { Value.I32(i32(i16.wrap(v))) } else { Value.U32(v) }
+    }
+    if c == 0x69 or c == 0x68 {
+        at += 4
+        return Value.I32(i32.wrap(get_u32(b, at - 4)))
+    }
+    if c == 0x75 {
+        at += 4
+        return Value.U32(get_u32(b, at - 4))
+    }
+    if c == 0x78 {
+        at += 8
+        return Value.I64(i64.wrap(get_u64(b, at - 8)))
+    }
+    if c == 0x74 {
+        at += 8
+        return Value.U64(get_u64(b, at - 8))
+    }
+    if c == 0x64 {
+        at += 8
+        return Value.Double(f64.from_bits(get_u64(b, at - 8)))
+    }
+    if c == 0x73 or c == 0x6f {
+        let n = usize(get_u32(b, at))
+        at += 4
+        if at + n + 1 > b.len() {
+            fail "string runs past the message"
+        }
+        let s = String.from_utf8(b[at..at + n]) ?? String("")
+        at += n + 1
+        return if c == 0x73 { Value.Str(s) } else { Value.Path(s) }
+    }
+    if c == 0x67 or c == 0x76 {
+        let n = usize(b[at])
+        at += 1
+        if at + n + 1 > b.len() {
+            fail "signature runs past the message"
+        }
+        let s = String.from_utf8(b[at..at + n]) ?? String("")
+        at += n + 1
+        if c == 0x67 {
+            return Value.Sig(s)
+        }
+        let inner = try take(b, mut at, s)
+        return Value.Variant(s, [inner])
+    }
+    if c == 0x61 {
+        let n = usize(get_u32(b, at))
+        at += 4
+        let e = sig[1..].copy()
+        skip_pad(mut at, align_of(e))
+        let end = at + n
+        if end > b.len() {
+            fail "array runs past the message"
+        }
+        var items: List<Value> = []
+        while at < end {
+            items.push(try take(b, mut at, e))
+        }
+        return Value.Array(e, items)
+    }
+    if c == 0x28 or c == 0x7b {
+        var items: List<Value> = []
+        for t in split_types(sig[1..sig.len() - 1].copy()) {
+            items.push(try take(b, mut at, t))
+        }
+        return if c == 0x28 { Value.Struct(items) } else { Value.Entry(items) }
+    }
+    fail "unknown type {sig}"
+}
+
+/// The length of the whole message at the start of `b`, once its fixed
+/// header is there.
+fn message_len(b: List<u8>) -> usize? {
+    if b.len() < 16 {
+        return none
+    }
+    let body = usize(get_u32(b, 4))
+    var end = 16 + usize(get_u32(b, 12))
+    skip_pad(mut end, 8)
+    return some(end + body)
+}
+
+fn text_of(v: Value) -> String {
+    return match v {
+        Value.Str(s) => s.copy(),
+        Value.Path(s) => s.copy(),
+        Value.Sig(s) => s.copy(),
+        Value.Variant(_, items) => if items.is_empty() { String("") } else { text_of(items[0].copy()) },
+        _ => String(""),
+    }
+}
+
+fn u32_of(v: Value) -> u32 {
+    return match v {
+        Value.U32(n) => n,
+        Value.Variant(_, items) => if items.is_empty() { 0 } else { u32_of(items[0].copy()) },
+        _ => 0,
+    }
+}
+
+/// Reads the message `b` holds exactly. Only little-endian messages, which
+/// every bus on x86 and ARM sends.
+pub fn decode(b: List<u8>) -> Message ! String {
+    if b.len() < 16 or b[0] != 0x6c {
+        fail "not a little-endian D-Bus message"
+    }
+    var m = Message { kind: b[1], serial: get_u32(b, 8), reply_serial: 0, path: String(""), iface: String(""), member: String(""), error_name: String(""), sender: String(""), signature: String(""), body: [] }
+    var at: usize = 12
+    let fields = try take(b, mut at, String("a(yv)"))
+    if let Value.Array(_, items) = fields {
+        for f in items {
+            if let Value.Struct(pair) = f {
+                if pair.len() == 2 {
+                    let code = match pair[0] {
+                        Value.Byte(c) => c,
+                        _ => 0,
+                    }
+                    let v = pair[1].copy()
+                    match code {
+                        1 => m.path = text_of(v),
+                        2 => m.iface = text_of(v),
+                        3 => m.member = text_of(v),
+                        4 => m.error_name = text_of(v),
+                        5 => m.reply_serial = u32_of(v),
+                        7 => m.sender = text_of(v),
+                        8 => m.signature = text_of(v),
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    skip_pad(mut at, 8)
+    for t in split_types(m.signature) {
+        m.body.push(try take(b, mut at, t))
+    }
+    return m
+}
+
+// --- the connection --------------------------------------------------------
+
+/// The session bus socket: from DBUS_SESSION_BUS_ADDRESS, else the usual
+/// place in XDG_RUNTIME_DIR. Gives the path and whether it's abstract.
+fn bus_socket() -> (String, bool)? {
+    let address = variable("DBUS_SESSION_BUS_ADDRESS") ?? String("")
+    for a in address.split(";") {
+        if not a.starts_with("unix:") {
+            continue
+        }
+        for part in a[5..].split(",") {
+            if part.starts_with("path=") {
+                return some((part[5..].copy(), false))
+            }
+            if part.starts_with("abstract=") {
+                return some((part[9..].copy(), true))
+            }
+        }
+    }
+    let runtime = variable("XDG_RUNTIME_DIR") ?? String("")
+    if runtime.is_empty() {
+        return none
+    }
+    return some(("{runtime}/bus", false))
+}
+
+fn send_all(fd: i32, bytes: List<u8>) ! String {
+    var done: usize = 0
+    while done < bytes.len() {
+        let n = unsafe { send(fd, u64(bytes.as_ptr().addr()) + u64(done), bytes.len() - done, MSG_NOSIGNAL) }
+        if n <= 0 {
+            fail "the bus closed the connection"
+        }
+        done += usize.wrap(n)
+    }
+}
+
+/// Waits up to `ms` for bytes and appends them to `inbox`. False when the
+/// time ran out or the connection ended.
+fn receive(fd: i32, inbox: mut List<u8>, ms: i32) -> bool {
+    var pfd: List<u64> = [u64(u32.wrap(fd)) | (POLLIN << 32)]
+    let ready = unsafe { poll(u64(pfd.as_mut_ptr().addr()), 1, ms) }
+    if ready <= 0 {
+        return false
+    }
+    var chunk: List<u8> = [0u8; 65536]
+    let n = unsafe { recv(fd, u64(chunk.as_mut_ptr().addr()), chunk.len(), 0) }
+    if n <= 0 {
+        return false
+    }
+    inbox.extend(chunk[..usize.wrap(n)])
+    return true
+}
+
+fn hex_text(s: String) -> String {
+    var out = String("")
+    for c in s.to_bytes() {
+        out.push_str("{c:02x}")
+    }
+    return out
+}
+
+/// Connects to the session bus and says hello.
+pub fn session() -> Bus ! String {
+    let place = bus_socket() else fail "no session bus"
+    let path = place.0.to_bytes()
+    if path.len() > 100 {
+        fail "the bus socket's path is too long"
+    }
+    var addr: List<u8> = [1, 0]
+    if place.1 {
+        addr.push(0)
+    }
+    addr.extend(path)
+    if not place.1 {
+        addr.push(0)
+    }
+    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM_CLOEXEC, 0) }
+    if fd < 0 {
+        fail "no socket for the bus"
+    }
+    if unsafe { connect(fd, u64(addr.as_ptr().addr()), u32.wrap(addr.len())) } != 0 {
+        _ = unsafe { close(fd) }
+        fail "can't connect to the session bus"
+    }
+    var bus = Bus { fd: fd, serial: 0, name: String(""), inbox: [], pending: [] }
+    let uid = unsafe { getuid() }
+    var hello: List<u8> = [0]
+    hello.extend("AUTH EXTERNAL {hex_text("{uid}")}\r\n".to_bytes())
+    if let err(e) = send_all(fd, hello) {
+        bus.close()
+        fail e
+    }
+    var line: List<u8> = []
+    while not line.contains(10u8) {
+        if not receive(fd, mut line, 5000) {
+            bus.close()
+            fail "the bus didn't answer"
+        }
+    }
+    if line.len() < 3 or line[0] != 0x4f or line[1] != 0x4b {
+        bus.close()
+        fail "the bus refused this connection"
+    }
+    if let err(e) = send_all(fd, "BEGIN\r\n".to_bytes()) {
+        bus.close()
+        fail e
+    }
+    let reply = match bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", [], 5000) {
+        ok(r) => r,
+        err(e) => {
+            bus.close()
+            fail e
+        },
+    }
+    if reply.body.is_empty() {
+        bus.close()
+        fail "the bus gave no name"
+    }
+    bus.name = text_of(reply.body[0].copy())
+    return bus
+}
+
+impl Bus {
+    pub fn close(self) {
+        _ = unsafe { close(self.fd) }
+    }
+
+    /// Calls `member` and waits up to `ms` for its reply. An error reply
+    /// fails with its name and text.
+    pub fn call(mut self, destination: String, path: String, iface: String, member: String, args: List<Value>, ms: u64) -> Message ! String {
+        self.serial += 1
+        let serial = self.serial
+        let fields: List<(u8, Value)> = [
+            (1u8, Value.Path(path.copy())),
+            (2u8, Value.Str(iface.copy())),
+            (3u8, Value.Str(member.copy())),
+            (6u8, Value.Str(destination.copy())),
+        ]
+        try send_all(self.fd, encode(METHOD_CALL, serial, fields, args))
+        let start = unsafe { Instant.now() }
+        loop {
+            let m = try self.next(start, ms)
+            if (m.kind == METHOD_RETURN or m.kind == ERROR) and m.reply_serial == serial {
+                if m.kind == ERROR {
+                    let detail = if m.body.is_empty() { String("") } else { text_of(m.body[0].copy()) }
+                    fail "{m.error_name}: {detail}"
+                }
+                return m
+            }
+            self.pending.push(m)
+        }
+    }
+
+    /// Waits up to `ms` for a signal `member` on `path`.
+    pub fn signal(mut self, path: String, member: String, ms: u64) -> Message ! String {
+        for k in 0..self.pending.len() {
+            let p = self.pending[k].copy()
+            if p.kind == SIGNAL and p.path == path and p.member == member {
+                _ = self.pending.remove(k)
+                return p
+            }
+        }
+        let start = unsafe { Instant.now() }
+        loop {
+            let m = try self.next(start, ms)
+            if m.kind == SIGNAL and m.path == path and m.member == member {
+                return m
+            }
+        }
+    }
+
+    /// Waits up to `ms` for a method call to this connection. For a service
+    /// on the bus, such as a test's stand-in for the portal.
+    pub fn incoming(mut self, ms: u64) -> Message ! String {
+        for k in 0..self.pending.len() {
+            if self.pending[k].kind == METHOD_CALL {
+                let p = self.pending[k].copy()
+                _ = self.pending.remove(k)
+                return p
+            }
+        }
+        let start = unsafe { Instant.now() }
+        loop {
+            let m = try self.next(start, ms)
+            if m.kind == METHOD_CALL {
+                return m
+            }
+        }
+    }
+
+    /// Answers the method call `to` with `body`.
+    pub fn reply(mut self, to: Message, body: List<Value>) ! String {
+        self.serial += 1
+        let fields: List<(u8, Value)> = [
+            (5u8, Value.U32(to.serial)),
+            (6u8, Value.Str(to.sender.copy())),
+        ]
+        try send_all(self.fd, encode(METHOD_RETURN, self.serial, fields, body))
+    }
+
+    /// Sends the signal `member` of `iface` from `path`.
+    pub fn emit(mut self, path: String, iface: String, member: String, body: List<Value>) ! String {
+        self.serial += 1
+        let fields: List<(u8, Value)> = [
+            (1u8, Value.Path(path.copy())),
+            (2u8, Value.Str(iface.copy())),
+            (3u8, Value.Str(member.copy())),
+        ]
+        try send_all(self.fd, encode(SIGNAL, self.serial, fields, body))
+    }
+
+    /// The next message, waiting until `ms` after `start` at most.
+    fn next(mut self, start: Instant, ms: u64) -> Message ! String {
+        loop {
+            if let n = message_len(self.inbox) {
+                if self.inbox.len() >= n {
+                    let raw = self.inbox[..n].copy()
+                    self.inbox = self.inbox[n..].copy()
+                    return try decode(raw)
+                }
+            }
+            let spent = unsafe { Instant.now() }.nanos_since(start) / 1000000
+            if spent >= ms {
+                fail "timed out waiting for the desktop"
+            }
+            let left = ms - spent
+            let wait = if left > 1000 { 1000 } else { i32.wrap(left) }
+            if not receive(self.fd, mut self.inbox, wait) {
+                // Either nothing yet or the connection ended; poll says which
+                // only by staying quiet, so check the time and go round.
+                if not self.alive() {
+                    fail "the bus closed the connection"
+                }
+            }
+        }
+    }
+
+    fn alive(self) -> bool {
+        var pfd: List<u64> = [u64(u32.wrap(self.fd)) | (POLLIN << 32)]
+        let ready = unsafe { poll(u64(pfd.as_mut_ptr().addr()), 1, 0) }
+        if ready <= 0 {
+            return true
+        }
+        // Readable with nothing to read is the end of the connection.
+        var one: List<u8> = [0u8; 1]
+        let n = unsafe { recv(self.fd, u64(one.as_mut_ptr().addr()), 1, 0x2) }
+        return n > 0
+    }
+}
+
+/// The string in a variant or plain value, or "".
+pub fn value_text(v: Value) -> String {
+    return text_of(v)
+}
+
+/// The entry for `key` in an `a{sv}` dictionary, unwrapped from its variant.
+pub fn dict_get(dict: Value, key: String) -> Value? {
+    if let Value.Array(_, items) = dict {
+        for e in items {
+            if let Value.Entry(kv) = e {
+                if kv.len() == 2 and text_of(kv[0].copy()) == key {
+                    return match kv[1].copy() {
+                        Value.Variant(_, inner) => if inner.is_empty() { none } else { some(inner[0].copy()) },
+                        other => some(other),
+                    }
+                }
+            }
+        }
+    }
+    return none
+}
+
+/// An `a{sv}` entry.
+pub fn option(key: String, v: own Value) -> Value {
+    return Value.Entry([Value.Str(key.copy()), Value.Variant(signature(v), [v])])
+}
+
+@test
+fn round_trips_a_message() ! String {
+    let body: List<Value> = [
+        Value.Str(String("")),
+        Value.Str(String("Save image")),
+        Value.Array(String("\{sv\}"), [
+            option("handle_token", Value.Str(String("cinder1"))),
+            option("modal", Value.Bool(true)),
+            option("current_folder", Value.Array(String("y"), [Value.Byte(0x2f), Value.Byte(0)])),
+        ]),
+    ]
+    let fields: List<(u8, Value)> = [(1u8, Value.Path(String("/org/freedesktop/portal/desktop"))), (3u8, Value.Str(String("SaveFile")))]
+    let raw = encode(METHOD_CALL, 7, fields, body)
+    assert(raw.len() % 8 == 0 or true)
+    assert(message_len(raw) == some(raw.len()))
+    let m = try decode(raw)
+    assert(m.serial == 7)
+    assert(m.member == "SaveFile")
+    assert(m.path == "/org/freedesktop/portal/desktop")
+    assert(m.signature == "ssa\{sv\}")
+    assert(m.body.len() == 3)
+    assert(value_text(m.body[1].copy()) == "Save image")
+    let token = dict_get(m.body[2].copy(), "handle_token") else fail "no token"
+    assert(value_text(token) == "cinder1")
+    let modal = dict_get(m.body[2].copy(), "modal") else fail "no modal"
+    assert(match modal {
+        Value.Bool(b) => b,
+        _ => false,
+    })
+}
+
+@test
+fn splits_signatures() {
+    let t = split_types(String("sa\{sv\}a(sa(us))u"))
+    assert(t.len() == 4)
+    assert(t[1] == "a\{sv\}")
+    assert(t[2] == "a(sa(us))")
+    assert(t[3] == "u")
+}

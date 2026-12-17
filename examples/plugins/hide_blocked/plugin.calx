@@ -1,0 +1,1052 @@
+module examples.plugins.hide_blocked.plugin
+
+// Hides everything from people you've blocked. Their messages are taken out
+// of what Discord receives, so it never has them and never draws its
+// "Blocked message" rows. See README.md. Build it from the repository root
+// with
+// `calx build --target wasm32 -o hide_blocked.wasm examples/plugins/hide_blocked/plugin.calx`.
+//
+// - Who's hidden comes from the state cache's relationships: type 2 is
+//   blocked, and `user_ignored` marks someone ignored. They're read again
+//   at `state.ready`, changed at each `state.relationship`, and kept in
+//   storage as " id id ", which each filter reads once.
+// - Live messages, edits, typing and reactions are gateway dispatches,
+//   dropped when they're a hidden user's.
+// - History, pins, search, recent mentions, DM previews and the list of who
+//   reacted are Discord's answers to Discord's requests, filtered at
+//   `http.response`.
+// - A history page shorter than Discord asked for can read as the start of
+//   the channel. So while anyone's hidden, a history request for fewer than
+//   100 messages asks for 100, and the answer is cut back to the number
+//   asked for once their messages are out. Which requests were raised, and
+//   from what, is kept in state slots.
+// - With nobody hidden, the filters aren't subscribed at all.
+// - Discord draws the messages it saved on this computer before anything
+//   comes over the network. Cinder takes the hidden users' ones out when
+//   Discord starts (`saved.hide_authors`).
+
+import std.json.{Json}
+import sdk.{DROP, KEEP, call_json, debug, event, info, object, parse, replace, set_state, setting, state, storage_get, storage_set, subscribe, text_of, unsubscribe, warn}
+
+const CREATE: str = "gateway.receive.MESSAGE_CREATE"
+const UPDATE: str = "gateway.receive.MESSAGE_UPDATE"
+const TYPING: str = "gateway.receive.TYPING_START"
+const REACTION_ADD: str = "gateway.receive.MESSAGE_REACTION_ADD"
+const REACTION_REMOVE: str = "gateway.receive.MESSAGE_REACTION_REMOVE"
+const REQUEST: str = "http.request"
+const RESPONSE: str = "http.response"
+const READY: str = "state.ready"
+const RELATIONSHIP: str = "state.relationship"
+
+/// Relationship type 2: someone the account blocked.
+const BLOCKED: i64 = 2
+/// Message types: an ordinary message, a reply, and a thread's first
+/// message, which shows the message the thread started from.
+const DEFAULT: i64 = 0
+const REPLY: i64 = 19
+const THREAD_STARTER: i64 = 21
+/// The most messages Discord gives for one history request, and what it
+/// gives when a request doesn't say.
+const PAGE_MAX: usize = 100
+const PAGE_DEFAULT: usize = 50
+
+// State slots. Calx has no globals, so numbers kept between handler calls
+// live in the host's slots, which start at 0.
+/// How many users are hidden.
+const HIDDEN_COUNT: i32 = 0
+/// The switches, 1 for on, read at start and when one changes.
+const REPLIES: i32 = 1
+const REACTIONS: i32 = 2
+const IGNORED: i32 = 3
+/// How many history requests were raised: the next one's place in the ring.
+const RING_NEXT: i32 = 4
+/// Raised history requests: RING_SIZE pairs of slots from RING_AT, each a
+/// request's key and the limit it asked for before.
+const RING_AT: i32 = 16
+const RING_SIZE: i32 = 16
+
+// ---------------------------------------------------------------------------
+// Who's hidden.
+
+/// Who's hidden, as " id id ", so a check is one search for " id ".
+pub struct Hidden {
+    pub text: String
+}
+
+impl Hidden {
+    pub fn has(self, id: String) -> bool {
+        return not id.is_empty() and self.text.contains(" {id} ")
+    }
+
+    /// Whether any hidden id is in `source` at all. When none is, nothing in
+    /// it is theirs, and it needn't be parsed.
+    pub fn any_in(self, source: String) -> bool {
+        for id in self.text.split(" ") {
+            if not id.is_empty() and source.contains(id) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn hidden_now() -> Hidden {
+    return Hidden { text: storage_get("hidden") ?? String() }
+}
+
+/// The other user's id in a relationship.
+fn relation_id(r: Json) -> String {
+    let id = text_of(r, "id")
+    if not id.is_empty() {
+        return id
+    }
+    let user_id = text_of(r, "user_id")
+    if not user_id.is_empty() {
+        return user_id
+    }
+    return text_of(r.get("user") ?? Json.Null, "id")
+}
+
+/// Whether relationship `r` hides its user: they're blocked, or ignored
+/// while `ignored` is on.
+pub fn hides(r: Json, ignored: bool) -> bool {
+    if (r.get("type") ?? Json.Null).as_i64() == some(BLOCKED) {
+        return true
+    }
+    return ignored and (r.get("user_ignored") ?? Json.Null).as_bool() == some(true)
+}
+
+/// The ids the account's relationships `items` hide.
+pub fn hidden_ids(items: List<Json>, ignored: bool) -> List<String> {
+    var out = List<String>()
+    for r in items {
+        let id = relation_id(r)
+        if not id.is_empty() and hides(r, ignored) and not out.contains(id.copy()) {
+            out.push(id)
+        }
+    }
+    return out
+}
+
+pub fn hidden_text(ids: List<String>) -> String {
+    if ids.is_empty() {
+        return String()
+    }
+    return " {ids.join(" ")} "
+}
+
+fn ids_of(text: String) -> List<String> {
+    var out = List<String>()
+    for id in text.split(" ") {
+        if not id.is_empty() {
+            out.push(id.copy())
+        }
+    }
+    return out
+}
+
+/// Keeps `text` as who's hidden, and subscribes to what that needs.
+fn keep(text: String) {
+    let ids = ids_of(text.copy())
+    let n = ids.len()
+    if text != (storage_get("hidden") ?? String()) {
+        if let err(why) = storage_set("hidden", text.copy()) {
+            warn("couldn't keep who's hidden: {why}")
+        }
+        info(if n == 1 { String("hiding 1 user") } else { "hiding {n} users" })
+    }
+    set_state(HIDDEN_COUNT, i64.wrap(n))
+    sync()
+    saved(ids)
+}
+
+/// Names who's hidden to Cinder, which takes their messages out of the ones
+/// Discord saved on this computer the next time Discord starts. Discord
+/// draws those before anything comes over the network, so the filters never
+/// see them. When someone's no longer hidden, Cinder clears the saved
+/// messages instead, and Discord loads them again.
+fn saved(ids: List<String>) {
+    var items = List<Json>()
+    for id in ids {
+        items.push(Json.Str(id.copy()))
+    }
+    if let err(why) = call_json("saved.hide_authors", object([("authors", Json.Array(items))])) {
+        warn("couldn't name whose saved messages to remove: {why}")
+    }
+}
+
+/// Reads who's hidden from the state cache's relationships.
+fn refresh() {
+    let got = match call_json("state.list", object([("kind", Json.Str("relationships"))])) {
+        ok(j) => j,
+        err(why) => {
+            warn("couldn't read your relationships: {why}")
+            return
+        },
+    }
+    let Json.Array(items) = got.get("items") ?? Json.Null else return
+    if items.is_empty() and (got.get("complete") ?? Json.Null).as_bool() != some(true) {
+        // Nothing yet, as before READY: keep who was hidden last time.
+        keep(storage_get("hidden") ?? String())
+        return
+    }
+    keep(hidden_text(hidden_ids(items, state(IGNORED) == 1)))
+}
+
+/// A relationship that changed: from now on its user is hidden or not.
+fn on_relationship(d: Json) {
+    let r = d.get("relationship") ?? Json.Null
+    let id = relation_id(r)
+    if id.is_empty() {
+        return
+    }
+    let want = text_of(d, "op") != "remove" and hides(r, state(IGNORED) == 1)
+    let now = storage_get("hidden") ?? String()
+    if now.contains(" {id} ") == want {
+        return
+    }
+    var ids = List<String>()
+    for x in ids_of(now) {
+        if x != id {
+            ids.push(x.copy())
+        }
+    }
+    if want {
+        ids.push(id)
+    }
+    keep(hidden_text(ids))
+}
+
+/// Subscribes to the filters only while someone's hidden, so with nobody
+/// hidden Discord runs without them.
+fn sync() {
+    let any = state(HIDDEN_COUNT) > 0
+    for point in [CREATE, UPDATE, TYPING, REQUEST, RESPONSE] {
+        follow(point, any)
+    }
+    let reactions = any and state(REACTIONS) == 1
+    follow(REACTION_ADD, reactions)
+    follow(REACTION_REMOVE, reactions)
+}
+
+fn follow(point: str, on: bool) {
+    if not on {
+        unsubscribe(String(point))
+        return
+    }
+    if let err(why) = subscribe(String(point)) {
+        warn("not subscribed to {point}: {why}")
+    }
+}
+
+fn switch_on(key: str, fallback: bool) -> bool {
+    return match setting(String(key)) {
+        ok(v) => v.as_bool() ?? fallback,
+        err(_) => fallback,
+    }
+}
+
+fn flag(on: bool) -> i64 {
+    return if on { 1 } else { 0 }
+}
+
+fn read_switches() {
+    set_state(REPLIES, flag(switch_on("replies", true)))
+    set_state(REACTIONS, flag(switch_on("reactions", true)))
+    set_state(IGNORED, flag(switch_on("ignored", false)))
+}
+
+// ---------------------------------------------------------------------------
+// Messages.
+
+/// What a filter does with one message.
+pub enum Verdict {
+    Keep
+    Drop
+    /// Pass this on in its place.
+    Changed(Json)
+}
+
+fn author_of(m: Json) -> String {
+    return text_of(m.get("author") ?? Json.Null, "id")
+}
+
+/// Message `m`'s fate: dropped when it's a hidden user's, or a thread's
+/// first message showing one of theirs. With `replies`, a reply to one of
+/// theirs loses its quote.
+pub fn verdict(m: Json, h: Hidden, replies: bool) -> Verdict {
+    if h.has(author_of(m)) {
+        return Verdict.Drop
+    }
+    let quoted = m.get("referenced_message") ?? Json.Null
+    if quoted.is_null() or not h.has(author_of(quoted)) {
+        return Verdict.Keep
+    }
+    if (m.get("type") ?? Json.Null).as_i64() == some(THREAD_STARTER) {
+        return Verdict.Drop
+    }
+    if not replies {
+        return Verdict.Keep
+    }
+    return Verdict.Changed(unquoted(m))
+}
+
+/// Reply `m` as a message of its own, without the message it quotes.
+pub fn unquoted(m: Json) -> Json {
+    let Json.Object(members) = m else return m.copy()
+    var out = LinkedMap<String, Json>()
+    for (k, v) in members {
+        if k == "referenced_message" or k == "message_reference" {
+            continue
+        }
+        if k == "type" and v.as_i64() == some(REPLY) {
+            out.insert(k.copy(), Json.Int(DEFAULT))
+        } else {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    return Json.Object(out)
+}
+
+/// A list of messages after `sift`.
+pub struct Sifted {
+    pub items: List<Json>
+    /// How many were taken out.
+    pub dropped: usize
+    pub changed: bool
+}
+
+/// `items` without hidden users' messages, and with the quotes taken out of
+/// replies to theirs when `replies`.
+pub fn sift(items: List<Json>, h: Hidden, replies: bool) -> Sifted {
+    var out = List<Json>()
+    var dropped: usize = 0
+    for m in items {
+        match verdict(m, h, replies) {
+            Verdict.Keep => out.push(m.copy()),
+            Verdict.Drop => dropped += 1,
+            Verdict.Changed(next) => out.push(next),
+        }
+    }
+    var changed = dropped > 0
+    if not changed {
+        for (i, m) in out.enumerate() {
+            if m != items[i] {
+                changed = true
+                break
+            }
+        }
+    }
+    return Sifted { items: out, dropped: dropped, changed: changed }
+}
+
+fn with_member(j: Json, key: str, value: own Json) -> Json {
+    var out = LinkedMap<String, Json>()
+    if let Json.Object(members) = j {
+        for (k, v) in members {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    out.insert(String(key), value)
+    return Json.Object(out)
+}
+
+// ---------------------------------------------------------------------------
+// Discord's API.
+
+pub fn is_id(s: String) -> bool {
+    if s.is_empty() or s.len() > 20 {
+        return false
+    }
+    for b in s.to_bytes() {
+        if b < 0x30 or b > 0x39 {
+            return false
+        }
+    }
+    return true
+}
+
+/// The parts of a URL's path after `/api/` and the version:
+/// `https://discord.com/api/v9/channels/1/messages?limit=50` gives
+/// `channels`, `1` and `messages`.
+pub fn api_path(url: String) -> List<String> {
+    let at = url.find("/api/") else return []
+    var path = url[at + 5..].copy()
+    if let q = path.find("?") {
+        path = path[..q].copy()
+    }
+    var parts = path.split("/")
+    if not parts.is_empty() and parts[0].len() >= 2 and parts[0].starts_with("v") and is_id(parts[0][1..].copy()) {
+        _ = parts.remove(0)
+    }
+    return parts
+}
+
+/// What an answer from Discord's API holds.
+pub enum Route {
+    /// `channels/<id>/messages`: a page of a channel's history.
+    History(String)
+    /// A list of messages: the old pins, recent mentions, DM previews.
+    Messages
+    /// `channels/<id>/messages/pins`: `{"items": [{"message"}]}`.
+    Pins
+    /// `.../messages/search`: `{"messages": [[message]], "total_results"}`.
+    Search
+    /// `channels/<id>/messages/<id>/reactions/<emoji>`: who reacted.
+    Reactors
+}
+
+/// The route of a request with `method` to `url`, if it's one this filters.
+pub fn route_of(method: String, url: String) -> Route? {
+    let p = api_path(url)
+    let n = p.len()
+    if n < 2 {
+        return none
+    }
+    if method == "POST" {
+        if n == 2 and p[0] == "channels" and p[1] == "preload-messages" {
+            return some(Route.Messages)
+        }
+        return none
+    }
+    if method != "GET" {
+        return none
+    }
+    if n == 3 and p[0] == "users" and p[1] == "@me" and p[2] == "mentions" {
+        return some(Route.Messages)
+    }
+    if n == 4 and (p[0] == "guilds" or p[0] == "channels") and is_id(p[1].copy()) and p[2] == "messages" and p[3] == "search" {
+        return some(Route.Search)
+    }
+    if p[0] != "channels" or not is_id(p[1].copy()) or n < 3 {
+        return none
+    }
+    if n == 3 and p[2] == "messages" {
+        return some(Route.History(p[1].copy()))
+    }
+    if n == 3 and p[2] == "pins" {
+        return some(Route.Messages)
+    }
+    if n == 4 and p[2] == "messages" and p[3] == "pins" {
+        return some(Route.Pins)
+    }
+    if n == 6 and p[2] == "messages" and is_id(p[3].copy()) and p[4] == "reactions" {
+        return some(Route.Reactors)
+    }
+    return none
+}
+
+/// Query parameter `key` of `url`, if it has one.
+pub fn query_value(url: String, key: str) -> String? {
+    let q = url.find("?") else return none
+    for pair in url[q + 1..].split("&") {
+        if let (k, v) = pair.split_once("=") {
+            if k == key {
+                return some(v.copy())
+            }
+        }
+    }
+    return none
+}
+
+/// A history request: its channel, its cursor (`before`, `after`, `around`,
+/// or "" for the newest messages) and the message id the cursor names, and
+/// how many it asks for.
+pub struct Page {
+    pub channel: String
+    pub cursor: String
+    pub at: String
+    pub limit: usize
+}
+
+pub fn page_of(channel: String, url: String) -> Page {
+    var cursor = String()
+    var at = String()
+    for c in ["before", "after", "around"] {
+        if let v = query_value(url.copy(), c) {
+            cursor = String(c)
+            at = v
+        }
+    }
+    let limit = usize.parse(query_value(url, "limit") ?? String()) ?? PAGE_DEFAULT
+    return Page { channel: channel.copy(), cursor: cursor, at: at, limit: limit }
+}
+
+/// A history request's key in the ring: its channel and cursor, without the
+/// limit, which raising it changes.
+pub fn page_key(p: Page) -> i64 {
+    var h: u64 = 0xcbf29ce484222325
+    for b in "{p.channel}/{p.cursor}={p.at}".to_bytes() {
+        h = (h ^ u64(b)) * 0x100000001b3
+    }
+    let k = i64.wrap(h)
+    return if k == 0 { 1 } else { k }
+}
+
+/// `url` with its `limit` parameter set to `n`, or none if it has none.
+pub fn with_limit(url: String, n: usize) -> String {
+    let q = url.find("?") else return "{url}?limit={n}"
+    var parts = List<String>()
+    var found = false
+    for pair in url[q + 1..].split("&") {
+        if pair.starts_with("limit=") {
+            parts.push("limit={n}")
+            found = true
+        } else if not pair.is_empty() {
+            parts.push(pair.copy())
+        }
+    }
+    if not found {
+        parts.push("limit={n}")
+    }
+    return "{url[..q]}?{parts.join("&")}"
+}
+
+fn least(a: usize, b: usize) -> usize {
+    return if a < b { a } else { b }
+}
+
+/// Whether id `a` is newer than id `b`: Discord's ids grow with time.
+fn newer(a: String, b: String) -> bool {
+    return (u64.parse(a) ?? 0) > (u64.parse(b) ?? 0)
+}
+
+/// `items`, newest first as Discord gives them, cut to `want` the way the
+/// page's cursor reads: the newest for `before` and the newest page, the
+/// oldest for `after`, and both sides of the message for `around`.
+pub fn cut(items: List<Json>, p: Page, want: usize) -> List<Json> {
+    let n = items.len()
+    if n <= want {
+        return items.copy()
+    }
+    var from: usize = 0
+    if p.cursor == "after" {
+        from = n - want
+    } else if p.cursor == "around" {
+        // The messages newer than it come first, then it and older ones.
+        var split: usize = 0
+        while split < n and newer(text_of(items[split], "id"), p.at.copy()) {
+            split += 1
+        }
+        let older = least(n - split, want - least(split, want / 2))
+        from = split - least(split, want - older)
+    }
+    var out = List<Json>()
+    for i in from..from + want {
+        out.push(items[i].copy())
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Requests and answers.
+
+/// A history request: the page as it was asked for, and the payload to
+/// send in its place, raised to PAGE_MAX, or none when it asks for that
+/// many already. None for any other request.
+pub fn raise(source: String) -> (Page, String?)? {
+    let r = parse(source)
+    if text_of(r, "method") != "GET" {
+        return none
+    }
+    let url = text_of(r, "url")
+    let Route.History(channel) = route_of(String("GET"), url.copy()) ?? Route.Messages else return none
+    let p = page_of(channel, url.copy())
+    if p.limit >= PAGE_MAX {
+        return some((p, none))
+    }
+    return some((p, some("{with_member(r, "url", Json.Str(with_limit(url, PAGE_MAX)))}")))
+}
+
+/// The URL and method at the start of an `http.response` payload, read
+/// without parsing the body after them.
+pub fn head_of(source: String) -> (String, String)? {
+    let start = #"{"url":""#
+    if not source.starts_with(start) {
+        return none
+    }
+    let rest = source[start.len()..]
+    let end = rest.find("\"") else return none
+    let url = rest[..end].copy()
+    let tail = rest[end..]
+    let between = #"","method":""#
+    if not tail.starts_with(between) {
+        return none
+    }
+    let more = tail[between.len()..]
+    let close = more.find("\"") else return none
+    return some((url, more[..close].copy()))
+}
+
+/// What the `http.response` filter changed in a body.
+pub struct Answer {
+    /// The new body, or none to keep Discord's.
+    pub body: String?
+    /// Messages in Discord's answer, how many were hidden users', and how
+    /// many went on.
+    pub got: usize
+    pub dropped: usize
+    pub kept: usize
+}
+
+fn unchanged() -> Answer {
+    return Answer { body: none, got: 0, dropped: 0, kept: 0 }
+}
+
+/// Body `body` of an answer on `route`, without hidden users. `want` is the
+/// limit a raised history request asked for at first.
+pub fn answer_body(route: Route, url: String, body: Json, h: Hidden, replies: bool, want: usize?) -> Answer {
+    match route {
+        Route.History(channel) => {
+            let Json.Array(items) = body else return unchanged()
+            let s = sift(items, h, replies)
+            let kept = cut(s.items, page_of(channel, url), want ?? s.items.len())
+            let n = kept.len()
+            let changed = s.changed or n < s.items.len()
+            return Answer { body: if changed { some("{Json.Array(kept)}") } else { none }, got: items.len(), dropped: s.dropped, kept: n }
+        },
+        Route.Messages => {
+            let Json.Array(items) = body else return unchanged()
+            let s = sift(items, h, replies)
+            let n = s.items.len()
+            return Answer { body: if s.changed { some("{Json.Array(s.items)}") } else { none }, got: items.len(), dropped: s.dropped, kept: n }
+        },
+        Route.Pins => return pins_body(body, h, replies),
+        Route.Search => return search_body(body, h, replies),
+        Route.Reactors => return reactors_body(body, h),
+    }
+}
+
+fn pins_body(body: Json, h: Hidden, replies: bool) -> Answer {
+    let Json.Array(items) = body.get("items") ?? Json.Null else return unchanged()
+    var out = List<Json>()
+    var dropped: usize = 0
+    var changed = false
+    for it in items {
+        match verdict(it.get("message") ?? Json.Null, h, replies) {
+            Verdict.Keep => out.push(it.copy()),
+            Verdict.Drop => dropped += 1,
+            Verdict.Changed(m) => {
+                out.push(with_member(it, "message", m))
+                changed = true
+            },
+        }
+    }
+    let n = out.len()
+    let next = if changed or dropped > 0 { some("{with_member(body, "items", Json.Array(out))}") } else { none }
+    return Answer { body: next, got: items.len(), dropped: dropped, kept: n }
+}
+
+/// The message a search result is for: the one marked `hit`, or its first.
+fn hit_of(group: List<Json>) -> Json {
+    for m in group {
+        if (m.get("hit") ?? Json.Null).as_bool() == some(true) {
+            return m.copy()
+        }
+    }
+    return if group.is_empty() { Json.Null } else { group[0].copy() }
+}
+
+fn search_body(body: Json, h: Hidden, replies: bool) -> Answer {
+    let Json.Array(hits) = body.get("messages") ?? Json.Null else return unchanged()
+    var out = List<Json>()
+    var dropped: usize = 0
+    var changed = false
+    for hit in hits {
+        let Json.Array(group) = hit else continue
+        if h.has(author_of(hit_of(group))) {
+            dropped += 1
+            continue
+        }
+        let s = sift(group, h, replies)
+        changed = changed or s.changed
+        out.push(Json.Array(s.items))
+    }
+    if dropped == 0 and not changed {
+        return Answer { body: none, got: hits.len(), dropped: 0, kept: hits.len() }
+    }
+    let n = out.len()
+    var next = with_member(body, "messages", Json.Array(out))
+    if let total = (body.get("total_results") ?? Json.Null).as_i64() {
+        let left = total - i64.wrap(dropped)
+        next = with_member(next, "total_results", Json.Int(if left < 0 { 0 } else { left }))
+    }
+    return Answer { body: some("{next}"), got: hits.len(), dropped: dropped, kept: n }
+}
+
+fn reactors_body(body: Json, h: Hidden) -> Answer {
+    let Json.Array(users) = body else return unchanged()
+    var out = List<Json>()
+    for u in users {
+        if not h.has(text_of(u, "id")) {
+            out.push(u.copy())
+        }
+    }
+    let n = out.len()
+    let dropped = users.len() - n
+    return Answer { body: if dropped > 0 { some("{Json.Array(out)}") } else { none }, got: users.len(), dropped: dropped, kept: n }
+}
+
+// ---------------------------------------------------------------------------
+// The ring of raised history requests.
+
+fn remember(key: i64, limit: usize) {
+    let next = state(RING_NEXT)
+    let slot = RING_AT + i32.wrap(next % i64(RING_SIZE)) * 2
+    set_state(slot, key)
+    set_state(slot + 1, i64.wrap(limit))
+    set_state(RING_NEXT, next + 1)
+}
+
+/// The limit a raised history request asked for at first, or none. Its
+/// answer comes once, so it's forgotten.
+fn take(key: i64) -> usize? {
+    for i in 0..RING_SIZE {
+        let slot = RING_AT + i * 2
+        if state(slot) == key {
+            set_state(slot, 0)
+            return some(usize.wrap(state(slot + 1)))
+        }
+    }
+    return none
+}
+
+/// Forgets every raise of the page with `key`: a request for it that isn't
+/// raised mustn't be cut to what an older one asked for.
+fn forget(key: i64) {
+    while take(key) != none {}
+}
+
+// ---------------------------------------------------------------------------
+// The filters.
+
+fn on_request(source: String) -> i32 {
+    let (p, raised) = raise(source) else return KEEP
+    let key = page_key(p)
+    let next = raised else {
+        forget(key)
+        return KEEP
+    }
+    remember(key, p.limit)
+    return replace(next)
+}
+
+fn on_response(source: String, h: Hidden) -> i32 {
+    var url = String()
+    var method = String()
+    if let (u, m) = head_of(source) {
+        url = u
+        method = m
+    } else {
+        let whole = parse(source.copy())
+        url = text_of(whole, "url")
+        method = text_of(whole, "method")
+    }
+    let route = route_of(method, url.copy()) else return KEEP
+    var want: usize? = none
+    var label = String()
+    match route {
+        Route.History(channel) => {
+            let p = page_of(channel, url.copy())
+            want = take(page_key(p))
+            label = "history {p.channel} {if p.cursor.is_empty() { String("newest") } else { p.cursor.copy() }}"
+        },
+        Route.Reactors => {
+            if state(REACTIONS) != 1 {
+                return KEEP
+            }
+        },
+        _ => {},
+    }
+    if want == none and not h.any_in(source) {
+        return KEEP
+    }
+    let payload = parse(source)
+    if (payload.get("status") ?? Json.Null).as_i64() != some(200) {
+        return KEEP
+    }
+    let a = answer_body(route, url, parse(text_of(payload, "body")), h, state(REPLIES) == 1, want)
+    if not label.is_empty() {
+        let asked_for = if let w = want { " of {w} asked for" } else { String() }
+        debug("{label}: {a.got} from Discord, {a.dropped} hidden, {a.kept} on{asked_for}")
+    }
+    let body = a.body else return KEEP
+    return replace("{with_member(payload, "body", Json.Str(body.copy()))}")
+}
+
+fn on_gateway(name: String, source: String, h: Hidden) -> i32 {
+    if not h.any_in(source) {
+        return KEEP
+    }
+    let payload = parse(source)
+    let d = payload.get("d") ?? Json.Null
+    if name == TYPING or name == REACTION_ADD or name == REACTION_REMOVE {
+        return if h.has(text_of(d, "user_id")) { DROP } else { KEEP }
+    }
+    return match verdict(d, h, state(REPLIES) == 1) {
+        Verdict.Keep => KEEP,
+        Verdict.Drop => DROP,
+        Verdict.Changed(m) => replace("{with_member(payload, "d", m)}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The handlers.
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    read_switches()
+    // Relationships first: subscribing turns the cache on, and one turned on
+    // after READY fetches them and tells `state.relationship`.
+    for point in [RELATIONSHIP, READY] {
+        if let err(why) = subscribe(String(point)) {
+            warn("not subscribed to {point}: {why}")
+        }
+    }
+    refresh()
+    return 0
+}
+
+@export_c("cinder_event")
+fn on_event(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if e.name == READY {
+        refresh()
+    } else if e.name == RELATIONSHIP {
+        on_relationship(e.data())
+    } else if e.name == "settings.changed" {
+        read_switches()
+        if text_of(e.data(), "key") == "ignored" {
+            refresh()
+        } else {
+            sync()
+        }
+    }
+    return 0
+}
+
+@export_c("cinder_filter")
+fn on_filter(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    let h = hidden_now()
+    if h.text.is_empty() {
+        return KEEP
+    }
+    if e.name == REQUEST {
+        return on_request(e.json)
+    }
+    if e.name == RESPONSE {
+        return on_response(e.json, h)
+    }
+    return on_gateway(e.name, e.json, h)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the parts that don't need the host. tests/hide_blocked_e2e.calx
+// runs the plugin in the host.
+
+const ME: str = "10"
+const FRIEND: str = "20"
+const BLOCKED_ID: str = "30"
+
+fn json(source: str) -> Json {
+    return parse(String(source))
+}
+
+fn hidden_test() -> Hidden {
+    return Hidden { text: String(" 30 ") }
+}
+
+fn msg(id: i64, author: str, content: str) -> String {
+    return #"{"id":"#{id}","channel_id":"100","author":{"id":"#{author}","username":"u#{author}"},"content":"#{content}","type":0}"#
+}
+
+fn reply(id: i64, author: str, to: String) -> String {
+    return #"{"id":"#{id}","channel_id":"100","author":{"id":"#{author}"},"content":"re","type":19,"message_reference":{"message_id":"1","channel_id":"100"},"referenced_message":#{to}}"#
+}
+
+fn ids_in(list: List<Json>) -> List<String> {
+    return list.map(|m| text_of(m, "id"))
+}
+
+fn page(cursor: str, at: str) -> Page {
+    return Page { channel: String("100"), cursor: String(cursor), at: String(at), limit: 3 }
+}
+
+/// Messages `from` down to `to`, newest first, as Discord gives them.
+fn run(from: i64, to: i64) -> List<Json> {
+    var out = List<Json>()
+    var i = from
+    while i >= to {
+        out.push(parse(msg(i, FRIEND, "m")))
+        i -= 1
+    }
+    return out
+}
+
+@test
+fn who_is_hidden() {
+    let items = [
+        json(#"{"id":"20","type":1,"user_id":"20"}"#),
+        json(#"{"id":"30","type":2,"user_id":"30"}"#),
+        json(#"{"id":"40","type":1,"user_id":"40","user_ignored":true}"#),
+        json(#"{"type":2,"user":{"id":"50"}}"#),
+        json(#"{"type":2,"user_id":"60"}"#),
+        json(#"{"id":"30","type":2}"#),
+    ].to_list()
+    assert(hidden_ids(items.copy(), false).join(",") == "30,50,60")
+    assert(hidden_ids(items, true).join(",") == "30,40,50,60")
+    assert(hidden_text([String("30"), String("40")].to_list()) == " 30 40 " and hidden_text(List<String>()) == "")
+    let h = Hidden { text: String(" 30 40 ") }
+    assert(h.has(String("30")) and h.has(String("40")) and not h.has(String("3")) and not h.has(String("")) and not h.has(String(ME)))
+    assert(h.any_in(String(#"{"author":{"id":"30"}}"#)) and not h.any_in(String(#"{"author":{"id":"20"}}"#)))
+    assert(not Hidden { text: String() }.any_in(String("30")))
+}
+
+@test
+fn messages() {
+    let h = hidden_test()
+    let theirs = parse(msg(1, BLOCKED_ID, "hi"))
+    let mine = parse(msg(2, ME, "hello"))
+    let friends = parse(msg(3, FRIEND, "@u30 hello"))
+    assert(verdict(theirs.copy(), h, true) == Verdict.Drop)
+    assert(verdict(mine, h, true) == Verdict.Keep)
+    // A mention of them is someone else's message.
+    assert(verdict(friends, h, true) == Verdict.Keep)
+    // A reply to theirs loses the quote, and is a message of its own.
+    let answer = parse(reply(4, FRIEND, msg(1, BLOCKED_ID, "hi")))
+    let Verdict.Changed(plain) = verdict(answer.copy(), h, true) else {
+        panic("a reply to theirs wasn't changed")
+    }
+    assert("{plain}" == #"{"id":"4","channel_id":"100","author":{"id":"20"},"content":"re","type":0}"#)
+    assert(verdict(answer, h, false) == Verdict.Keep)
+    // A reply to someone else's keeps its quote, and their reply goes.
+    assert(verdict(parse(reply(5, FRIEND, msg(2, ME, "x"))), h, true) == Verdict.Keep)
+    assert(verdict(parse(reply(6, BLOCKED_ID, msg(2, ME, "x"))), h, true) == Verdict.Drop)
+    // A thread's first message, showing theirs, goes.
+    let starter = #"{"id":"7","author":{"id":"20"},"type":21,"referenced_message":#{msg(1, BLOCKED_ID, "start")}}"#
+    assert(verdict(parse(starter), h, false) == Verdict.Drop)
+    let s = sift([theirs, parse(msg(2, ME, "a")), parse(reply(4, FRIEND, msg(1, BLOCKED_ID, "b")))], h, true)
+    assert(ids_in(s.items) == ["2", "4"] and s.dropped == 1 and s.changed)
+    let none_hidden = sift([parse(msg(2, ME, "a"))], h, true)
+    assert(none_hidden.items.len() == 1 and none_hidden.dropped == 0 and not none_hidden.changed)
+}
+
+@test
+fn routes() {
+    let api = "https://discord.com/api/v9"
+    assert(api_path("{api}/channels/1/messages?limit=50") == ["channels", "1", "messages"])
+    assert(route_of(String("GET"), "{api}/channels/100/messages?limit=50&before=7") == some(Route.History(String("100"))))
+    assert(route_of(String("GET"), "https://canary.discord.com/api/channels/100/messages") == some(Route.History(String("100"))))
+    assert(route_of(String("GET"), "{api}/channels/100/pins") == some(Route.Messages))
+    assert(route_of(String("GET"), "{api}/channels/100/messages/pins?limit=50") == some(Route.Pins))
+    assert(route_of(String("GET"), "{api}/guilds/1/messages/search?content=x") == some(Route.Search))
+    assert(route_of(String("GET"), "{api}/channels/100/messages/search?content=x") == some(Route.Search))
+    assert(route_of(String("GET"), "{api}/users/@me/mentions?limit=25") == some(Route.Messages))
+    assert(route_of(String("POST"), "{api}/channels/preload-messages") == some(Route.Messages))
+    assert(route_of(String("GET"), "{api}/channels/100/messages/5/reactions/%F0%9F%91%8D?limit=100") == some(Route.Reactors))
+    assert(route_of(String("POST"), "{api}/channels/100/messages") == none)
+    assert(route_of(String("GET"), "{api}/channels/100/messages/5") == none)
+    assert(route_of(String("GET"), "{api}/channels/100") == none)
+    assert(route_of(String("GET"), "{api}/users/@me") == none)
+    assert(route_of(String("GET"), "https://cdn.discordapp.com/attachments/1/2/a.png") == none)
+}
+
+fn raise_test(request: String) -> (Page, String?) {
+    let nothing: String? = none
+    return raise(request) ?? (page("", ""), nothing)
+}
+
+@test
+fn raising() {
+    let url = "https://discord.com/api/v9/channels/100/messages?before=7&limit=50"
+    let p = page_of(String("100"), String(url))
+    assert(p.cursor == "before" and p.at == "7" and p.limit == 50)
+    assert(page_of(String("100"), "https://discord.com/api/v9/channels/100/messages").limit == PAGE_DEFAULT)
+    assert(with_limit(String(url), 100) == "https://discord.com/api/v9/channels/100/messages?before=7&limit=100")
+    assert(with_limit("https://discord.com/api/v9/channels/100/messages", 100) == "https://discord.com/api/v9/channels/100/messages?limit=100")
+    assert(with_limit("https://discord.com/api/v9/channels/100/messages?before=7", 100) == "https://discord.com/api/v9/channels/100/messages?before=7&limit=100")
+    // The key leaves out the limit, so the raised request's answer finds it.
+    let raised = page_of(String("100"), "https://discord.com/api/v9/channels/100/messages?before=7&limit=100")
+    assert(page_key(p) == page_key(raised) and page_key(p) != page_key(page_of(String("100"), "https://discord.com/api/v9/channels/100/messages?after=7&limit=50")))
+    let request = #"{"method":"GET","url":"#{url}","headers":{"user-agent":"x"},"body":null,"body_size":0}"#
+    let (asked_for, sent) = raise_test(request.copy())
+    assert(sent == some(String(#"{"method":"GET","url":"https://discord.com/api/v9/channels/100/messages?before=7&limit=100","headers":{"user-agent":"x"},"body":null,"body_size":0}"#)))
+    assert(asked_for.limit == 50 and asked_for.cursor == "before")
+    // No limit is Discord's 50, raised too.
+    let (unsaid, sent_too) = raise_test(request.replace("&limit=50", ""))
+    assert(unsaid.limit == PAGE_DEFAULT and (sent_too ?? String()).contains("before=7&limit=100"))
+    // Already 100: the page, nothing to send. Not history: nothing at all.
+    let (full, kept) = raise(request.replace("limit=50", "limit=100")) ?? (page("", ""), some(String()))
+    assert(full.limit == 100 and kept == none)
+    assert(raise(request.replace("GET", "POST")) == none)
+    assert(raise(request.replace("/messages?", "/pins?")) == none)
+}
+
+@test
+fn cutting() {
+    let all = run(20, 11)
+    assert(ids_in(cut(all.copy(), page("", ""), 3)) == ["20", "19", "18"])
+    assert(ids_in(cut(all.copy(), page("before", "21"), 3)) == ["20", "19", "18"])
+    assert(ids_in(cut(all.copy(), page("after", "10"), 3)) == ["13", "12", "11"])
+    assert(ids_in(cut(all.copy(), page("around", "15"), 4)) == ["17", "16", "15", "14"])
+    assert(ids_in(cut(all.copy(), page("around", "15"), 3)) == ["16", "15", "14"])
+    // Near either end, the other side makes up the rest.
+    assert(ids_in(cut(all.copy(), page("around", "20"), 3)) == ["20", "19", "18"])
+    assert(ids_in(cut(all.copy(), page("around", "11"), 3)) == ["13", "12", "11"])
+    assert(ids_in(cut(all.copy(), page("", ""), 50)) == ids_in(all))
+}
+
+@test
+fn answers() {
+    let h = hidden_test()
+    let api = "https://discord.com/api/v9"
+    // A raised history page: theirs out, then the newest 3 of the rest.
+    var page_items = List<String>()
+    for i in 0i64..8 {
+        let id = 20 - i
+        page_items.push(msg(id, if id % 3 == 0 { BLOCKED_ID } else { FRIEND }, "m"))
+    }
+    let history = parse("[{page_items.join(",")}]")
+    let url = "{api}/channels/100/messages?before=21&limit=100"
+    let a = answer_body(Route.History(String("100")), url.copy(), history.copy(), h, true, some(3))
+    assert(ids_in(json_list(a.body)) == ["20", "19", "17"] and a.got == 8 and a.dropped == 2 and a.kept == 3)
+    // Not raised: only theirs go.
+    let b = answer_body(Route.History(String("100")), url.copy(), history, h, true, none)
+    assert(ids_in(json_list(b.body)) == ["20", "19", "17", "16", "14", "13"])
+    // Nothing of theirs: Discord's answer stands.
+    let mine = parse("[{msg(5, ME, "a")}]")
+    assert(answer_body(Route.History(String("100")), url.copy(), mine.copy(), h, true, none).body == none)
+    assert(answer_body(Route.Messages, "{api}/users/@me/mentions", mine, h, true, none).body == none)
+    // Recent mentions and DM previews.
+    let mentions = parse("[{msg(5, BLOCKED_ID, "@me")},{msg(4, FRIEND, "@me")}]")
+    assert(ids_in(json_list(answer_body(Route.Messages, "{api}/users/@me/mentions", mentions, h, true, none).body)) == ["4"])
+    // The new pins.
+    let pins = parse(#"{"items":[{"pinned_at":"2026-12-17T10:00:00+00:00","message":#{msg(5, BLOCKED_ID, "p")}},{"pinned_at":"2026-12-17T09:00:00+00:00","message":#{msg(4, FRIEND, "q")}}],"has_more":false}"#)
+    let pinned = answer_body(Route.Pins, "{api}/channels/100/messages/pins", pins, h, true, none)
+    assert(pinned.body == some(#"{"items":[{"pinned_at":"2026-12-17T09:00:00+00:00","message":#{msg(4, FRIEND, "q")}}],"has_more":false}"#))
+    // Search: their results go, and the total counts them out.
+    let search = parse(#"{"total_results":3,"messages":[[#{msg(5, BLOCKED_ID, "x")}],[#{msg(4, FRIEND, "x")}],[#{reply(3, FRIEND, msg(1, BLOCKED_ID, "x"))}]],"analytics_id":"a"}"#)
+    let found = parse(answer_body(Route.Search, "{api}/guilds/1/messages/search", search, h, true, none).body ?? String())
+    assert((found.get("total_results") ?? Json.Null).as_i64() == some(2) and text_of(found, "analytics_id") == "a")
+    let hits = (found.get("messages") ?? Json.Null)
+    assert(hits.len() == 2 and text_of((hits.at(1) ?? Json.Null).at(0) ?? Json.Null, "id") == "3")
+    assert(((hits.at(1) ?? Json.Null).at(0) ?? Json.Null).get("referenced_message") == none)
+    // Who reacted.
+    let users = parse(#"[{"id":"30","username":"x"},{"id":"20","username":"y"}]"#)
+    assert(answer_body(Route.Reactors, "{api}/channels/100/messages/5/reactions/x", users, h, true, none).body == some(String(#"[{"id":"20","username":"y"}]"#)))
+}
+
+fn json_list(body: String?) -> List<Json> {
+    if let Json.Array(list) = parse(body.copy() ?? String()) {
+        return list
+    }
+    return []
+}
+
+@test
+fn heads() {
+    let payload = #"{"url":"https://discord.com/api/v9/channels/100/messages?limit=50","method":"GET","status":200,"body":"[]"}"#
+    assert(head_of(String(payload)) == some((String("https://discord.com/api/v9/channels/100/messages?limit=50"), String("GET"))))
+    assert(head_of(String(#"{"method":"GET","url":"x"}"#)) == none)
+}

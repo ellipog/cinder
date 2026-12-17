@@ -1,0 +1,563 @@
+module native.saved
+
+// Discord's saved messages (docs/plugins/network.md, "Saved messages").
+//
+// Phoenix keeps the messages it has shown in its store,
+// `<data>/store/<account>/cache.sqlite`, and draws a channel from there
+// before anything comes over the network, so network filters never see
+// those messages. A plugin with `gateway.intercept` names authors with
+// `saved.hide_authors`, and Cinder removes their saved messages when Discord
+// starts, from Cinder's start in Phoenix's constructor, before Phoenix opens
+// its store. SQLite is only opened there: Cinder's SQLite is a second copy in
+// the process, and closing it while Phoenix's copy has the file open would
+// drop Phoenix's locks.
+//
+// When an author is no longer named (unblocked, or the plugin turned off),
+// their messages were never saved, so Cinder clears every saved message
+// and every channel's window instead, as Phoenix does itself when its
+// cache format changes. Phoenix then loads each channel again from Discord.
+
+import manifest.{plugins_v3}
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir, plugin_on}
+import native.video.{phoenix_data_dir}
+import std.env.{variable}
+import std.fs.{append_text, exists, list, make_dir_all, read_text, rename, write_text}
+import std.json.{Json, parse}
+import std.sqlite.{Database, Value}
+
+/// The capability plugins call.
+pub const CAPABILITY: str = "saved.hide_authors"
+/// The permission it needs: the one that lets a plugin drop live messages.
+pub const PERMISSION: str = "gateway.intercept"
+/// At most this many authors for one plugin.
+pub const AUTHORS_MAX: usize = 10000
+/// How long one store's sweep may take at start before it gives up.
+const SWEEP_MS: u32 = 1000
+/// How long it waits for another process's lock on the store.
+const BUSY_MS: i32 = 200
+
+const AUTHOR_IN: str = "json_extract(cast(v as text), '$.author.id') in (select value from json_each(?1))"
+
+/// Registers `saved.hide_authors`, then sweeps Phoenix's stores. Call it
+/// once, from Cinder's start, before Phoenix runs.
+pub fn start(log: String) {
+    provide()
+    for line in sweep_all(config_dir(), phoenix_data_dir(), plugin_on) {
+        note(log.copy(), line)
+    }
+}
+
+/// Registers `saved.hide_authors` only, for tests that run plugins.
+pub fn provide() {
+    _ = bus.provide(CAPABILITY, PERMISSION, hide_authors)
+}
+
+fn note(log: String, text: String) {
+    if let err(_) = append_text(log, "{text}\n") {
+        return
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The capability
+
+fn authors_path(config: String, plugin: String) -> String {
+    return "{config}/saved-messages/authors/{plugin}.json"
+}
+
+fn swept_path(config: String) -> String {
+    return "{config}/saved-messages/swept.json"
+}
+
+/// A user id: 1 to 20 digits.
+fn is_id(s: String) -> bool {
+    if s.is_empty() or s.len() > 20 {
+        return false
+    }
+    for b in s.to_bytes() {
+        if b < 48 or b > 57 {
+            return false
+        }
+    }
+    return true
+}
+
+/// `ids` sorted, each once.
+fn unique(ids: List<String>) -> List<String> {
+    var all = ids.copy()
+    all.sort()
+    var out = List<String>()
+    for id in all {
+        if out.is_empty() or out[out.len() - 1] != id {
+            out.push(id.copy())
+        }
+    }
+    return out
+}
+
+fn json_ids(ids: List<String>) -> String {
+    var parts = List<String>()
+    for id in ids {
+        parts.push("\"{id}\"")
+    }
+    return "[{parts.join(",")}]"
+}
+
+/// The ids in the JSON array `text`, or none if it isn't an array of ids.
+fn ids_of(text: String) -> List<String>? {
+    let ok(j) = parse(text) else return none
+    let Json.Array(items) = j else return none
+    var out = List<String>()
+    for item in items {
+        let id = item.as_str() else return none
+        if not is_id(id.copy()) {
+            return none
+        }
+        out.push(id)
+    }
+    return some(unique(out))
+}
+
+/// The ids in the file at `path`; none when it's missing or not a list of ids.
+fn read_ids(path: String) -> List<String>? {
+    let ok(t) = read_text(path) else return none
+    let text = t else return none
+    return ids_of(text)
+}
+
+/// Writes `text` to `path` through a file beside it, so a reader never sees
+/// half of it.
+fn put(path: String, text: String) ! String {
+    let at = path.find_last("/") else fail "no folder in {path}"
+    if let err(e) = make_dir_all(path[..at].copy()) {
+        fail "{e}"
+    }
+    let temp = "{path}.new"
+    if let err(e) = write_text(temp.copy(), text) {
+        fail "{e}"
+    }
+    if let err(e) = rename(temp, path) {
+        fail "{e}"
+    }
+}
+
+/// `saved.hide_authors`: `{"authors": ["id", ...]}` replaces the calling
+/// plugin's authors. Gives `{"authors": N}`.
+fn hide_authors(c: Call) -> Reply {
+    return match keep_authors(config_dir(), c.plugin, c.json) {
+        ok(n) => Reply.Done("\{\"authors\":{n}\}"),
+        err(why) => Reply.Failed(why),
+    }
+}
+
+fn keep_authors(config: String, plugin: String, payload: String) -> usize ! String {
+    if plugin.is_empty() {
+        fail "only a plugin has authors to hide"
+    }
+    let ok(j) = parse(payload) else fail "the argument isn't JSON"
+    let Json.Array(items) = j.get("authors") ?? Json.Null else fail "authors must be a list of user ids"
+    var ids = List<String>()
+    for item in items {
+        let id = item.as_str() else fail "authors must be a list of user ids"
+        if not is_id(id.copy()) {
+            fail "{id} isn't a user id"
+        }
+        ids.push(id)
+    }
+    let kept = unique(ids)
+    if kept.len() > AUTHORS_MAX {
+        fail "at most {AUTHORS_MAX} authors"
+    }
+    let path = authors_path(config, plugin)
+    let text = json_ids(kept.copy())
+    let before = match read_text(path.copy()) {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    if before != text {
+        try put(path, text)
+    }
+    return kept.len()
+}
+
+// ---------------------------------------------------------------------------
+// The sweep at start
+
+/// The authors every enabled plugin with the permission names, sorted, each
+/// once. `on` says whether a plugin is turned on.
+fn wanted(config: String, on: fn(String) -> bool) -> List<String> {
+    var all = List<String>()
+    for found in plugins_v3(config.copy()) {
+        let m = found.manifest else continue
+        if not on(found.name.copy()) or not m.permissions.contains(PERMISSION) {
+            continue
+        }
+        if let ids = read_ids(authors_path(config.copy(), found.name.copy())) {
+            for id in ids {
+                all.push(id.copy())
+            }
+        }
+    }
+    return unique(all)
+}
+
+/// Each account's store in Phoenix's data folder `data`.
+fn stores(data: String) -> List<String> {
+    var out = List<String>()
+    let ok(names) = list("{data}/store") else return out
+    for name in names {
+        let path = "{data}/store/{name}/cache.sqlite"
+        if is_id(name.copy()) and exists(path.copy()) {
+            out.push(path)
+        }
+    }
+    out.sort()
+    return out
+}
+
+/// Sweeps every store in `data` for the authors enabled plugins name in
+/// `config`, and gives what to log. Clears the stores' messages first when
+/// an author swept last time isn't named now.
+fn sweep_all(config: String, data: String, on: fn(String) -> bool) -> List<String> {
+    var lines = List<String>()
+    let want = wanted(config.copy(), on)
+    let swept = read_ids(swept_path(config.copy())) ?? List<String>()
+    if want.is_empty() and swept.is_empty() {
+        return lines
+    }
+    var back = 0
+    for id in swept {
+        if not want.contains(id) {
+            back += 1
+        }
+    }
+    var done = true
+    for path in stores(data) {
+        match sweep(path.copy(), want.copy(), back > 0) {
+            ok(n) => {
+                if back > 0 {
+                    lines.push("saved messages: cleared {n} in {path} so {back} authors no longer hidden load again")
+                } else if n > 0 {
+                    lines.push("saved messages: removed {n} by hidden authors in {path}")
+                }
+            },
+            err(why) => {
+                done = false
+                lines.push("saved messages: {path} not swept: {why}")
+            },
+        }
+    }
+    // A clear that didn't happen is tried again next start.
+    if done and swept.join(",") != want.join(",") {
+        if let err(why) = put(swept_path(config), json_ids(want)) {
+            lines.push("saved messages: {why}")
+        }
+    }
+    return lines
+}
+
+/// Removes the saved messages by `authors` from the store at `path`, or
+/// with `clear` every saved message and window. Gives how many messages
+/// went.
+fn sweep(path: String, authors: List<String>, clear: bool) -> usize ! String {
+    if not clear {
+        if authors.is_empty() {
+            return 0
+        }
+        // Only reads when nothing matches, so a start with nothing to
+        // remove doesn't write to the store.
+        let n = try count(path.copy(), authors.copy())
+        if n == 0 {
+            return 0
+        }
+    }
+    let db = match Database.open(path) {
+        ok(d) => d,
+        err(e) => fail "{e.message}",
+    }
+    var gone: usize = 0
+    var why = String()
+    match change(db, authors, clear) {
+        ok(n) => gone = n,
+        err(e) => why = e,
+    }
+    if let err(e) = db.close() {
+        fail "{e.message}"
+    }
+    if not why.is_empty() {
+        fail why
+    }
+    return gone
+}
+
+/// How many saved messages in `path` are by `authors`, reading only.
+fn count(path: String, authors: List<String>) -> i64 ! String {
+    let db = match Database.open_read(path) {
+        ok(d) => d,
+        err(e) => fail "{e.message}",
+    }
+    var n: i64 = 0
+    var why = String()
+    match count_in(db, authors) {
+        ok(c) => n = c,
+        err(e) => why = e,
+    }
+    if let err(e) = db.close() {
+        fail "{e.message}"
+    }
+    if not why.is_empty() {
+        fail why
+    }
+    return n
+}
+
+fn count_in(db: Database, authors: List<String>) -> i64 ! String {
+    if let err(e) = db.set_busy_timeout(BUSY_MS) {
+        fail "{e.message}"
+    }
+    let _guard = match db.set_progress(0, SWEEP_MS) {
+        ok(g) => g,
+        err(e) => fail "{e.message}",
+    }
+    let first = match db.query_one("select count(*) from messages where {AUTHOR_IN}", [Value.Text(json_ids(authors))]) {
+        ok(r) => r,
+        err(e) => fail "{e.message}",
+    }
+    let r = first else return 0
+    return r[0].as_int() ?? 0
+}
+
+fn change(db: Database, authors: List<String>, clear: bool) -> usize ! String {
+    if let err(e) = db.set_busy_timeout(BUSY_MS) {
+        fail "{e.message}"
+    }
+    let _guard = match db.set_progress(0, SWEEP_MS) {
+        ok(g) => g,
+        err(e) => fail "{e.message}",
+    }
+    if not clear {
+        return match db.execute("delete from messages where {AUTHOR_IN}", [Value.Text(json_ids(authors))]) {
+            ok(n) => n,
+            err(e) => fail "{e.message}",
+        }
+    }
+    if let err(e) = db.begin() {
+        fail "{e.message}"
+    }
+    // The same two steps as Phoenix's own reset of saved messages.
+    let gone = match db.execute("delete from messages") {
+        ok(n) => n,
+        err(e) => {
+            undo(db)
+            fail "{e.message}"
+        },
+    }
+    if let err(e) = db.execute("delete from meta where k >= 'window:' and k < 'window;'") {
+        undo(db)
+        fail "{e.message}"
+    }
+    if let err(e) = db.commit() {
+        undo(db)
+        fail "{e.message}"
+    }
+    return gone
+}
+
+/// Rolls back; a rollback that fails leaves nothing more to do.
+fn undo(db: Database) {
+    if let err(_) = db.rollback() {
+        return
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests. The Makefile's test-saved sets CINDER_CONFIG to an empty folder.
+
+fn scratch(name: str) -> String {
+    let base = variable("CINDER_CONFIG") ?? "build/saved-test"
+    return "{base}/{name}"
+}
+
+fn always(name: String) -> bool {
+    return not name.is_empty()
+}
+
+fn never(name: String) -> bool {
+    return name.is_empty()
+}
+
+fn open_test(path: String) -> Database {
+    return match Database.open(path) {
+        ok(d) => d,
+        err(e) => panic("can't open the test store: {e.message}"),
+    }
+}
+
+fn run(db: Database, sql: String, params: List<Value> = []) {
+    if let err(e) = db.execute(sql.copy(), params) {
+        panic("{sql}: {e.message}")
+    }
+}
+
+fn texts(db: Database, sql: String) -> String {
+    let rows = match db.query(sql.copy()) {
+        ok(r) => r,
+        err(e) => panic("{sql}: {e.message}"),
+    }
+    var out = List<String>()
+    for r in rows {
+        out.push(r[0].as_text() ?? "?")
+    }
+    return out.join(",")
+}
+
+fn saved_row(channel: str, id: str, author: str) -> String {
+    return "\{\"id\":\"{id}\",\"channel_id\":\"{channel}\",\"author\":\{\"id\":\"{author}\",\"username\":\"u\"\},\"content\":\"hi\"\}"
+}
+
+/// A store laid out as Phoenix's: `messages` and `meta`, with two
+/// channels' messages and windows. Gives its path.
+fn make_store(data: String) -> String {
+    let dir = "{data}/store/1000"
+    make_dir_all(dir.copy())!
+    let path = "{dir}/cache.sqlite"
+    let db = open_test(path.copy())
+    run(db, "pragma journal_mode = wal")
+    run(db, "create table meta (k text primary key not null, v blob not null) without rowid")
+    run(db, "create table messages (k text primary key not null, v blob not null)")
+    let a = "00000000000000000011"
+    let b = "00000000000000000012"
+    let rows = [("{a}:00000000000000000101", saved_row(a, "101", "7")), ("{a}:00000000000000000102", saved_row(a, "102", "8")), ("{a}:00000000000000000103", saved_row(a, "103", "9")), ("{b}:00000000000000000104", saved_row(b, "104", "7"))]
+    for (k, v) in rows {
+        run(db, "insert into messages (k, v) values (?1, cast(?2 as blob))", [Value.Text(k.copy()), Value.Text(v.copy())])
+    }
+    run(db, #"insert into meta (k, v) values ('window:00000000000000000011', '{"stale":false}'), ('window:00000000000000000012', '{"stale":false}'), ('cache_version', '5')"#)
+    db.close()!
+    return path
+}
+
+fn authors_in(path: String) -> String {
+    let db = open_test(path)
+    let out = texts(db, "select json_extract(cast(v as text), '$.author.id') from messages order by k")
+    db.close()!
+    return out
+}
+
+fn meta_keys(path: String) -> String {
+    let db = open_test(path)
+    let out = texts(db, "select k from meta order by k")
+    db.close()!
+    return out
+}
+
+fn install(config: String, name: str, permission: str) {
+    make_dir_all("{config}/plugins")!
+    let toml = "name = \"{name}\"\nversion = \"1.0.0\"\nauthors = [\"T\"]\ndescription = \"t\"\nabi = 3\npermissions = [\"{permission}\"]\npoints = []\n"
+    write_text("{config}/plugins/{name}.toml", toml)!
+    write_text("{config}/plugins/{name}.wasm", "")!
+}
+
+/// `keep_authors`'s count, or -1 when it failed.
+fn keep(config: String, plugin: str, payload: str) -> i64 {
+    return match keep_authors(config, plugin, payload) {
+        ok(n) => i64.wrap(n),
+        err(_) => -1,
+    }
+}
+
+fn file_ids(path: String) -> String {
+    return match read_ids(path) {
+        some(ids) => ids.join(","),
+        none => "none",
+    }
+}
+
+@test
+fn authors_kept_for_each_plugin() {
+    let config = scratch("keep")
+    assert(keep(config.copy(), "hider", #"{"authors":["9","7","9"]}"#) == 2)
+    assert(file_ids(authors_path(config.copy(), "hider")) == "7,9")
+    assert(keep(config.copy(), "hider", #"{"authors":[]}"#) == 0)
+    assert(file_ids(authors_path(config.copy(), "hider")) == "")
+    assert(keep(config.copy(), "", #"{"authors":["7"]}"#) == -1)
+    assert(keep(config.copy(), "hider", #"{"authors":["@me"]}"#) == -1)
+    assert(keep(config.copy(), "hider", #"{"authors":"7"}"#) == -1)
+    assert(keep(config.copy(), "hider", "nope") == -1)
+    assert(file_ids(authors_path(config.copy(), "hider")) == "")
+    assert(not exists("{authors_path(config.copy(), "hider")}.new"))
+}
+
+@test
+fn only_enabled_plugins_with_the_permission_count() {
+    let config = scratch("wanted")
+    install(config.copy(), "hider", "gateway.intercept")
+    install(config.copy(), "reader", "state.read")
+    _ = keep(config.copy(), "hider", #"{"authors":["9","7"]}"#)
+    _ = keep(config.copy(), "reader", #"{"authors":["5"]}"#)
+    assert(wanted(config.copy(), always).join(",") == "7,9")
+    assert(wanted(config.copy(), never).is_empty())
+}
+
+@test
+fn saved_messages_removed_then_brought_back() {
+    let config = scratch("sweep/config")
+    let data = scratch("sweep/data")
+    let path = make_store(data.copy())
+    install(config.copy(), "hider", "gateway.intercept")
+
+    // Nothing named and nothing swept before: the store isn't opened.
+    assert(sweep_all(config.copy(), data.copy(), always).is_empty())
+    assert(not exists(swept_path(config.copy())))
+
+    _ = keep(config.copy(), "hider", #"{"authors":["7"]}"#)
+    let lines = sweep_all(config.copy(), data.copy(), always)
+    assert(lines.len() == 1 and lines[0].contains("removed 2"))
+    assert(authors_in(path.copy()) == "8,9")
+    assert(meta_keys(path.copy()) == "cache_version,window:00000000000000000011,window:00000000000000000012")
+    assert(file_ids(swept_path(config.copy())) == "7")
+
+    // The same again finds nothing to remove.
+    assert(sweep_all(config.copy(), data.copy(), always).is_empty())
+
+    // A second author: only theirs go.
+    _ = keep(config.copy(), "hider", #"{"authors":["7","9"]}"#)
+    let more = sweep_all(config.copy(), data.copy(), always)
+    assert(more.len() == 1 and more[0].contains("removed 1"))
+    assert(authors_in(path.copy()) == "8")
+    assert(file_ids(swept_path(config.copy())) == "7,9")
+
+    // 9 unblocked: every saved message and window goes, the rest of meta stays.
+    _ = keep(config.copy(), "hider", #"{"authors":["7"]}"#)
+    let back = sweep_all(config.copy(), data.copy(), always)
+    assert(back.len() == 1 and back[0].contains("cleared 1") and back[0].contains("so 1 authors"))
+    assert(authors_in(path.copy()) == "")
+    assert(meta_keys(path.copy()) == "cache_version")
+    assert(file_ids(swept_path(config.copy())) == "7")
+
+    // The plugin turned off: everyone it named loads again.
+    let other = scratch("sweep/data2")
+    let path2 = make_store(other.copy())
+    let off = sweep_all(config.copy(), other.copy(), never)
+    assert(off.len() == 1 and off[0].contains("cleared 4"))
+    assert(authors_in(path2) == "")
+    assert(file_ids(swept_path(config.copy())) == "")
+    assert(sweep_all(config.copy(), other, never).is_empty())
+}
+
+@test
+fn a_store_not_laid_out_as_phoenix_is_left_alone() {
+    let config = scratch("odd/config")
+    let data = scratch("odd/data")
+    make_dir_all("{data}/store/1000")!
+    let db = open_test("{data}/store/1000/cache.sqlite")
+    run(db, "create table other (k text)")
+    db.close()!
+    install(config.copy(), "hider", "gateway.intercept")
+    _ = keep(config.copy(), "hider", #"{"authors":["7"]}"#)
+    let lines = sweep_all(config.copy(), data.copy(), always)
+    assert(lines.len() == 1 and lines[0].contains("not swept"))
+    // Not marked swept, so the next start tries again.
+    assert(not exists(swept_path(config)))
+}

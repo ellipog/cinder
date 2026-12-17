@@ -1,0 +1,244 @@
+module tests.call_idle_hooks
+
+// Installs Cinder's idle-call hook (native/call_idle.calx) with the real
+// hook installer (native/hook.calx) on a function shaped like the one
+// Discord's idle-call manager asks (tests/call_idle_fakes/fake_idle.c),
+// then calls through it as Discord's callers do, with stand-in plugins on
+// `calls.idle_disconnect` that keep the call, let it go, or don't answer.
+//
+//     calx run -L <folder with libcinder_host.a> tests/call_idle_hooks.calx -- /tmp/some-empty-folder
+//
+// Run it from the repository. It builds the stand-in with cc into that
+// folder.
+
+import std.c.{CLibrary}
+import std.env.{args}
+import std.fs
+import std.process.{Command, exit}
+import std.thread.{Task}
+import native.bus
+import native.call_idle.{POINT, PERMISSION, call_idle_handlers, start_call_idle}
+import native.hook.{CodeArena, Statics, install_hook}
+
+type Leaves = extern "C" fn(u64, u64, *u64) -> u64
+type SetAlone = extern "C" fn(u64)
+type Checks = extern "C" fn() -> u64
+
+struct Tally {
+    failed: i32,
+}
+
+impl Tally {
+    fn check(mut self, passed: bool, what: String, got: String) {
+        if passed {
+            println("ok    {what}")
+        } else {
+            println("FAIL  {what}: got {got}")
+            self.failed += 1
+        }
+    }
+}
+
+/// A stand-in plugin: tells `seen` each payload, and answers with `status`,
+/// or not at all when it's `bus.TIMEOUT`.
+struct Stand {
+    slot: i32
+    jobs: Receiver<bus.Job>
+    seen: Sender<String>
+    status: u8
+}
+
+impl Task for Stand {
+    fn run(own self) {
+        let slot = self.slot
+        let status = self.status
+        var jobs = self.jobs
+        var seen = self.seen
+        while let job = jobs.wait() {
+            bus.taken(slot)
+            seen.send("{job.name} {job.json}")
+            if status == bus.TIMEOUT {
+                continue
+            }
+            if let reply = job.reply {
+                var to = reply.copy()
+                to.send(bus.Answer { status: status, json: job.json.copy() })
+            }
+        }
+    }
+}
+
+/// Starts a stand-in that answers `status`, subscribed to the point.
+fn stand_in(name: str, status: u8, seen: own Sender<String>) -> (i32, Thread) ! String {
+    let jobs = Receiver<bus.Job>()
+    let slot = bus.attach(String(name), [String(PERMISSION)], [String(POINT)], jobs.sender())
+    if slot < 0 {
+        fail "no slot"
+    }
+    try bus.subscribe(slot, String(POINT))
+    let t = unsafe { Thread.spawn(Stand { slot: slot, jobs: jobs, seen: seen, status: status }) }
+    return (slot, t)
+}
+
+fn build(dir: String) -> bool {
+    let out = match Command.new("cc").args(["-std=c11", "-O0", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared", "-o", "{dir}/libfake_idle.so", "tests/call_idle_fakes/fake_idle.c"]).output() {
+        ok(o) => o,
+        err(why) => {
+            eprintln("cc: {why}")
+            return false
+        },
+    }
+    if not out.status.success() {
+        eprintln("cc failed: {out.error_text()}")
+        return false
+    }
+    return true
+}
+
+/// What Discord's callers see: whether they'd leave, and the channel.
+fn leaves(f: Leaves, only: u64?) -> (u64, u64) {
+    var channel: u64 = 0
+    let tag: u64 = if only == none { 0 } else { 1 }
+    let r = unsafe { f(tag, only ?? 0, addr_of(mut channel)) }
+    return (r, channel)
+}
+
+fn next(seen: mut Receiver<String>) -> String {
+    return unsafe { seen.wait_for(1000000000) } ?? String("nothing")
+}
+
+fn quiet(seen: mut Receiver<String>) -> bool {
+    return unsafe { seen.wait_for(100000000) } == none
+}
+
+fn run(dir: String) -> i32 {
+    var c = Tally { failed: 0 }
+    let lib = match unsafe { CLibrary.open("{dir}/libfake_idle.so") } {
+        ok(l) => l,
+        err(why) => {
+            eprintln("{why}")
+            return 1
+        },
+    }
+    let check_at = unsafe { u64(lib.symbol("fake_alone_in").addr()) }
+    start_call_idle()
+    c.check(bus.offered().any(|p| p.0 == POINT and p.1 == PERMISSION), "offers {POINT} for {PERMISSION}", "{bus.offered()}")
+
+    // The hook, as start_hooks installs it from a plan.
+    var arena = match CodeArena.near(check_at & ~(0xFFFF), 0x100000, 0x10000) {
+        ok(a) => a,
+        err(why) => {
+            eprintln("{why}")
+            return 1
+        },
+    }
+    var statics = match Statics.new(0x1000) {
+        ok(s) => s,
+        err(why) => {
+            eprintln("{why}")
+            return 1
+        },
+    }
+    let h = call_idle_handlers("call_idle", mut statics) else {
+        c.check(false, "has handlers for call_idle", "none")
+        return c.failed
+    }
+    match install_hook(mut arena, check_at, 0, h.0, h.1, h.2, 0, false) {
+        ok(_t) => c.check(true, "hooks the idle-call check", String()),
+        err(why) => c.check(false, "hooks the idle-call check", why),
+    }
+    if let err(why) = arena.seal() {
+        eprintln("{why}")
+        return 1
+    }
+    let f = unsafe { lib.symbol("fake_leaves").to_fn<Leaves>() }
+    let set_alone = unsafe { lib.symbol("fake_set_alone").to_fn<SetAlone>() }
+    let checks = unsafe { lib.symbol("fake_checks").to_fn<Checks>() }
+
+    // No plugin: Discord's answer stands.
+    unsafe { set_alone(42) }
+    let plain = leaves(f, none)
+    c.check(plain.0 == 1 and plain.1 == 42, "without plugins, alone in call 42 still leaves", "{plain.0} {plain.1}")
+    unsafe { set_alone(0) }
+    c.check(leaves(f, none).0 == 0, "not alone stays", "{leaves(f, none).0}")
+
+    // A plugin that keeps calls going.
+    var seen = Receiver<String>()
+    let keeper = match stand_in("Keeper", bus.DROP, seen.sender()) {
+        ok(k) => k,
+        err(why) => {
+            c.check(false, "starts the keeper", why)
+            return c.failed
+        },
+    }
+    unsafe { set_alone(42) }
+    let before = unsafe { checks() }
+    let kept = leaves(f, none)
+    c.check(kept.0 == 0, "a plugin that drops it keeps the call", "{kept.0}")
+    c.check(unsafe { checks() } == before + 1, "Discord's check still ran once", "{unsafe { checks() } - before}")
+    let asked = next(mut seen)
+    c.check(asked == #"calls.idle_disconnect {"channel_id":"42"}"#, "the plugin is told the call's channel", asked)
+    // On joining, Discord passes the call it joined.
+    c.check(leaves(f, some(42)).0 == 0, "kept on joining too", "1")
+    _ = next(mut seen)
+    // Not alone: the plugin isn't asked.
+    unsafe { set_alone(0) }
+    c.check(leaves(f, none).0 == 0, "not alone stays with the plugin on", "1")
+    c.check(quiet(mut seen), "the plugin isn't asked when you're not alone", "asked")
+    bus.detach(keeper.0)
+    keeper.1.join()
+
+    // A plugin that lets it go.
+    let leaver = match stand_in("Leaver", bus.KEEP, seen.sender()) {
+        ok(k) => k,
+        err(why) => {
+            c.check(false, "starts the leaver", why)
+            return c.failed
+        },
+    }
+    unsafe { set_alone(7) }
+    let gone = leaves(f, none)
+    c.check(gone.0 == 1 and gone.1 == 7, "a plugin that keeps the payload lets Discord leave", "{gone.0} {gone.1}")
+    _ = next(mut seen)
+    bus.detach(leaver.0)
+    leaver.1.join()
+
+    // A plugin that doesn't answer in time: Discord leaves as usual.
+    let slow = match stand_in("Slow", bus.TIMEOUT, seen.sender()) {
+        ok(k) => k,
+        err(why) => {
+            c.check(false, "starts the slow one", why)
+            return c.failed
+        },
+    }
+    let late = leaves(f, none)
+    c.check(late.0 == 1 and late.1 == 7, "a plugin that doesn't answer lets Discord leave", "{late.0} {late.1}")
+    _ = next(mut seen)
+    bus.detach(slow.0)
+    slow.1.join()
+
+    // Everyone gone: as without Cinder.
+    let after = leaves(f, none)
+    c.check(after.0 == 1 and after.1 == 7, "with the plugins gone, Discord leaves again", "{after.0} {after.1}")
+    return c.failed
+}
+
+fn main() {
+    let a = args()
+    if a.len() < 1 {
+        eprintln("usage: call_idle_hooks <empty folder>")
+        exit(2)
+    }
+    let dir = a[0].copy()
+    fs.make_dir_all(dir.copy())!
+    if not build(dir.copy()) {
+        exit(1)
+    }
+    let failed = run(dir)
+    if failed > 0 {
+        println("{failed} failed")
+        exit(1)
+    }
+    println("ok")
+    exit(0)
+}

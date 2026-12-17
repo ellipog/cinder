@@ -1,0 +1,199 @@
+import phoenix.{active_client}
+import std.bytes.{hex}
+import std.fs
+import std.hash.{sha256}
+import std.uuid.{Uuid}
+
+// Fingerprints of files shipped by the original Linux installer, not user plugins.
+const SCRIPT: str = "4fca4e78c4323c55156fe840683debccef6ef0bd548cefd6b584658a1f705d15"
+const PLUGIN: str = "0557ffde8556c1e726882cfb8b1a0e0b3a43bdb2a7b6dd2fdebacdfb1d16d249"
+const HOST: str = "sunbird-0.8.4"
+const SHORTCUT: str = "dev.ellipog.Cinder.desktop"
+
+fn original(path: String, digest: String) -> bool ! Error {
+    if (try fs.kind(path)) != some(fs.Kind.File) {
+        return false
+    }
+    return hex(sha256(try fs.read_part(path, 0, 32768))) == digest and (try fs.metadata(path)).size <= 32768
+}
+
+pub fn bundled(base: String) -> bool ! Error {
+    let dir = "{base}/cinder/{HOST}"
+    let kind = try fs.kind(dir) else return false
+    let private = kind == fs.Kind.Dir and (try fs.kind("{base}/cinder")) == some(fs.Kind.Dir)
+    let marked = private and (try fs.kind("{dir}/ready")) == some(fs.Kind.File)
+    let known = marked and (try fs.read_part("{dir}/ready", 0, 7)) == String("0.8.4\n").to_bytes()
+    if not known or not (try original("{dir}/sunbird-linux.sh", SCRIPT)) {
+        fail "Can't verify Cinder's copy of Sunbird. Nothing was removed."
+    }
+    return true
+}
+
+/// Whether the file at `path` is a launcher entry an older Cinder installer
+/// made: the Sunbird launcher's, or the Qt installer's.
+pub fn old_shortcut(path: String) -> bool ! Error {
+    if (try fs.kind(path)) != some(fs.Kind.File) {
+        return false
+    }
+    let text = String.from_utf8(try fs.read_part(path, 0, 8192)) else return false
+    // The old checkout path varies. Do not touch a shortcut to a different application.
+    let header = "[Desktop Entry]\nName=Cinder\nType=Application\nExec=\""
+    if not text.starts_with(header) {
+        return false
+    }
+    let lines = text.lines()
+    if lines.len() < 4 or not lines[3].starts_with("Exec=\"/") {
+        return false
+    }
+    let suffix = if lines[3].ends_with("/build/Cinder-Legacy\"") { "/build/Cinder-Legacy\"" } else { "/build/Cinder\"" }
+    if not lines[3].ends_with(suffix) {
+        return false
+    }
+    let root = lines[3].trim_prefix("Exec=\"").trim_suffix(suffix)
+    let sunbird = "Icon={root}/brand/cinder-logo.svg\nTerminal=false\nCategories=Network;InstantMessaging;\nKeywords=Discord;Phoenix;Sunbird;\nStartupWMClass=discord\nX-Desktop-File-Install-Version="
+    let setup = "Icon={root}/brand/cinder-logo.svg\nTerminal=false\nCategories=Utility;\nKeywords=Install;Reinstall;Repair;\nX-Desktop-File-Install-Version="
+    return (lines.len() == 10 and text.contains(sunbird)) or (lines.len() == 9 and suffix == "/build/Cinder\"" and text.contains(setup))
+}
+
+fn clean_profile(base: String) ! Error {
+    // Only the private host belongs to us. Leave shared and redirected profiles alone.
+    if (try fs.kind("{base}/sunbird")) != none {
+        return
+    }
+    let discord = "{base}/discord-phoenix"
+    let profile = "{discord}/sunbird"
+    let plugins = "{profile}/plugins"
+    for folder in [discord.copy(), profile.copy(), plugins.copy()] {
+        if (try fs.kind(folder)) != some(fs.Kind.Dir) {
+            return
+        }
+    }
+    let plugin = "{plugins}/Cinder.js"
+    if not (try original(plugin, PLUGIN)) {
+        return
+    }
+    try fs.remove_file(plugin)
+    if not (try fs.list(plugins)).is_empty() {
+        return
+    }
+    try fs.remove_dir(plugins)
+    for file in ["launcher.conf", "locators.json", "ready-notice.shown", "unclean-starts"] {
+        let path = "{profile}/{file}"
+        if (try fs.kind(path)) == some(fs.Kind.File) {
+            try fs.remove_file(path)
+        }
+    }
+    if (try fs.list(profile)).is_empty() {
+        try fs.remove_dir(profile)
+    }
+}
+
+fn finish(home: String, base: String) ! Error {
+    if not (try bundled(base)) {
+        fail "The old installation changed. Try again."
+    }
+    if (try active_client(home)) != none {
+        fail "Phoenix opened during setup. Try again."
+    }
+    let apps = "{base}/applications"
+    let shortcut = "{apps}/{SHORTCUT}"
+    if (try fs.kind(apps)) == some(fs.Kind.Dir) and (try old_shortcut(shortcut)) {
+        try fs.remove_file(shortcut)
+    }
+    try clean_profile(base)
+    try fs.remove_dir_all("{base}/cinder/{HOST}")
+}
+
+/// Removes the Sunbird-based install that `bundled` found. Phoenix must be
+/// closed first, since it runs that install's files.
+pub fn retire(home: String, base: String) ! Error {
+    let lock = try fs.try_lock("{base}/cinder/setup.lock", []) else fail "The old Cinder launcher is still open."
+    if let err(reason) = finish(home, base) {
+        try lock.release()
+        fail reason
+    }
+    try lock.release()
+}
+
+/// What the Qt installer left: its `cinder-core` command, and the folder of
+/// its releases if nothing but its releases and lock are in it.
+pub struct OldCore {
+    pub command: String?
+    pub releases: String?
+}
+
+fn uuid_folder(name: String) -> bool {
+    return Uuid.parse(name) != none
+}
+
+/// Finds the Qt installer's `cinder-core` install, from before `cinder install`.
+pub fn old_core(home: String, base: String) -> OldCore ! Error {
+    let releases = "{base}/cinder/core"
+    let link = "{home}/.local/bin/cinder-core"
+    var found = OldCore { command: none, releases: none }
+    if (try fs.kind(link)) == some(fs.Kind.Link) {
+        let entry = try fs.read_link(link) else fail "Cannot read {link}."
+        let name = entry.target.trim_prefix("{releases}/").trim_suffix("/cinder")
+        if uuid_folder(name) and entry.target == "{releases}/{name}/cinder" {
+            found.command = some(link.copy())
+        }
+    }
+    if (try fs.kind(releases)) == some(fs.Kind.Dir) {
+        let names = try fs.list(releases)
+        let ours = names.all(|name| name == "setup.lock" or uuid_folder(name))
+        if ours {
+            found.releases = some(releases.copy())
+        }
+    }
+    return found
+}
+
+/// Removes what `old_core` found.
+pub fn remove_old_core(found: OldCore) ! Error {
+    if let link = found.command {
+        if (try fs.kind(link)) == some(fs.Kind.Link) {
+            try fs.remove_file(link)
+        }
+    }
+    if let dir = found.releases {
+        if (try fs.kind(dir)) == some(fs.Kind.Dir) and dir.ends_with("/cinder/core") {
+            try fs.remove_dir_all(dir)
+        }
+    }
+}
+
+@test
+fn finds_only_the_old_core_layout() ! Error {
+    let home = try fs.temp_dir()
+    let base = "{home}/.local/share"
+    let id = "af5ceb7e-e750-49e7-b82e-1485dd2ac1bd"
+    let releases = "{base}/cinder/core"
+    try fs.make_dir_all("{releases}/{id}")
+    try fs.write_text("{releases}/{id}/cinder", "old")
+    try fs.write_text("{releases}/setup.lock", "")
+    try fs.make_dir_all("{home}/.local/bin")
+    try fs.make_link("{releases}/{id}/cinder", "{home}/.local/bin/cinder-core")
+    let found = try old_core(home, base)
+    assert(found.command != none and found.releases != none)
+    try fs.write_text("{releases}/notes.txt", "mine")
+    assert((try old_core(home, base)).releases == none)
+    try fs.remove_file("{releases}/notes.txt")
+    try remove_old_core(try old_core(home, base))
+    assert(not fs.exists(releases) and (try fs.kind("{home}/.local/bin/cinder-core")) == none)
+    try fs.make_link("/usr/bin/true", "{home}/.local/bin/cinder-core")
+    assert((try old_core(home, base)).command == none)
+    try fs.remove_dir_all(home)
+}
+
+@test
+fn recognizes_old_shortcuts() ! Error {
+    let dir = try fs.temp_dir()
+    let path = "{dir}/{SHORTCUT}"
+    try fs.write_text(path, "[Desktop Entry]\nName=Cinder\nType=Application\nExec=\"/src/cinder/build/Cinder\"\nIcon=/src/cinder/brand/cinder-logo.svg\nTerminal=false\nCategories=Utility;\nKeywords=Install;Reinstall;Repair;\nX-Desktop-File-Install-Version=0.29\n")
+    assert(try old_shortcut(path))
+    try fs.write_text(path, "[Desktop Entry]\nName=Cinder\nType=Application\nExec=\"/src/cinder/build/Cinder\"\nIcon=/elsewhere/cinder-logo.svg\nTerminal=false\nCategories=Utility;\nKeywords=Install;Reinstall;Repair;\nX-Desktop-File-Install-Version=0.29\n")
+    assert(not (try old_shortcut(path)))
+    try fs.write_text(path, "[Desktop Entry]\nName=Cinder\nType=Application\nExec=\"/usr/bin/other\"\n")
+    assert(not (try old_shortcut(path)))
+    try fs.remove_dir_all(dir)
+}

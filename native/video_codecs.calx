@@ -1,0 +1,322 @@
+module native.video_codecs
+
+// `video.codecs`: the codec list this client advertises when it joins a
+// call or a stream.
+//
+// On joining, Phoenix sends the voice server op 1 (SELECT_PROTOCOL). Its
+// `d.codecs` lists each codec the client can send and receive, as
+// `{"name", "type", "priority", "payload_type", "rtx_payload_type",
+// "encode", "decode"}`. The server picks a stream's codec from what the
+// receivers advertise, so a codec left out, or marked `"decode": false`,
+// is one senders stop using for this client. That is the fix for a Linux
+// client that decodes a Mac's H.265 badly (CIN-4).
+//
+// Everything here is text in, text out, so it's tested without Discord.
+// native/video_send.calx runs it from the hook on the voice gateway send.
+
+import std.json.{Json, parse}
+
+/// The longest op 1 text the hook reads. Phoenix's is about 1 KB.
+pub const TEXT_MAX: u64 = 65536
+
+/// How op 1's text starts. Phoenix's JSON keeps insertion order and its
+/// builder inserts `op` first, so the hook checks 8 bytes, not the JSON.
+pub fn op1_head() -> List<u8> {
+    return #"{"op":1,"#.to_bytes()
+}
+
+/// Whether a voice gateway message whose first bytes are `head` is op 1.
+pub fn is_select_protocol(head: List<u8>) -> bool {
+    let want = op1_head()
+    return head.len() >= want.len() and head[0..want.len()] == want
+}
+
+/// Op 1's codec list, or none when `j` isn't op 1 with one.
+fn op1_codecs(j: Json) -> List<Json>? {
+    if (j.get("op") ?? Json.Null).as_i64() != some(1) {
+        return none
+    }
+    let d = j.get("d") else return none
+    let Json.Array(list) = d.get("codecs") ?? Json.Null else return none
+    return some(list)
+}
+
+/// What a `video.codecs` subscriber gets: `{"codecs": [...]}`, op 1's
+/// list as Phoenix built it. None when `text` isn't op 1 with a list.
+pub fn codecs_payload(text: String) -> String? {
+    let j = match parse(text) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let list = op1_codecs(j) else return none
+    var m = LinkedMap<String, Json>()
+    m.insert("codecs", Json.Array(list))
+    return some("{Json.Object(m)}")
+}
+
+/// Op 1 `text` with the codec list from a subscriber's `answer`, or none
+/// when the answer can't be used or changes nothing. See `choose_codecs`.
+pub fn apply_codecs(text: String, answer: String) -> String? {
+    let j = match parse(text) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let original = op1_codecs(j.copy()) else return none
+    let a = match parse(answer) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let Json.Array(wanted) = a.get("codecs") ?? Json.Null else return none
+    let chosen = choose_codecs(original.copy(), wanted)
+    if chosen == original {
+        return none
+    }
+    return with_codecs(j, chosen)
+}
+
+/// The codec list a subscriber's `wanted` list asks for, kept to what
+/// the engine can do:
+/// - audio codecs stay as they were, so a call can't lose its sound;
+/// - the video codecs are the ones `wanted` names, in its order, so one
+///   left out is no longer advertised;
+/// - each may change `priority`, `encode` and `decode`, and nothing else;
+/// - an entry that isn't one of op 1's own video codecs (by name, and by
+///   payload type when it gives one) is ignored, since the engine can't
+///   send or receive a codec it didn't offer.
+pub fn choose_codecs(original: List<Json>, wanted: List<Json>) -> List<Json> {
+    var out: List<Json> = []
+    for c in original {
+        if not is_video(c) {
+            out.push(c.copy())
+        }
+    }
+    var used: List<String> = []
+    for w in wanted {
+        let Json.Object(asked) = w else continue
+        let name = text_member(asked, "name").to_upper_root()
+        if name.is_empty() or used.contains(name) {
+            continue
+        }
+        let found = original.find(|c| is_video(c) and codec_name(c) == name) else continue
+        let Json.Object(fields) = found else continue
+        if let pt = asked.find("payload_type") {
+            let have = found.get("payload_type") ?? Json.Null
+            if pt.as_i64() == none or pt.as_i64() != have.as_i64() {
+                continue
+            }
+        }
+        var f = fields.copy()
+        if let p = asked.find("priority") {
+            if let n = p.as_i64() {
+                if n >= 0 and n <= 0xFFFFFFFF {
+                    f.insert("priority", Json.Int(n))
+                }
+            }
+        }
+        for key in ["encode", "decode"] {
+            if let v = asked.find(key) {
+                if let b = v.as_bool() {
+                    f.insert(String(key), Json.Bool(b))
+                }
+            }
+        }
+        out.push(Json.Object(f))
+        used.push(name)
+    }
+    return out
+}
+
+/// Op 1 `j` with `codecs` as its codec list, as compact text.
+fn with_codecs(j: Json, codecs: own List<Json>) -> String? {
+    let Json.Object(top) = j else return none
+    let Json.Object(d) = top["d"] else return none
+    var new_d = d.copy()
+    new_d.insert("codecs", Json.Array(codecs))
+    var new_top = top.copy()
+    new_top.insert("d", Json.Object(new_d))
+    return some("{Json.Object(new_top)}")
+}
+
+fn is_video(c: Json) -> bool {
+    return (c.get("type") ?? Json.Null).as_str() == some(String("video"))
+}
+
+/// A codec's name in capitals, for comparing.
+fn codec_name(c: Json) -> String {
+    return ((c.get("name") ?? Json.Null).as_str() ?? String()).to_upper_root()
+}
+
+fn text_member(m: LinkedMap<String, Json>, key: str) -> String {
+    let v = m.find(key) else return String()
+    return v.as_str() ?? String()
+}
+
+// ---------------------------------------------------------------------------
+// The explicit flags, for checking the hook in a real call with no plugin:
+// CINDER_VIDEO_DROP_CODECS=H265,AV1 stops advertising those video codecs,
+// CINDER_VIDEO_NO_DECODE=H265 keeps them but marks them not decodable.
+
+/// Codec changes from the flags, in capitals.
+pub struct Rules {
+    pub drop: List<String>
+    pub no_decode: List<String>
+}
+
+impl Rules {
+    pub fn is_empty(self) -> bool {
+        return self.drop.is_empty() and self.no_decode.is_empty()
+    }
+}
+
+/// Rules from the two flags' text, each a list of codec names separated by
+/// commas or spaces.
+pub fn rules_from(drop: String, no_decode: String) -> Rules {
+    return Rules { drop: names(drop), no_decode: names(no_decode) }
+}
+
+fn names(text: String) -> List<String> {
+    var out: List<String> = []
+    for part in text.replace(",", " ").split(" ") {
+        let n = part.trim().to_upper_root()
+        if not n.is_empty() and not out.contains(n) {
+            out.push(n)
+        }
+    }
+    return out
+}
+
+/// The answer a subscriber following `rules` would give for `codecs`.
+pub fn rules_answer(codecs: List<Json>, rules: Rules) -> String {
+    var list: List<Json> = []
+    for c in codecs {
+        if not is_video(c) {
+            continue
+        }
+        let name = codec_name(c)
+        if rules.drop.contains(name) {
+            continue
+        }
+        var m = LinkedMap<String, Json>()
+        m.insert("name", c.get("name") ?? Json.Null)
+        if rules.no_decode.contains(name) {
+            m.insert("decode", Json.Bool(false))
+        }
+        list.push(Json.Object(m))
+    }
+    var top = LinkedMap<String, Json>()
+    top.insert("codecs", Json.Array(list))
+    return "{Json.Object(top)}"
+}
+
+/// Op 1 `text` with `rules` applied, or none when nothing changes.
+pub fn apply_rules(text: String, rules: Rules) -> String? {
+    if rules.is_empty() {
+        return none
+    }
+    let payload = codecs_payload(text.copy()) else return none
+    let j = match parse(payload) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let Json.Array(codecs) = j.get("codecs") ?? Json.Null else return none
+    return apply_codecs(text, rules_answer(codecs, rules))
+}
+
+/// The names of op 1's video codecs, in order, for the trace.
+pub fn video_names(text: String) -> String {
+    let payload = codecs_payload(text) else return String()
+    let j = match parse(payload) {
+        ok(v) => v,
+        err(_) => return String(),
+    }
+    let Json.Array(codecs) = j.get("codecs") ?? Json.Null else return String()
+    var out: List<String> = []
+    for c in codecs {
+        if is_video(c) {
+            let tail = if (c.get("decode") ?? Json.Null).as_bool() == some(false) { "(no decode)" } else { "" }
+            out.push("{codec_name(c)}{tail}")
+        }
+    }
+    return out.join(",")
+}
+
+// ---------------------------------------------------------------------------
+
+/// Op 1 as Phoenix 2.0.101652 builds it, shortened.
+fn sample() -> String {
+    return #"{"op":1,"d":{"protocol":"udp","data":{"address":"10.0.0.2","port":50000,"mode":"aead_aes256_gcm_rtpsize"},"codecs":[{"name":"opus","type":"audio","priority":1000,"payload_type":120},{"name":"AV1","type":"video","priority":1000,"payload_type":101,"rtx_payload_type":102,"encode":true,"decode":true},{"name":"H265","type":"video","priority":2000,"payload_type":103,"rtx_payload_type":104,"encode":true,"decode":true},{"name":"H264","type":"video","priority":3000,"payload_type":105,"rtx_payload_type":106,"encode":true,"decode":true}],"rtc_connection_id":"x"}}"#
+}
+
+@test
+fn op1_head_is_checked_from_bytes() {
+    assert(is_select_protocol(sample().to_bytes()))
+    assert(not is_select_protocol(#"{"op":3,"d":1}"#.to_bytes()))
+    assert(not is_select_protocol(#"{"op":12,"d":{}}"#.to_bytes()))
+    assert(not is_select_protocol(#"{"op":1"#.to_bytes()))
+}
+
+@test
+fn payload_is_the_codec_list() {
+    let p = parse(codecs_payload(sample()) ?? String())!
+    assert(p.pointer("/codecs/0/name") == some(Json.Str("opus")))
+    assert(p.pointer("/codecs/2/payload_type") == some(Json.Int(103)))
+    assert(codecs_payload(#"{"op":3,"d":1}"#) == none)
+    assert(codecs_payload("not json") == none)
+}
+
+@test
+fn answer_drops_and_reorders_video_only() {
+    let out = apply_codecs(sample(), #"{"codecs":[{"name":"h264","priority":500},{"name":"AV1","decode":false}]}"#) ?? String()
+    let j = parse(out)!
+    // Audio first and unchanged, then the answer's order.
+    assert(j.pointer("/d/codecs/0/name") == some(Json.Str("opus")))
+    assert(j.pointer("/d/codecs/1/name") == some(Json.Str("H264")))
+    assert(j.pointer("/d/codecs/1/priority") == some(Json.Int(500)))
+    assert(j.pointer("/d/codecs/1/rtx_payload_type") == some(Json.Int(106)))
+    assert(j.pointer("/d/codecs/2/name") == some(Json.Str("AV1")))
+    assert(j.pointer("/d/codecs/2/decode") == some(Json.Bool(false)))
+    assert(j.pointer("/d/codecs/2/encode") == some(Json.Bool(true)))
+    assert(j.pointer("/d/codecs/3") == none)
+    // The rest of op 1 is kept, in order.
+    assert(j.pointer("/d/protocol") == some(Json.Str("udp")))
+    assert(j.pointer("/d/data/port") == some(Json.Int(50000)))
+    assert(out.starts_with(#"{"op":1,"d":{"protocol":"udp","#))
+}
+
+@test
+fn answer_cannot_invent_or_retype() {
+    // An unknown codec, a wrong payload type, a repeat, a bad priority and
+    // an audio entry are all ignored; H265 is left out, so it's dropped.
+    let answer = #"{"codecs":[{"name":"VP9"},{"name":"AV1","payload_type":99},{"name":"H264","priority":-1,"encode":"no"},{"name":"H264","decode":false},{"name":"opus","type":"audio","priority":1}]}"#
+    let j = parse(apply_codecs(sample(), answer) ?? String())!
+    assert(j.pointer("/d/codecs/0/priority") == some(Json.Int(1000)))
+    assert(j.pointer("/d/codecs/1/name") == some(Json.Str("H264")))
+    assert(j.pointer("/d/codecs/1/priority") == some(Json.Int(3000)))
+    assert(j.pointer("/d/codecs/1/encode") == some(Json.Bool(true)))
+    assert(j.pointer("/d/codecs/1/decode") == some(Json.Bool(true)))
+    assert(j.pointer("/d/codecs/2") == none)
+}
+
+@test
+fn unchanged_or_unusable_answers_give_none() {
+    let same = codecs_payload(sample()) ?? String()
+    assert(apply_codecs(sample(), same) == none)
+    assert(apply_codecs(sample(), "null") == none)
+    assert(apply_codecs(sample(), #"{"codecs":7}"#) == none)
+    assert(apply_codecs(#"{"op":5,"d":{}}"#, #"{"codecs":[]}"#) == none)
+    // An empty list stops advertising every video codec; audio stays.
+    let j = parse(apply_codecs(sample(), #"{"codecs":[]}"#) ?? String())!
+    assert(j.pointer("/d/codecs/0/name") == some(Json.Str("opus")))
+    assert(j.pointer("/d/codecs/1") == none)
+}
+
+@test
+fn flags_drop_and_turn_off_decode() {
+    let rules = rules_from(String("h265, av1"), String("H264"))
+    assert(rules.drop == [String("H265"), String("AV1")])
+    let out = apply_rules(sample(), rules) ?? String()
+    assert(video_names(out.copy()) == "H264(no decode)")
+    assert(video_names(sample()) == "AV1,H265,H264")
+    assert(apply_rules(sample(), rules_from(String(""), String(" "))) == none)
+    assert(apply_rules(sample(), rules_from(String("VP8"), String())) == none)
+}

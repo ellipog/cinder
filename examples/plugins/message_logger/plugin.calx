@@ -1,0 +1,2724 @@
+module examples.plugins.message_logger.plugin
+
+// Keeps messages that get deleted, every earlier version of edited ones and
+// the attachments of deleted ones on this computer, shows them in Discord,
+// and has a log to search on its settings page. Build it from the
+// repository root with
+// `calx build --target wasm32 -o message_logger.wasm examples/plugins/message_logger/plugin.calx`.
+//
+// - The whole log lives in memory, in a `Global` the handlers take and put
+//   back, so a filter never reads a file. Discord waits for the delete
+//   filters, and the plugin's thread does one job at a time, so every job
+//   stays short: files are written by a timer a moment later.
+// - New messages come from the state cache's `state.message` events, and
+//   the plugin keeps the newest RECENT_MAX of them, so a delete in a channel
+//   the cache has let go of still has its text.
+// - A delete goes through the `gateway.receive.MESSAGE_DELETE` filter, which
+//   drops it, so Discord keeps showing the message, and logs it. A bulk
+//   delete keeps what it can and passes on the rest.
+// - On disk the log is segments of JSON lines, `log/<gen>/<n>.jsonl`, each
+//   about SEG_MAX bytes, oldest first. A record that changes moves to the
+//   newest segment, so the log is in the order things happened, and the
+//   size and age limits take records off the front. Only segments that
+//   changed are written again. Clearing the log starts a new `gen`, and a
+//   timer deletes the old one's files a batch at a time.
+// - A start reads the segments a job each, newest first, in front of what
+//   is logged meanwhile, so it takes as long with a big log as a small
+//   one. A record read that's logged already merges into the newer one.
+// - Attachments of deleted messages download with `media.fetch` straight to
+//   `media/<gen>/<attachment id>`, within their own size limit.
+
+import std.bytes.{base64}
+import std.json.{Json, json}
+import std.memory.{Global}
+import sdk.{DROP, Event, Finished, KEEP, Node, UiEvent, after, answer_ui, button, call_json, column, contribute, contribute_all, event, file_delete, file_list, file_read, file_write, heading, menu_item, now_ms, object, parse, render, replace, row, select, set_setting, settings, spacer, start_call, storage_delete, storage_get, storage_set, subscribe, text, text_input, text_of, toast, ui_event, unsubscribe, warn}
+
+const DELETE: str = "gateway.receive.MESSAGE_DELETE"
+const BULK: str = "gateway.receive.MESSAGE_DELETE_BULK"
+const CHANGES: str = "state.message"
+const ACCESSORY: str = "ui.message_accessory"
+const MESSAGE_MENU: str = "menu.message"
+const CHANNEL_MENU: str = "menu.channel"
+const SERVER_MENU: str = "menu.server"
+const USER_MENU: str = "menu.user"
+const SETTINGS_PAGE: str = "ui.settings"
+
+/// Earlier versions kept for one message. Past it the oldest go.
+const VERSIONS_MAX: usize = 50
+/// A segment past this many bytes takes no more records.
+const SEG_MAX: usize = 262144
+/// How long after a change the log is written, and the UI's work done.
+const FLUSH_MS: i64 = 500
+const SOON_MS: i64 = 5
+/// Work per job, so filters never wait long behind one.
+const TRIM_BATCH: usize = 5000
+const FLUSH_BATCH: usize = 16
+const SWEEP_BATCH: usize = 300
+const LOAD_BATCH: usize = 200
+const GONE_BATCH: usize = 100
+const MARK_BATCH: usize = 200
+/// New messages kept in memory, for deletes the state cache can't answer.
+const RECENT_MAX: usize = 20000
+const RECENT_BYTES: usize = 25165824
+/// Entries on one page of the log.
+const PAGE: usize = 20
+/// Attachments downloading at once, and the largest kept.
+const FETCHES: usize = 4
+const FILE_MAX: i64 = 26214400
+/// Bytes of one exported file, so its base64 fits in one call.
+const EXPORT_PART: usize = 2621440
+/// Runes of text one node shows, and a toast.
+const SHOWN_MAX: usize = 3900
+const TOAST_MAX: usize = 150
+const HOUR_MS: i64 = 3600000
+const DAY_MS: i64 = 86400000
+
+// ---------------------------------------------------------------------------
+// Records. The fields are Discord's own message fields, so a record reads
+// straight from a message, and every other field is left out.
+
+@json
+struct File {
+    id: String = ""
+    filename: String = ""
+    url: String = ""
+    proxy_url: String = ""
+    content_type: String?
+    size: i64 = 0
+    /// Bytes kept on this computer, at `media/<gen>/<id>`, or 0.
+    saved: i64 = 0
+}
+
+@json
+struct Version {
+    content: String = ""
+    /// Only when they differ from the next version's.
+    attachments: List<File> = []
+    /// When this text was replaced, Unix milliseconds.
+    at: i64 = 0
+}
+
+@json
+struct Author {
+    id: String = ""
+    username: String = ""
+    global_name: String?
+    bot: bool = false
+}
+
+@json
+struct Record {
+    id: String = ""
+    channel_id: String = ""
+    guild_id: String?
+    author: Author?
+    content: String = ""
+    attachments: List<File> = []
+    timestamp: String = ""
+    /// Earlier versions, oldest first.
+    edits: List<Version> = []
+    /// When it was deleted, Unix milliseconds, or 0.
+    deleted_at: i64 = 0
+    /// Whether it mentioned you or one of your roles.
+    pinged: bool = false
+    /// Whether that mention went: deleted, or edited out.
+    ghost: bool = false
+    /// The channel's and server's names when it was logged.
+    channel_name: String = ""
+    guild_name: String = ""
+}
+
+fn record_of(m: Json) -> Record? {
+    return match Record.from_json(m) {
+        ok(r) => if snowflake(r.id) and snowflake(r.channel_id) { some(r) } else { none },
+        err(_) => none,
+    }
+}
+
+/// A Discord id: digits only, which also keeps it safe in a file path.
+fn snowflake(id: String) -> bool {
+    if id.is_empty() or id.len() > 20 {
+        return false
+    }
+    for r in id.runes() {
+        if r < '0' or r > '9' {
+            return false
+        }
+    }
+    return true
+}
+
+fn file_ids(files: List<File>) -> List<String> {
+    return files.map(|f| if f.id.is_empty() { f.url.copy() } else { f.id.copy() })
+}
+
+/// Whether an update changed what people see as the message: one that only
+/// adds an embed keeps the text.
+fn changed(old: Record, new: Record) -> bool {
+    return old.content != new.content or file_ids(old.attachments) != file_ids(new.attachments)
+}
+
+/// `files`, keeping what `kept` already saved of each.
+fn with_saved(files: own List<File>, kept: List<File>) -> List<File> {
+    var out = files
+    for f in mut out {
+        for k in kept {
+            if k.id == f.id and k.saved > 0 {
+                f.saved = k.saved
+            }
+        }
+    }
+    return out
+}
+
+/// `rec` with `old`'s text as its newest earlier version and `new`'s as its
+/// text.
+fn with_edit(rec: own Record, old: own Record, new: own Record, at: i64) -> Record {
+    var r = rec
+    let same = file_ids(old.attachments) == file_ids(new.attachments)
+    let files = if same { List<File>() } else { with_saved(old.attachments, r.attachments) }
+    r.edits.push(Version { content: old.content, attachments: files, at: at })
+    while r.edits.len() > VERSIONS_MAX {
+        _ = r.edits.remove(0)
+    }
+    if old.pinged and not new.pinged {
+        r.ghost = true
+    }
+    r.content = new.content
+    r.attachments = with_saved(new.attachments, r.attachments)
+    r.pinged = r.pinged or new.pinged
+    if r.guild_id == none {
+        r.guild_id = new.guild_id
+    }
+    if r.author == none {
+        r.author = new.author
+    }
+    return r
+}
+
+/// `rec` marked deleted at `at`. One deleted already keeps its time.
+fn with_delete(rec: own Record, at: i64, guild: String) -> Record {
+    var r = rec
+    if r.deleted_at == 0 {
+        r.deleted_at = at
+        if r.pinged {
+            r.ghost = true
+        }
+    }
+    if r.guild_id == none and not guild.is_empty() {
+        r.guild_id = some(guild.copy())
+    }
+    return r
+}
+
+/// `newer` with what only `older`, an earlier record of the same message,
+/// has: the versions before newer's first, saved attachments, the delete
+/// and the ping.
+fn with_older(newer: own Record, older: own Record) -> Record {
+    var r = newer
+    let since = if r.edits.is_empty() { i64.MAX } else { r.edits[0].at }
+    var edits = List<Version>()
+    for v in older.edits {
+        if v.at < since {
+            edits.push(v.copy())
+        }
+    }
+    if not edits.is_empty() {
+        edits.extend(r.edits)
+        while edits.len() > VERSIONS_MAX {
+            _ = edits.remove(0)
+        }
+        r.edits = edits
+    }
+    var kept = older.attachments.copy()
+    for v in older.edits {
+        kept.extend(v.attachments)
+    }
+    r.attachments = with_saved(r.attachments, kept)
+    for v in mut r.edits {
+        v.attachments = with_saved(v.attachments.copy(), kept)
+    }
+    if r.deleted_at == 0 {
+        r.deleted_at = older.deleted_at
+    }
+    r.pinged = r.pinged or older.pinged
+    r.ghost = r.ghost or older.ghost
+    if r.guild_id == none {
+        r.guild_id = older.guild_id
+    }
+    if r.author == none {
+        r.author = older.author
+    }
+    if r.channel_name.is_empty() {
+        r.channel_name = older.channel_name
+    }
+    if r.guild_name.is_empty() {
+        r.guild_name = older.guild_name
+    }
+    return r
+}
+
+/// When the record last changed: deleted, or edited.
+fn activity(rec: Record) -> i64 {
+    if rec.deleted_at != 0 {
+        return rec.deleted_at
+    }
+    let n = rec.edits.len()
+    return if n > 0 { rec.edits[n - 1].at } else { 0 }
+}
+
+fn saved_bytes(rec: Record) -> i64 {
+    var n: i64 = 0
+    for f in rec.attachments {
+        n += f.saved
+    }
+    for v in rec.edits {
+        for f in v.attachments {
+            n += f.saved
+        }
+    }
+    return n
+}
+
+fn author_name(rec: Record) -> String {
+    let a = rec.author else return String("Unknown")
+    return a.global_name.copy() ?? a.username.copy()
+}
+
+fn author_id(rec: Record) -> String {
+    let a = rec.author else return String()
+    return a.id.copy()
+}
+
+/// What a search looks in, in lower case: the texts, the names and the
+/// files.
+fn search_text(rec: Record) -> String {
+    var out = rec.content.to_lower_root()
+    for v in rec.edits {
+        out.push_str("\n")
+        out.push_str(v.content.to_lower_root())
+    }
+    for f in rec.attachments {
+        out.push_str("\n")
+        out.push_str(f.filename.to_lower_root())
+    }
+    if let a = rec.author {
+        out.push_str("\n")
+        out.push_str(a.username.to_lower_root())
+        if let g = a.global_name {
+            out.push_str("\n")
+            out.push_str(g.to_lower_root())
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The log in memory. Slots are in the order records last changed; a record
+// that changes again leaves an empty slot behind and goes at the end.
+
+struct Slot {
+    rec: Record
+    /// The segment its line is in, and the line's bytes.
+    seg: i64
+    bytes: usize
+    /// activity(rec), and search_text(rec).
+    at: i64
+    search: String
+}
+
+struct Seg {
+    count: usize
+    bytes: usize
+    /// Its slots are between these.
+    first: u64
+    last: u64
+    dirty: bool
+}
+
+struct Log {
+    gen: i64
+    /// The sequence number of slots[0].
+    base: u64
+    slots: Deque<Slot?>
+    /// Message id to sequence number.
+    ids: Map<String, u64>
+    count: usize
+    bytes: usize
+    segs: Map<i64, Seg>
+    /// The segment new records go in.
+    head: i64
+    /// Bytes of attachments kept.
+    media: i64
+}
+
+/// Where sequence numbers start: room below for records read in front.
+const SEQ_START: u64 = 1099511627776
+
+fn new_log(generation: i64) -> Log {
+    return Log { gen: generation, base: SEQ_START, slots: Deque(), ids: Map(), count: 0, bytes: 0, segs: Map(), head: 0, media: 0 }
+}
+
+/// `a - b`, or 0.
+fn less(a: usize, b: usize) -> usize {
+    return if b > a { 0 } else { a - b }
+}
+
+fn line_bytes(rec: Record) -> usize {
+    return rec.to_json_text().len() + 1
+}
+
+impl Log {
+    fn has(self, id: String) -> bool {
+        return self.ids.contains(id)
+    }
+
+    fn at(self, seq: u64) -> usize {
+        return usize.wrap(seq - self.base)
+    }
+
+    /// A copy of message `id`'s record.
+    fn get(self, id: String) -> Record? {
+        let seq = self.ids.get(id) else return none
+        if let s = self.slots[self.at(seq)] {
+            return some(s.rec.copy())
+        }
+        return none
+    }
+
+    fn forget_slot(mut self, seg: i64, bytes: usize, media: i64) {
+        self.count = less(self.count, 1)
+        self.bytes = less(self.bytes, bytes)
+        self.media -= media
+        if let g = mut self.segs.find(seg) {
+            g.count = less(g.count, 1)
+            g.bytes = less(g.bytes, bytes)
+            g.dirty = true
+        }
+    }
+
+    /// Takes message `id` out, and gives its record.
+    fn take(mut self, id: String) -> Record? {
+        let seq = self.ids.remove(id) else return none
+        let i = self.at(seq)
+        let s = self.slots[i].take() else return none
+        self.forget_slot(s.seg, s.bytes, saved_bytes(s.rec))
+        return some(s.rec)
+    }
+
+    /// Adds `rec` at the end, in segment `seg`, as a line of `bytes`.
+    fn push(mut self, rec: own Record, seg: i64, bytes: usize, dirty: bool) {
+        let seq = self.base + u64(self.slots.len())
+        self.ids.insert(rec.id.copy(), seq)
+        if let g = mut self.segs.find(seg) {
+            g.count += 1
+            g.bytes += bytes
+            g.last = seq
+            g.dirty = g.dirty or dirty
+        } else {
+            self.segs.insert(seg, Seg { count: 1, bytes: bytes, first: seq, last: seq, dirty: dirty })
+        }
+        if seg > self.head {
+            self.head = seg
+        }
+        self.count += 1
+        self.bytes += bytes
+        self.media += saved_bytes(rec)
+        let at = activity(rec)
+        let search = search_text(rec)
+        self.slots.push_last(some(Slot { rec: rec, seg: seg, bytes: bytes, at: at, search: search }))
+    }
+
+    /// Adds `rec`, read from segment `seg` as a line of `bytes`, in front:
+    /// the log is read newest first.
+    fn push_front(mut self, rec: own Record, seg: i64, bytes: usize) {
+        self.base -= 1
+        let seq = self.base
+        self.ids.insert(rec.id.copy(), seq)
+        if let g = mut self.segs.find(seg) {
+            g.count += 1
+            g.bytes += bytes
+            g.first = seq
+        } else {
+            self.segs.insert(seg, Seg { count: 1, bytes: bytes, first: seq, last: seq, dirty: false })
+        }
+        self.count += 1
+        self.bytes += bytes
+        self.media += saved_bytes(rec)
+        let at = activity(rec)
+        let search = search_text(rec)
+        self.slots.push_first(some(Slot { rec: rec, seg: seg, bytes: bytes, at: at, search: search }))
+    }
+
+    /// Logs `rec`: takes out the one it replaces and adds it at the end.
+    fn keep(mut self, rec: own Record) {
+        _ = self.take(rec.id)
+        var seg = self.head
+        if let g = self.segs.find(seg) {
+            if g.bytes >= SEG_MAX {
+                seg += 1
+            }
+        }
+        let bytes = line_bytes(rec)
+        self.push(rec, seg, bytes, true)
+    }
+
+    /// Changes a logged record where it is, as when an attachment is saved.
+    fn change(mut self, rec: own Record) -> bool {
+        let seq = self.ids.get(rec.id) else return false
+        let i = self.at(seq)
+        var s = self.slots[i].take() else return false
+        let bytes = line_bytes(rec)
+        self.bytes = less(self.bytes, s.bytes) + bytes
+        self.media += saved_bytes(rec) - saved_bytes(s.rec)
+        if let g = mut self.segs.find(s.seg) {
+            g.bytes = less(g.bytes, s.bytes) + bytes
+            g.dirty = true
+        }
+        s.bytes = bytes
+        s.search = search_text(rec)
+        s.rec = rec
+        self.slots[i] = some(s)
+        return true
+    }
+
+    /// Takes the oldest slot off. Gives its record, or none when it was
+    /// empty.
+    fn pop_oldest(mut self) -> Record? {
+        let first = self.slots.pop_first() else return none
+        self.base += 1
+        let s = first else return none
+        _ = self.ids.remove(s.rec.id)
+        self.forget_slot(s.seg, s.bytes, saved_bytes(s.rec))
+        return some(s.rec)
+    }
+
+    /// Segment `n`'s lines. Each record's bytes become its line's as it's
+    /// written now, which can differ from a line an earlier version wrote.
+    fn seg_text(mut self, n: i64) -> String {
+        var out = String()
+        var first: u64 = 0
+        var last: u64 = 0
+        if let g = self.segs.find(n) {
+            first = g.first
+            last = g.last
+        } else {
+            return out
+        }
+        var seq = if first < self.base { self.base } else { first }
+        let end = self.base + u64(self.slots.len())
+        var was: usize = 0
+        var now: usize = 0
+        while seq <= last and seq < end {
+            let i = self.at(seq)
+            if let s = mut self.slots[i] {
+                if s.seg == n {
+                    let line = s.rec.to_json_text()
+                    was += s.bytes
+                    s.bytes = line.len() + 1
+                    now += s.bytes
+                    out.push_str(line)
+                    out.push_str("\n")
+                }
+            }
+            seq += 1
+        }
+        self.bytes = less(self.bytes, was) + now
+        if let g = mut self.segs.find(n) {
+            g.bytes = less(g.bytes, was) + now
+        }
+        return out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings.
+
+struct Options {
+    deleted: bool
+    edits: bool
+    ghosts: bool
+    ignore_bots: bool
+    ignore_self: bool
+    users: List<String>
+    channels: List<String>
+    servers: List<String>
+    /// The log's size limit in bytes, and how long records stay, or 0.
+    limit: usize
+    keep_ms: i64
+    media: bool
+    media_limit: i64
+}
+
+fn texts(v: Json) -> List<String> {
+    var out = List<String>()
+    if let Json.Array(items) = v {
+        for i in items {
+            if let s = i.as_str() {
+                out.push(s.trim().copy())
+            }
+        }
+    }
+    return out
+}
+
+fn flag(values: Json, key: str, default: bool) -> bool {
+    return (values.get(String(key)) ?? Json.Null).as_bool() ?? default
+}
+
+fn mib(values: Json, key: str, default: f64, min: f64, max: f64) -> f64 {
+    let v = (values.get(String(key)) ?? Json.Null).as_f64() ?? default
+    return if v < min { min } else if v > max { max } else { v }
+}
+
+fn options_of(values: Json) -> Options {
+    let days = i64.parse((values.get("keep") ?? Json.Null).as_str() ?? "0") ?? 0
+    return Options {
+        deleted: flag(values, "deleted", true),
+        edits: flag(values, "edits", true),
+        ghosts: flag(values, "ghost_pings", true),
+        ignore_bots: flag(values, "ignore_bots", true),
+        ignore_self: flag(values, "ignore_self", false),
+        users: texts(values.get("ignore_users") ?? Json.Null),
+        channels: texts(values.get("ignore_channels") ?? Json.Null),
+        servers: texts(values.get("ignore_servers") ?? Json.Null),
+        limit: usize.wrap(i64.round(mib(values, "limit", 32.0, 4.0, 128.0) * 1048576.0)),
+        keep_ms: if days > 0 { days * DAY_MS } else { 0 },
+        media: flag(values, "attachments", true),
+        media_limit: i64.round(mib(values, "attachments_limit", 512.0, 64.0, 4096.0) * 1048576.0),
+    }
+}
+
+fn options() -> Options {
+    return options_of(match settings() {
+        ok(j) => j,
+        err(_) => Json.Null,
+    })
+}
+
+/// Subscribes to what the switches ask for, so a switch that's off costs
+/// Discord nothing: an unsubscribed filter isn't even hooked.
+fn follow(o: Options) {
+    for (point, on) in [(DELETE, o.deleted), (BULK, o.deleted), (CHANGES, o.deleted or o.edits)] {
+        if not on {
+            unsubscribe(String(point))
+        } else if let err(why) = subscribe(String(point)) {
+            warn("not subscribed to {point}: {why}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Everything the plugin keeps between calls.
+
+/// New messages, by id, oldest first.
+struct Recent {
+    messages: Map<String, Record>
+    order: Deque<String>
+    bytes: usize
+}
+
+fn record_size(rec: Record) -> usize {
+    return rec.content.len() + 400 * (1 + rec.attachments.len())
+}
+
+impl Recent {
+    fn add(mut self, rec: own Record) {
+        if let old = self.messages.remove(rec.id) {
+            self.bytes = less(self.bytes, record_size(old))
+        } else {
+            self.order.push_last(rec.id.copy())
+        }
+        self.bytes += record_size(rec)
+        self.messages.insert(rec.id.copy(), rec)
+        while self.order.len() > RECENT_MAX or self.bytes > RECENT_BYTES {
+            let id = self.order.pop_first() else break
+            if let old = self.messages.remove(id) {
+                self.bytes = less(self.bytes, record_size(old))
+            }
+        }
+    }
+}
+
+/// A channel's name, server and parent, as the state cache has them.
+struct Place {
+    name: String
+    guild: String
+    parent: String
+}
+
+/// What the log on the settings page shows.
+struct View {
+    /// `all`, `deleted`, `edited` or `ghost`.
+    kind: String
+    /// `any`, `day`, `week` or `month`.
+    since: String
+    query: String
+    /// A user's id, and their name as the log has it.
+    user: String
+    user_name: String
+    channel: String
+    /// A server's id, or `@me` for direct messages.
+    guild: String
+    page: usize
+    /// Entries with their earlier versions shown.
+    open: List<String>
+    confirm: bool
+}
+
+fn new_view() -> View {
+    return View { kind: "all", since: "any", query: String(), user: String(), user_name: String(), channel: String(), guild: String(), page: 0, open: [], confirm: false }
+}
+
+/// An attachment to download, into generation `gen`'s media.
+struct Want {
+    message: String
+    file: String
+    url: String
+    proxy: String
+    tries: i64
+    gen: i64
+}
+
+/// A call started with `host.start`, by its id.
+struct Pending {
+    /// `fetch`, `save`, `export` or `jump`.
+    kind: String
+    want: Want?
+    name: String
+}
+
+/// A file of an export, waiting for its turn to be saved.
+struct Part {
+    name: String
+    data: String
+}
+
+struct Store {
+    o: Options
+    me: String
+    roles: Map<String, List<String>>
+    log: Log
+    recent: Recent
+    view: View
+    places: Map<String, Place>
+    /// Messages whose accessory needs drawing again, and toasts to show.
+    marks: List<String>
+    toasts: List<String>
+    /// Message ids whose accessory shows the earlier versions.
+    shown: List<String>
+    queue: Deque<Want>
+    calls: Map<i64, Pending>
+    /// An export's files still to save, and how many it has.
+    parts: Deque<Part>
+    exported: usize
+    /// Files to delete.
+    gone: Deque<String>
+    soon: i64
+    flush: i64
+    sweep: i64
+    /// Segments not read yet, oldest first, and the timer reading them.
+    loading: List<i64>
+    load: i64
+    /// The segment being read, its lines still to read, and whether any of
+    /// its lines went.
+    reading: i64
+    lines: List<String>
+    dropped: bool
+}
+
+fn new_store(o: own Options, generation: i64) -> Store {
+    return Store {
+        o: o,
+        me: String(),
+        roles: Map(),
+        log: new_log(generation),
+        recent: Recent { messages: Map(), order: Deque(), bytes: 0 },
+        view: new_view(),
+        places: Map(),
+        marks: [],
+        toasts: [],
+        shown: [],
+        queue: Deque(),
+        calls: Map(),
+        parts: Deque(),
+        exported: 0,
+        gone: Deque(),
+        soon: 0,
+        flush: 0,
+        sweep: 0,
+        loading: [],
+        load: 0,
+        reading: 0,
+        lines: [],
+        dropped: false,
+    }
+}
+
+fn soon(s: mut Store) {
+    if s.soon == 0 {
+        s.soon = after(SOON_MS)
+    }
+}
+
+fn flush_soon(s: mut Store) {
+    if s.flush == 0 {
+        s.flush = after(FLUSH_MS)
+    }
+}
+
+fn sweep_soon(s: mut Store) {
+    if s.sweep == 0 {
+        s.sweep = after(50)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Asking Discord's state.
+
+/// A capability's answer, or null when it failed. The logger treats a
+/// failed lookup as nothing found.
+fn ask(name: str, args: own Json) -> Json {
+    return match call_json(String(name), args) {
+        ok(j) => j,
+        err(why) => {
+            warn("{name}: {why}")
+            Json.Null
+        },
+    }
+}
+
+fn value_of(got: Json) -> Json {
+    return (got.get("value") ?? Json.Null).copy()
+}
+
+/// The account's user id, asked until it's known.
+fn my_id(s: mut Store) -> String {
+    if s.me.is_empty() {
+        s.me = text_of(value_of(ask("state.get", object([("kind", Json.Str("user"))]))), "id")
+    }
+    return s.me.copy()
+}
+
+/// The account's roles in `guild`, asked once.
+fn my_roles(s: mut Store, guild: String) -> List<String> {
+    if let r = s.roles.find(guild) {
+        return r.copy()
+    }
+    let me = my_id(mut s)
+    let m = value_of(ask("state.get", object([("kind", Json.Str("member")), ("guild_id", Json.Str(guild.copy())), ("id", Json.Str(me))])))
+    let roles = texts(m.get("roles") ?? Json.Null)
+    s.roles.insert(guild.copy(), roles.copy())
+    return roles
+}
+
+/// Whether message `m` mentions you or one of your roles. Mentions of
+/// everyone don't count.
+fn pings(s: mut Store, m: Json, guild: String) -> bool {
+    let me = my_id(mut s)
+    if me.is_empty() {
+        return false
+    }
+    if let Json.Array(users) = m.get("mentions") ?? Json.Null {
+        for u in users {
+            if text_of(u, "id") == me {
+                return true
+            }
+        }
+    }
+    let wanted = texts(m.get("mention_roles") ?? Json.Null)
+    if wanted.is_empty() or guild.is_empty() {
+        return false
+    }
+    for r in my_roles(mut s, guild) {
+        if wanted.contains(r) {
+            return true
+        }
+    }
+    return false
+}
+
+/// A message's record, with whether it mentions you.
+fn message_record(s: mut Store, m: Json) -> Record? {
+    var r = record_of(m) else return none
+    r.pinged = pings(mut s, m, r.guild_id.copy() ?? String())
+    return some(r)
+}
+
+/// A channel's name, server and parent, cached.
+fn place_of(s: mut Store, channel: String) -> Place {
+    if let p = s.places.find(channel) {
+        return p.copy()
+    }
+    let ch = value_of(ask("state.get", object([("kind", Json.Str("channel")), ("id", Json.Str(channel.copy()))])))
+    var name = text_of(ch, "name")
+    if name.is_empty() {
+        // A DM: the people in it, as users or, from READY, as ids.
+        var people = List<Json>()
+        if let Json.Array(given) = ch.get("recipients") ?? Json.Null {
+            people = given.copy()
+        } else {
+            for id in texts(ch.get("recipient_ids") ?? Json.Null) {
+                people.push(value_of(ask("state.get", object([("kind", Json.Str("user")), ("id", Json.Str(id.copy()))]))))
+            }
+        }
+        name = people.map(|u| if text_of(u, "global_name").is_empty() { text_of(u, "username") } else { text_of(u, "global_name") }).filter(|n| not n.is_empty()).join(", ")
+    }
+    let p = Place { name: name, guild: text_of(ch, "guild_id"), parent: text_of(ch, "parent_id") }
+    if not ch.is_null() {
+        s.places.insert(channel.copy(), p.copy())
+    }
+    return p
+}
+
+fn guild_name(s: mut Store, guild: String) -> String {
+    let key = "g{guild}"
+    if let p = s.places.find(key) {
+        return p.name.copy()
+    }
+    let g = value_of(ask("state.get", object([("kind", Json.Str("guild")), ("id", Json.Str(guild.copy()))])))
+    let given = text_of(g.get("properties") ?? Json.Null, "name")
+    let name = if given.is_empty() { text_of(g, "name") } else { given }
+    if not g.is_null() {
+        s.places.insert(key, Place { name: name.copy(), guild: guild.copy(), parent: String() })
+    }
+    return name
+}
+
+/// `rec` with the names of its channel and server.
+fn named(s: mut Store, rec: own Record) -> Record {
+    var r = rec
+    let p = place_of(mut s, r.channel_id)
+    if not p.name.is_empty() {
+        r.channel_name = p.name.copy()
+    }
+    if r.guild_id == none and not p.guild.is_empty() {
+        r.guild_id = some(p.guild.copy())
+    }
+    let gid = r.guild_id.copy() ?? String()
+    if not gid.is_empty() {
+        let name = guild_name(mut s, gid)
+        if not name.is_empty() {
+            r.guild_name = name
+        }
+    }
+    return r
+}
+
+/// Whether messages in `channel` (in server `guild`, "" when not known) are
+/// left alone. A thread follows its parent channel.
+fn ignored_place(s: mut Store, channel: String, guild: String) -> bool {
+    if s.o.channels.contains(channel) or (not guild.is_empty() and s.o.servers.contains(guild)) {
+        return true
+    }
+    if s.o.channels.is_empty() and (s.o.servers.is_empty() or not guild.is_empty()) {
+        return false
+    }
+    let p = place_of(mut s, channel)
+    return (not p.parent.is_empty() and s.o.channels.contains(p.parent)) or (not p.guild.is_empty() and s.o.servers.contains(p.guild))
+}
+
+fn ignored_author(s: mut Store, rec: Record) -> bool {
+    let a = rec.author else return false
+    if s.o.ignore_bots and a.bot {
+        return true
+    }
+    if s.o.users.contains(a.id) {
+        return true
+    }
+    return s.o.ignore_self and a.id == my_id(mut s)
+}
+
+// ---------------------------------------------------------------------------
+// Starting: the log is read in the background, newest first, and kept in
+// memory.
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    let o = options()
+    var s = new_store(o, 0)
+    load(mut s)
+    follow(s.o)
+    for point in [ACCESSORY, MESSAGE_MENU, CHANNEL_MENU, SERVER_MENU, USER_MENU, SETTINGS_PAGE] {
+        if let err(why) = subscribe(String(point)) {
+            warn("not subscribed to {point}: {why}")
+        }
+    }
+    _ = my_id(mut s)
+    // Records past a limit that was lowered, an earlier clear's files, and
+    // the hourly check of how old the oldest record is.
+    if trim(mut s) {
+        flush_soon(mut s)
+    }
+    sweep_soon(mut s)
+    _ = after(HOUR_MS)
+    unsafe { Global.put(s) }
+    return 0
+}
+
+fn listed(path: String) -> List<String> {
+    return match file_list(path) {
+        ok(names) => names,
+        err(_) => List<String>(),
+    }
+}
+
+/// Deletes a file of the plugin's. One that's gone already is fine.
+fn remove(path: String) {
+    match file_delete(path) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn seg_path(generation: i64, n: i64) -> String {
+    return "log/{generation}/{n}.jsonl"
+}
+
+fn media_path(generation: i64, file: String) -> String {
+    return "media/{generation}/{file}"
+}
+
+/// Starts reading the log of the generation storage names: the segments
+/// are read LOAD_BATCH lines a job, newest first, so Discord's filters
+/// never wait long and a start is quick however big the log is. New records
+/// go in a new segment after them meanwhile.
+fn load(s: mut Store) {
+    let generation = i64.parse(storage_get("gen") ?? String()) ?? 0
+    s.log = new_log(generation)
+    if migrate(mut s) {
+        return
+    }
+    var numbers = List<i64>()
+    for name in listed("log/{generation}") {
+        if name.ends_with(".jsonl") {
+            if let n = i64.parse(name.trim_suffix(".jsonl")) {
+                numbers.push(n)
+            }
+        }
+    }
+    numbers.sort()
+    if numbers.is_empty() {
+        return
+    }
+    s.log.head = numbers[numbers.len() - 1] + 1
+    s.loading = numbers
+    s.load = after(1)
+}
+
+/// Reads up to LOAD_BATCH lines of the newest segment not read yet, from
+/// its last, in front of the rest. Gives whether any are left.
+fn load_some(s: mut Store) -> bool {
+    if s.lines.is_empty() {
+        let n = s.loading.pop() else return false
+        match file_read(seg_path(s.log.gen, n)) {
+            ok(t) => s.lines = t.lines(),
+            err(why) => {
+                warn("segment {n} couldn't be read: {why}")
+                return not s.loading.is_empty()
+            },
+        }
+        s.reading = n
+        s.dropped = false
+    }
+    let n = s.reading
+    var budget = LOAD_BATCH
+    while budget > 0 {
+        let line = s.lines.pop() else break
+        budget -= 1
+        if line.is_empty() {
+            continue
+        }
+        let rec = match Record.from_json_text(line) {
+            ok(r) => r,
+            err(_) => {
+                s.dropped = true
+                continue
+            },
+        }
+        // Read already, newer: written again later, or logged since the
+        // start. This older line goes, and what only it has is kept.
+        if let newer = s.log.get(rec.id) {
+            let merged = with_older(newer, rec)
+            let id = merged.id.copy()
+            if s.log.change(merged) and not s.marks.contains(id) {
+                s.marks.push(id)
+            }
+            s.dropped = true
+            continue
+        }
+        s.log.push_front(rec, n, line.len() + 1)
+    }
+    if s.lines.is_empty() and s.dropped {
+        if let g = mut s.log.segs.find(n) {
+            g.dirty = true
+        } else {
+            // Every line went: the file goes.
+            s.log.segs.insert(n, Seg { count: 0, bytes: 0, first: s.log.base, last: s.log.base, dirty: true })
+        }
+        flush_soon(mut s)
+    }
+    return not s.lines.is_empty() or not s.loading.is_empty()
+}
+
+/// Whether segment `n` is read whole: one read in part isn't written, as
+/// the lines still to read would go.
+fn read_whole(s: Store, n: i64) -> bool {
+    return s.lines.is_empty() or n != s.reading
+}
+
+/// Reads a log of the format before segments: a file a record and index
+/// chunks, which storage's `log` key described. Gives whether it did.
+fn migrate(s: mut Store) -> bool {
+    let old = storage_get("log") else return false
+    let parts = old.split(" ")
+    if parts.len() != 5 {
+        _ = storage_delete("log")
+        return false
+    }
+    let g = i64.parse(parts[0]) ?? 0
+    let first = i64.parse(parts[1]) ?? 0
+    let last = i64.parse(parts[2]) ?? -1
+    s.log = new_log(g + 1)
+    for n in first..last + 1 {
+        let chunk = match file_read("log/{g}/index/{n}.txt") {
+            ok(t) => t,
+            err(_) => continue,
+        }
+        for line in chunk.lines() {
+            let fields = line.split(" ")
+            if fields.len() != 3 or not snowflake(fields[0]) or not snowflake(fields[1]) {
+                continue
+            }
+            if let ok(source) = file_read("log/{g}/{fields[1]}/{fields[0]}.json") {
+                if let ok(rec) = Record.from_json_text(source) {
+                    s.log.keep(rec)
+                }
+            }
+        }
+    }
+    // Deletes the old format took but hadn't filed yet.
+    for name in listed("pending") {
+        if let ok(source) = file_read("pending/{name}") {
+            let p = parse(source)
+            let at = (p.get("deleted_at") ?? Json.Null).as_i64() ?? now_ms()
+            let guild = text_of(p, "guild_id")
+            if let Json.Array(messages) = p.get("messages") ?? Json.Null {
+                for m in messages {
+                    if let rec = record_of(m) {
+                        s.log.keep(with_delete(rec, at, guild))
+                    }
+                }
+            }
+        }
+    }
+    // The new files are written before storage names them, so a Discord
+    // closed meanwhile starts with the old log again.
+    var all = List<i64>()
+    for (n, _) in s.log.segs {
+        all.push(n)
+    }
+    for n in all {
+        if let err(why) = file_write(seg_path(s.log.gen, n), s.log.seg_text(n)) {
+            warn("the log couldn't be moved: {why}")
+            return true
+        }
+        if let g2 = mut s.log.segs.find(n) {
+            g2.dirty = false
+        }
+    }
+    if let err(why) = storage_set("gen", "{g + 1}") {
+        warn("the log couldn't be moved: {why}")
+        return true
+    }
+    _ = storage_delete("log")
+    for name in listed("pending") {
+        remove("pending/{name}")
+    }
+    remove(String("pending"))
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Keeping a record, and what follows from it.
+
+/// Logs `rec`, marks its message, and has it written. What it takes past
+/// the limits goes in the next job, so a filter stays short.
+fn log_record(s: mut Store, rec: own Record) {
+    let id = rec.id.copy()
+    s.log.keep(rec)
+    if not s.marks.contains(id) {
+        s.marks.push(id)
+    }
+    soon(mut s)
+    flush_soon(mut s)
+}
+
+/// Takes records off the front past the size and age limits, TRIM_BATCH at
+/// most. Gives whether any went. Nothing goes while the log loads: the
+/// oldest aren't read yet.
+fn trim(s: mut Store) -> bool {
+    if not s.loading.is_empty() {
+        return false
+    }
+    let now = now_ms()
+    let cutoff = if s.o.keep_ms > 0 { now - s.o.keep_ms } else { 0 }
+    var budget = TRIM_BATCH
+    var any = false
+    while budget > 0 and not s.log.slots.is_empty() {
+        var drop = true
+        if let f = s.log.slots[0] {
+            drop = s.log.bytes > s.o.limit or (s.o.keep_ms > 0 and f.at < cutoff)
+        }
+        if not drop {
+            break
+        }
+        if let rec = s.log.pop_oldest() {
+            drop_media(mut s, rec)
+            any = true
+        }
+        budget -= 1
+    }
+    if budget == 0 {
+        // More to take: the next job goes on.
+        soon(mut s)
+        flush_soon(mut s)
+    }
+    return any
+}
+
+/// Has the files of `rec`'s saved attachments deleted.
+fn drop_media(s: mut Store, rec: Record) {
+    for f in rec.attachments {
+        if f.saved > 0 {
+            s.gone.push_last(media_path(s.log.gen, f.id))
+        }
+    }
+    for v in rec.edits {
+        for f in v.attachments {
+            if f.saved > 0 {
+                s.gone.push_last(media_path(s.log.gen, f.id))
+            }
+        }
+    }
+}
+
+/// Logs a message that was deleted. The record already logged keeps its
+/// edits and its text: an edit logged since is newer than what the delete
+/// saw.
+fn logged_delete(s: mut Store, rec: own Record, guild: String) {
+    let r = named(mut s, with_delete(rec, now_ms(), guild))
+    if r.ghost and s.o.ghosts {
+        s.toasts.push("Ghost ping from {author_name(r)} in {place_text(r)}")
+    }
+    if s.o.media {
+        want_media(mut s, r)
+    }
+    log_record(mut s, r)
+}
+
+/// Queues the attachments of deleted `rec` that aren't saved yet.
+fn want_media(s: mut Store, rec: Record) {
+    var files = rec.attachments.copy()
+    for v in rec.edits {
+        files.extend(v.attachments)
+    }
+    for f in files {
+        if f.saved > 0 or not snowflake(f.id) or f.size > FILE_MAX or f.url.is_empty() {
+            continue
+        }
+        s.queue.push_last(Want { message: rec.id.copy(), file: f.id.copy(), url: f.url.copy(), proxy: f.proxy_url.copy(), tries: 0, gen: s.log.gen })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deletes: the filters. Discord waits for these, so they only look the
+// message up in memory, or ask the state cache, and answer.
+
+fn payload_d(payload: Json) -> Json {
+    return (payload.get("d") ?? Json.Null).copy()
+}
+
+/// Message `id` as the log, the recent messages or the state cache have it.
+fn lookup(s: mut Store, channel: String, id: String) -> Record? {
+    if let r = s.log.get(id) {
+        return some(r)
+    }
+    if let r = s.recent.messages.find(id) {
+        return some(r.copy())
+    }
+    let m = value_of(ask("state.messages", object([("channel_id", Json.Str(channel.copy())), ("id", Json.Str(id.copy()))])))
+    if m.is_null() {
+        return none
+    }
+    return message_record(mut s, m)
+}
+
+fn on_delete(s: mut Store, payload: Json) -> i32 {
+    let d = payload_d(payload)
+    let channel = text_of(d, "channel_id")
+    let id = text_of(d, "id")
+    let guild = text_of(d, "guild_id")
+    if not s.o.deleted or not snowflake(channel) or not snowflake(id) or ignored_place(mut s, channel, guild) {
+        return KEEP
+    }
+    // A message nothing has seen is one this client didn't show, or one
+    // there's nothing to keep of: the delete goes through.
+    let rec = lookup(mut s, channel, id) else return KEEP
+    if ignored_author(mut s, rec) {
+        return KEEP
+    }
+    logged_delete(mut s, rec, guild)
+    return DROP
+}
+
+/// The bulk delete `payload` with only `ids` left in it.
+fn bulk_with(payload: Json, ids: own List<String>) -> String {
+    var d = LinkedMap<String, Json>()
+    if let Json.Object(members) = payload.get("d") ?? Json.Null {
+        for (k, v) in members {
+            d.insert(k.copy(), v.copy())
+        }
+    }
+    d.insert("ids", Json.Array(ids.map(|i| Json.Str(i.copy()))))
+    var out = LinkedMap<String, Json>()
+    if let Json.Object(members) = payload {
+        for (k, v) in members {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    out.insert("d", Json.Object(d))
+    return "{Json.Object(out)}"
+}
+
+/// Every message the state cache holds in `channel`, by id.
+fn cached_all(s: mut Store, channel: String) -> Map<String, Record> {
+    var out = Map<String, Record>()
+    let got = ask("state.messages", object([("channel_id", Json.Str(channel.copy())), ("limit", Json.Int(100))]))
+    if let Json.Array(items) = got.get("items") ?? Json.Null {
+        for m in items {
+            if let r = message_record(mut s, m) {
+                out.insert(r.id.copy(), r)
+            }
+        }
+    }
+    return out
+}
+
+fn on_bulk(s: mut Store, payload: Json) -> i32 {
+    let d = payload_d(payload)
+    let channel = text_of(d, "channel_id")
+    let guild = text_of(d, "guild_id")
+    if not s.o.deleted or not snowflake(channel) or ignored_place(mut s, channel, guild) {
+        return KEEP
+    }
+    let ids = texts(d.get("ids") ?? Json.Null)
+    var found = List<Record>()
+    var missing = List<String>()
+    for id in ids {
+        if let r = s.log.get(id) {
+            found.push(r)
+        } else if let r = s.recent.messages.find(id) {
+            found.push(r.copy())
+        } else {
+            missing.push(id.copy())
+        }
+    }
+    if not missing.is_empty() {
+        var cached = cached_all(mut s, channel)
+        for id in missing {
+            if let r = cached.remove(id) {
+                found.push(r)
+            }
+        }
+    }
+    var kept = List<String>()
+    for r in found {
+        if not ignored_author(mut s, r) {
+            kept.push(r.id.copy())
+            logged_delete(mut s, r.copy(), guild)
+        }
+    }
+    if kept.is_empty() {
+        return KEEP
+    }
+    // What isn't kept goes on to Discord, in the order it came.
+    let rest = ids.filter(|id| not kept.contains(id))
+    if rest.is_empty() {
+        return DROP
+    }
+    return replace(bulk_with(payload, rest))
+}
+
+// ---------------------------------------------------------------------------
+// New messages and edits: the state cache's events.
+
+fn on_change(s: mut Store, data: Json) {
+    let op = text_of(data, "op")
+    let after_edit = data.get("after") ?? Json.Null
+    if op == "create" {
+        if let r = message_record(mut s, after_edit) {
+            s.recent.add(r)
+        }
+        return
+    }
+    if op != "update" {
+        return
+    }
+    let before = data.get("before") ?? Json.Null
+    if before.is_null() or after_edit.is_null() {
+        return
+    }
+    let old = message_record(mut s, before) else return
+    let new = message_record(mut s, after_edit) else return
+    s.recent.add(new.copy())
+    if not s.o.edits or not changed(old, new) {
+        return
+    }
+    let guild = new.guild_id.copy() ?? old.guild_id.copy() ?? String()
+    if ignored_place(mut s, new.channel_id, guild) or ignored_author(mut s, old) {
+        return
+    }
+    let base = s.log.get(new.id) ?? old.copy()
+    let was_ghost = base.ghost
+    let r = named(mut s, with_edit(base, old, new, now_ms()))
+    if r.ghost and not was_ghost and s.o.ghosts {
+        s.toasts.push("Ghost ping from {author_name(r)} in {place_text(r)}")
+    }
+    log_record(mut s, r)
+}
+
+@export_c("cinder_event")
+fn on_event(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    var s = unsafe { Global<Store>.take() } else return 0
+    handle_event(mut s, e)
+    unsafe { Global.put(s) }
+    return 0
+}
+
+fn handle_event(s: mut Store, e: Event) {
+    if let id = e.timer() {
+        if id == s.soon {
+            s.soon = 0
+            do_soon(mut s)
+        } else if id == s.flush {
+            s.flush = 0
+            do_flush(mut s)
+        } else if id == s.sweep {
+            s.sweep = 0
+            if sweep(s.log.gen) {
+                sweep_soon(mut s)
+            }
+        } else if id == s.load {
+            s.load = 0
+            if load_some(mut s) {
+                s.load = after(1)
+            } else {
+                // Read whole: now the limits apply.
+                if trim(mut s) {
+                    flush_soon(mut s)
+                }
+                soon(mut s)
+            }
+        } else if trim(mut s) {
+            // The hourly check, which goes on.
+            _ = after(HOUR_MS)
+            flush_soon(mut s)
+        } else {
+            _ = after(HOUR_MS)
+        }
+        return
+    }
+    if let f = e.finished() {
+        finished(mut s, f)
+        return
+    }
+    if e.name == CHANGES {
+        on_change(mut s, e.data())
+    } else if e.name == "settings.changed" {
+        let key = text_of(e.data(), "key")
+        s.o = options()
+        if key == "deleted" or key == "edits" {
+            follow(s.o)
+        } else if key == "limit" or key == "keep" {
+            if trim(mut s) {
+                flush_soon(mut s)
+            }
+        } else if key == "attachments_limit" {
+            soon(mut s)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The timers: drawing marks, toasts, downloads and deletes soon after a
+// change, writing the log, and deleting a cleared log's files.
+
+fn do_soon(s: mut Store) {
+    if trim(mut s) {
+        flush_soon(mut s)
+    }
+    var budget = MARK_BATCH
+    while budget > 0 and not s.marks.is_empty() {
+        let id = s.marks.remove(0)
+        show(s, id)
+        budget -= 1
+    }
+    for line in s.toasts {
+        if let err(why) = toast(line, "info") {
+            warn(why)
+        }
+    }
+    s.toasts.clear()
+    start_fetches(mut s)
+    trim_media(mut s)
+    var gone = GONE_BATCH
+    while gone > 0 {
+        let path = s.gone.pop_first() else break
+        remove(path)
+        gone -= 1
+    }
+    if not s.marks.is_empty() or not s.gone.is_empty() {
+        soon(mut s)
+    }
+}
+
+/// Writes the segments that changed, FLUSH_BATCH at a time, and takes off
+/// what's past the limits meanwhile.
+fn do_flush(s: mut Store) {
+    _ = trim(mut s)
+    var dirty = List<i64>()
+    var waiting = false
+    for (n, g) in s.log.segs {
+        if g.dirty and read_whole(s, n) {
+            dirty.push(n)
+        } else if g.dirty {
+            waiting = true
+        }
+    }
+    dirty.sort()
+    var budget = FLUSH_BATCH
+    for n in dirty {
+        if budget == 0 {
+            // More to write: soon, but after what's waiting.
+            s.flush = after(SOON_MS * 10)
+            return
+        }
+        budget -= 1
+        var empty = true
+        if let g = s.log.segs.find(n) {
+            empty = g.count == 0
+        }
+        if empty {
+            remove(seg_path(s.log.gen, n))
+            if n != s.log.head {
+                _ = s.log.segs.remove(n)
+            } else if let g = mut s.log.segs.find(n) {
+                g.dirty = false
+            }
+            continue
+        }
+        if let err(why) = file_write(seg_path(s.log.gen, n), s.log.seg_text(n)) {
+            warn("the log couldn't be saved: {why}")
+            continue
+        }
+        if let g = mut s.log.segs.find(n) {
+            g.dirty = false
+        }
+    }
+    // A segment still being read is written once it's read whole.
+    if waiting {
+        flush_soon(mut s)
+    }
+    // Lines written longer than they were read can take it past the limit.
+    if s.log.bytes > s.o.limit {
+        soon(mut s)
+    }
+}
+
+/// Deletes up to SWEEP_BATCH files and folders of other generations, in
+/// `log` and `media`. Gives whether any are left.
+fn sweep(current: i64) -> bool {
+    let keep = "{current}"
+    var budget = SWEEP_BATCH
+    for top in ["log", "media"] {
+        for g in listed(String(top)) {
+            if g != keep and not clear_dir("{top}/{g}", mut budget) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Deletes what's in folder `path`, then the folder, spending `budget`.
+/// Gives whether it got through. The format before segments had a folder
+/// per channel, so folders nest.
+fn clear_dir(path: String, budget: mut usize) -> bool {
+    for name in listed(path) {
+        if budget == 0 {
+            return false
+        }
+        let inner = "{path}/{name}"
+        // A file or an empty folder goes; a folder with files in it doesn't.
+        match file_delete(inner) {
+            ok => budget -= 1,
+            err(_) => {
+                if not clear_dir(inner, mut budget) {
+                    return false
+                }
+            },
+        }
+    }
+    if budget == 0 {
+        return false
+    }
+    remove(path)
+    budget -= 1
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Attachments.
+
+fn start_fetches(s: mut Store) {
+    if not s.o.media {
+        s.queue.clear()
+        return
+    }
+    while running(s, "fetch") < FETCHES {
+        let w = s.queue.pop_first() else return
+        let url = if w.tries == 0 { w.url.copy() } else { w.proxy.copy() }
+        let args = object([("url", Json.Str(url)), ("max_bytes", Json.Int(FILE_MAX)), ("file", Json.Str(media_path(w.gen, w.file)))])
+        match start_call("media.fetch", args) {
+            ok(id) => s.calls.insert(id, Pending { kind: "fetch", want: some(w), name: String() }),
+            err(why) => warn("an attachment couldn't be saved: {why}"),
+        }
+    }
+}
+
+/// How many calls of `kind` are running.
+fn running(s: Store, kind: str) -> usize {
+    var n: usize = 0
+    for (_, p) in s.calls {
+        if p.kind == kind {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// `rec` with attachment `file` saved as `bytes`.
+fn with_file_saved(rec: own Record, file: String, bytes: i64) -> Record {
+    var r = rec
+    for f in mut r.attachments {
+        if f.id == file {
+            f.saved = bytes
+        }
+    }
+    for v in mut r.edits {
+        for f in mut v.attachments {
+            if f.id == file {
+                f.saved = bytes
+            }
+        }
+    }
+    return r
+}
+
+fn fetched_file(s: mut Store, w: own Want, f: Finished) {
+    let status = (f.value.get("status") ?? Json.Null).as_i64() ?? 0
+    let size = (f.value.get("size") ?? Json.Null).as_i64() ?? 0
+    if f.error.is_empty() and status == 200 and size > 0 {
+        var kept = false
+        if w.gen == s.log.gen {
+            if let rec = s.log.get(w.message) {
+                kept = s.log.change(with_file_saved(rec, w.file, size))
+            }
+        }
+        if kept {
+            flush_soon(mut s)
+            soon(mut s)
+        } else {
+            // Taken off the log, or the log cleared, meanwhile.
+            s.gone.push_last(media_path(w.gen, w.file))
+            soon(mut s)
+        }
+        return
+    }
+    if w.tries == 0 and not w.proxy.is_empty() {
+        var again = w
+        again.tries = 1
+        s.queue.push_last(again)
+        soon(mut s)
+    }
+}
+
+/// Deletes the oldest saved attachments past the limit for them.
+fn trim_media(s: mut Store) {
+    // The oldest aren't read yet while the log loads.
+    if s.log.media <= s.o.media_limit or not s.loading.is_empty() {
+        return
+    }
+    var i = 0usize
+    var budget = TRIM_BATCH
+    var any = false
+    while s.log.media > s.o.media_limit and i < s.log.slots.len() and budget > 0 {
+        var id = String()
+        if let slot = s.log.slots[i] {
+            if saved_bytes(slot.rec) > 0 {
+                id = slot.rec.id.copy()
+            }
+        }
+        if not id.is_empty() {
+            if let rec = s.log.get(id) {
+                drop_media(mut s, rec)
+                var r = rec.copy()
+                for f in mut r.attachments {
+                    f.saved = 0
+                }
+                for v in mut r.edits {
+                    for f in mut v.attachments {
+                        f.saved = 0
+                    }
+                }
+                any = s.log.change(r) or any
+            }
+        }
+        i += 1
+        budget -= 1
+    }
+    if any {
+        // The files go in the next job, and what's still over then.
+        flush_soon(mut s)
+        soon(mut s)
+    }
+}
+
+fn finished(s: mut Store, f: Finished) {
+    var p = s.calls.remove(f.id) else return
+    if p.kind == "fetch" {
+        if let w = p.want.take() {
+            fetched_file(mut s, w, f)
+        }
+        start_fetches(mut s)
+        return
+    }
+    if p.kind == "jump" {
+        if not f.error.is_empty() {
+            note("The message couldn't be opened")
+        }
+        return
+    }
+    if not f.error.is_empty() {
+        warn("{p.name}: {f.error}")
+        note("{p.name} couldn't be saved")
+        if p.kind == "export" {
+            s.parts.clear()
+        }
+        return
+    }
+    if p.kind == "export" {
+        start_exports(mut s)
+        if s.exported > 1 {
+            // One toast for the lot, when the last is saved.
+            if s.parts.is_empty() and running(s, "export") == 0 {
+                note("Saved the log in Downloads as {s.exported} files")
+            }
+            return
+        }
+    }
+    if (f.value.get("path") ?? Json.Null).is_null() {
+        return
+    }
+    note("Saved {file_name(text_of(f.value, "path"))} in Downloads")
+}
+
+fn file_name(path: String) -> String {
+    let at = path.find_last("/") ?? path.find_last("\\") else return path.copy()
+    return path[at + 1..].copy()
+}
+
+/// Shows `line` in a toast.
+fn note(line: String) {
+    if let err(why) = toast(line, "info") {
+        warn(why)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What Discord shows under a message.
+
+/// "5 min ago" for Unix milliseconds `ms`. Plugins don't know the time
+/// zone, so times are relative.
+fn ago(ms: i64, now: i64) -> String {
+    let secs = (now - ms) / 1000
+    if secs < 60 {
+        return String("just now")
+    }
+    if secs < 3600 {
+        return "{secs / 60} min ago"
+    }
+    if secs < 86400 {
+        return "{secs / 3600} h ago"
+    }
+    let days = secs / 86400
+    return if days == 1 { String("yesterday") } else { "{days} days ago" }
+}
+
+fn size_text(bytes: i64) -> String {
+    if bytes < 1048576 {
+        return "{(bytes + 1023) / 1024} KiB"
+    }
+    let tenths = (bytes * 10 + 524288) / 1048576
+    return "{tenths / 10}.{tenths % 10} MiB"
+}
+
+/// `n` with commas between thousands.
+fn count_text(n: usize) -> String {
+    let digits = "{n}"
+    var out = String()
+    let len = digits.len()
+    for i in 0..len {
+        if i > 0 and (len - i) % 3 == 0 {
+            out.push_str(",")
+        }
+        out.push_str(digits[i..i + 1])
+    }
+    return out
+}
+
+fn plural(n: usize, one: str, many: str) -> String {
+    return if n == 1 { "1 {one}" } else { "{count_text(n)} {many}" }
+}
+
+/// `s` cut to `max` runes, with "..." where it was cut.
+fn short(s: String, max: usize) -> String {
+    var out = String()
+    var n: usize = 0
+    for r in s.runes() {
+        if n == max {
+            out.push_str("...")
+            return out
+        }
+        out.push(r)
+        n += 1
+    }
+    return out
+}
+
+fn edits_label(n: usize) -> String {
+    return if n == 1 { String("1 edit") } else { "{n} edits" }
+}
+
+/// Where a record was: "#general, Home", or the people in a DM.
+fn place_text(rec: Record) -> String {
+    if rec.guild_id == none {
+        return if rec.channel_name.is_empty() { String("a direct message") } else { "a DM with {rec.channel_name}" }
+    }
+    let channel = if rec.channel_name.is_empty() { String("#unknown") } else { "#{rec.channel_name}" }
+    return if rec.guild_name.is_empty() { channel } else { "{channel}, {rec.guild_name}" }
+}
+
+fn files_text(files: List<File>) -> String {
+    return files.map(|f| f.filename.copy()).join(", ")
+}
+
+/// One earlier version: its text, then when it was replaced.
+fn version_node(v: Version, now: i64) -> Node {
+    var parts = List<Node>()
+    if not v.content.is_empty() {
+        parts.push(text(short(v.content, SHOWN_MAX)).size("sm").color("text-muted").markdown())
+    }
+    if not v.attachments.is_empty() {
+        parts.push(text(files_text(v.attachments)).size("xs").color("text-muted"))
+    }
+    parts.push(text("Edited {ago(v.at, now)}").size("xs").color("text-subtle"))
+    return column(parts).gap(2)
+}
+
+/// Under a logged message: "Deleted" and a button for its earlier versions,
+/// or with `open`, the versions themselves.
+fn accessory(rec: Record, open: bool, now: i64) -> Node? {
+    let deleted = rec.deleted_at != 0
+    let n = rec.edits.len()
+    if not deleted and n == 0 {
+        return none
+    }
+    var bar = List<Node>()
+    if deleted {
+        bar.push(text("Deleted").size("xs").weight("medium").color("text-muted"))
+    }
+    if n > 0 {
+        let label = if open { String("Hide edits") } else { edits_label(n) }
+        bar.push(button(label, if open { String("hide") } else { String("history") }).variant("secondary").size("xs"))
+    }
+    let line = row(bar).gap(8).align("center")
+    if not open or n == 0 {
+        return some(line)
+    }
+    var parts = rec.edits.map(|v| version_node(v, now))
+    parts.push(line)
+    return some(column(parts).gap(6))
+}
+
+/// Sets what message `id` shows under it, from the log.
+fn show(s: Store, id: String) {
+    var tree = Json.Null
+    if let rec = s.log.get(id) {
+        if let t = accessory(rec, s.shown.contains(id), now_ms()) {
+            tree = t.json()
+        }
+    }
+    update_accessory(id, tree)
+}
+
+fn update_accessory(instance: String, tree: own Json) {
+    if let err(why) = call_json("ui.update", object([("point", Json.Str(ACCESSORY)), ("instance", Json.Str(instance.copy())), ("tree", tree)])) {
+        warn(why)
+    }
+}
+
+fn on_message_menu(s: Store, context: Json) -> i32 {
+    let rec = s.log.get(text_of(context, "message_id")) else return KEEP
+    var items = List<Node>()
+    if not rec.edits.is_empty() {
+        items.push(menu_item("Show edits", "history"))
+    }
+    items.push(menu_item("Remove from log", "forget"))
+    return contribute_all(items)
+}
+
+/// The "Log messages" check on a channel's, server's or user's menu.
+fn log_check(ignored: List<String>, id: String, handler: str) -> i32 {
+    if not snowflake(id) {
+        return KEEP
+    }
+    return contribute(menu_item("Log messages", String(handler)).with("checked", Json.Bool(not ignored.contains(id))))
+}
+
+@export_c("cinder_filter")
+fn on_filter(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    var s = unsafe { Global<Store>.take() } else return KEEP
+    let got = filter(mut s, e)
+    unsafe { Global.put(s) }
+    return got
+}
+
+fn filter(s: mut Store, e: Event) -> i32 {
+    if e.name == DELETE {
+        return on_delete(mut s, e.data())
+    }
+    if e.name == BULK {
+        return on_bulk(mut s, e.data())
+    }
+    let context = e.data()
+    if e.name == ACCESSORY {
+        let id = text_of(context, "message_id")
+        let rec = s.log.get(id) else return KEEP
+        let tree = accessory(rec, s.shown.contains(id), now_ms()) else return KEEP
+        return contribute(tree)
+    }
+    if e.name == MESSAGE_MENU {
+        return on_message_menu(s, context)
+    }
+    if e.name == CHANNEL_MENU {
+        return log_check(s.o.channels, text_of(context, "channel_id"), "log_channel")
+    }
+    if e.name == SERVER_MENU {
+        return log_check(s.o.servers, text_of(context, "guild_id"), "log_server")
+    }
+    if e.name == USER_MENU {
+        return log_check(s.o.users, text_of(context, "user_id"), "log_user")
+    }
+    if e.name == SETTINGS_PAGE {
+        s.view.confirm = false
+        return contribute(page(mut s))
+    }
+    return KEEP
+}
+
+// ---------------------------------------------------------------------------
+// The log on the settings page.
+
+fn period_ms(since: String) -> i64 {
+    if since == "day" {
+        return DAY_MS
+    }
+    if since == "week" {
+        return 7 * DAY_MS
+    }
+    if since == "month" {
+        return 30 * DAY_MS
+    }
+    return 0
+}
+
+/// Whether `slot` is one the view shows. `query` is in lower case.
+fn matches(v: View, slot: Slot, query: String, cutoff: i64) -> bool {
+    if (v.kind == "deleted" and slot.rec.deleted_at == 0) or (v.kind == "edited" and slot.rec.edits.is_empty()) or (v.kind == "ghost" and not slot.rec.ghost) {
+        return false
+    }
+    if cutoff > 0 and slot.at < cutoff {
+        return false
+    }
+    if not v.user.is_empty() and author_id(slot.rec) != v.user {
+        return false
+    }
+    if not v.channel.is_empty() and slot.rec.channel_id != v.channel {
+        return false
+    }
+    if not v.guild.is_empty() and (slot.rec.guild_id.copy() ?? String("@me")) != v.guild {
+        return false
+    }
+    return query.is_empty() or slot.search.contains(query)
+}
+
+/// The records the view shows, newest first: `skip` of them passed over,
+/// up to `take` of them given, and how many there are.
+fn shown_records(s: Store, skip: usize, take: usize) -> (List<Record>, usize) {
+    let now = now_ms()
+    let period = period_ms(s.view.since)
+    let cutoff = if period > 0 { now - period } else { 0 }
+    let query = s.view.query.trim().to_lower_root()
+    var out = List<Record>()
+    var total: usize = 0
+    var i = s.log.slots.len()
+    while i > 0 {
+        i -= 1
+        if let slot = s.log.slots[i] {
+            if matches(s.view, slot, query, cutoff) {
+                if total >= skip and out.len() < take {
+                    out.push(slot.rec.copy())
+                }
+                total += 1
+            }
+        }
+    }
+    return (out, total)
+}
+
+fn chip(label: String, handler: str) -> Node {
+    return button("{label} ×", String(handler)).variant("secondary").size("xs")
+}
+
+/// The filters set from entries, each a button that takes it off.
+/// User `id`'s name in their newest logged message.
+fn user_name(s: Store, id: String) -> String {
+    var i = s.log.slots.len()
+    while i > 0 {
+        i -= 1
+        if let slot = s.log.slots[i] {
+            if author_id(slot.rec) == id {
+                return author_name(slot.rec)
+            }
+        }
+    }
+    return String()
+}
+
+fn chips(s: mut Store) -> List<Node> {
+    var out = List<Node>()
+    if not s.view.user.is_empty() {
+        out.push(chip(if s.view.user_name.is_empty() { s.view.user.copy() } else { s.view.user_name.copy() }, "drop:user"))
+    }
+    if not s.view.channel.is_empty() {
+        let channel = s.view.channel.copy()
+        let p = place_of(mut s, channel)
+        out.push(chip(if p.name.is_empty() { s.view.channel.copy() } else { "#{p.name}" }, "drop:channel"))
+    }
+    if not s.view.guild.is_empty() {
+        let guild = s.view.guild.copy()
+        let name = if guild == "@me" { String("Direct messages") } else { guild_name(mut s, guild.copy()) }
+        out.push(chip(if name.is_empty() { s.view.guild.copy() } else { name }, "drop:guild"))
+    }
+    return out
+}
+
+fn when_text(rec: Record, now: i64) -> String {
+    if rec.deleted_at != 0 {
+        return if rec.ghost { "Ghost ping, deleted {ago(rec.deleted_at, now)}" } else { "Deleted {ago(rec.deleted_at, now)}" }
+    }
+    let n = rec.edits.len()
+    let at = if n > 0 { rec.edits[n - 1].at } else { now }
+    return if rec.ghost { "Ghost ping, edited {ago(at, now)}" } else { "Edited {ago(at, now)}" }
+}
+
+/// An attachment of an entry, with Save.
+fn file_node(rec: Record, index: usize, f: File) -> Node {
+    let size = if f.saved > 0 { f.saved } else { f.size }
+    var parts: List<Node> = [text("{f.filename}, {size_text(size)}").size("xs").color("text-muted")]
+    parts.push(button("Save", "save:{rec.id}.{index}").variant("secondary").size("xs"))
+    return row(parts).gap(8).align("center")
+}
+
+/// Every attachment of `rec`, its versions' too, numbered as `save:` reads
+/// them.
+fn all_files(rec: Record) -> List<File> {
+    var out = rec.attachments.copy()
+    for v in rec.edits {
+        out.extend(v.attachments)
+    }
+    return out
+}
+
+/// A record in the log: who, where and when, its earlier versions when
+/// open, its text and files, and what can be done with it.
+fn entry(v: View, rec: Record, now: i64) -> Node {
+    let open = v.open.contains(rec.id)
+    var parts = List<Node>()
+    parts.push(row([
+        text(author_name(rec)).size("sm").weight("semibold"),
+        text(place_text(rec)).size("xs").color("text-muted"),
+        spacer(),
+        text(when_text(rec, now)).size("xs").color("text-muted"),
+    ]).gap(6).align("center"))
+    if open {
+        for e in rec.edits {
+            parts.push(version_node(e, now))
+        }
+    }
+    if not rec.content.is_empty() {
+        parts.push(text(short(rec.content, SHOWN_MAX)).size("sm").markdown().with("selectable", Json.Bool(true)))
+    }
+    let files = all_files(rec)
+    for i in 0..files.len() {
+        if i < rec.attachments.len() or open {
+            parts.push(file_node(rec, i, files[i]))
+        }
+    }
+    var actions = List<Node>()
+    actions.push(button("Jump", "jump:{rec.id}").variant("secondary").size("xs"))
+    if not rec.edits.is_empty() {
+        actions.push(button(if open { String("Hide edits") } else { edits_label(rec.edits.len()) }, "edits:{rec.id}").variant("secondary").size("xs"))
+    }
+    let who = author_id(rec)
+    if v.user.is_empty() and snowflake(who) {
+        actions.push(button("More from {author_name(rec)}", "user:{who}").variant("secondary").size("xs"))
+    }
+    if v.channel.is_empty() {
+        actions.push(button("More in {if rec.guild_id == none { String("this DM") } else { "#{if rec.channel_name.is_empty() { String("unknown") } else { rec.channel_name.copy() }}" }}", "channel:{rec.channel_id}").variant("secondary").size("xs"))
+    }
+    if v.guild.is_empty() {
+        if let g = rec.guild_id {
+            if not rec.guild_name.is_empty() {
+                actions.push(button("More in {rec.guild_name}", "guild:{g}").variant("secondary").size("xs"))
+            }
+        }
+    }
+    actions.push(button("Remove", "forget:{rec.id}").variant("secondary").size("xs"))
+    parts.push(row(actions).gap(6).with("wrap", Json.Bool(true)))
+    return column(parts).gap(4)
+}
+
+/// The ignored users, channels and servers, each with Remove.
+fn ignored_nodes(s: mut Store) -> List<Node> {
+    var out = List<Node>()
+    for id in s.o.users.copy() {
+        out.push(ignored_row(id.copy(), "unignore_user:{id}"))
+    }
+    for id in s.o.channels.copy() {
+        let p = place_of(mut s, id)
+        out.push(ignored_row(if p.name.is_empty() { id.copy() } else { "#{p.name}" }, "unignore_channel:{id}"))
+    }
+    for id in s.o.servers.copy() {
+        let name = guild_name(mut s, id)
+        out.push(ignored_row(if name.is_empty() { id.copy() } else { name }, "unignore_server:{id}"))
+    }
+    return out
+}
+
+fn ignored_row(label: String, handler: String) -> Node {
+    return row([text(label).size("sm"), spacer(), button("Remove", handler).variant("secondary").size("xs")]).gap(8).align("center")
+}
+
+/// The settings page: the log's size, its filters, a page of entries, and
+/// what's ignored.
+fn page(s: mut Store) -> Node {
+    let now = now_ms()
+    let n = s.log.count
+    var parts = List<Node>()
+    parts.push(heading("Log", 2))
+    if s.view.confirm {
+        parts.push(row([
+            text("Clear {plural(n, "message", "messages")}?"),
+            spacer(),
+            button("Cancel", "clear_no").variant("secondary").size("sm"),
+            button("Clear", "clear_yes").variant("critical").size("sm"),
+        ]).gap(8).align("center"))
+    } else {
+        var size = "{plural(n, "message", "messages")}, {size_text(i64.wrap(s.log.bytes))}"
+        if s.log.media > 0 {
+            size.push_str(", attachments {size_text(s.log.media)}")
+        }
+        parts.push(row([
+            text(size).size("sm").color("text-muted"),
+            spacer(),
+            button("Export", "export").variant("secondary").size("sm").disabled(n == 0),
+            button("Clear log", "clear").variant("secondary").size("sm").disabled(n == 0),
+        ]).gap(8).align("center"))
+    }
+    parts.push(select([("all", "All"), ("deleted", "Deleted"), ("edited", "Edited"), ("ghost", "Ghost pings")], s.view.kind, "kind"))
+    parts.push(select([("any", "Any time"), ("day", "24 hours"), ("week", "7 days"), ("month", "30 days")], s.view.since, "since"))
+    parts.push(text_input(s.view.query, "search").placeholder("Search").on_submit("search"))
+    let filters = chips(mut s)
+    if not filters.is_empty() {
+        parts.push(row(filters).gap(6).with("wrap", Json.Bool(true)))
+    }
+    let skip = s.view.page * PAGE
+    let (records, total) = shown_records(s, skip, PAGE)
+    if records.is_empty() {
+        parts.push(text(if n == 0 { String("No messages") } else { String("No matches") }).size("sm").color("text-muted"))
+    }
+    for r in records {
+        parts.push(entry(s.view, r, now))
+    }
+    if total > PAGE {
+        let last = if skip + PAGE > total { total } else { skip + PAGE }
+        parts.push(row([
+            button("Newer", "newer").variant("secondary").size("sm").disabled(s.view.page == 0),
+            text("{count_text(skip + 1)} to {count_text(last)} of {count_text(total)}").size("xs").color("text-muted"),
+            button("Older", "older").variant("secondary").size("sm").disabled(last >= total),
+        ]).gap(8).align("center"))
+    }
+    let ignored = ignored_nodes(mut s)
+    if not ignored.is_empty() {
+        parts.push(heading("Ignored", 3))
+        parts.extend(ignored)
+    }
+    return column(parts).gap(12)
+}
+
+// ---------------------------------------------------------------------------
+// Clicks.
+
+/// Adds `id` to the list setting `key`, or takes it out.
+fn set_ignored(s: mut Store, key: str, id: String, ignore: bool) {
+    if not snowflake(id) {
+        return
+    }
+    var next = if key == "ignore_users" { s.o.users.copy() } else if key == "ignore_channels" { s.o.channels.copy() } else { s.o.servers.copy() }
+    next.retain(|x| x != id)
+    if ignore {
+        next.push(id.copy())
+    }
+    if let err(why) = set_setting(String(key), Json.Array(next.map(|x| Json.Str(x.copy())))) {
+        warn(why)
+        return
+    }
+    if key == "ignore_users" {
+        s.o.users = next
+    } else if key == "ignore_channels" {
+        s.o.channels = next
+    } else {
+        s.o.servers = next
+    }
+}
+
+/// Takes message `id` out of the log, and its mark off the message.
+fn forget(s: mut Store, id: String) {
+    let rec = s.log.take(id) else return
+    drop_media(mut s, rec)
+    s.shown.retain(|x| x != id)
+    update_accessory(id, Json.Null)
+    flush_soon(mut s)
+    soon(mut s)
+}
+
+/// Starts a new generation: the log empties at once, every message's mark
+/// goes, and the sweep deletes the old files.
+fn clear(s: mut Store) {
+    let next = s.log.gen + 1
+    if let err(why) = storage_set("gen", "{next}") {
+        warn("the log couldn't be cleared: {why}")
+        return
+    }
+    s.log = new_log(next)
+    s.loading.clear()
+    s.lines.clear()
+    s.queue.clear()
+    s.shown.clear()
+    s.marks.clear()
+    s.view.page = 0
+    s.view.open.clear()
+    if let err(why) = call_json("ui.update", object([("point", Json.Str(ACCESSORY)), ("instance", Json.Str("*")), ("tree", Json.Null)])) {
+        warn(why)
+    }
+    sweep_soon(mut s)
+}
+
+fn toast_answer(line: String) -> i32 {
+    return answer_ui([("toast", object([("text", Json.Str(line.copy())), ("kind", Json.Str("success"))]))])
+}
+
+/// Opens message `id` in Discord.
+fn jump(s: mut Store, id: String) {
+    let rec = s.log.get(id) else return
+    var args: List<(String, Json)> = [("channel", Json.Str(rec.channel_id.copy())), ("message", Json.Str(rec.id.copy()))]
+    if let g = rec.guild_id {
+        args.push(("guild", Json.Str(g.copy())))
+    }
+    match start_call("nav.open", object(args)) {
+        ok(call) => s.calls.insert(call, Pending { kind: "jump", want: none, name: String() }),
+        err(why) => warn("nav.open: {why}"),
+    }
+}
+
+/// Saves attachment `which` ("<message id>.<index>") in Downloads: the
+/// copy kept here, else Discord's.
+fn save(s: mut Store, which: String) {
+    let (id, index) = which.split_once(".") else return
+    let rec = s.log.get(id) else return
+    let i = usize.parse(index) else return
+    let files = all_files(rec)
+    if i >= files.len() {
+        return
+    }
+    let f = files[i].copy()
+    var args: List<(String, Json)> = [("filename", Json.Str(f.filename.copy()))]
+    if f.saved > 0 {
+        args.push(("file", Json.Str(media_path(s.log.gen, f.id))))
+    } else {
+        args.push(("url", Json.Str(f.url.copy())))
+    }
+    match start_call("files.save", object(args)) {
+        ok(call) => s.calls.insert(call, Pending { kind: "save", want: none, name: f.filename.copy() }),
+        err(why) => note("{f.filename} couldn't be saved: {why}"),
+    }
+}
+
+/// Saves what the view shows, oldest first, as JSON lines in Downloads,
+/// in files of up to EXPORT_PART bytes.
+fn export(s: mut Store) -> usize {
+    let now = now_ms()
+    let period = period_ms(s.view.since)
+    let cutoff = if period > 0 { now - period } else { 0 }
+    let query = s.view.query.trim().to_lower_root()
+    let first = s.parts.len()
+    var part = String()
+    var total: usize = 0
+    var k = 0usize
+    for i in 0..s.log.slots.len() {
+        var line = String()
+        if let slot = s.log.slots[i] {
+            if matches(s.view, slot, query, cutoff) {
+                line = slot.rec.to_json_text()
+            }
+        }
+        if line.is_empty() {
+            continue
+        }
+        if not part.is_empty() and part.len() + line.len() + 1 > EXPORT_PART {
+            k += 1
+            s.parts.push_last(Part { name: "message-log-{k}.jsonl", data: part })
+            part = String()
+        }
+        part.push_str(line)
+        part.push_str("\n")
+        total += 1
+    }
+    if not part.is_empty() {
+        k += 1
+        s.parts.push_last(Part { name: "message-log-{k}.jsonl", data: part })
+    }
+    if k == 1 {
+        s.parts[first].name = String("message-log.jsonl")
+    }
+    s.exported = k
+    start_exports(mut s)
+    return total
+}
+
+/// Saves the export's files, two at a time.
+fn start_exports(s: mut Store) {
+    while running(s, "export") < 2 {
+        let p = s.parts.pop_first() else return
+        match start_call("files.save", object([("data", Json.Str(base64(p.data.to_bytes()))), ("filename", Json.Str(p.name.copy()))])) {
+            ok(call) => s.calls.insert(call, Pending { kind: "export", want: none, name: p.name }),
+            err(why) => {
+                note("The log couldn't be exported: {why}")
+                s.parts.clear()
+                return
+            },
+        }
+    }
+}
+
+@export_c("cinder_ui")
+fn on_ui(handler_len: i32, json_len: i32) -> i32 {
+    let e = ui_event(handler_len, json_len)
+    var s = unsafe { Global<Store>.take() } else return 0
+    let got = on_click(mut s, e)
+    unsafe { Global.put(s) }
+    return got
+}
+
+fn on_click(s: mut Store, e: UiEvent) -> i32 {
+    let h = e.handler.copy()
+    if e.point == SETTINGS_PAGE {
+        return on_page(mut s, e)
+    }
+    if h == "log_channel" or h == "log_server" or h == "log_user" {
+        let on = e.value.as_bool() ?? true
+        if h == "log_channel" {
+            set_ignored(mut s, "ignore_channels", text_of(e.context, "channel_id"), not on)
+        } else if h == "log_server" {
+            set_ignored(mut s, "ignore_servers", text_of(e.context, "guild_id"), not on)
+        } else {
+            set_ignored(mut s, "ignore_users", text_of(e.context, "user_id"), not on)
+        }
+        return 0
+    }
+    let id = text_of(e.context, "message_id")
+    let rec = s.log.get(id) else return 0
+    if h == "forget" {
+        forget(mut s, id)
+        return toast_answer("Removed from the log")
+    }
+    let open = h == "history"
+    if not open and h != "hide" {
+        return 0
+    }
+    s.shown.retain(|x| x != id)
+    if open {
+        s.shown.push(id.copy())
+    }
+    let tree = accessory(rec, open, now_ms()) else return 0
+    if e.point == ACCESSORY {
+        return render(tree)
+    }
+    // From the message's menu: open it under the message, and say the text
+    // before the last edit in a toast.
+    update_accessory(id, tree.json())
+    let n = rec.edits.len()
+    if n == 0 {
+        return 0
+    }
+    let before = rec.edits[n - 1].content.copy()
+    return toast_answer("Before the edit: {short(if before.is_empty() { String("(no text)") } else { before }, TOAST_MAX)}")
+}
+
+fn on_page(s: mut Store, e: UiEvent) -> i32 {
+    let h = e.handler.copy()
+    let (verb, arg) = h.split_once(":") ?? (h.copy(), String())
+    var toast_line = String()
+    if verb == "kind" or verb == "since" {
+        let value = e.value.as_str() ?? String()
+        if verb == "kind" {
+            s.view.kind = value.copy()
+        } else {
+            s.view.since = value.copy()
+        }
+        s.view.page = 0
+    } else if verb == "search" {
+        s.view.query = e.value.as_str() ?? String()
+        s.view.page = 0
+    } else if verb == "user" or verb == "channel" or verb == "guild" {
+        if verb == "user" {
+            s.view.user = arg.copy()
+            s.view.user_name = user_name(s, arg)
+        } else if verb == "channel" {
+            s.view.channel = arg.copy()
+        } else {
+            s.view.guild = arg.copy()
+        }
+        s.view.page = 0
+    } else if verb == "drop" {
+        if arg == "user" {
+            s.view.user = String()
+        } else if arg == "channel" {
+            s.view.channel = String()
+        } else {
+            s.view.guild = String()
+        }
+        s.view.page = 0
+    } else if verb == "newer" {
+        s.view.page = if s.view.page > 0 { s.view.page - 1 } else { 0 }
+    } else if verb == "older" {
+        s.view.page += 1
+    } else if verb == "edits" {
+        let was = s.view.open.contains(arg)
+        s.view.open.retain(|x| x != arg)
+        if not was {
+            s.view.open.push(arg.copy())
+        }
+    } else if verb == "jump" {
+        jump(mut s, arg)
+    } else if verb == "save" {
+        save(mut s, arg)
+    } else if verb == "forget" {
+        forget(mut s, arg)
+        toast_line = String("Removed from the log")
+    } else if verb == "export" {
+        if not s.parts.is_empty() or running(s, "export") > 0 {
+            toast_line = String("An export is still being saved")
+        } else if not s.loading.is_empty() {
+            toast_line = String("The log is still loading")
+        } else {
+            let n = export(mut s)
+            toast_line = "Exporting {plural(n, "message", "messages")}"
+        }
+    } else if verb == "clear" {
+        s.view.confirm = true
+    } else if verb == "clear_no" {
+        s.view.confirm = false
+    } else if verb == "clear_yes" {
+        s.view.confirm = false
+        clear(mut s)
+        toast_line = String("Log cleared")
+    } else if verb == "unignore_user" {
+        set_ignored(mut s, "ignore_users", arg, false)
+    } else if verb == "unignore_channel" {
+        set_ignored(mut s, "ignore_channels", arg, false)
+    } else if verb == "unignore_server" {
+        set_ignored(mut s, "ignore_servers", arg, false)
+    } else {
+        return 0
+    }
+    // A page past the end, after a filter or a removal, shows the last one.
+    let (_, total) = shown_records(s, 0, 0)
+    while s.view.page > 0 and s.view.page * PAGE >= total {
+        s.view.page -= 1
+    }
+    let tree = page(mut s)
+    if toast_line.is_empty() {
+        return render(tree)
+    }
+    return answer_ui([("render", tree.json()), ("toast", object([("text", Json.Str(toast_line)), ("kind", Json.Str("success"))]))])
+}
+
+// ---------------------------------------------------------------------------
+// Tests of what doesn't need the host (tests/message_logger_e2e.calx runs
+// the rest in it).
+
+const MESSAGE: str = #"{"id":"500","channel_id":"200","guild_id":"1","content":"Hello","author":{"id":"20","username":"ada","global_name":null},"attachments":[{"id":"9","filename":"a.png","url":"https://cdn.discordapp.com/a.png","proxy_url":"https://media.discordapp.net/a.png","size":10}],"mentions":[{"id":"10"}],"timestamp":"2026-12-17T10:00:00+00:00","embeds":[],"type":0}"#
+
+fn sample(source: String) -> Record {
+    return record_of(parse(source)) ?? panic("not a message")
+}
+
+@test
+fn records_read_from_messages() {
+    let r = sample(MESSAGE)
+    assert(r.id == "500" and r.channel_id == "200" and r.guild_id == some(String("1")) and r.content == "Hello")
+    assert(r.attachments.len() == 1 and r.attachments[0].filename == "a.png" and r.attachments[0].proxy_url == "https://media.discordapp.net/a.png" and r.attachments[0].saved == 0)
+    let a = r.author.copy() ?? panic("no author")
+    assert(a.username == "ada" and a.global_name == none and not a.bot)
+    assert(r.edits.is_empty() and r.deleted_at == 0 and not r.pinged)
+    // A record reads back as it was written.
+    let again = Record.from_json_text(r.to_json_text())!
+    assert(again.to_json_text() == r.to_json_text())
+    assert(record_of(parse("[1]")) == none and record_of(parse(#"{"id":"1/2","channel_id":"3"}"#)) == none)
+}
+
+@test
+fn edits_keep_what_they_replaced() {
+    let old = sample(MESSAGE)
+    let new = sample(MESSAGE.replace(#""content":"Hello""#, #""content":"Hello there""#))
+    assert(changed(old, new))
+    let embed_only = sample(MESSAGE.replace(#""embeds":[]"#, #""embeds":[{"type":"link"}]"#))
+    assert(not changed(old, embed_only))
+    // A new signature on the same attachment isn't an edit.
+    assert(not changed(old, sample(MESSAGE.replace("a.png\",\"proxy", "a.png?ex=1\",\"proxy"))))
+    let rec = with_edit(sample(MESSAGE), old, new, 1000)
+    assert(rec.content == "Hello there" and rec.edits.len() == 1 and rec.edits[0].content == "Hello" and rec.edits[0].at == 1000)
+    assert(rec.edits[0].attachments.is_empty() and activity(rec) == 1000)
+    let without = MESSAGE.replace(#"[{"id":"9","filename":"a.png","url":"https://cdn.discordapp.com/a.png","proxy_url":"https://media.discordapp.net/a.png","size":10}]"#, "[]")
+    let saved = with_file_saved(rec, "9", 10)
+    let rec2 = with_edit(saved, sample(MESSAGE.replace("Hello", "Hello there")), sample(without), 2000)
+    assert(rec2.edits.len() == 2 and rec2.edits[1].attachments.len() == 1 and rec2.edits[1].attachments[0].saved == 10 and rec2.attachments.is_empty())
+    assert(saved_bytes(rec2) == 10)
+    // Past VERSIONS_MAX the oldest go.
+    var many = sample(MESSAGE)
+    for i in 0..VERSIONS_MAX + 5 {
+        many = with_edit(many, sample(MESSAGE.replace("Hello", "v{i}")), sample(MESSAGE.replace("Hello", "v{i + 1}")), i64.wrap(i))
+    }
+    assert(many.edits.len() == VERSIONS_MAX and many.edits[0].content == "v5" and many.content == "v55")
+}
+
+@test
+fn ghost_pings() {
+    var pinged = sample(MESSAGE)
+    pinged.pinged = true
+    let gone = with_delete(pinged.copy(), 7000, "1")
+    assert(gone.ghost and gone.deleted_at == 7000)
+    assert(not with_delete(sample(MESSAGE), 7000, "").ghost)
+    // An edit that takes the mention out.
+    let out = with_edit(pinged.copy(), pinged.copy(), sample(MESSAGE.replace("Hello", "nvm")), 5)
+    assert(out.ghost and out.pinged)
+    assert(not with_edit(pinged.copy(), pinged.copy(), pinged.copy(), 5).ghost)
+}
+
+@test
+fn deletes_keep_a_logged_text() {
+    let logged = with_edit(sample(MESSAGE), sample(MESSAGE), sample(MESSAGE.replace("Hello", "newer")), 5)
+    let rec = with_delete(logged, 7000, "1")
+    assert(rec.deleted_at == 7000 and rec.content == "newer" and rec.edits.len() == 1 and activity(rec) == 7000)
+    assert(with_delete(rec, 9000, "").deleted_at == 7000)
+    let dm = with_delete(sample(MESSAGE.replace(#""guild_id":"1","#, "")), 1, "3")
+    assert(dm.guild_id == some(String("3")))
+}
+
+fn numbered(i: usize, at: i64) -> Record {
+    var r = sample(MESSAGE.replace(#""id":"500""#, "\"id\":\"{1000 + i}\""))
+    r.deleted_at = at
+    return r
+}
+
+@test
+fn the_log_keeps_order_and_totals() {
+    var log = new_log(3)
+    for i in 0usize..5 {
+        log.keep(numbered(i, i64.wrap(i) + 1))
+    }
+    assert(log.count == 5 and log.has("1002") and not log.has("500") and log.segs.len() == 1)
+    let total = log.bytes
+    // A record that changes again goes at the end, and leaves a hole.
+    var again = log.get("1001") ?? panic("not kept")
+    again.content = String("changed")
+    log.keep(again)
+    assert(log.count == 5 and log.slots.len() == 6 and log.bytes == total + 2)
+    assert((log.get("1001") ?? panic("gone")).content == "changed")
+    // The segment's lines, oldest first, skip the hole.
+    let lines = log.seg_text(0).lines()
+    assert(lines.len() == 5 and lines[0].contains("\"1000\"") and lines[4].contains("changed"))
+    // Taken out, and the oldest popped.
+    assert((log.take("1003") ?? panic("gone")).id == "1003" and log.count == 4)
+    assert((log.pop_oldest() ?? panic("gone")).id == "1000" and log.base == SEQ_START + 1)
+    assert(log.pop_oldest() == none and log.base == SEQ_START + 2)
+    assert(log.count == 3 and not log.has("1000"))
+    // Changed in place: the order stays.
+    let rec = log.get("1002") ?? panic("gone")
+    assert(log.change(with_file_saved(rec, "9", 10)) and log.media == 10)
+    let order = log.seg_text(0).lines().map(|l| Record.from_json_text(l)!.id)
+    assert(order == ["1002", "1004", "1001"])
+    // A full segment sends records to the next one.
+    var big = new_log(0)
+    let long = "x".repeat(SEG_MAX / 4)
+    for i in 0usize..6 {
+        var r = numbered(i, 1)
+        r.content = long.copy()
+        big.keep(r)
+    }
+    assert(big.segs.len() == 2 and big.head == 1)
+}
+
+fn seg_ids(log: mut Log, n: i64) -> List<String> {
+    return log.seg_text(n).lines().map(|l| Record.from_json_text(l)!.id)
+}
+
+@test
+fn a_log_read_newest_first_keeps_its_order() {
+    // Segment 1 read first, then segment 0 in front of it, each line from
+    // its last, with a record logged meanwhile after them.
+    var log = new_log(0)
+    log.head = 2
+    log.keep(numbered(9, 9))
+    for i in [4usize, 3] {
+        let r = numbered(i, i64.wrap(i))
+        let bytes = line_bytes(r)
+        log.push_front(r, 1, bytes)
+    }
+    for i in [2usize, 1, 0] {
+        let r = numbered(i, i64.wrap(i))
+        let bytes = line_bytes(r)
+        log.push_front(r, 0, bytes)
+    }
+    assert(log.count == 6 and log.base == SEQ_START - 5)
+    assert(seg_ids(mut log, 0) == ["1000", "1001", "1002"] and seg_ids(mut log, 1) == ["1003", "1004"])
+    assert(seg_ids(mut log, 2) == ["1009"])
+    assert((log.pop_oldest() ?? panic("gone")).id == "1000")
+    assert(log.get("1003") != none and log.at(log.ids.get("1009") ?? panic("gone")) == 4)
+}
+
+@test
+fn an_older_record_merges_into_the_newer() {
+    var older = sample(MESSAGE)
+    older.edits.push(Version { content: "first", attachments: [], at: 5 })
+    older.attachments[0].saved = 10
+    older.pinged = true
+    older.channel_name = String("general")
+    // Logged again from Discord's cache, which knew nothing of the first
+    // version, and edited since.
+    var newer = sample(MESSAGE)
+    newer.edits.push(Version { content: "Hello", attachments: [], at: 20 })
+    newer.content = String("Hello again")
+    let r = with_older(newer, older)
+    assert(r.edits.map(|v| v.content.copy()) == ["first", "Hello"] and r.content == "Hello again")
+    assert(r.attachments[0].saved == 10 and r.pinged and r.channel_name == "general")
+    // The same versions aren't kept twice.
+    let twice = with_older(r.copy(), r.copy())
+    assert(twice.edits.len() == 2)
+}
+
+@test
+fn settings_read_with_defaults() {
+    let o = options_of(Json.Null)
+    assert(o.deleted and o.edits and o.ghosts and o.ignore_bots and not o.ignore_self and o.limit == 32 * 1048576 and o.keep_ms == 0 and o.media and o.media_limit == 512 * 1048576)
+    let set = options_of(parse(#"{"deleted":false,"ignore_channels":[" 200 ","300"],"ignore_servers":["1"],"ignore_users":["5"],"limit":400,"keep":"7","attachments_limit":1}"#))
+    assert(not set.deleted and set.channels == ["200", "300"] and set.servers == ["1"] and set.users == ["5"] and set.limit == 128 * 1048576)
+    assert(set.keep_ms == 7 * DAY_MS and set.media_limit == 64 * 1048576)
+    assert(snowflake("1100000000000000002") and not snowflake("1/2") and not snowflake("") and not snowflake("..") and not snowflake("1".repeat(21)))
+}
+
+@test
+fn bulk_deletes_keep_the_rest() {
+    let p = parse(#"{"t":"MESSAGE_DELETE_BULK","s":9,"op":0,"d":{"ids":["1","2","3"],"channel_id":"200","guild_id":"1"}}"#)
+    assert(bulk_with(p, ["2"]) == #"{"t":"MESSAGE_DELETE_BULK","s":9,"op":0,"d":{"ids":["2"],"channel_id":"200","guild_id":"1"}}"#)
+}
+
+@test
+fn the_view_filters() {
+    var v = new_view()
+    var rec = with_delete(sample(MESSAGE), 5000, "1")
+    rec.channel_name = String("general")
+    let slot = Slot { rec: rec.copy(), seg: 0, bytes: 1, at: 5000, search: search_text(rec) }
+    assert(matches(v, slot, String(), 0) and matches(v, slot, "hello", 0) and matches(v, slot, "ada", 0) and matches(v, slot, "a.png", 0))
+    assert(not matches(v, slot, "bye", 0) and not matches(v, slot, String(), 6000))
+    v.kind = String("edited")
+    assert(not matches(v, slot, String(), 0))
+    v.kind = String("deleted")
+    v.user = String("20")
+    v.guild = String("1")
+    v.channel = String("200")
+    assert(matches(v, slot, String(), 0))
+    v.guild = String("@me")
+    assert(not matches(v, slot, String(), 0))
+    v = new_view()
+    v.kind = String("ghost")
+    assert(not matches(v, slot, String(), 0))
+}
+
+@test
+fn what_messages_show() {
+    let now: i64 = 10000000
+    assert(ago(now - 5000, now) == "just now" and ago(now - 300000, now) == "5 min ago" and ago(now - 7200000, now) == "2 h ago")
+    assert(ago(now - 90000000, now) == "yesterday" and ago(0, 864000000) == "10 days ago")
+    assert(size_text(0) == "0 KiB" and size_text(1500) == "2 KiB" and size_text(3 * 1048576 + 104858) == "3.1 MiB")
+    assert(count_text(0) == "0" and count_text(999) == "999" and count_text(1234567) == "1,234,567")
+    assert(plural(1, "message", "messages") == "1 message" and plural(1200, "message", "messages") == "1,200 messages")
+    assert(short("héllo", 2) == "hé..." and short("hi", 2) == "hi" and short("", 3) == "")
+    assert(file_name("/home/me/Downloads/a.png") == "a.png" and file_name("C:\\x\\b.png") == "b.png" and file_name("c") == "c")
+    assert(accessory(sample(MESSAGE), false, now) == none)
+    let deleted = with_delete(sample(MESSAGE), 1, "")
+    assert("{(accessory(deleted, false, now) ?? panic("none")).json()}" == #"{"type":"row","children":[{"type":"text","text":"Deleted","size":"xs","weight":"medium","color":"text-muted"}],"gap":8,"align":"center"}"#)
+    let edited = with_edit(sample(MESSAGE), sample(MESSAGE), sample(MESSAGE.replace("Hello", "hi")), now - 120000)
+    let closed = "{(accessory(edited, false, now) ?? panic("none")).json()}"
+    assert(closed.contains(#""label":"1 edit","on_click":"history""#) and not closed.contains("Deleted"))
+    let open = "{(accessory(edited, true, now) ?? panic("none")).json()}"
+    assert(open.contains(#""text":"Hello""#) and open.contains("Edited 2 min ago") and open.contains(#""label":"Hide edits","on_click":"hide""#))
+    // Nothing red: the marks are Discord's muted text.
+    assert(not open.contains("critical") and not closed.contains("critical"))
+    var r = deleted.copy()
+    assert(place_text(r) == "#unknown")
+    r.channel_name = String("general")
+    r.guild_name = String("Home")
+    assert(place_text(r) == "#general, Home")
+    r.guild_id = none
+    r.channel_name = String("Ada")
+    assert(place_text(r) == "a DM with Ada")
+    let shown = "{entry(new_view(), deleted, now).json()}"
+    assert(shown.contains(#""on_click":"jump:500""#) and shown.contains(#""on_click":"user:20""#) and shown.contains(#""on_click":"save:500.0""#) and shown.contains(#""on_click":"forget:500""#))
+}

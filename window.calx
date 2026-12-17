@@ -1,0 +1,1027 @@
+// The installer window, for a start without a terminal, such as a double-click.
+// It runs setup.calx's steps on a worker thread and shows them in one small
+// window, drawn in software and shown through the system's own window API:
+// Wayland, or X11 where there's no Wayland. Windows and macOS have no backend
+// yet, so there `show` gives false and the caller installs without a window.
+import setup.{Opened, Question, Step, Ui, install, installed_version, open_discord, uninstall, version}
+import std.env.{os, variable}
+import std.font.{Font}
+import std.fs
+import std.thread.{Task}
+import std.time.{Instant}
+import window.canvas.{Backend, Canvas, Input, Key, label, shrink}
+import window.wayland.{Wayland}
+import window.x11.{X11}
+
+const WIDTH: i32 = 520
+const HEIGHT: i32 = 340
+const APP_ID: str = "dev.ellipog.Cinder"
+
+// Inter, cut to Latin-1 by tools/subset_font.calx (window/Inter-LICENSE.txt), and
+// the brand's wordmark font.
+const REGULAR: [u8; 57872] = embed("window/Inter-Regular.ttf")
+const SEMIBOLD: [u8; 61468] = embed("window/Inter-SemiBold.ttf")
+const WORDMARK: [u8; 1500] = embed("brand/CinderCut.ttf")
+// The logo's alpha, 112 pixels square, from tools/logo_mask.calx.
+const LOGO: [u8; 12544] = embed("window/cinder-logo-112.alpha")
+const LOGO_PIXELS: usize = 112
+
+// The layout, in logical pixels.
+const MARGIN: f64 = 28.0
+const HEADER: f64 = 64.0
+const LOGO_SIZE: f64 = 28.0
+const HEADING_TOP: f64 = 90.0
+const HEADING_SIZE: f64 = 22.0
+const BODY_SIZE: f64 = 15.0
+const BODY_LINE: f64 = 22.0
+const NOTE_SIZE: f64 = 13.0
+const NOTE_LINE: f64 = 19.0
+const BUTTON_SIZE: f64 = 14.0
+const BUTTON_HEIGHT: f64 = 38.0
+const BUTTON_WIDTH: f64 = 96.0
+const BUTTON_GAP: f64 = 10.0
+const BAR_HEIGHT: f64 = 3.0
+// Inter's capital height, in ems.
+const CAP_HEIGHT: f64 = 0.727
+// Hover, press and focus targets that aren't buttons.
+const NOTHING: i64 = -1
+const CLOSE: i64 = 1000
+
+/// Shows the installer window and installs from it. Gives false when there's
+/// no window to show, so the caller installs without one.
+pub fn show() -> bool {
+    if os() != "linux" {
+        return false
+    }
+    var app = match App.new() {
+        ok(found) => found,
+        err(_) => return false,
+    }
+    if wayland_session() {
+        match Wayland.open(WIDTH, HEIGHT, String("Cinder"), String(APP_ID)) {
+            ok(w) => {
+                drive(w, mut app)
+                return true
+            },
+            err(_) => {},
+        }
+    }
+    match X11.open(WIDTH, HEIGHT, String("Cinder"), String(APP_ID)) {
+        ok(x) => {
+            drive(x, mut app)
+            return true
+        },
+        err(_) => {},
+    }
+    return false
+}
+
+/// Whether this session says it's Wayland. libwayland would otherwise try `wayland-0` and print
+/// an error of its own in an X11 session.
+fn wayland_session() -> bool {
+    if variable("WAYLAND_DISPLAY") != none or variable("WAYLAND_SOCKET") != none {
+        return true
+    }
+    return if let kind = variable("XDG_SESSION_TYPE") { kind == "wayland" } else { false }
+}
+
+fn drive<B: Backend>(w: own B, app: mut App) {
+    var win = w
+    var events = List<Input>()
+    var hand = false
+    while not app.quit {
+        events = []
+        let timeout: i32 = if app.animating() { 16 } else if app.running { 50 } else { 500 }
+        if not win.wait(timeout, mut events) {
+            break
+        }
+        if win.decorated() != app.decorated {
+            app.decorated = win.decorated()
+            app.mark()
+        }
+        for e in events {
+            app.input(e)
+        }
+        app.poll()
+        if app.drag {
+            app.drag = false
+            win.drag()
+        }
+        let want = app.hover != NOTHING
+        if want != hand {
+            hand = want
+            win.hand(want)
+        }
+        if not app.shown or app.animating() {
+            let canvas = app.frame(win.scale())
+            if win.present(canvas) {
+                app.shown = true
+            }
+        }
+    }
+    // The window is gone. A question still open, or one the steps are about to
+    // ask, is answered no, and the steps that are running finish before the
+    // program goes on.
+    if app.running {
+        app.answers.send(false)
+    }
+    app.finish()
+    win.close()
+}
+
+// --- The worker ----------------------------------------------------------------------------------
+
+enum Job {
+    Install
+    Open
+    /// Opens Discord, closing a Phoenix that's open without Cinder without asking again.
+    Restart
+    Remove
+}
+
+/// What the worker tells the window.
+enum Update {
+    Status(String)
+    Note(String)
+    Ask
+    Installed { release: String, open: bool }
+    Opened(bool)
+    Removed(bool)
+    Failed(String)
+}
+
+/// The worker's side of the window: steps and notes go to the window, and a
+/// question waits there for its answer.
+struct Link {
+    out: Sender<Update>
+    answers: Receiver<bool>
+    yes: bool
+}
+
+impl Ui for Link {
+    fn step(self, step: Step, detail: String) {
+        var out = self.out.copy()
+        out.send(Update.Status(status(step, detail)))
+    }
+
+    fn ask(self, question: Question) -> bool {
+        if self.yes {
+            return true
+        }
+        var out = self.out.copy()
+        out.send(Update.Ask)
+        var answers = self.answers.share()
+        return answers.wait() ?? false
+    }
+
+    fn note(self, text: String) {
+        var out = self.out.copy()
+        out.send(Update.Note(text.copy()))
+    }
+}
+
+struct Worker {
+    job: Job
+    link: Link
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        var out = self.link.out.copy()
+        let update = match self.job {
+            Job.Install => match install(self.link) {
+                ok(done) => Update.Installed { release: done.version, open: done.phoenix_open },
+                err(reason) => Update.Failed("{reason}"),
+            },
+            Job.Open => opened(self.link),
+            Job.Restart => opened(self.link),
+            Job.Remove => match uninstall(self.link, false) {
+                ok(found) => Update.Removed(found),
+                err(reason) => Update.Failed("{reason}"),
+            },
+        }
+        out.send(update)
+    }
+}
+
+fn opened(link: Link) -> Update {
+    return match open_discord(link) {
+        ok(Opened.LeftOpen) => Update.Opened(false),
+        ok(_) => Update.Opened(true),
+        err(reason) => Update.Failed("{reason}"),
+    }
+}
+
+/// `path` with the home folder written as `~`.
+fn short(path: String) -> String {
+    let home = variable("HOME") ?? String()
+    if home.len() > 1 and path.starts_with("{home}/") {
+        return "~{path.trim_prefix(home)}"
+    }
+    return path.copy()
+}
+
+fn status(step: Step, detail: String) -> String {
+    let d = short(detail)
+    return match step {
+        Step.Checking => String("Checking what's installed"),
+        Step.Copying => String("Copying Cinder"),
+        Step.Unpacking => String("Unpacking"),
+        Step.Verifying => String("Checking the files"),
+        Step.Linking => "Adding {d}",
+        Step.Closing => String("Closing Phoenix"),
+        Step.Reading => String("Reading Discord"),
+        Step.Migrating => "Removing the old install at {d}",
+        Step.Removing => "Removing {d}",
+        Step.Downloading => String("Downloading"),
+        Step.Opening => String("Opening Discord"),
+    }
+}
+
+// --- Screens -------------------------------------------------------------------------------------
+
+enum Action {
+    Install
+    Open
+    Restart
+    AskRemove
+    Remove
+    Back
+    Retry
+    Close
+    Yes
+    No
+}
+
+struct Button {
+    text: String
+    action: Action
+    primary: bool
+    /// On the left edge, apart from the others.
+    left: bool
+}
+
+fn button(text: str, action: Action, primary: bool = false, left: bool = false) -> Button {
+    return Button { text: String(text), action: action, primary: primary, left: left }
+}
+
+struct View {
+    heading: String
+    body: String
+    /// Smaller text under the body, or the step while busy.
+    note: String
+    buttons: List<Button>
+    /// Steps are running: a progress bar and the step instead of buttons.
+    busy: bool
+    /// The running steps wait for this view's answer.
+    asking: bool
+}
+
+fn view(heading: str, body: str, note: own String, buttons: own List<Button>) -> View {
+    return View { heading: String(heading), body: String(body), note: note, buttons: buttons, busy: false, asking: false }
+}
+
+fn start_view(this: String, installed: String?) -> View {
+    if let old = installed {
+        if old == this {
+            return view("Cinder is installed", "", "Version {this}", [button("Remove", Action.AskRemove, left: true), button("Reinstall", Action.Install), button("Open Discord", Action.Open, primary: true)])
+        }
+        return view("Update Cinder", "Your plugins and settings stay in place.", "Version {old} to {this}", [button("Cancel", Action.Close), button("Update", Action.Install, primary: true)])
+    }
+    return view("Install Cinder", "", "Version {this}", [button("Cancel", Action.Close), button("Install", Action.Install, primary: true)])
+}
+
+fn busy_view(job: Job, updating: bool) -> View {
+    let heading = match job {
+        Job.Install => if updating { "Updating Cinder" } else { "Installing Cinder" },
+        Job.Open => "Opening Discord",
+        Job.Restart => "Restarting Discord",
+        Job.Remove => "Removing Cinder",
+    }
+    var v = view(heading, "", String(), [])
+    v.busy = true
+    return v
+}
+
+fn ask_view() -> View {
+    var v = view("Phoenix is running", "Discord has to restart to load Cinder.", String(), [button("Not now", Action.No), button("Close Phoenix", Action.Yes, primary: true)])
+    v.asking = true
+    return v
+}
+
+fn done_view(release: String, notes: List<String>, updated: bool) -> View {
+    var note = "Version {release}"
+    for n in notes {
+        note = "{note}. {n}"
+    }
+    return view(if updated { "Cinder updated" } else { "Cinder installed" }, "", note, [button("Done", Action.Close), button("Open Discord", Action.Open, primary: true)])
+}
+
+fn left_open_view() -> View {
+    return view("Discord is open without Cinder", "Discord has to restart to load Cinder.", String(), [button("Done", Action.Close), button("Restart Discord", Action.Restart, primary: true)])
+}
+
+fn remove_view() -> View {
+    return view("Remove Cinder", "Your plugins and settings stay in place.", String(), [button("Cancel", Action.Back), button("Remove", Action.Remove, primary: true)])
+}
+
+fn removed_view(found: bool, notes: List<String>) -> View {
+    let heading = if found { "Cinder removed" } else { "Cinder isn't installed" }
+    var note = String()
+    for n in notes {
+        note = if note.is_empty() { n.copy() } else { "{note} {n}" }
+    }
+    return view(heading, "", note, [button("Done", Action.Close, primary: true)])
+}
+
+fn error_view(job: Job, updating: bool, reason: own String) -> View {
+    let heading = match job {
+        Job.Install => if updating { "Couldn't update Cinder" } else { "Couldn't install Cinder" },
+        Job.Open => "Couldn't start Discord",
+        Job.Restart => "Couldn't start Discord",
+        Job.Remove => "Couldn't remove Cinder",
+    }
+    var v = view(heading, "", String(), [button("Close", Action.Close), button("Retry", Action.Retry, primary: true)])
+    v.body = sentence(reason)
+    return v
+}
+
+/// The text with a lowercase ASCII first letter made uppercase, as errors from std start in
+/// lowercase.
+fn sentence(s: own String) -> String {
+    var bytes = s.to_bytes()
+    if bytes.is_empty() or bytes[0] < 97 or bytes[0] > 122 {
+        return s
+    }
+    bytes[0] -= 32
+    return String.from_utf8(bytes) ?? s
+}
+
+// --- Theme ---------------------------------------------------------------------------------------
+
+struct Theme {
+    bg: u32
+    fg: u32
+}
+
+fn hex_digit(b: u8) -> u32? {
+    if b >= 48 and b <= 57 {
+        return some(u32(b - 48))
+    }
+    if b >= 97 and b <= 102 {
+        return some(u32(b - 87))
+    }
+    if b >= 65 and b <= 70 {
+        return some(u32(b - 55))
+    }
+    return none
+}
+
+/// A color written `"#rrggbb"`.
+fn parse_color(value: String) -> u32? {
+    let bytes = value.trim().trim_prefix("\"").trim_suffix("\"").trim_prefix("#").to_bytes()
+    if bytes.len() != 6 {
+        return none
+    }
+    var out: u32 = 0
+    for b in bytes {
+        let digit = hex_digit(b) else return none
+        out = (out << 4) | digit
+    }
+    return some(out)
+}
+
+/// White on near-black, or the Omarchy theme's colors where it has one.
+fn theme() -> Theme {
+    var t = Theme { bg: 0x101012, fg: 0xf4f4f5 }
+    let home = variable("HOME") else return t
+    let text = match fs.read_text("{home}/.local/state/omarchy/current/theme/colors.toml") {
+        ok(found) => found,
+        err(_) => none,
+    }
+    let colors = text else return t
+    for line in colors.lines() {
+        let parts = line.split("=")
+        if parts.len() != 2 {
+            continue
+        }
+        let key = parts[0].trim()
+        if let color = parse_color(parts[1].copy()) {
+            if key == "background" {
+                t.bg = color
+            } else if key == "foreground" {
+                t.fg = color
+            }
+        }
+    }
+    return t
+}
+
+// --- Text ----------------------------------------------------------------------------------------
+
+/// `text` broken into lines no wider than `width`, at most `most` of them.
+fn wrap(font: Font, text: String, size: f64, width: f64, most: usize) -> List<String> {
+    var lines = List<String>()
+    var line = String()
+    for word in text.split(" ") {
+        let joined = if line.is_empty() { word.copy() } else { "{line} {word}" }
+        if font.measure(joined, size) <= width {
+            line = joined
+            continue
+        }
+        if not line.is_empty() {
+            lines.push(line)
+            line = String()
+        }
+        // A word wider than a line, such as a path, breaks anywhere.
+        for c in word.chars() {
+            let longer = "{line}{c}"
+            if font.measure(longer, size) > width and not line.is_empty() {
+                lines.push(line)
+                line = "{c}"
+            } else {
+                line = longer
+            }
+        }
+    }
+    if not line.is_empty() {
+        lines.push(line)
+    }
+    if lines.len() > most {
+        var kept = List<String>()
+        for i in 0..most {
+            kept.push(lines[i].copy())
+        }
+        let last = kept.len() - 1
+        kept[last] = fit(font, "{kept[last]}…", size, width)
+        return kept
+    }
+    return lines
+}
+
+/// `text` cut at the end to fit in `width`, with an ellipsis where it was cut.
+fn fit(font: Font, text: String, size: f64, width: f64) -> String {
+    if font.measure(text, size) <= width {
+        return text.copy()
+    }
+    var chars = List<char>()
+    for c in text.trim_suffix("…").chars() {
+        chars.push(c)
+    }
+    while not chars.is_empty() {
+        _ = chars.pop()
+        var cut = String()
+        for c in chars {
+            cut = "{cut}{c}"
+        }
+        let candidate = "{cut.trim_end()}…"
+        if font.measure(candidate, size) <= width {
+            return candidate
+        }
+    }
+    return String("…")
+}
+
+// --- The window's state --------------------------------------------------------------------------
+
+struct Rect {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+impl Rect {
+    fn has(self, x: f64, y: f64) -> bool {
+        return x >= self.x0 and x < self.x1 and y >= self.y0 and y < self.y1
+    }
+}
+
+struct App {
+    regular: Font
+    semibold: Font
+    wordmark: Font
+    theme: Theme
+    version: String
+    view: View
+    job: Job
+    notes: List<String>
+    updates: Receiver<Update>
+    answers: Sender<bool>
+    workers: List<Thread>
+    running: bool
+    // An install over another version.
+    updating: bool
+    started: Instant
+    // The pointer, in logical pixels, and what it's over and pressed on.
+    px: f64
+    py: f64
+    hover: i64
+    pressed: i64
+    // The button Enter presses, and whether its ring shows, after Tab.
+    focus: i64
+    ring: bool
+    decorated: bool
+    drag: bool
+    quit: bool
+    // What's drawn but the progress bar, kept between frames.
+    stale: bool
+    shown: bool
+    base: Canvas
+    base_scale: f64
+}
+
+impl App {
+    fn new() -> App ! Error {
+        let regular = match Font.decode(REGULAR.to_list()) {
+            ok(f) => f,
+            err(reason) => fail reason,
+        }
+        let semibold = match Font.decode(SEMIBOLD.to_list()) {
+            ok(f) => f,
+            err(reason) => fail reason,
+        }
+        let wordmark = match Font.decode(WORDMARK.to_list()) {
+            ok(f) => f,
+            err(reason) => fail reason,
+        }
+        let this = version()
+        let first = start_view(this.copy(), installed_version())
+        let nobody = Receiver<bool>()
+        var app = App {
+            regular: regular,
+            semibold: semibold,
+            wordmark: wordmark,
+            theme: theme(),
+            version: this,
+            view: first,
+            job: Job.Install,
+            notes: [],
+            updates: Receiver<Update>(),
+            answers: nobody.sender(),
+            workers: [],
+            running: false,
+            updating: false,
+            started: unsafe { Instant.now() },
+            px: -1.0,
+            py: -1.0,
+            hover: NOTHING,
+            pressed: NOTHING,
+            focus: 0,
+            ring: false,
+            decorated: false,
+            drag: false,
+            quit: false,
+            stale: true,
+            shown: false,
+            base: Canvas.new(0, 0, 0),
+            base_scale: 0.0,
+        }
+        nobody.close()
+        app.focus = app.primary()
+        return app
+    }
+
+    fn mark(mut self) {
+        self.stale = true
+        self.shown = false
+    }
+
+    fn animating(self) -> bool {
+        return self.running and self.view.busy
+    }
+
+    fn primary(self) -> i64 {
+        for i in 0..self.view.buttons.len() {
+            if self.view.buttons[i].primary {
+                return i64.wrap(i)
+            }
+        }
+        return 0
+    }
+
+    fn set_view(mut self, v: own View) {
+        self.view = v
+        self.pressed = NOTHING
+        self.focus = self.primary()
+        self.hover = self.hit(self.px, self.py)
+        self.mark()
+    }
+
+    // --- Layout, in logical pixels ---
+
+    fn buttons(self) -> List<Rect> {
+        var widths = List<f64>()
+        var right = 0.0
+        for b in self.view.buttons {
+            let w = (self.semibold.measure(b.text, BUTTON_SIZE) + 40.0).ceil().max(BUTTON_WIDTH)
+            widths.push(w)
+            if not b.left {
+                right += w + BUTTON_GAP
+            }
+        }
+        let y0 = f64(HEIGHT) - MARGIN - BUTTON_HEIGHT
+        var x = f64(WIDTH) - MARGIN - (right - BUTTON_GAP)
+        var left = MARGIN
+        var out = List<Rect>()
+        for i in 0..widths.len() {
+            let w = widths[i]
+            if self.view.buttons[i].left {
+                out.push(Rect { x0: left, y0: y0, x1: left + w, y1: y0 + BUTTON_HEIGHT })
+                left += w + BUTTON_GAP
+            } else {
+                out.push(Rect { x0: x, y0: y0, x1: x + w, y1: y0 + BUTTON_HEIGHT })
+                x += w + BUTTON_GAP
+            }
+        }
+        return out
+    }
+
+    fn hit(self, x: f64, y: f64) -> i64 {
+        if x < 0.0 {
+            return NOTHING
+        }
+        if not self.decorated and close_box().has(x, y) {
+            return CLOSE
+        }
+        let rects = self.buttons()
+        for i in 0..rects.len() {
+            if rects[i].has(x, y) {
+                return i64.wrap(i)
+            }
+        }
+        return NOTHING
+    }
+
+    // --- Input ---
+
+    fn input(mut self, e: Input) {
+        match e {
+            Input.Move { x, y } => {
+                self.px = x
+                self.py = y
+                let over = self.hit(x, y)
+                if over != self.hover {
+                    self.hover = over
+                    self.mark()
+                }
+            },
+            Input.Leave => {
+                self.px = -1.0
+                self.py = -1.0
+                if self.hover != NOTHING {
+                    self.hover = NOTHING
+                    self.mark()
+                }
+            },
+            Input.Press { x, y } => {
+                let over = self.hit(x, y)
+                if over != NOTHING {
+                    self.pressed = over
+                    self.mark()
+                } else if not self.decorated and y < HEADER {
+                    self.drag = true
+                }
+            },
+            Input.Release { x, y } => {
+                let was = self.pressed
+                if was != NOTHING {
+                    self.pressed = NOTHING
+                    self.mark()
+                    if self.hit(x, y) == was {
+                        self.activate(was)
+                    }
+                }
+            },
+            Input.Key(Key.Enter) => {
+                if not self.view.buttons.is_empty() {
+                    let focus = self.focus
+                    self.activate(focus)
+                }
+            },
+            Input.Key(Key.Escape) => self.escape(),
+            Input.Key(Key.Tab) => self.move_focus(1),
+            Input.Key(Key.Back) => self.move_focus(-1),
+            Input.Close => self.close_request(),
+            Input.Redraw => self.mark(),
+        }
+    }
+
+    fn move_focus(mut self, by: i64) {
+        let n = i64.wrap(self.view.buttons.len())
+        if n == 0 {
+            return
+        }
+        self.focus = ((self.focus + by) % n + n) % n
+        self.ring = true
+        self.mark()
+    }
+
+    fn activate(mut self, target: i64) {
+        if target == CLOSE {
+            self.close_request()
+            return
+        }
+        let i = usize.wrap(target)
+        if i < self.view.buttons.len() {
+            let action = self.view.buttons[i].action
+            self.act(action)
+        }
+    }
+
+    /// Escape: the button that isn't the main one, or closing the window.
+    /// Escape goes back from the remove question, says no to the Phoenix question, and otherwise
+    /// closes the window.
+    fn escape(mut self) {
+        if self.view.busy {
+            return
+        }
+        var action = Action.Close
+        for b in self.view.buttons {
+            if b.action == Action.Back or b.action == Action.No {
+                action = b.action
+            }
+        }
+        self.act(action)
+    }
+
+    fn close_request(mut self) {
+        if self.view.asking {
+            self.act(Action.No)
+        } else if not self.running {
+            self.quit = true
+        }
+    }
+
+    fn act(mut self, action: Action) {
+        match action {
+            Action.Install => self.start(Job.Install),
+            Action.Open => self.start(Job.Open),
+            Action.Restart => self.start(Job.Restart),
+            Action.AskRemove => self.set_view(remove_view()),
+            Action.Remove => self.start(Job.Remove),
+            Action.Back => {
+                let first = start_view(self.version.copy(), installed_version())
+                self.set_view(first)
+            },
+            Action.Retry => {
+                let job = self.job
+                self.start(job)
+            },
+            Action.Close => self.quit = true,
+            Action.Yes => self.answer(true),
+            Action.No => self.answer(false),
+        }
+    }
+
+    fn answer(mut self, yes: bool) {
+        self.answers.send(yes)
+        var v = busy_view(self.job, self.updating)
+        if yes {
+            v.note = String("Closing Phoenix")
+        }
+        self.set_view(v)
+    }
+
+    // --- The worker ---
+
+    fn start(mut self, job: Job) {
+        let updates = Receiver<Update>()
+        let answers = Receiver<bool>()
+        self.answers = answers.sender()
+        let yes = match job {
+            Job.Restart => true,
+            _ => false,
+        }
+        let link = Link { out: updates.sender(), answers: answers, yes: yes }
+        let worker = unsafe { Thread.spawn(Worker { job: job, link: link }) }
+        self.workers.push(worker)
+        self.updates = updates
+        if job == Job.Install {
+            self.updating = if let old = installed_version() { old != self.version } else { false }
+        }
+        self.job = job
+        self.running = true
+        self.notes = []
+        self.started = unsafe { Instant.now() }
+        let busy = busy_view(job, self.updating)
+        self.set_view(busy)
+    }
+
+    fn finish(mut self) {
+        self.running = false
+        while let t = self.workers.pop() {
+            t.join()
+        }
+    }
+
+    /// Takes what the worker sent.
+    fn poll(mut self) {
+        while let u = self.updates.next() {
+            match u {
+                Update.Status(text) => {
+                    self.view.note = text
+                    self.mark()
+                },
+                Update.Note(text) => self.notes.push(text),
+                Update.Ask => self.set_view(ask_view()),
+                Update.Installed { release, open } => {
+                    self.finish()
+                    let next = if open { left_open_view() } else { done_view(release, self.notes.copy(), self.updating) }
+                    self.set_view(next)
+                },
+                Update.Opened(started) => {
+                    self.finish()
+                    if started {
+                        self.quit = true
+                    } else {
+                        self.set_view(left_open_view())
+                    }
+                },
+                Update.Removed(found) => {
+                    self.finish()
+                    let next = removed_view(found, self.notes.copy())
+                    self.set_view(next)
+                },
+                Update.Failed(reason) => {
+                    self.finish()
+                    let next = error_view(self.job, self.updating, reason)
+                    self.set_view(next)
+                },
+            }
+        }
+    }
+
+    // --- Drawing ---
+
+    /// The window's pixels at `scale` buffer pixels per logical pixel.
+    fn frame(mut self, scale: f64) -> Canvas {
+        if self.stale or scale != self.base_scale {
+            self.base = self.draw(scale)
+            self.base_scale = scale
+            self.stale = false
+        }
+        var c = Canvas { width: self.base.width, height: self.base.height, pixels: self.base.pixels.copy() }
+        if self.animating() {
+            self.draw_bar(mut c, scale)
+        }
+        return c
+    }
+
+    fn draw(self, s: f64) -> Canvas {
+        let bg = self.theme.bg
+        let fg = self.theme.fg
+        let width = usize.wrap(i64.round(f64(WIDTH) * s))
+        let height = usize.wrap(i64.round(f64(HEIGHT) * s))
+        var c = Canvas.new(width, height, bg)
+        let content = f64(WIDTH) - 2.0 * MARGIN
+
+        // The logo and the wordmark.
+        let n = usize.wrap(i64.round(LOGO_SIZE * s))
+        let mask = shrink(LOGO.to_list(), LOGO_PIXELS, n)
+        let logo_top = (HEADER - LOGO_SIZE) / 2.0 + 8.0
+        c.coverage(mask, n, n, px(MARGIN, s), px(logo_top, s), fg)
+        let word_mark = label(self.wordmark, String("Cinder"), 27.0 * s)
+        let mark_top = px(logo_top + LOGO_SIZE / 2.0, s) - (word_mark.mask.y + i64.wrap(word_mark.mask.height) / 2)
+        c.text(word_mark.mask, px(MARGIN + LOGO_SIZE + 9.0, s), mark_top, fg)
+
+        // The close button, when the system draws no title bar.
+        if not self.decorated {
+            let b = close_box()
+            if self.hover == CLOSE {
+                c.fill(px(b.x0, s), px(b.y0, s), px(b.x1, s), px(b.y1, s), fg, if self.pressed == CLOSE { 36 } else { 23 })
+            }
+            let cx = (b.x0 + b.x1) / 2.0 * s
+            let cy = (b.y0 + b.y1) / 2.0 * s
+            let r = 6.5 * s
+            c.line(cx - r, cy - r, cx + r, cy + r, 1.5 * s, fg)
+            c.line(cx - r, cy + r, cx + r, cy - r, 1.5 * s, fg)
+        }
+
+        // The heading, the body and the note.
+        let heading = label(self.semibold, fit(self.semibold, self.view.heading, HEADING_SIZE, content), HEADING_SIZE * s)
+        c.text(heading.mask, px(MARGIN, s), px(HEADING_TOP, s), fg)
+        var y = HEADING_TOP + 36.0
+        if not self.view.body.is_empty() {
+            for line in wrap(self.regular, self.view.body, BODY_SIZE, content, 4) {
+                let l = label(self.regular, line, BODY_SIZE * s)
+                c.text(l.mask, px(MARGIN, s), px(y, s), fg, 204)
+                y += BODY_LINE
+            }
+            y += 6.0
+        }
+        if self.view.busy {
+            let step = fit(self.regular, self.view.note, NOTE_SIZE, content)
+            let l = label(self.regular, step, NOTE_SIZE * s)
+            c.text(l.mask, px(MARGIN, s), px(bar_top() - 28.0, s), fg, 158)
+        } else if not self.view.note.is_empty() {
+            for line in wrap(self.regular, self.view.note, NOTE_SIZE, content, 3) {
+                let l = label(self.regular, line, NOTE_SIZE * s)
+                c.text(l.mask, px(MARGIN, s), px(y, s), fg, 158)
+                y += NOTE_LINE
+            }
+        }
+
+        // The buttons.
+        let rects = self.buttons()
+        for i in 0..rects.len() {
+            let primary = self.view.buttons[i].primary
+            let left = self.view.buttons[i].left
+            let r = rects[i]
+            let at = i64.wrap(i)
+            let x0 = px(r.x0, s)
+            let y0 = px(r.y0, s)
+            let x1 = px(r.x1, s)
+            let y1 = px(r.y1, s)
+            let over = self.hover == at
+            let down = over and self.pressed == at
+            var text_color = fg
+            if primary {
+                c.fill(x0, y0, x1, y1, fg, if down { 190 } else if over { 222 } else { 255 })
+                text_color = bg
+            } else if left {
+                if over {
+                    c.fill(x0, y0, x1, y1, fg, if down { 36 } else { 23 })
+                }
+            } else {
+                c.fill(x0, y0, x1, y1, fg, if down { 36 } else if over { 23 } else { 0 })
+                c.frame(x0, y0, x1, y1, px(1.0, s).max(1), fg, 61)
+            }
+            if self.ring and self.focus == at {
+                let gap = px(3.0, s)
+                c.frame(x0 - gap, y0 - gap, x1 + gap, y1 + gap, px(1.5, s).max(1), fg, 150)
+            }
+            let l = label(self.semibold, self.view.buttons[i].text, BUTTON_SIZE * s)
+            let tx = px((r.x0 + r.x1) / 2.0, s) - i64.round(l.width / 2.0)
+            // The middle of the capitals goes on the button's middle.
+            let ty = px((r.y0 + r.y1) / 2.0, s) + i64.round(CAP_HEIGHT * BUTTON_SIZE * s / 2.0) - l.ascent
+            c.text(l.mask, tx, ty, text_color, if left and not over { 190 } else { 255 })
+        }
+        return c
+    }
+
+    /// The progress bar: a part a third of its width sweeping across.
+    fn draw_bar(self, c: mut Canvas, s: f64) {
+        let fg = self.theme.fg
+        let x0 = px(MARGIN, s)
+        let x1 = px(f64(WIDTH) - MARGIN, s)
+        let y0 = px(bar_top(), s)
+        let y1 = y0 + px(BAR_HEIGHT, s).max(2)
+        c.fill(x0, y0, x1, y1, fg, 28)
+        let ms = unsafe { Instant.now() }.nanos_since(self.started) / 1000000
+        let t = f64(u32.wrap(ms % 1400)) / 1400.0
+        let span = f64(i32.wrap(x1 - x0))
+        let part = span / 3.0
+        let at = f64(i32.wrap(x0)) - part + t * (span + part)
+        c.fill(i64.round(at).max(x0), y0, i64.round(at + part).min(x1), y1, fg)
+    }
+}
+
+/// A logical length in buffer pixels.
+fn px(v: f64, s: f64) -> i64 {
+    return i64.round(v * s)
+}
+
+/// The drawn close button, when the system draws no title bar.
+fn close_box() -> Rect {
+    let w = f64(WIDTH)
+    return Rect { x0: w - 58.0, y0: 22.0, x1: w - 22.0, y1: 58.0 }
+}
+
+/// Where the progress bar is, in the middle of where the buttons go.
+fn bar_top() -> f64 {
+    return f64(HEIGHT) - MARGIN - BUTTON_HEIGHT / 2.0 - BAR_HEIGHT / 2.0
+}
+
+@test
+fn reads_theme_colors() {
+    assert(parse_color(String(" \"#1a2B3c\"")) == some(0x1a2b3c))
+    assert(parse_color(String("#12345")) == none and parse_color(String("#12345g")) == none)
+}
+
+@test
+fn starts_errors_with_a_capital() {
+    assert(sentence(String("permission denied")) == "Permission denied")
+    assert(sentence(String("Already there")) == "Already there")
+    assert(sentence(String()) == "")
+}
+
+@test
+fn wraps_to_the_width() ! Error {
+    let font = try Font.decode(REGULAR.to_list())
+    let lines = wrap(font, String("The quick brown fox jumps over the lazy dog and keeps on running"), 15.0, 160.0, 9)
+    assert(lines.len() > 1)
+    for line in lines {
+        assert(font.measure(line, 15.0) <= 160.0)
+    }
+    let path = wrap(font, String("/a/very/long/path/that/has/no/spaces/at/all/in/it/anywhere"), 15.0, 120.0, 2)
+    assert(path.len() == 2 and path[1].ends_with("…"))
+    assert(font.measure(path[1], 15.0) <= 120.0)
+}
+
+@test
+fn picks_the_first_screen() {
+    assert(start_view(String("1.1"), none).heading == "Install Cinder")
+    assert(start_view(String("1.1"), some(String("1.0"))).heading == "Update Cinder")
+    assert(start_view(String("1.1"), some(String("1.1"))).heading == "Cinder is installed")
+}

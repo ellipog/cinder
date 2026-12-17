@@ -1,0 +1,26 @@
+name = "relative_time"
+version = "1.0.0"
+description = "Copies Discord's relative timestamp for when a message, user, channel or server was made."
+authors = ["Cinder"]
+abi = 2
+permissions = []
+
+[[menu]]
+target = "message"
+label = "Copy relative time"
+export = "relative_time"
+
+[[menu]]
+target = "user"
+label = "Copy relative time"
+export = "relative_time"
+
+[[menu]]
+target = "channel"
+label = "Copy relative time"
+export = "relative_time"
+
+[[menu]]
+target = "server"
+label = "Copy relative time"
+export = "relative_time"

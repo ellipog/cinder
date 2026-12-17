@@ -1,0 +1,53 @@
+module tools.tile_sheet
+
+// Writes every plugin tile (native/tile_art.calx) to one SVG sheet, a
+// letter per row and a look per column, then the tiles a few plugin names
+// get, for checking the letters by eye: `calx run tools/tile_sheet.calx --
+// OUT.svg`, then `rsvg-convert OUT.svg -o OUT.png`.
+import native.tile_art.{LOOKS, tile_look, tile_letter, tile_svg}
+import std.env.{args}
+import std.fs.{write_text}
+
+fn inner(svg: String, x: f32, y: f32, size: f32) -> String {
+    let body = svg.replace("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'>", "")
+    return "<svg x='{x}' y='{y}' width='{size}' height='{size}' viewBox='0 0 100 100'>{body}"
+}
+
+fn main() ! String {
+    let argv = args()
+    if argv.len() < 1 {
+        fail "usage: tile_sheet OUT.svg"
+    }
+    let letters = "abcdefghijklmnopqrstuvwxyz-"
+    let size: f32 = 64.0
+    let gap: f32 = 12.0
+    let cols = 9
+    let names = ["LinkPeek", "Pinboard", "QuietMode", "Recorder", "Timestamps", "media_codecs", "Translate", "MessageLogger", "ShowHiddenChannels", "BetterFolders", "GameActivity", "voice_tools", "Zen", "Ox", "Wordle", "Fake Nitro", "Spotify Controls", "Jumbo"]
+    var parts: List<String> = []
+    var i = 0
+    for c in letters.chars() {
+        let col = i % cols
+        let row = i / cols
+        for look in 0u8..LOOKS {
+            let x = gap + f32.nearest(col) * (f32(LOOKS) * (size + 6.0) + gap * 2.0) + f32(look) * (size + 6.0)
+            let y = gap + f32.nearest(row) * (size + gap)
+            parts.push(inner(tile_svg("{c}", look), x, y, size))
+        }
+        i += 1
+    }
+    let top: f32 = gap + 3.0 * (size + gap) + 24.0
+    for (j, n) in names.enumerate() {
+        let x = gap + f32.nearest(j % 9) * 200.0
+        let y = top + f32.nearest(j / 9) * 64.0
+        parts.push(inner(tile_svg(tile_letter(String(n)), tile_look(String(n))), x, y, 40.0))
+        parts.push("<text x='{x + 52.0}' y='{y + 25.0}' font-family='sans-serif' font-size='15' fill='#060607'>{n}</text>")
+    }
+    let w = gap * 2.0 + f32.nearest(cols) * (f32(LOOKS) * (size + 6.0) + gap * 2.0)
+    let h = top + 2.0 * 64.0 + gap
+    let sheet = "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'><rect width='{w}' height='{h}' fill='#fbfbfb'/>{parts.join("")}</svg>"
+    match write_text(argv[0], sheet) {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+    return
+}

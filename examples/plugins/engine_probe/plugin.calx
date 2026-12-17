@@ -1,0 +1,212 @@
+module examples.plugins.engine_probe.plugin
+
+// A native plugin that watches Phoenix call its media engine. It finds
+// Phoenix's wrapper for each engine method by the text the wrapper panics
+// with, hooks it, logs the first calls' arguments and results to Cinder's
+// log, and changes one result: the engine's answer to whether it can put a
+// background behind the camera, so Settings > Voice & Video > Camera shows
+// no Video Background choices. docs/plugins/native.md walks through it.
+
+import sdk_native.{Api, Call, GO_ON, Hooks, Locator, callback, read_u64, rust_str, watcher, write_at, write_u64}
+import std.thread.{Task}
+
+extern "C" {
+    fn malloc(n: u64) -> u64
+}
+
+/// The engine methods it watches. Each one's wrapper in Phoenix holds the
+/// text "the engine library's NAME panicked: ".
+fn methods() -> List<String> {
+    return ["supports_video", "supports_desktop_capture", "supports_video_background_filter", "hardware_caps", "hw_caps_host", "wait_video_encoders", "wait_video_decoders", "codecs", "gpu_stats"]
+}
+
+/// The method whose answer it changes. Its wrapper returns a bool in the low
+/// byte of rax; the rest of rax is whatever was there.
+const CHANGED: str = "supports_video_background_filter"
+
+/// How many calls of each method it logs.
+const SHOWN: u64 = 3
+
+// What a hook's callbacks share, in plain memory so any thread reads it: the
+// API table, the method's name (address, length), how many calls it saw, and
+// whether to change its answer.
+const W_TABLE: u64 = 0
+const W_NAME: u64 = 8
+const W_LEN: u64 = 16
+const W_CALLS: u64 = 24
+const W_CHANGE: u64 = 32
+const W_WORDS: u64 = 40
+
+fn watch(api: Api, name: String) -> u64 {
+    let b = name.to_bytes()
+    let w = unsafe { malloc(W_WORDS + u64(b.len())) }
+    if w == 0 {
+        return 0
+    }
+    write_u64(w + W_TABLE, api.table)
+    write_u64(w + W_NAME, w + W_WORDS)
+    write_u64(w + W_LEN, u64(b.len()))
+    write_u64(w + W_CALLS, 0)
+    write_u64(w + W_CHANGE, if name == CHANGED { 1 } else { 0 })
+    write_at(w + W_WORDS, b)
+    return w
+}
+
+fn method_of(w: u64) -> String {
+    return rust_str(read_u64(w + W_NAME), read_u64(w + W_LEN))
+}
+
+@export_c("engine_probe_before", on_panic: 0)
+fn before(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    let w = c.user()
+    let n = read_u64(w + W_CALLS) + 1
+    write_u64(w + W_CALLS, n)
+    if n <= SHOWN {
+        let api = Api { table: read_u64(w + W_TABLE) }
+        api.log("{method_of(w)} call {n}: rdi={c.arg(0):x} rsi={c.arg(1):x} rdx={c.arg(2):x} rcx={c.arg(3):x}")
+    }
+    return GO_ON
+}
+
+@export_c("engine_probe_after", on_panic: 0)
+fn after(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    let w = c.user()
+    let shown = read_u64(w + W_CALLS) <= SHOWN
+    let api = Api { table: read_u64(w + W_TABLE) }
+    if read_u64(w + W_CHANGE) == 1 {
+        let was = c.ret() & 0xFF
+        c.set_ret(c.ret() & ~0xFF)
+        if shown {
+            api.log("{method_of(w)} answered {was == 1}, changed to false")
+        }
+    } else if shown {
+        api.log("{method_of(w)} gave rax={c.ret():x}")
+    }
+    return GO_ON
+}
+
+/// Finds the wrapper for `name`: the function that loads its panic text.
+/// Rust keeps this text with its length in the byte before, and the code
+/// loads that byte's address.
+fn wrapper(loc: mut Locator, name: String) -> u64 ! String {
+    let key = "engine_{name}"
+    if let at = loc.cached(key.copy()) {
+        return at
+    }
+    for s in try loc.strings("the engine library's {name} panicked: ") {
+        for r in try loc.refs(s - 1) {
+            if let f = try loc.function(r) {
+                // A long function is a caller the wrapper was inlined into.
+                if f.1 - f.0 <= 1024 {
+                    try loc.keep(key, f.0)
+                    return f.0
+                }
+            }
+        }
+    }
+    return 0
+}
+
+/// Locating reads Phoenix's file, so it runs on its own thread rather than
+/// holding up Discord's start.
+struct Probe {
+    table: u64
+}
+
+impl Task for Probe {
+    fn run(own self) {
+        let api = Api { table: self.table }
+        var loc = Locator.main(api)
+        var hooked = 0
+        for name in methods() {
+            let f = match wrapper(mut loc, name.copy()) {
+                ok(a) => a,
+                err(e) => {
+                    api.log("{name}: {e}")
+                    0
+                },
+            }
+            if f == 0 {
+                api.log("{name}: no wrapper in this build")
+                continue
+            }
+            var h = Hooks.new()
+            h.before = callback(before)
+            h.after = callback(after)
+            h.user = watch(api, name.copy())
+            match api.hook(f, h) {
+                ok(_) => hooked += 1,
+                err(e) => api.log("{name}: {e}"),
+            }
+        }
+        loc.close()
+        api.log("watching {hooked} engine methods")
+    }
+}
+
+/// The engine's own library loads after Phoenix starts. Inside it, the
+/// encoder and decoder probes are the functions whose panic locations name
+/// this source file.
+const CORE: str = "libdiscord_media_core.so"
+const PROBE_FILE: str = "video-encoders/src/probe.rs"
+
+/// Hooks the probe functions in the media core loaded at `base` from `path`.
+struct CoreProbe {
+    table: u64
+    base: u64
+    path: String
+}
+
+impl Task for CoreProbe {
+    fn run(own self) {
+        let api = Api { table: self.table }
+        var loc = Locator.at(api, "media_core", self.path.copy(), self.base)
+        let found = match loc.functions_at(PROBE_FILE) {
+            ok(fs) => fs,
+            err(e) => {
+                api.log("{PROBE_FILE}: {e}")
+                []
+            },
+        }
+        loc.close()
+        var hooked = 0
+        for f in found {
+            var h = Hooks.new()
+            h.before = callback(before)
+            h.after = callback(after)
+            h.user = watch(api, "{PROBE_FILE} fn 0x{f - self.base:x}")
+            match api.hook(f, h) {
+                ok(_) => hooked += 1,
+                err(e) => api.log("{PROBE_FILE} fn 0x{f - self.base:x}: {e}"),
+            }
+        }
+        api.log("watching {hooked} of {found.len()} functions in {PROBE_FILE}")
+    }
+}
+
+/// Called when the media core loads, with the loader's lock held: it only
+/// starts a thread, since locating reads the library's file.
+@export_c("engine_probe_loaded", on_panic: 0)
+fn core_loaded(data: u64, base: u64, path_ptr: u64, path_len: u64) -> i32 {
+    let path = rust_str(path_ptr, path_len)
+    _ = unsafe { Thread.spawn(CoreProbe { table: data, base: base, path: path }) }
+    return 0
+}
+
+@export_c("cinder_native_v1", on_panic: -1)
+fn start(table: u64) -> i32 {
+    let api = match Api.from(table) {
+        ok(a) => a,
+        err(_) => return -1,
+    }
+    api.log("build {api.build_id()}, Phoenix at 0x{api.base():x}")
+    _ = unsafe { Thread.spawn(Probe { table: table }) }
+    if not api.on_module(CORE, watcher(core_loaded), table) {
+        api.log("cannot watch for {CORE}")
+    }
+    return 0
+}

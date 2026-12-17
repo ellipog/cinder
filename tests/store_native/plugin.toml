@@ -1,0 +1,11 @@
+name = "store_fixture"
+version = "0.1.0"
+description = "A native plugin tests/registry.calx publishes to a test registry."
+authors = ["Cinder"]
+abi = 3
+trust = "native"
+
+[build]
+c = ["fixture.c"]
+link = "store_fixture"
+pkg_config = ["zlib"]

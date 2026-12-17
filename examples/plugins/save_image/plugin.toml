@@ -1,0 +1,8 @@
+name = "save_image"
+version = "1.0.0"
+description = "Adds Save image to the menu of an image in a message."
+authors = ["Cinder"]
+abi = 3
+trust = "wasm"
+permissions = ["ui.mount", "ui.toast", "files.save"]
+points = ["menu.image"]

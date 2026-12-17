@@ -1,0 +1,49 @@
+module plugins.keep_calls.plugin
+
+// Keeps you in a DM or group DM call when Discord would leave it for you
+// after three minutes alone in it: it drops every `calls.idle_disconnect`
+// (docs/plugins/voice.md), so Discord's check finds you not alone. You stay
+// until you leave yourself. See README.md. Build it with
+// `calx build --target wasm32 -o keep_calls.wasm plugins/keep_calls/plugin.calx`.
+
+import std.json.{Json, parse}
+import sdk.{DROP, KEEP, event, info, set_state, state, subscribe, warn}
+
+const POINT: str = "calls.idle_disconnect"
+/// The state slot with the last call it kept, so the log says each once.
+const LAST: i32 = 0
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    if let err(why) = subscribe(String(POINT)) {
+        warn("not subscribed to {POINT}: {why}")
+    }
+    return 0
+}
+
+@export_c("cinder_filter")
+fn on_filter(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if e.name != POINT {
+        return KEEP
+    }
+    let channel = channel_of(e.data())
+    if channel != 0 and channel != state(LAST) {
+        set_state(LAST, channel)
+        info("kept call {channel} going")
+    }
+    return DROP
+}
+
+/// The call's channel id from a `calls.idle_disconnect` payload, or 0.
+pub fn channel_of(payload: Json) -> i64 {
+    let text = (payload.get("channel_id") ?? Json.Null).as_str() ?? String()
+    return i64.parse(text) ?? 0
+}
+
+@test
+fn reads_the_channel() {
+    assert(channel_of(parse(#"{"channel_id":"1100000000000000001"}"#)!) == 1100000000000000001)
+    assert(channel_of(parse(#"{"channel_id":"x"}"#)!) == 0)
+    assert(channel_of(parse("\{\}")!) == 0)
+}

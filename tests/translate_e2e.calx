@@ -1,0 +1,674 @@
+module tests.translate_e2e
+
+// The Translate example end to end: examples/plugins/translate, built to
+// build/translate.wasm, runs in the plugin host as it does inside Discord.
+// The test plays the network area, with gateway events and HTTP payloads
+// through bus.filter and discord.request answered here, and the UI area.
+// A fake LibreTranslate on 127.0.0.1 translates from a small dictionary,
+// so nothing leaves the machine. Run it with `make test-translate`, which
+// gives it an empty CINDER_CONFIG folder and CINDER_WASMTIME.
+
+import std.env.{variable}
+import std.fs
+import std.http.server.{Response, Server}
+import std.json.{Json, parse}
+import std.thread.{Task, sleep}
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir}
+import native.host
+import native.ui_tree
+
+const PLUGIN: str = "translate"
+/// A conversation with someone who writes Norwegian.
+const CHAT: str = "1100000000000000001"
+/// With someone who writes German.
+const OTHER: str = "1100000000000000002"
+/// A conversation that isn't translated.
+const QUIET: str = "1100000000000000003"
+/// One Discord gives no messages for.
+const FOURTH: str = "1100000000000000004"
+const API: str = "https://discord.com/api/v9"
+const ACCESSORY: str = "ui.message_accessory"
+
+const M1: str = "1200000000000000001"
+const M2: str = "1200000000000000002"
+const M3: str = "1200000000000000003"
+const M4: str = "1200000000000000004"
+const M5: str = "1200000000000000005"
+const M6: str = "1200000000000000006"
+const M7: str = "1200000000000000007"
+const M8: str = "1200000000000000008"
+const M9: str = "1200000000000000009"
+const M10: str = "1200000000000000010"
+
+fn text_of(j: Json, key: String) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? ""
+}
+
+fn json_of(text: String) -> Json {
+    return match parse(text) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn sleep_ms(ms: u64) {
+    unsafe { sleep(ms * 1000000) }
+}
+
+fn path(name: String) -> String {
+    return "{config_dir()}/{name}"
+}
+
+fn lines(name: String) -> List<String> {
+    return match fs.read_text(path(name)) {
+        ok(some(t)) => t.lines(),
+        _ => [],
+    }
+}
+
+fn record_line(name: String, line: String) -> Reply {
+    if let err(e) = fs.append_text(path(name), "{line}\n") {
+        return Reply.Failed("{e}")
+    }
+    return Reply.Done("\{\}")
+}
+
+fn touch(name: String) {
+    if let err(e) = fs.write_text(path(name), String()) {
+        println("couldn't make {name}: {e}")
+    }
+}
+
+fn clear(name: String) {
+    if let err(e) = fs.remove_file(path(name)) {
+        println("couldn't remove {name}: {e}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A fake LibreTranslate. Each request's body goes in `libre`, a line each,
+// before it's answered. While the file `down` is there it answers 503, and
+// while `slow` is there it waits a second and a half first. It stops when
+// `stop` is there.
+
+const NB: [str; 7] = ["hei verden", "god morgen", "hvordan går det?", "takk for sist", "jeg kommer snart", "se her", "god natt"]
+const EN: [str; 7] = ["hello world", "good morning", "how are you?", "thanks for last time", "I am coming soon", "look here", "good night"]
+
+fn detect(t: String) -> String {
+    for p in NB {
+        if t.contains(p) {
+            return String("nb")
+        }
+    }
+    if t.contains("guten Morgen") {
+        return String("de")
+    }
+    return String("en")
+}
+
+fn translated(t: String, from: String, to: String) -> String {
+    var out = t.copy()
+    if from == to {
+        return out
+    }
+    if from == "de" and to == "en" {
+        return out.replace("guten Morgen", "good morning")
+    }
+    if from == "nb" and to == "en" {
+        for i in 0..NB.len() {
+            out = out.replace(NB[i], EN[i])
+        }
+        return out
+    }
+    if from == "en" and to == "nb" {
+        for i in 0..EN.len() {
+            out = out.replace(EN[i], NB[i])
+        }
+        return out
+    }
+    return "[{to}] {t}"
+}
+
+fn libre_answer(body: String) -> Response {
+    let j = json_of(body)
+    let source = text_of(j, "source")
+    let target = text_of(j, "target")
+    var q = List<String>()
+    if let Json.Array(items) = j.get("q") ?? Json.Null {
+        for x in items {
+            q.push(x.as_str() ?? "")
+        }
+    }
+    if q.is_empty() or target.is_empty() or text_of(j, "format") != "text" {
+        return Response.new(400, "application/json", #"{"error":"Invalid request"}"#.to_bytes())
+    }
+    var texts = List<Json>()
+    var langs = List<String>()
+    for t in q {
+        let lang = if source == "auto" { detect(t) } else { source.copy() }
+        texts.push(Json.Str(translated(t, lang, target)))
+        langs.push(#"{"confidence":90.0,"language":"#{lang}"}"#)
+    }
+    if source != "auto" {
+        return Response.json(#"{"translatedText":#{Json.Array(texts)}}"#)
+    }
+    return Response.json(#"{"detectedLanguage":[#{langs.join(",")}],"translatedText":#{Json.Array(texts)}}"#)
+}
+
+struct Libre {
+    url: Sender<String>
+}
+
+impl Task for Libre {
+    fn run(own self) {
+        var server = match Server.listen(0) {
+            ok(s) => s,
+            err(_) => {
+                self.url.send(String())
+                return
+            },
+        }
+        server.log = false
+        self.url.send(server.url())
+        for _ in 0..6000 {
+            if fs.exists(path("stop")) {
+                break
+            }
+            let req = server.next(50) else continue
+            let body = req.text() ?? String()
+            if let err(e) = fs.append_text(path("libre"), "{body}\n") {
+                println("couldn't keep a request: {e}")
+            }
+            if fs.exists(path("slow")) {
+                sleep_ms(1500)
+            }
+            let res = if req.method != "POST" or req.path != "/translate" {
+                Response.error(404)
+            } else if fs.exists(path("down")) {
+                Response.new(503, "application/json", #"{"error":"down for the test"}"#.to_bytes())
+            } else {
+                libre_answer(body)
+            }
+            server.respond(req, res)
+        }
+        server.shutdown(1000)
+    }
+}
+
+/// What the plugin asked LibreTranslate: each request as
+/// `source>target: text | text`.
+fn asked() -> List<String> {
+    var out = List<String>()
+    for l in lines("libre") {
+        let j = json_of(l)
+        var q = List<String>()
+        if let Json.Array(items) = j.get("q") ?? Json.Null {
+            for x in items {
+                q.push(x.as_str() ?? "")
+            }
+        }
+        out.push("{text_of(j, "source")}>{text_of(j, "target")}: {q.join(" | ")}")
+    }
+    return out
+}
+
+/// Waits up to `ms` for the `n`th request to LibreTranslate, and gives it.
+fn nth_asked(n: usize, ms: u64) -> String {
+    for _ in 0..ms / 10 {
+        let all = asked()
+        if all.len() >= n {
+            return all[n - 1].copy()
+        }
+        sleep_ms(10)
+    }
+    return String()
+}
+
+// ---------------------------------------------------------------------------
+// The network area: Discord's messages, and discord.request.
+
+fn message(id: str, channel: str, content: str, author: str) -> String {
+    return #"{"id":"#{id}","channel_id":"#{channel}","content":#{Json.Str(String(content))},"author":{"id":"1100000000000000050","username":"#{author}","global_name":"#{author}"}}"#
+}
+
+/// The last messages of CHAT, newest first, as Discord's API gives them.
+fn chat_history() -> String {
+    return "[{message(M3, CHAT, "hello there friend", "Kari")},{message(M2, CHAT, "<@1100000000000000050> god morgen 👋", "Ola")},{message(M1, CHAT, "hei verden", "Ola")}]"
+}
+
+/// `discord.request` as the network area gives it: plugins that filter
+/// Discord's requests see each call too, and can hold it back. Each call
+/// goes in `discord` with whether it was held back.
+fn fake_discord(c: Call) -> Reply {
+    let req = json_of(c.json.copy())
+    let method = text_of(req, "method")
+    let p = text_of(req, "path")
+    var held = false
+    if bus.wants("http.request") {
+        let given = req.get("json") ?? Json.Null
+        let body = if given.is_null() { Json.Null } else { Json.Str("{given}") }
+        held = bus.filter("http.request", #"{"method":#{Json.Str(method.copy())},"url":#{Json.Str("{API}{p}")},"headers":{},"body":#{body},"body_size":0}"#) == none
+    }
+    let line = #"{"held":#{held},"call":#{c.json}}"#
+    if let err(e) = fs.append_text(path("discord"), "{line}\n") {
+        return Reply.Failed("{e}")
+    }
+    if held {
+        return Reply.Failed("cancelled by a plugin")
+    }
+    let query = req.get("query") ?? Json.Null
+    var json = String("\{\}")
+    if method == "GET" and p == "/channels/{CHAT}/messages" {
+        json = chat_history()
+    } else if method == "GET" and p == "/channels/{OTHER}/messages" {
+        json = "[{message(M5, OTHER, "guten Morgen", "Hans")}]"
+    } else if method == "GET" and p == "/channels/{QUIET}/messages" and text_of(query, "around") == M9 {
+        json = "[{message(M9, QUIET, "god natt", "Ola")}]"
+    } else if method == "POST" or method == "PATCH" {
+        json = "\{\"id\":\"{M7}\",\"content\":{(req.get("json") ?? Json.Null).get("content") ?? Json.Null}\}"
+    } else {
+        return Reply.Done(#"{"status":404,"headers":{},"json":{"message":"Unknown Channel"}}"#)
+    }
+    return Reply.Done(#"{"status":200,"headers":{},"json":#{json}}"#)
+}
+
+/// The `n`th call to discord.request, waiting up to `ms` for it.
+fn nth_call(n: usize, ms: u64) -> Json {
+    for _ in 0..ms / 10 {
+        let all = lines("discord")
+        if all.len() >= n {
+            return json_of(all[n - 1].copy())
+        }
+        sleep_ms(10)
+    }
+    return Json.Null
+}
+
+/// Waits up to `ms` for a call to discord.request that sends `content` with
+/// `method` to `p`, and gives the call.
+fn call_to(method: str, p: String, content: str, ms: u64) -> Json {
+    for _ in 0..ms / 10 {
+        for l in lines("discord") {
+            let call = json_of(l).get("call") ?? Json.Null
+            if text_of(call, "method") == method and text_of(call, "path") == p and text_of(call.get("json") ?? Json.Null, "content") == content {
+                return call
+            }
+        }
+        sleep_ms(10)
+    }
+    return Json.Null
+}
+
+fn gateway(t: str, d: String) -> Json {
+    let payload = #"{"t":"#{t}","s":42,"op":0,"d":#{d}}"#
+    let out = bus.filter("gateway.receive.{t}", payload) ?? String()
+    return json_of(out).get("d") ?? Json.Null
+}
+
+/// Discord's answer to `GET url`, after the plugin.
+fn loaded(url: String, body: String) -> Json {
+    let answer = #"{"url":"#{url}","method":"GET","status":200,"body":#{Json.Str(body.copy())}}"#
+    let out = bus.filter("http.response", answer) ?? String()
+    return json_of(text_of(json_of(out), "body"))
+}
+
+/// A request Discord makes, after the plugin: none if it was cancelled,
+/// otherwise its body.
+fn sent(method: str, url: String, body: String) -> Json? {
+    let request = #"{"method":"#{method}","url":"#{url}","headers":{"Content-Type":"application/json"},"body":#{Json.Str(body.copy())},"body_size":#{body.len()}}"#
+    let out = bus.filter("http.request", request) else return none
+    return some(json_of(text_of(json_of(out), "body")))
+}
+
+// ---------------------------------------------------------------------------
+// The UI area.
+
+fn ui_update(c: Call) -> Reply {
+    return record_line("updates", c.json.copy())
+}
+
+fn ui_toast(c: Call) -> Reply {
+    return record_line("toasts", c.json.copy())
+}
+
+fn context(channel: str, id: str) -> String {
+    return #"{"message_id":"#{id}","channel_id":"#{channel}"}"#
+}
+
+/// The menu items the plugin adds at `point`, as `label|checked|handler`.
+fn menu_items(point: str, ctx: String) -> List<String> ! String {
+    let all = bus.contributions(point, ctx)
+    if all.len() != 1 {
+        fail "{all.len()} contributions at {point}"
+    }
+    _ = try ui_tree.read_contribution(point, all[0].tree.copy())
+    var out = List<String>()
+    if let Json.Array(list) = json_of(all[0].tree.copy()) {
+        for n in list {
+            let c = n.get("checked") ?? Json.Null
+            let mark = if c.is_null() { "" } else if c.as_bool() ?? false { "on" } else { "off" }
+            out.push("{text_of(n, "label")}|{mark}|{text_of(n, "on_click")}")
+        }
+    }
+    return out
+}
+
+/// What the plugin shows under a message, checked as Cinder reads it.
+fn accessory(channel: str, id: str) -> String ! String {
+    let all = bus.contributions(ACCESSORY, context(channel, id))
+    if all.is_empty() {
+        return String()
+    }
+    _ = try ui_tree.read_contribution(ACCESSORY, all[0].tree.copy())
+    return all[0].tree.copy()
+}
+
+/// Uses a UI element, and gives the plugin's answer, checked as Cinder
+/// reads it.
+fn act(point: str, handler: String, ctx: String, value: String) -> String ! String {
+    let event = #"{"point":"#{point}","instance":"0","context":#{ctx},"key":"0","event":"click","value":#{value}}"#
+    let answer = bus.ui_event(PLUGIN, handler, event) ?? String()
+    _ = try ui_tree.read_reply(point, answer.copy())
+    return answer
+}
+
+fn toast_of(answer: String) -> String {
+    return text_of(json_of(answer).get("toast") ?? Json.Null, "text")
+}
+
+/// Waits up to `ms` for a `ui.update` under message `id` that has
+/// `needle`, and gives its tree, checked as Cinder reads it.
+fn update_for(id: str, needle: String, ms: u64) -> String ! String {
+    for _ in 0..ms / 10 {
+        for l in lines("updates") {
+            let j = json_of(l)
+            let tree = "{j.get("tree") ?? Json.Null}"
+            if text_of(j, "point") == ACCESSORY and text_of(j, "instance") == id and tree.contains(needle) {
+                _ = try ui_tree.read_contribution(ACCESSORY, tree.copy())
+                return tree
+            }
+        }
+        sleep_ms(10)
+    }
+    return String()
+}
+
+/// Waits up to `ms` for the `n`th toast, and gives its text.
+fn nth_toast(n: usize, ms: u64) -> String {
+    for _ in 0..ms / 10 {
+        let all = lines("toasts")
+        if all.len() >= n {
+            return text_of(json_of(all[n - 1].copy()), "text")
+        }
+        sleep_ms(10)
+    }
+    return String()
+}
+
+/// Waits up to `ms` for the plugin's settings page to have `needle`.
+fn page_has(needle: str, ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        for c in bus.contributions("ui.settings", #"{"instance":"translate"}"#) {
+            if c.tree.contains(needle) {
+                return true
+            }
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+/// Waits up to `ms` for the plugin to be subscribed to `point`, or not.
+fn wants(point: str, want: bool, ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if bus.wants(point) == want {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+fn set(key: str, value: String) ! String {
+    _ = try bus.call("settings.set", #"{"plugin":"#{PLUGIN}","key":"#{key}","value":#{value}}"#)
+}
+
+fn install() ! String {
+    let plugins = "{config_dir()}/plugins"
+    if let err(e) = fs.make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("examples/plugins/translate/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("build/translate.wasm", "{plugins}/{PLUGIN}.wasm") {
+        fail "build/translate.wasm: {e}"
+    }
+}
+
+fn options() -> host.Options {
+    return host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{config_dir()}/logs", persist: false, only: [PLUGIN], dev: false }
+}
+
+// ---------------------------------------------------------------------------
+
+@test
+fn translates_both_ways() ! String {
+    if variable("CINDER_CONFIG") == none {
+        fail "run it with make test-translate, which sets CINDER_CONFIG"
+    }
+    try install()
+    var urls = Receiver<String>()
+    let libre = unsafe { Thread.spawn(Libre { url: urls.sender() }) }
+    let server = (urls.wait() ?? String()).trim_suffix("/").copy()
+    assert(server.starts_with("http://127.0.0.1:"))
+
+    // What the network and UI areas offer and provide inside Discord.
+    assert(bus.offer("gateway.receive.*", "gateway.intercept"))
+    assert(bus.offer("http.request", "http.intercept"))
+    assert(bus.offer("http.response", "http.intercept"))
+    assert(bus.offer("menu.*", "ui.mount"))
+    assert(bus.offer("ui.*", "ui.mount"))
+    assert(bus.provide("discord.request", "discord.request", fake_discord))
+    assert(bus.provide("ui.update", "ui.mount", ui_update))
+    assert(bus.provide("ui.toast", "ui.toast", ui_toast))
+
+    let h = host.start(options())
+    assert(h.started == [PLUGIN] and h.problems.is_empty())
+    assert(wants("menu.message", true, 10000))
+    // No conversation is translated yet, so Discord's traffic isn't filtered.
+    assert(not bus.wants("gateway.receive.MESSAGE_CREATE") and not bus.wants("http.response") and not bus.wants("http.request"))
+    try set("server", "{Json.Str(server.copy())}")
+
+    // The message menu: both switches off, and Translate message.
+    let m1 = context(CHAT, M1)
+    assert(try menu_items("menu.message", m1.copy()) == ["Translate conversation|off|conv_on", "Translate what I send|off|conv_out", "Translate message||tr_msg"])
+
+    // Turning the conversation on subscribes, reads its last messages, and
+    // translates them in one request.
+    assert(toast_of(try act("menu.message", "conv_on", m1.copy(), "true")) == "Translating this conversation")
+    assert(wants("gateway.receive.MESSAGE_CREATE", true, 2000) and bus.wants("gateway.receive.MESSAGE_UPDATE") and bus.wants("http.response"))
+    assert(not bus.wants("http.request"))
+    let history = nth_call(1, 5000)
+    assert(text_of(history.get("call") ?? Json.Null, "path") == "/channels/{CHAT}/messages")
+    assert((history.get("held") ?? Json.Null).as_bool() == some(false))
+    assert(nth_asked(1, 5000) == "auto>en: hello there friend | god morgen 👋 | hei verden")
+    // Shown under the messages Discord already shows.
+    let under = try update_for(M1, "hello world", 5000)
+    assert(under.contains("Translated from Norwegian") and not under.contains("acc_orig"))
+    assert((try update_for(M2, "good morning", 5000)).contains("Translated from Norwegian"))
+    assert(try menu_items("menu.message", m1.copy()) == ["Translate conversation|on|conv_on", "Translate what I send|off|conv_out", "Show translation||show_tr"])
+    assert(toast_of(try act("menu.message", "show_tr", m1.copy(), "null")) == "hello world")
+
+    // When Discord loads them, they're translated in place, from the cache.
+    let page = loaded("{API}/channels/{CHAT}/messages?limit=50", chat_history())
+    assert(text_of(page.at(0) ?? Json.Null, "content") == "hello there friend")
+    assert(text_of(page.at(1) ?? Json.Null, "content") == "<@1100000000000000050> good morning 👋")
+    assert(text_of(page.at(2) ?? Json.Null, "content") == "hello world")
+    assert((try update_for(M1, "acc_orig", 2000)).contains("Translated from Norwegian"))
+    // The original is a click away, in the menu and under the message.
+    assert(try menu_items("menu.message", m1.copy()) == ["Translate conversation|on|conv_on", "Translate what I send|off|conv_out", "Show original||show_orig"])
+    assert(toast_of(try act("menu.message", "show_orig", m1.copy(), "null")) == "hei verden")
+    assert((try accessory(CHAT, M1)).contains("acc_orig"))
+    let original = try act(ACCESSORY, "acc_orig", m1.copy(), "null")
+    assert(original.contains(#""text":"hei verden""#) and original.contains("acc_hide"))
+    assert((try act(ACCESSORY, "acc_hide", m1.copy(), "null")).contains("acc_orig"))
+    // A text in your language is left alone.
+    assert((try accessory(CHAT, M3)).is_empty())
+
+    // Live messages: a reply shows what it replies to translated at once,
+    // and its own text under it, then in place when it's edited.
+    let reply = "\{\"id\":\"{M4}\",\"channel_id\":\"{CHAT}\",\"content\":\"takk for sist\",\"referenced_message\":{message(M1, CHAT, "hei verden", "Ola")}\}"
+    let live = gateway("MESSAGE_CREATE", reply.copy())
+    assert(text_of(live, "content") == "takk for sist")
+    assert(text_of(live.get("referenced_message") ?? Json.Null, "content") == "hello world")
+    assert(nth_asked(2, 5000) == "auto>en: takk for sist")
+    _ = try update_for(M4, "thanks for last time", 5000)
+    assert(text_of(gateway("MESSAGE_UPDATE", reply), "content") == "thanks for last time")
+    _ = try update_for(M4, "acc_orig", 2000)
+
+    // Another conversation isn't touched.
+    let elsewhere = message(M5, OTHER, "hei verden", "Ola")
+    assert(text_of(gateway("MESSAGE_CREATE", elsewhere.copy()), "content") == "hei verden")
+    assert(text_of(loaded("{API}/channels/{OTHER}/messages?limit=50", "[{elsewhere}]").at(0) ?? Json.Null, "content") == "hei verden")
+
+    // While the server works on a request, the plugin stays subscribed and
+    // answers at once: a message that comes meanwhile is still seen, and
+    // shown translated from the cache.
+    touch("slow")
+    _ = gateway("MESSAGE_CREATE", message(M5, CHAT, "jeg kommer snart", "Ola"))
+    assert(nth_asked(3, 5000) == "auto>en: jeg kommer snart")
+    assert(bus.wants("gateway.receive.MESSAGE_CREATE") and bus.wants("http.response"))
+    let during = gateway("MESSAGE_CREATE", message(M10, CHAT, "hei verden", "Ola"))
+    assert(text_of(during, "content") == "hello world")
+    assert((try update_for(M5, "I am coming soon", 10)).is_empty())
+    clear("slow")
+    _ = try update_for(M5, "I am coming soon", 5000)
+
+    // A server that's down is asked again later, or as soon as the server
+    // setting changes.
+    touch("down")
+    _ = gateway("MESSAGE_CREATE", message(M6, CHAT, "se her", "Ola"))
+    assert(nth_asked(4, 5000) == "auto>en: se her")
+    clear("down")
+    sleep_ms(300)
+    assert(asked().len() == 4)
+    try set("server", "{Json.Str(server.copy())}")
+    assert(nth_asked(5, 5000) == "auto>en: se her")
+    _ = try update_for(M6, "look here", 5000)
+
+    // What you send: held back, translated into their language, and sent.
+    let chat = context(CHAT, M1)
+    assert(toast_of(try act("menu.channel", "conv_out", chat.copy(), "true")) == "Translating what you send here")
+    assert(try menu_items("menu.channel", #"{"channel_id":"#{CHAT}"}"#) == ["Translate conversation|on|conv_on", "Translate what I send|on|conv_out"])
+    assert(wants("http.request", true, 2000))
+    let messages = "{API}/channels/{CHAT}/messages"
+    let body = #"{"content":"how are you?","nonce":"1300000000000000001","tts":false,"flags":0}"#
+    assert(sent("POST", messages.copy(), String(body)) == none)
+    assert(nth_asked(6, 5000) == "auto>nb: how are you?")
+    // Its own request isn't held back by its own filter.
+    let resend = nth_call(2, 5000)
+    assert((resend.get("held") ?? Json.Null).as_bool() == some(false))
+    let call = resend.get("call") ?? Json.Null
+    assert(text_of(call, "method") == "POST" and text_of(call, "path") == "/channels/{CHAT}/messages")
+    assert("{call.get("json") ?? Json.Null}" == "{json_of(#"{"content":"hvordan går det?","nonce":"1300000000000000001","tts":false,"flags":0}"#)}")
+    // The same text again goes out at once, translated in place.
+    assert(text_of(sent("POST", messages.copy(), String(body)) ?? Json.Null, "content") == "hvordan går det?")
+    // And when it comes back, you read what you wrote.
+    assert(text_of(gateway("MESSAGE_CREATE", message(M7, CHAT, "hvordan går det?", "Me")), "content") == "how are you?")
+    // Edits too.
+    assert(sent("PATCH", "{messages}/{M7}", #"{"content":"look here"}"#) == none)
+    assert(nth_asked(7, 5000) == "auto>nb: look here")
+    let edit = nth_call(3, 5000).get("call") ?? Json.Null
+    assert(text_of(edit, "method") == "PATCH" and text_of(edit, "path") == "/channels/{CHAT}/messages/{M7}")
+    assert(text_of(edit.get("json") ?? Json.Null, "content") == "se her")
+    // Nothing to translate goes as it is.
+    assert(text_of(sent("POST", messages.copy(), #"{"content":"👍 <@1100000000000000050>"}"#) ?? Json.Null, "content") == "👍 <@1100000000000000050>")
+    // A translation that fails isn't sent, and says so.
+    touch("down")
+    assert(sent("POST", messages.copy(), #"{"content":"good night"}"#) == none)
+    assert(nth_toast(1, 5000) == "Not sent: couldn't translate it (the server answered 503: down for the test)")
+    clear("down")
+    assert(lines("discord").len() == 3)
+
+    // Where their language isn't known yet, it's found from their last
+    // messages, and nothing goes out untranslated meanwhile.
+    let fourth = #"{"channel_id":"#{FOURTH}"}"#
+    assert(toast_of(try act("menu.channel", "conv_out", fourth.copy(), "true")) == "Translating what you send here once their language is known")
+    assert(sent("POST", "{API}/channels/{FOURTH}/messages", #"{"content":"hello world"}"#) == none)
+    assert(nth_toast(2, 5000) == "Not sent: their language isn't known yet. Set it on Translate's settings page.")
+    let other = #"{"channel_id":"#{OTHER}"}"#
+    assert(toast_of(try act("menu.channel", "conv_out", other.copy(), "true")) == "Translating what you send here once their language is known")
+    assert(nth_asked(9, 5000) == "auto>en: guten Morgen")
+    assert(page_has("Detect (German)", 5000))
+    // Only their language is kept: nothing shows under their message.
+    assert((try accessory(OTHER, M5)).is_empty())
+    assert(sent("POST", "{API}/channels/{OTHER}/messages", #"{"content":"hello world"}"#) == none)
+    assert(nth_asked(10, 5000) == "auto>de: hello world")
+    assert(text_of(call_to("POST", "/channels/{OTHER}/messages", "[de] hello world", 5000), "method") == "POST")
+
+    // The settings page: each conversation, with its languages.
+    let settings = bus.contributions("ui.settings", #"{"instance":"translate"}"#)
+    assert(settings.len() == 1)
+    _ = try ui_tree.read_contribution("ui.settings", settings[0].tree.copy())
+    assert(settings[0].tree.contains("Kari, Ola") and settings[0].tree.contains("Channel {OTHER}") and settings[0].tree.contains("Channel {FOURTH}"))
+    assert(settings[0].tree.contains("Detect (Norwegian)") and settings[0].tree.contains("s_from:{OTHER}"))
+    let page_ctx = #"{"instance":"translate"}"#
+    assert((try act("ui.settings", "s_from:{OTHER}", String(page_ctx), #""fr""#)).contains("s_forget:{OTHER}"))
+    assert(sent("POST", "{API}/channels/{OTHER}/messages", #"{"content":"hello world"}"#) == none)
+    assert(nth_asked(11, 5000) == "auto>fr: hello world")
+    assert(text_of(call_to("POST", "/channels/{OTHER}/messages", "[fr] hello world", 5000), "method") == "POST")
+    let forgot = try act("ui.settings", "s_forget:{OTHER}", String(page_ctx), "null")
+    assert(not forgot.contains("s_from:{OTHER}") and forgot.contains("s_from:{CHAT}"))
+    _ = try act("ui.settings", "s_forget:{FOURTH}", String(page_ctx), "null")
+
+    // Typing where what you send is translated keeps the queue quiet, so a
+    // send never waits for a batch. Translate message doesn't wait.
+    assert(sent("POST", "{API}/channels/{CHAT}/typing", String()) != none)
+    _ = gateway("MESSAGE_CREATE", message(M8, CHAT, "god natt", "Ola"))
+    sleep_ms(500)
+    assert(asked().len() == 11)
+    let quiet = context(QUIET, M9)
+    assert(try menu_items("menu.message", quiet.copy()) == ["Translate conversation|off|conv_on", "Translate what I send|off|conv_out", "Translate message||tr_msg"])
+    _ = try act("menu.message", "tr_msg", quiet.copy(), "null")
+    assert(nth_asked(12, 5000) == "auto>en: god natt")
+    assert(nth_toast(3, 5000) == "good night")
+    _ = try update_for(M9, "good night", 2000)
+
+    // Each text went to the server once, but for the one asked again.
+    var seen = List<String>()
+    for a in asked() {
+        if seen.contains(a) {
+            assert(a == "auto>en: se her")
+        }
+        seen.push(a.copy())
+    }
+
+    // Turning everything off lets go of Discord's traffic, and the default
+    // setting turns it on everywhere.
+    _ = try act("ui.settings", "s_out:{CHAT}", String(page_ctx), "false")
+    assert(wants("http.request", false, 2000))
+    _ = try act("menu.channel", "conv_on", chat.copy(), "false")
+    assert(wants("gateway.receive.MESSAGE_CREATE", false, 2000) and not bus.wants("http.response"))
+    try set("all", "true")
+    assert(wants("gateway.receive.MESSAGE_CREATE", true, 2000))
+    assert(try menu_items("menu.channel", #"{"channel_id":"1100000000000000004"}"#) == ["Translate conversation|on|conv_on", "Translate what I send|off|conv_out"])
+    try set("all", "false")
+    assert(wants("gateway.receive.MESSAGE_CREATE", false, 2000))
+    // With Translate what I send on, a conversation you translate does both.
+    try set("outgoing", "true")
+    assert(toast_of(try act("menu.channel", "conv_on", #"{"channel_id":"#{QUIET}"}"#, "true")) == "Translating this conversation and what you send here")
+    assert(wants("http.request", true, 2000) and bus.wants("gateway.receive.MESSAGE_CREATE"))
+
+    // Clearing saved translations: the menu offers to translate again.
+    let cleared = try act("ui.settings", "s_clear", String(page_ctx), "null")
+    assert(toast_of(cleared) == "Cleared saved translations")
+    assert((try menu_items("menu.message", m1.copy()))[2] == "Translate message||tr_msg")
+
+    host.stop(h)
+    touch("stop")
+    libre.join()
+    bus.reset()
+}

@@ -1,0 +1,346 @@
+module native.app_test
+
+// The app area's hooks on fake register contexts and events, and its
+// capabilities as a plugin calls them through the bus, with a stand-in
+// plugin worker. No Discord runs. `make test-app` runs it.
+
+import native.app.{FIELD_EXPERIMENTS, FIELD_PLUGINS, FIELD_SETTING, KEY_DONE, KEY_EDIT, KEY_PASS, MODAL_PLUGINS, app_pre, edit_text, field_blur, field_drawn, field_finished, field_focus, field_gone, field_set, field_take, field_text, make_app, modal_close, modal_drawn, modal_open, points, reset_app, shortcut_key, shortcut_text, start_app}
+import native.bus
+import native.bus.{DROP, JOB_EVENT, KEEP, REPLACE, Reply}
+import native.hook.{poke, read_mem, write_bytes}
+import native.host_perms.{catalog}
+import native.keys.{Combo}
+import std.fs.{remove_dir_all, temp_dir}
+import std.json.{Json, parse}
+import std.thread.{Task}
+import std.toml
+
+// native/app_test.c: cinder_ptr, which libcinder.so gets from preload.c.
+// A block's library links only when one of its functions is called.
+@link("cinder_app_test")
+extern "C" {
+    fn cinder_ptr(addr: u64) -> *u8
+}
+
+/// The hook stub's saved registers, as `CTX_RAX` and `CTX_RDX` number them.
+const RAX: usize = 22
+const RDX: usize = 23
+
+/// A stand-in plugin. As a filter it renames every title, drops links with
+/// "drop" in them and changes the others, and drops F14. It reports every
+/// event on `seen`.
+struct Fake {
+    jobs: Receiver<bus.Job>
+    seen: Sender<String>
+}
+
+impl Task for Fake {
+    fn run(own self) {
+        var jobs = self.jobs
+        var seen = self.seen
+        while let job = jobs.wait() {
+            if job.kind == JOB_EVENT {
+                seen.send("{job.name} {job.json}")
+                continue
+            }
+            if let r = job.reply {
+                var to = r.copy()
+                to.send(answer(job.name.copy(), job.json.copy()))
+            }
+        }
+    }
+}
+
+fn answer(point: String, json: String) -> bus.Answer {
+    let j = json_of(json)
+    if point == "window.title" {
+        return bus.Answer { status: REPLACE, json: String(#"{"title":"Renamed"}"#) }
+    }
+    if point == "links.open" {
+        let url = (j.get("url") ?? Json.Null).as_str() ?? String()
+        if url.contains("drop") {
+            return bus.Answer { status: DROP, json: String() }
+        }
+        return bus.Answer { status: REPLACE, json: String(#"{"url":"https://discord.com/changed"}"#) }
+    }
+    if point == "keys.down" and (j.get("key") ?? Json.Null).as_str() == some(String("f14")) {
+        return bus.Answer { status: DROP, json: String() }
+    }
+    return bus.Answer { status: KEEP, json: String() }
+}
+
+fn json_of(text: String) -> Json {
+    return match parse(text) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn zeros(n: usize) -> List<u64> {
+    var out: List<u64> = []
+    for _ in 0usize..n {
+        out.push(0)
+    }
+    return out
+}
+
+fn addr_of_bytes(bytes: List<u8>) -> u64 {
+    return unsafe { u64(bytes.as_ptr().addr()) }
+}
+
+/// Runs the hook `role` on `ctx`, and gives what it answered.
+fn run(role: str, ctx: mut List<u64>) -> i32 {
+    // As the hook stub hands it over: an address.
+    return unsafe { app_pre(String(role), cinder_ptr(u64(ctx.as_mut_ptr().addr())).cast<u64>()) }
+}
+
+/// A GPUI key-down event for `key` with Ctrl and Shift held, as the input
+/// closure gets it.
+fn key_event(key: List<u8>, event: mut List<u8>) {
+    let ev = unsafe { u64(event.as_mut_ptr().addr()) }
+    poke(ev, 7)
+    poke(ev + 0x08, u64(key.len()))
+    poke(ev + 0x10, addr_of_bytes(key))
+    poke(ev + 0x18, u64(key.len()))
+    write_bytes(ev + 0x38, [1, 0, 1, 0])
+}
+
+fn next(seen: mut Receiver<String>) -> String {
+    return unsafe { seen.wait_for(2000000000) } ?? String("nothing")
+}
+
+fn reply_text(r: Reply) -> String {
+    return match r {
+        Done(j) => "done {j}",
+        Failed(why) => "failed {why}",
+    }
+}
+
+@test
+fn hooks_and_capabilities() ! String {
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => fail "no temp folder: {e}",
+    }
+    let log = "{dir}/native.log"
+    // platform_vtable 24: the window's vtable is its fourth word.
+    let plan = match toml.parse("[app]\nplatform = 16\nplatform_vtable = 24\ntitle_slot = 8\n") {
+        ok(t) => t,
+        err(e) => fail "{e}",
+    }
+    make_app(plan, 0, 0, log.copy())
+    start_app()
+
+    let jobs = Receiver<bus.Job>()
+    let to_fake = jobs.sender()
+    var seen = Receiver<String>()
+    let fake = unsafe { Thread.spawn(Fake { jobs: jobs, seen: seen.sender() }) }
+    var names: List<String> = []
+    for p in points() {
+        names.push(p.0.copy())
+    }
+    let slot = bus.attach("Plug", ["nav.read", "keys.app", "keys.read", "window.manage", "links.handle"], names.copy(), to_fake)
+    assert(slot >= 0)
+    for n in names {
+        try bus.subscribe(slot, n)
+    }
+
+    // The title: the filter's title reaches Discord, the location and
+    // nav.changed keep Discord's own.
+    var window = zeros(8)
+    window[3] = 0x1234
+    let title = "Discord | #general".to_bytes()
+    var ctx = zeros(32)
+    ctx[0] = unsafe { u64(window.as_mut_ptr().addr()) }
+    ctx[1] = addr_of_bytes(title)
+    ctx[2] = u64(title.len())
+    assert(run("app_title", mut ctx) == 0)
+    let shown = String.from_utf8(read_mem(ctx[1], usize.wrap(ctx[2]))) ?? String()
+    assert(shown == "Renamed")
+    let first = next(mut seen)
+    assert(first == #"nav.changed {"channel":null,"title":"Discord | #general"}"#)
+
+    // Opening a channel.
+    var nav = zeros(32)
+    nav[1] = 1100000000000000030
+    assert(run("app_nav", mut nav) == 0)
+    assert(next(mut seen) == #"nav.changed {"channel":"1100000000000000030","title":"Discord | #general"}"#)
+    assert(reply_text(bus.invoke(slot, "nav.location", "\{\}")) == #"done {"channel":"1100000000000000030","title":"Discord | #general"}"#)
+
+    // Links: one changed, one dropped.
+    let url = "https://example.com/a".to_bytes()
+    var link = zeros(32)
+    link[0] = addr_of_bytes(url)
+    link[1] = u64(url.len())
+    assert(run("app_link", mut link) == 0)
+    assert(String.from_utf8(read_mem(link[0], usize.wrap(link[1]))) == some(String("https://discord.com/changed")))
+    let bad = "https://example.com/drop".to_bytes()
+    link[0] = addr_of_bytes(bad)
+    link[1] = u64(bad.len())
+    link[RAX] = 9
+    assert(run("app_link", mut link) == 1)
+    assert(link[RAX] == 0)
+
+    // Keys: a bound shortcut goes to its plugin alone and not to Discord;
+    // F14 the filter drops; F15 goes on.
+    assert(reply_text(bus.invoke(slot, "keys.bind", #"{"id":"go","keys":"Ctrl+Shift+F13"}"#)).starts_with("done "))
+    let f13 = "f13".to_bytes()
+    var event: List<u8> = []
+    for _ in 0usize..0x48 {
+        event.push(0)
+    }
+    key_event(f13, mut event)
+    var input = zeros(32)
+    input[1] = unsafe { u64(event.as_mut_ptr().addr()) }
+    assert(run("app_input", mut input) == 1)
+    assert(input[RAX] == 0 and input[RDX] == 1)
+    assert(next(mut seen) == #"keys.pressed {"id":"go","keys":"ctrl+shift+f13"}"#)
+    let f14 = "f14".to_bytes()
+    key_event(f14, mut event)
+    assert(run("app_input", mut input) == 1)
+    let f15 = "f15".to_bytes()
+    key_event(f15, mut event)
+    assert(run("app_input", mut input) == 0)
+    // Key-up events aren't looked at.
+    poke(input[1], 8)
+    assert(run("app_input", mut input) == 0)
+    assert(reply_text(bus.invoke(slot, "keys.unbind", #"{"id":"go"}"#)) == "done \{\}")
+    key_event(f13, mut event)
+    assert(run("app_input", mut input) == 0)
+    assert(reply_text(bus.invoke(slot, "keys.bind", #"{"id":"x","keys":"Ctrl+Nope"}"#)).starts_with("failed "))
+
+    // Permissions: Plug has neither of these.
+    assert(reply_text(bus.invoke(slot, "keys.run", #"{"keys":"Ctrl+K"}"#)) == "failed keys.run needs the permission keys.run")
+    assert(reply_text(bus.invoke(slot, "nav.open", #"{"channel":"1"}"#)) == "failed nav.open needs the permission nav.open")
+    assert(reply_text(bus.invoke(slot, "notify.show", #"{"title":"x"}"#)) == "failed notify.show needs the permission notify.show")
+    // Main-thread work before Discord handed over its App.
+    assert(reply_text(bus.invoke(slot, "window.set", #"{"action":"focus"}"#)) == "failed Discord hasn't started yet")
+    assert(reply_text(bus.invoke(slot, "window.set", #"{"action":"close"}"#)).starts_with("failed window.set needs an action"))
+    match bus.call("nav.open", #"{"url":"https://example.com"}"#) {
+        ok(j) => fail "opened a link that isn't Discord's: {j}",
+        err(e) => assert(e == "not a discord:// or discord.com link"),
+    }
+
+    // Every permission app uses is in the catalog.
+    let known = catalog()
+    for (name, permission) in bus.provided() {
+        if name.starts_with("nav.") or name.starts_with("keys.") or name.starts_with("window.") or name.starts_with("search.") or name.starts_with("notify.") {
+            assert(known.any(|p| p.name == permission))
+        }
+    }
+    for p in points() {
+        assert(known.any(|k| k.name == p.1))
+    }
+
+    // A shortcut of a plugin that stopped lets the key through.
+    assert(reply_text(bus.invoke(slot, "keys.bind", #"{"id":"go","keys":"Ctrl+Shift+F13"}"#)).starts_with("done "))
+    bus.detach(slot)
+    fake.join()
+    key_event(f13, mut event)
+    assert(run("app_input", mut input) == 0)
+    assert(run("app_input", mut input) == 0)
+
+    reset_app()
+    bus.reset()
+    match remove_dir_all(dir) {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+}
+
+fn press(key: str, shift: bool, ctrl: bool) -> Combo {
+    return Combo { key: String(key), ctrl: ctrl, alt: false, shift: shift, meta: false }
+}
+
+@test
+fn search_field_keys() {
+    // Typing, what the key types first, then the key's own name.
+    assert(edit_text("ab", press("c", false, false), some(String("c"))) == (String("abc"), KEY_EDIT))
+    assert(edit_text("ab", press("c", true, false), some(String("C"))) == (String("abC"), KEY_EDIT))
+    assert(edit_text("", press("a", true, false), none) == (String("A"), KEY_EDIT))
+    assert(edit_text("a", press("space", false, false), none) == (String("a "), KEY_EDIT))
+    assert(edit_text("bl", press("ø", false, false), some(String("ø"))) == (String("blø"), KEY_EDIT))
+    // Editing.
+    assert(edit_text("blø", press("backspace", false, false), none) == (String("bl"), KEY_EDIT))
+    assert(edit_text("", press("backspace", false, false), none) == (String(), KEY_EDIT))
+    assert(edit_text("quiet mode", press("backspace", false, true), none) == (String("quiet "), KEY_EDIT))
+    assert(edit_text("quiet ", press("backspace", false, true), none) == (String(), KEY_EDIT))
+    // Letting go.
+    assert(edit_text("ab", press("escape", false, false), none) == (String("ab"), KEY_DONE))
+    assert(edit_text("ab", press("enter", false, false), none) == (String("ab"), KEY_DONE))
+    // Discord's: shortcuts, keys that type nothing, and control characters.
+    assert(edit_text("ab", press("k", false, true), some(String("k"))).1 == KEY_PASS)
+    assert(edit_text("ab", press("f5", false, false), none).1 == KEY_PASS)
+    assert(edit_text("ab", press("left", false, false), none).1 == KEY_PASS)
+    assert(edit_text("ab", press("tab", false, false), some(String("\t"))).1 == KEY_PASS)
+    // Full: taken but not typed.
+    var long = String()
+    for _ in 0usize..100 {
+        long.push_str("x")
+    }
+    assert(edit_text(long.copy(), press("y", false, false), some(String("y"))) == (long.copy(), KEY_EDIT))
+
+    // A page that was asked to draw and hasn't has gone.
+    assert(not field_gone(1000, 1000, 5000))
+    assert(not field_gone(1200, 1000, 5000))
+    assert(not field_gone(900, 1000, 1200))
+    assert(field_gone(900, 1000, 1400))
+}
+
+@test
+fn search_field_needs_a_poster() ! String {
+    let plan = match toml.parse("[app]\n") {
+        ok(t) => t,
+        err(e) => fail "{e}",
+    }
+    make_app(plan, 0, 0, String("/dev/null"))
+    field_set(FIELD_PLUGINS, String("quiet"))
+    assert(field_text(FIELD_PLUGINS) == "quiet" and field_text(FIELD_EXPERIMENTS) == "" and field_text(9) == "")
+    // No poster to draw the page again, so the keys stay Discord's.
+    field_focus(FIELD_PLUGINS, 1, none)
+    assert(field_drawn(FIELD_PLUGINS) == (false, false))
+    assert(not field_blur(FIELD_PLUGINS))
+    let a = "a".to_bytes()
+    var event: List<u8> = []
+    for _ in 0usize..0x48 {
+        event.push(0)
+    }
+    key_event(a, mut event)
+    var input = zeros(32)
+    input[1] = unsafe { u64(event.as_mut_ptr().addr()) }
+    assert(run("app_input", mut input) == 0)
+    assert(field_text(FIELD_PLUGINS) == "quiet")
+    reset_app()
+}
+
+@test
+fn shortcut_fields() {
+    // The next key pressed is the shortcut, as a setting shows it.
+    assert(shortcut_text(Combo { key: String("k"), ctrl: true, alt: false, shift: true, meta: false }) == "Ctrl+Shift+K")
+    assert(shortcut_text(Combo { key: String("f5"), ctrl: false, alt: true, shift: false, meta: true }) == "Alt+Super+F5")
+    assert(shortcut_key("Ctrl+J", press("k", false, true)) == (String("Ctrl+K"), KEY_DONE))
+    // Escape lets go without one; a key without a name is Discord's.
+    assert(shortcut_key("Ctrl+J", press("escape", false, false)) == (String("Ctrl+J"), KEY_DONE))
+    assert(shortcut_key("Ctrl+J", press("escape", true, false)) == (String("Shift+Escape"), KEY_DONE))
+    assert(shortcut_key("Ctrl+J", press("", false, false)).1 == KEY_PASS)
+}
+
+@test
+fn setting_field_and_dialog_need_a_poster() ! String {
+    let plan = match toml.parse("[app]\n") {
+        ok(t) => t,
+        err(e) => fail "{e}",
+    }
+    make_app(plan, 0, 0, String("/dev/null"))
+    field_set(FIELD_SETTING, String("#5865f2"))
+    assert(field_text(FIELD_SETTING) == "#5865f2" and field_text(FIELD_PLUGINS) == "")
+    // Without a poster neither takes the keyboard, so Escape stays Discord's.
+    field_take(FIELD_SETTING, 1, none, true)
+    assert(field_drawn(FIELD_SETTING) == (false, false))
+    assert(field_finished(FIELD_SETTING) == 0)
+    assert(not modal_open(MODAL_PLUGINS, 1, none))
+    assert(not modal_drawn(MODAL_PLUGINS))
+    modal_close(MODAL_PLUGINS)
+    assert(not modal_drawn(MODAL_PLUGINS))
+    reset_app()
+}

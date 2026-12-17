@@ -1,0 +1,401 @@
+module native.inspect_dev
+
+// Dev mode inside Phoenix (docs/plugins/devtools.md). `cinder-dev` builds a
+// plugin from a folder and stages it in <cache>/dev/<plugin>/ (see
+// native/inspect_files.calx). Here Cinder:
+//   - watches those folders and tells the host to start, restart or stop
+//     the plugin (`watch`);
+//   - puts a proxy between the bus and the plugin's worker that writes each
+//     job and the plugin's answer to `trace` (`wrap`), and the capabilities
+//     the plugin calls (`called`);
+//   - writes the plugin's log lines to `log` (`log`).
+// cinder-dev shows both files as they grow.
+//
+// The host calls `watch` once at start, `wrap` on the plugin's job queue
+// before `bus.attach`, and `log` and `called` for dev plugins only.
+
+import native.bus
+import native.bus.{DROP, FAILED, JOB_CAPABILITY, JOB_EVENT, JOB_FILTER, JOB_RENDER, JOB_STOP, JOB_TIMER, JOB_UI, KEEP, REPLACE, TIMEOUT}
+import native.inspect_files.{ROTATE_BYTES, STALE_MS, dev_root}
+import std.fs.{append_text, is_dir, list, make_dir_all, metadata, read_text, remove_dir_all, rename, temp_dir, write_text}
+import std.json.{Json, parse}
+import std.thread.{Task, sleep}
+import std.time.{Timestamp}
+
+@link("cinder_host")
+extern "C" {
+    fn cinder_host_now_ns() -> u64
+}
+
+/// How often `watch` looks at the dev folders.
+const POLL_MS: u64 = 300
+/// The most bytes of a payload a trace line keeps.
+const KEEP_BYTES: usize = 4096
+
+/// A plugin in dev mode, as `watch` reports it.
+pub struct DevPlugin {
+    /// The plugin's name, which is also its folder's.
+    pub name: String
+    /// Its folder: manifest.toml and the built plugin (`built_name`).
+    pub dir: String
+    /// Raised by each build. 0 means stop the plugin: cinder-dev stopped,
+    /// or its folder is gone.
+    pub generation: u64
+}
+
+/// Whether `plugin` runs in dev mode: cinder-dev staged it and is running.
+pub fn is_dev(plugin: String) -> bool {
+    let root = dev_root() else return false
+    return generation_of("{root}/{plugin}") > 0
+}
+
+/// Watches the dev folders on a thread of its own and calls `changed` for
+/// each plugin that appears, is rebuilt (start or restart it from `dir`),
+/// or stops (generation 0: stop it). Gives false when Cinder has no cache
+/// folder.
+pub fn watch(changed: fn(DevPlugin)) -> bool {
+    let root = dev_root() else return false
+    _ = unsafe { Thread.spawn(Watcher { root: root, changed: changed }) }
+    return true
+}
+
+/// The job queue to give `bus.attach` for `plugin`: for a dev plugin, a
+/// proxy that writes each job and answer to its trace and passes them on;
+/// for any other, `jobs` itself.
+pub fn wrap(plugin: String, jobs: own Sender<bus.Job>) -> Sender<bus.Job> {
+    let root = dev_root() else return jobs
+    return wrap_in(root, plugin, jobs)
+}
+
+fn wrap_in(root: String, plugin: String, jobs: own Sender<bus.Job>) -> Sender<bus.Job> {
+    let dir = "{root}/{plugin}"
+    if generation_of(dir.copy()) == 0 {
+        return jobs
+    }
+    let from = Receiver<bus.Job>()
+    let front = from.sender()
+    _ = unsafe { Thread.spawn(Proxy { trace: "{dir}/trace", from: from, to: jobs }) }
+    return front
+}
+
+/// Adds a line the plugin logged to its dev log. Call it for dev plugins.
+pub fn log(plugin: String, line: String) {
+    let root = dev_root() else return
+    let dir = "{root}/{plugin}"
+    if is_dir(dir.copy()) {
+        add_line("{dir}/log", line)
+    }
+}
+
+/// Adds a capability call the plugin made to its trace: the capability,
+/// the argument, and the result or why it failed. Call it for dev plugins.
+pub fn called(plugin: String, name: String, json: String, result: String, failed: bool, ms: u64) {
+    let root = dev_root() else return
+    let dir = "{root}/{plugin}"
+    if is_dir(dir.copy()) {
+        let status = if failed { "failed" } else { "done" }
+        add_line("{dir}/trace", trace_line("call", name, json, status, result, ms))
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+/// The plugin's generation, or 0 when it isn't staged or cinder-dev isn't
+/// running for it.
+fn generation_of(dir: String) -> u64 {
+    let text = match read_text("{dir}/generation") {
+        ok(some(t)) => t,
+        _ => return 0,
+    }
+    let n = u64.parse(text.trim().copy()) ?? 0
+    if n == 0 {
+        return 0
+    }
+    let alive = match metadata("{dir}/alive") {
+        ok(m) => m.modified.unix_ms,
+        err(_) => return 0,
+    }
+    if unsafe { Timestamp.now() }.unix_ms - alive > STALE_MS {
+        return 0
+    }
+    return n
+}
+
+struct Watcher {
+    root: String
+    changed: fn(DevPlugin)
+}
+
+impl Task for Watcher {
+    fn run(own self) {
+        var known = Map<String, u64>()
+        loop {
+            for p in scan(self.root, mut known) {
+                (self.changed)(p)
+            }
+            unsafe { sleep(POLL_MS * 1000000) }
+        }
+    }
+}
+
+/// What changed in `root` since `known`, which it then updates: plugins
+/// staged or rebuilt, and plugins gone or stale (generation 0).
+fn scan(root: String, known: mut Map<String, u64>) -> List<DevPlugin> {
+    let names: List<String> = match list(root.copy()) {
+        ok(v) => v,
+        err(_) => [],
+    }
+    var now = Map<String, u64>()
+    for n in names {
+        let g = generation_of("{root}/{n}")
+        if g > 0 {
+            now.insert(n.copy(), g)
+        }
+    }
+    var out = List<DevPlugin>()
+    for (name, g) in now {
+        if (known.get(name) ?? 0) != g {
+            out.push(DevPlugin { name: name.copy(), dir: "{root}/{name}", generation: g })
+        }
+    }
+    for (name, _) in known {
+        if now.get(name) == none {
+            out.push(DevPlugin { name: name.copy(), dir: "{root}/{name}", generation: 0 })
+        }
+    }
+    known = now
+    return out
+}
+
+struct Proxy {
+    trace: String
+    from: Receiver<bus.Job>
+    to: Sender<bus.Job>
+}
+
+impl Task for Proxy {
+    fn run(own self) {
+        var from = self.from
+        var to = self.to
+        while let job = from.wait() {
+            let kind = job.kind
+            let name = job.name.copy()
+            let input = job.json.copy()
+            let reply = job.reply.copy()
+            let expires = job.expires
+            if reply == none {
+                to.send(job)
+                add_line(self.trace.copy(), trace_line(kind_name(kind), name, input, "sent", String(), 0))
+                if kind == JOB_STOP {
+                    return
+                }
+                continue
+            }
+            // Answers come back here first, to be written down, then go on.
+            var back = Receiver<bus.Answer>()
+            var forwarded = job
+            forwarded.reply = some(back.sender())
+            let t0 = unsafe { cinder_host_now_ns() }
+            to.send(forwarded)
+            var got: bus.Answer? = none
+            if expires == 0 {
+                got = back.wait()
+            } else {
+                let now = unsafe { cinder_host_now_ns() }
+                let left = if expires > now { expires - now } else { 0 }
+                got = unsafe { back.wait_for(left + 5000000) }
+            }
+            let ms = (unsafe { cinder_host_now_ns() } - t0) / 1000000
+            match got {
+                some(a) => {
+                    add_line(self.trace.copy(), trace_line(kind_name(kind), name, input, status_name(a.status), a.json.copy(), ms))
+                    if let r = reply {
+                        var back_to = r
+                        back_to.send(a)
+                    }
+                },
+                none => add_line(self.trace.copy(), trace_line(kind_name(kind), name, input, "timeout", String(), ms)),
+            }
+        }
+    }
+}
+
+fn kind_name(kind: u8) -> String {
+    return match kind {
+        JOB_EVENT => "event",
+        JOB_FILTER => "filter",
+        JOB_RENDER => "render",
+        JOB_UI => "ui",
+        JOB_CAPABILITY => "capability",
+        JOB_TIMER => "timer",
+        JOB_STOP => "stop",
+        _ => "job {kind}",
+    }
+}
+
+fn status_name(status: u8) -> String {
+    return match status {
+        KEEP => "keep",
+        REPLACE => "replace",
+        DROP => "drop",
+        FAILED => "failed",
+        TIMEOUT => "timeout",
+        _ => "status {status}",
+    }
+}
+
+/// One trace line: `{"at":ms,"kind":..,"name":..,"in":..,"status":..,"out":..,"ms":..}`.
+/// A payload that's JSON and short goes in as it is, any other as a string
+/// cut at KEEP_BYTES.
+fn trace_line(kind: String, name: String, input: String, status: String, output: String, ms: u64) -> String {
+    let at = unsafe { Timestamp.now() }.unix_ms
+    var out = "\{\"at\":{at},\"kind\":{Json.Str(kind.copy())},\"name\":{Json.Str(name.copy())},\"in\":{payload(input)},\"status\":{Json.Str(status.copy())}"
+    if not output.is_empty() {
+        out.push_str(",\"out\":{payload(output)}")
+    }
+    out.push_str(",\"ms\":{ms}\}")
+    return out
+}
+
+fn payload(text: String) -> String {
+    if text.len() <= KEEP_BYTES and text.find("\n") == none {
+        if let ok(_) = parse(text.copy()) {
+            return text.copy()
+        }
+    }
+    if text.len() <= KEEP_BYTES {
+        return "{Json.Str(text.copy())}"
+    }
+    // Cut on a character boundary.
+    var cut = KEEP_BYTES
+    while cut > 0 and (text.byte_at(cut) & 0xC0) == 0x80 {
+        cut -= 1
+    }
+    let kept = "{text[0..cut]}..."
+    return "{Json.Str(kept)}"
+}
+
+/// Appends `line` to `path`, starting the file again past ROTATE_BYTES.
+fn add_line(path: String, line: String) {
+    // A line that can't be written is lost; dev mode never stops the plugin over it.
+    if let ok(m) = metadata(path.copy()) {
+        if m.size > ROTATE_BYTES {
+            match rename(path.copy(), "{path}.old") {
+                ok => {},
+                err(_) => {},
+            }
+        }
+    }
+    match append_text(path.copy(), "{line}\n") {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+@test
+fn trace_lines() {
+    let a = trace_line("filter", "gateway.receive", "\{\"t\":\"MESSAGE_CREATE\"\}", "replace", "\{\"t\":\"X\"\}", 3)
+    assert(text_at(a, "/in/t") == "MESSAGE_CREATE")
+    assert(text_at(a, "/out/t") == "X")
+    assert(text_at(a, "/status") == "replace")
+    let b = trace_line("ui", "click", "not json", "keep", String(), 0)
+    assert(text_at(b.copy(), "/in") == "not json")
+    assert(text_at(b, "/out") == "")
+    let long = "é".repeat(KEEP_BYTES)
+    let c = trace_line("event", "x.y", long, "sent", String(), 0)
+    assert(text_at(c, "/in").ends_with("é..."))
+}
+
+/// A stand-in plugin worker: answers each job that waits with its input
+/// plus a mark, so a filter changes what it's given.
+struct FakeWorker {
+    jobs: Receiver<bus.Job>
+}
+
+impl Task for FakeWorker {
+    fn run(own self) {
+        var jobs = self.jobs
+        while let job = jobs.wait() {
+            if let r = job.reply {
+                var to = r.copy()
+                to.send(bus.Answer { status: REPLACE, json: "\{\"seen\":{job.json}\}" })
+            }
+        }
+    }
+}
+
+@test
+fn traces_through_the_bus() ! String {
+    let root = match temp_dir() {
+        ok(t) => "{t}/cinder-inspect-dev-test",
+        err(e) => fail "no temp folder: {e}",
+    }
+    let dir = "{root}/devplug"
+    match make_dir_all(dir.copy()) {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+    match write_text("{dir}/generation", "3\n") {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+    match write_text("{dir}/alive", "") {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+    match write_text("{dir}/trace", "") {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+    assert(generation_of(dir.copy()) == 3)
+    var known = Map<String, u64>()
+    let first = scan(root.copy(), mut known)
+    assert(first.len() == 1 and first[0].name == "devplug" and first[0].generation == 3)
+    assert(scan(root.copy(), mut known).is_empty())
+    let work = Receiver<bus.Job>()
+    let to_worker = work.sender()
+    let worker = unsafe { Thread.spawn(FakeWorker { jobs: work }) }
+    let front = wrap_in(root.copy(), "devplug", to_worker)
+    assert(bus.offer("devtest.thing", ""))
+    let slot = bus.attach("devplug", [], ["devtest.thing"], front)
+    assert(slot >= 0)
+    try bus.subscribe(slot, "devtest.thing")
+    let changed = bus.filter("devtest.thing", "\{\"n\":1\}") else fail "the filter dropped it"
+    assert(changed == "\{\"seen\":\{\"n\":1\}\}")
+    bus.emit("devtest.thing", "\{\"n\":2\}")
+    bus.detach(slot)
+    worker.join()
+    let trace = match read_text("{dir}/trace") {
+        ok(some(t)) => t,
+        _ => fail "no trace",
+    }
+    let lines = trace.lines()
+    assert(lines.len() == 2)
+    assert(text_at(lines[0].copy(), "/kind") == "filter")
+    assert(text_at(lines[0].copy(), "/status") == "replace")
+    assert(text_at(lines[0].copy(), "/out/seen/n") == "1")
+    assert(text_at(lines[1].copy(), "/kind") == "event")
+    assert(text_at(lines[1].copy(), "/status") == "sent")
+    bus.reset()
+    // cinder-dev gone: the plugin is reported stopped.
+    match write_text("{dir}/generation", "0\n") {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+    let gone = scan(root.copy(), mut known)
+    assert(gone.len() == 1 and gone[0].generation == 0)
+    match remove_dir_all(root) {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+}
+
+/// The text at `path` in the JSON `text`, for tests: "" when it's missing.
+fn text_at(text: String, path: String) -> String {
+    let v = match parse(text) {
+        ok(j) => j,
+        err(_) => return "not JSON",
+    }
+    let found = v.pointer(path) else return String()
+    return found.as_str() ?? "{found}"
+}

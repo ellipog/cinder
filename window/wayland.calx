@@ -1,0 +1,1136 @@
+module window.wayland
+
+import std.c.{CLibrary}
+import window.canvas.{Backend, Canvas, Input, Key, key_for}
+
+// libwayland-client is opened while running, so the program still runs where it's missing. Every
+// event goes to one dispatcher, which writes what happened into `words`. Pointers to C memory are
+// kept as addresses (usize), which is how the C functions are declared here too.
+
+// Indices into `words`.
+const W_CLOSE: usize = 0
+const W_CONFIGURE: usize = 1
+const W_SERIAL: usize = 2
+const W_PING: usize = 3
+const W_PING_SERIAL: usize = 4
+const W_DECO: usize = 5
+const W_CAPS: usize = 6
+const W_PREFERRED: usize = 7
+const W_FRACTION: usize = 8
+const W_ENTER_SERIAL: usize = 9
+const W_BUTTON_SERIAL: usize = 10
+const W_BUSY: usize = 11
+const W_MODS: usize = 13
+const W_KEYMAP_FD: usize = 14
+const W_KEYMAP_SIZE: usize = 15
+const W_LATCHED: usize = 16
+const W_LOCKED: usize = 17
+const W_GROUP: usize = 18
+const W_MODS_SET: usize = 19
+// Globals as [name, version] pairs.
+const G_COMPOSITOR: usize = 20
+const G_SHM: usize = 22
+const G_SEAT: usize = 24
+const G_WM: usize = 26
+const G_DECO: usize = 28
+const G_CURSOR: usize = 30
+const G_VIEWPORTER: usize = 32
+const G_FRACTION: usize = 34
+// Outputs as [name, version, proxy, scale, entered].
+const OUT_COUNT: usize = 40
+const OUT_BASE: usize = 41
+const OUT_SIZE: usize = 5
+const OUT_MAX: usize = 8
+// Pointer and key events as [kind, a, b].
+const Q_COUNT: usize = 100
+const Q_BASE: usize = 101
+const Q_MAX: usize = 200
+const WORDS: usize = 1024
+
+const E_MOVE: i64 = 1
+const E_LEAVE: i64 = 2
+const E_BUTTON: i64 = 3
+const E_KEY: i64 = 4
+const E_ENTER: i64 = 5
+
+// What each proxy is, as its dispatcher slot's first word.
+const K_REGISTRY: u64 = 1
+const K_WM: u64 = 2
+const K_XSURFACE: u64 = 3
+const K_TOPLEVEL: u64 = 4
+const K_DECO: u64 = 5
+const K_SEAT: u64 = 6
+const K_POINTER: u64 = 7
+const K_KEYBOARD: u64 = 8
+const K_SURFACE: u64 = 9
+const K_BUFFER: u64 = 10
+const K_FRACTION: u64 = 12
+const K_OUTPUT: u64 = 20
+const SLOTS: usize = 40
+
+const XRGB8888: u64 = 1
+const BTN_LEFT: i64 = 0x110
+
+unsafe fn word(w: *i64, i: usize) -> i64 {
+    return unsafe { w.add(i).read() }
+}
+
+unsafe fn put(w: *i64, i: usize, v: i64) {
+    unsafe { w.add(i).write(v) }
+}
+
+unsafe fn arg_u(args: *const u64, i: usize) -> i64 {
+    return unsafe { i64(u32.wrap(args.add(i).read())) }
+}
+
+unsafe fn arg_i(args: *const u64, i: usize) -> i64 {
+    return unsafe { i64(i32.wrap(args.add(i).read())) }
+}
+
+unsafe fn arg_text(args: *const u64, i: usize) -> String {
+    var out = String()
+    unsafe {
+        let s = args.add(i).cast<*const u8>().read()
+        var k: usize = 0
+        while s.add(k).read() != 0 {
+            out.push(rune(s.add(k).read()))
+            k += 1
+        }
+    }
+    return out
+}
+
+unsafe fn queue(w: *i64, kind: i64, a: i64, b: i64) {
+    unsafe {
+        let n = usize.wrap(word(w, Q_COUNT))
+        if n >= Q_MAX {
+            return
+        }
+        let at = Q_BASE + n * 3
+        put(w, at, kind)
+        put(w, at + 1, a)
+        put(w, at + 2, b)
+        put(w, Q_COUNT, i64.wrap(n + 1))
+    }
+}
+
+unsafe fn on_global(w: *i64, args: *const u64) {
+    unsafe {
+        let name = arg_u(args, 0)
+        let iface = arg_text(args, 1)
+        let version = arg_u(args, 2)
+        let at = match iface {
+            "wl_compositor" => G_COMPOSITOR,
+            "wl_shm" => G_SHM,
+            "wl_seat" => G_SEAT,
+            "xdg_wm_base" => G_WM,
+            "zxdg_decoration_manager_v1" => G_DECO,
+            "wp_cursor_shape_manager_v1" => G_CURSOR,
+            "wp_viewporter" => G_VIEWPORTER,
+            "wp_fractional_scale_manager_v1" => G_FRACTION,
+            "wl_output" => OUT_COUNT,
+            _ => return,
+        }
+        if at == OUT_COUNT {
+            let n = usize.wrap(word(w, OUT_COUNT))
+            if n < OUT_MAX {
+                let o = OUT_BASE + n * OUT_SIZE
+                put(w, o, name)
+                put(w, o + 1, version)
+                put(w, o + 3, 1)
+                put(w, OUT_COUNT, i64.wrap(n + 1))
+            }
+        } else if word(w, at) == 0 and (at != G_SEAT or word(w, G_SEAT) == 0) {
+            put(w, at, name)
+            put(w, at + 1, version)
+        }
+    }
+}
+
+unsafe fn entered(w: *i64, output: i64, on: i64) {
+    unsafe {
+        let n = usize.wrap(word(w, OUT_COUNT))
+        for i in 0..n {
+            let o = OUT_BASE + i * OUT_SIZE
+            if word(w, o + 2) == output {
+                put(w, o + 4, on)
+            }
+        }
+    }
+}
+
+unsafe fn event(kind: u64, w: *i64, opcode: u32, args: *const u64) {
+    unsafe {
+        if kind == K_REGISTRY {
+            if opcode == 0 {
+                on_global(w, args)
+            }
+        } else if kind == K_WM {
+            put(w, W_PING_SERIAL, arg_u(args, 0))
+            put(w, W_PING, 1)
+        } else if kind == K_XSURFACE {
+            put(w, W_SERIAL, arg_u(args, 0))
+            put(w, W_CONFIGURE, 1)
+        } else if kind == K_TOPLEVEL {
+            if opcode == 1 {
+                put(w, W_CLOSE, 1)
+            }
+        } else if kind == K_DECO {
+            put(w, W_DECO, arg_u(args, 0))
+        } else if kind == K_SEAT {
+            if opcode == 0 {
+                put(w, W_CAPS, arg_u(args, 0))
+            }
+        } else if kind == K_POINTER {
+            if opcode == 0 {
+                put(w, W_ENTER_SERIAL, arg_u(args, 0))
+                queue(w, E_ENTER, arg_i(args, 2), arg_i(args, 3))
+            } else if opcode == 1 {
+                queue(w, E_LEAVE, 0, 0)
+            } else if opcode == 2 {
+                queue(w, E_MOVE, arg_i(args, 1), arg_i(args, 2))
+            } else if opcode == 3 {
+                put(w, W_BUTTON_SERIAL, arg_u(args, 0))
+                queue(w, E_BUTTON, arg_u(args, 2), arg_u(args, 3))
+            }
+        } else if kind == K_KEYBOARD {
+            if opcode == 0 {
+                // The main loop reads the keymap, when it's xkb text (format 1), and closes its file.
+                put(w, W_KEYMAP_FD, arg_i(args, 1) + 1)
+                put(w, W_KEYMAP_SIZE, if arg_u(args, 0) == 1 { arg_u(args, 2) } else { 0 })
+            } else if opcode == 3 {
+                queue(w, E_KEY, arg_u(args, 2), arg_u(args, 3))
+            } else if opcode == 4 {
+                put(w, W_MODS, arg_u(args, 1))
+                put(w, W_LATCHED, arg_u(args, 2))
+                put(w, W_LOCKED, arg_u(args, 3))
+                put(w, W_GROUP, arg_u(args, 4))
+                put(w, W_MODS_SET, 1)
+            }
+        } else if kind == K_SURFACE {
+            if opcode == 0 {
+                entered(w, i64.wrap(args.read()), 1)
+            } else if opcode == 1 {
+                entered(w, i64.wrap(args.read()), 0)
+            } else if opcode == 2 {
+                put(w, W_PREFERRED, arg_i(args, 0))
+            }
+        } else if kind == K_BUFFER or kind == K_BUFFER + 1 {
+            put(w, W_BUSY + usize.wrap(kind - K_BUFFER), 0)
+        } else if kind == K_FRACTION {
+            put(w, W_FRACTION, arg_u(args, 0))
+        } else if kind >= K_OUTPUT and kind < K_OUTPUT + 8 {
+            if opcode == 3 {
+                put(w, OUT_BASE + usize.wrap(kind - K_OUTPUT) * OUT_SIZE + 3, arg_i(args, 0))
+            }
+        }
+    }
+}
+
+@export_c
+fn cinder_wl_event(slot: *const u64, target: usize, opcode: u32, msg: usize, args: *const u64) -> i32 {
+    _ = target
+    _ = msg
+    unsafe {
+        let w = slot.add(1).cast<*i64>().read()
+        event(slot.read(), w, opcode, args)
+    }
+    return 0
+}
+
+/// Interface tables for the protocols libwayland-client doesn't carry, laid out as
+/// wayland-scanner lays out `struct wl_interface` and `struct wl_message`.
+struct Protocols {
+    text: List<u8>
+    mem: List<u64>
+    names: List<String>
+    at: List<usize>
+}
+
+struct Spec {
+    name: str
+    version: u64
+    requests: List<str>
+    events: List<str>
+}
+
+fn specs() -> List<Spec> {
+    return [
+        Spec { name: "xdg_wm_base", version: 5, requests: ["destroy:", "create_positioner:n", "get_xdg_surface:no", "pong:u"], events: ["ping:u"] },
+        Spec { name: "xdg_surface", version: 5, requests: ["destroy:", "get_toplevel:n", "get_popup:n?oo", "set_window_geometry:iiii", "ack_configure:u"], events: ["configure:u"] },
+        Spec {
+            name: "xdg_toplevel",
+            version: 5,
+            requests: ["destroy:", "set_parent:?o", "set_title:s", "set_app_id:s", "show_window_menu:ouii", "move:ou", "resize:ouu", "set_max_size:ii", "set_min_size:ii", "set_maximized:", "unset_maximized:", "set_fullscreen:?o", "unset_fullscreen:", "set_minimized:"],
+            events: ["configure:iia", "close:", "configure_bounds:4ii", "wm_capabilities:5a"],
+        },
+        Spec { name: "zxdg_decoration_manager_v1", version: 1, requests: ["destroy:", "get_toplevel_decoration:no"], events: [] },
+        Spec { name: "zxdg_toplevel_decoration_v1", version: 1, requests: ["destroy:", "set_mode:u", "unset_mode:"], events: ["configure:u"] },
+        Spec { name: "wp_cursor_shape_manager_v1", version: 1, requests: ["destroy:", "get_pointer:no", "get_tablet_tool_v2:no"], events: [] },
+        Spec { name: "wp_cursor_shape_device_v1", version: 1, requests: ["destroy:", "set_shape:uu"], events: [] },
+        Spec { name: "wp_viewporter", version: 1, requests: ["destroy:", "get_viewport:no"], events: [] },
+        Spec { name: "wp_viewport", version: 1, requests: ["destroy:", "set_source:ffff", "set_destination:ii"], events: [] },
+        Spec { name: "wp_fractional_scale_manager_v1", version: 1, requests: ["destroy:", "get_fractional_scale:no"], events: [] },
+        Spec { name: "wp_fractional_scale_v1", version: 1, requests: ["destroy:"], events: ["preferred_scale:u"] },
+    ]
+}
+
+fn add_text(text: mut List<u8>, s: String) -> usize {
+    let at = text.len()
+    for b in s.to_bytes() {
+        text.push(b)
+    }
+    text.push(0)
+    return at
+}
+
+impl Protocols {
+    fn build() -> Protocols {
+        let all = specs()
+        // Text first, so its addresses are final before anything points at them.
+        var text = List<u8>()
+        var offsets: List<usize> = []
+        var words: usize = 8
+        for spec in all {
+            offsets.push(add_text(mut text, String(spec.name)))
+            words += 5
+            var messages = spec.requests.copy()
+            messages.extend(spec.events.copy())
+            for m in messages {
+                let parts = String(m).split(":")
+                offsets.push(add_text(mut text, parts[0].copy()))
+                offsets.push(add_text(mut text, if parts.len() > 1 { parts[1].copy() } else { String() }))
+                words += 3
+            }
+        }
+        var mem: List<u64> = [0; words]
+        let tbase = unsafe { u64(text.as_ptr().addr()) }
+        let mbase = unsafe { u64(mem.as_ptr().addr()) }
+        var names: List<String> = []
+        var at: List<usize> = []
+        var next: usize = 8
+        var o: usize = 0
+        for spec in all {
+            let iface = next
+            next += 5
+            names.push(String(spec.name))
+            at.push(iface)
+            mem[iface] = tbase + u64(offsets[o])
+            o += 1
+            mem[iface + 1] = spec.version | (u64(spec.requests.len()) << 32)
+            mem[iface + 2] = mbase + u64(next) * 8
+            mem[iface + 3] = u64(spec.events.len())
+            mem[iface + 4] = mbase + u64(next + spec.requests.len() * 3) * 8
+            for _ in 0..spec.requests.len() + spec.events.len() {
+                mem[next] = tbase + u64(offsets[o])
+                mem[next + 1] = tbase + u64(offsets[o + 1])
+                mem[next + 2] = mbase
+                o += 2
+                next += 3
+            }
+        }
+        return Protocols { text: text, mem: mem, names: names, at: at }
+    }
+
+    fn iface(self, name: str) -> usize {
+        for i in 0..self.names.len() {
+            if self.names[i] == name {
+                return unsafe { self.mem.as_ptr().addr() } + self.at[i] * 8
+            }
+        }
+        return 0
+    }
+}
+
+struct Fns {
+    disconnect: extern "C" fn(usize)
+    get_fd: extern "C" fn(usize) -> i32
+    roundtrip: extern "C" fn(usize) -> i32
+    dispatch_pending: extern "C" fn(usize) -> i32
+    prepare_read: extern "C" fn(usize) -> i32
+    read_events: extern "C" fn(usize) -> i32
+    cancel_read: extern "C" fn(usize)
+    flush: extern "C" fn(usize) -> i32
+    get_error: extern "C" fn(usize) -> i32
+    marshal: extern "C" fn(usize, u32, usize, u32, u32, usize) -> usize
+    add_dispatcher: extern "C" fn(usize, extern "C" fn(*const u64, usize, u32, usize, *const u64) -> i32, usize, usize) -> i32
+    get_version: extern "C" fn(usize) -> u32
+    proxy_destroy: extern "C" fn(usize)
+    memfd_create: extern "C" fn(usize, u32) -> i32
+    ftruncate: extern "C" fn(i32, i64) -> i32
+    mmap: extern "C" fn(usize, usize, i32, i32, i32, i64) -> usize
+    munmap: extern "C" fn(usize, usize) -> i32
+    close: extern "C" fn(i32) -> i32
+    poll: extern "C" fn(usize, u64, i32) -> i32
+    memcpy: extern "C" fn(usize, usize, usize) -> usize
+}
+
+fn need(lib: CLibrary, names: List<str>) ! Error {
+    for name in names {
+        if not lib.has(name) {
+            fail "{name} is missing."
+        }
+    }
+}
+
+fn load(wl: CLibrary, libc: CLibrary) -> Fns ! Error {
+    try need(wl, ["wl_display_disconnect", "wl_display_get_fd", "wl_display_roundtrip", "wl_display_dispatch_pending", "wl_display_prepare_read", "wl_display_read_events", "wl_display_cancel_read", "wl_display_flush", "wl_display_get_error", "wl_proxy_marshal_array_flags", "wl_proxy_add_dispatcher", "wl_proxy_get_version", "wl_proxy_destroy"])
+    try need(libc, ["memfd_create", "ftruncate", "mmap", "munmap", "close", "poll", "memcpy"])
+    unsafe {
+        return Fns {
+            disconnect: wl.symbol("wl_display_disconnect").to_fn<extern "C" fn(usize)>(),
+            get_fd: wl.symbol("wl_display_get_fd").to_fn<extern "C" fn(usize) -> i32>(),
+            roundtrip: wl.symbol("wl_display_roundtrip").to_fn<extern "C" fn(usize) -> i32>(),
+            dispatch_pending: wl.symbol("wl_display_dispatch_pending").to_fn<extern "C" fn(usize) -> i32>(),
+            prepare_read: wl.symbol("wl_display_prepare_read").to_fn<extern "C" fn(usize) -> i32>(),
+            read_events: wl.symbol("wl_display_read_events").to_fn<extern "C" fn(usize) -> i32>(),
+            cancel_read: wl.symbol("wl_display_cancel_read").to_fn<extern "C" fn(usize)>(),
+            flush: wl.symbol("wl_display_flush").to_fn<extern "C" fn(usize) -> i32>(),
+            get_error: wl.symbol("wl_display_get_error").to_fn<extern "C" fn(usize) -> i32>(),
+            marshal: wl.symbol("wl_proxy_marshal_array_flags").to_fn<extern "C" fn(usize, u32, usize, u32, u32, usize) -> usize>(),
+            add_dispatcher: wl.symbol("wl_proxy_add_dispatcher").to_fn<extern "C" fn(usize, extern "C" fn(*const u64, usize, u32, usize, *const u64) -> i32, usize, usize) -> i32>(),
+            get_version: wl.symbol("wl_proxy_get_version").to_fn<extern "C" fn(usize) -> u32>(),
+            proxy_destroy: wl.symbol("wl_proxy_destroy").to_fn<extern "C" fn(usize)>(),
+            memfd_create: libc.symbol("memfd_create").to_fn<extern "C" fn(usize, u32) -> i32>(),
+            ftruncate: libc.symbol("ftruncate").to_fn<extern "C" fn(i32, i64) -> i32>(),
+            mmap: libc.symbol("mmap").to_fn<extern "C" fn(usize, usize, i32, i32, i32, i64) -> usize>(),
+            munmap: libc.symbol("munmap").to_fn<extern "C" fn(usize, usize) -> i32>(),
+            close: libc.symbol("close").to_fn<extern "C" fn(i32) -> i32>(),
+            poll: libc.symbol("poll").to_fn<extern "C" fn(usize, u64, i32) -> i32>(),
+            memcpy: libc.symbol("memcpy").to_fn<extern "C" fn(usize, usize, usize) -> usize>(),
+        }
+    }
+}
+
+// libxkbcommon turns keys into keysyms through the compositor's keymap, so remapped keys and
+// virtual keyboards work. It's opened while running too; without it, keys are read as evdev codes.
+struct Xkb {
+    context_new: extern "C" fn(u32) -> usize
+    context_unref: extern "C" fn(usize)
+    keymap_new: extern "C" fn(usize, usize, u32, u32) -> usize
+    keymap_unref: extern "C" fn(usize)
+    state_new: extern "C" fn(usize) -> usize
+    state_unref: extern "C" fn(usize)
+    update_mask: extern "C" fn(usize, u32, u32, u32, u32, u32, u32) -> u32
+    key_sym: extern "C" fn(usize, u32) -> u32
+}
+
+fn load_xkb(lib: CLibrary) -> Xkb? {
+    let names = ["xkb_context_new", "xkb_context_unref", "xkb_keymap_new_from_string", "xkb_keymap_unref", "xkb_state_new", "xkb_state_unref", "xkb_state_update_mask", "xkb_state_key_get_one_sym"]
+    for name in names {
+        if not lib.has(name) {
+            return none
+        }
+    }
+    unsafe {
+        return some(Xkb {
+            context_new: lib.symbol("xkb_context_new").to_fn<extern "C" fn(u32) -> usize>(),
+            context_unref: lib.symbol("xkb_context_unref").to_fn<extern "C" fn(usize)>(),
+            keymap_new: lib.symbol("xkb_keymap_new_from_string").to_fn<extern "C" fn(usize, usize, u32, u32) -> usize>(),
+            keymap_unref: lib.symbol("xkb_keymap_unref").to_fn<extern "C" fn(usize)>(),
+            state_new: lib.symbol("xkb_state_new").to_fn<extern "C" fn(usize) -> usize>(),
+            state_unref: lib.symbol("xkb_state_unref").to_fn<extern "C" fn(usize)>(),
+            update_mask: lib.symbol("xkb_state_update_mask").to_fn<extern "C" fn(usize, u32, u32, u32, u32, u32, u32) -> u32>(),
+            key_sym: lib.symbol("xkb_state_key_get_one_sym").to_fn<extern "C" fn(usize, u32) -> u32>(),
+        })
+    }
+}
+
+/// The key an evdev code stands for, for when there's no libxkbcommon.
+fn evdev_key(code: i64, shift: bool) -> Key? {
+    if code == 28 or code == 96 {
+        return some(Key.Enter)
+    }
+    if code == 1 {
+        return some(Key.Escape)
+    }
+    if code == 15 {
+        return some(if shift { Key.Back } else { Key.Tab })
+    }
+    return none
+}
+
+fn cstr(s: String) -> List<u8> {
+    var b = s.to_bytes()
+    b.push(0)
+    return b
+}
+
+pub struct Wayland {
+    wl: CLibrary
+    libc: CLibrary
+    f: Fns
+    xkb_lib: CLibrary?
+    xkb: Xkb?
+    xkb_context: usize
+    xkb_keymap: usize
+    xkb_state: usize
+    protocols: Protocols
+    words: List<i64>
+    slots: List<u64>
+    display: usize
+    registry: usize
+    compositor: usize
+    shm: usize
+    seat: usize
+    wm: usize
+    surface: usize
+    xsurface: usize
+    toplevel: usize
+    decoration: usize
+    pointer: usize
+    keyboard: usize
+    cursors: usize
+    cursor: usize
+    viewport: usize
+    fraction: usize
+    outputs: List<usize>
+    // The surface's size in logical pixels, and its buffers at `scale`.
+    width: i32
+    height: i32
+    factor: f64
+    configured: bool
+    pool: usize
+    fd: i32
+    memory: usize
+    bytes: usize
+    buffers: List<usize>
+    bw: i32
+    bh: i32
+    // The pointer, in logical pixels.
+    px: f64
+    py: f64
+}
+
+impl Wayland {
+    /// Connects and opens a window `width` by `height` logical pixels, or fails when there's no
+    /// Wayland compositor to talk to.
+    pub fn open(width: i32, height: i32, title: String, app_id: String) -> Wayland ! Error {
+        let wl = match unsafe { CLibrary.open("libwayland-client.so.0") } {
+            ok(lib) => lib,
+            err(e) => fail e,
+        }
+        let libc = match unsafe { CLibrary.open("libc.so.6") } {
+            ok(lib) => lib,
+            err(e) => fail e,
+        }
+        let f = try load(wl, libc)
+        let display = unsafe { wl.symbol("wl_display_connect").to_fn<extern "C" fn(usize) -> usize>()(0) }
+        if display == 0 {
+            fail "No Wayland display."
+        }
+        let words: List<i64> = [0; WORDS]
+        let slots: List<u64> = [0; SLOTS * 2]
+        var xkb_lib: CLibrary? = none
+        var xkb: Xkb? = none
+        var xkb_context: usize = 0
+        if let lib = match unsafe { CLibrary.open("libxkbcommon.so.0") } {
+            ok(found) => some(found),
+            err(_) => none,
+        } {
+            xkb = load_xkb(lib)
+            if let x = xkb {
+                xkb_context = unsafe { (x.context_new)(0) }
+            }
+            xkb_lib = some(lib)
+        }
+        var w = Wayland {
+            wl: wl,
+            libc: libc,
+            f: f,
+            xkb_lib: xkb_lib,
+            xkb: xkb,
+            xkb_context: xkb_context,
+            xkb_keymap: 0,
+            xkb_state: 0,
+            protocols: Protocols.build(),
+            words: words,
+            slots: slots,
+            display: display,
+            registry: 0,
+            compositor: 0,
+            shm: 0,
+            seat: 0,
+            wm: 0,
+            surface: 0,
+            xsurface: 0,
+            toplevel: 0,
+            decoration: 0,
+            pointer: 0,
+            keyboard: 0,
+            cursors: 0,
+            cursor: 0,
+            viewport: 0,
+            fraction: 0,
+            outputs: [],
+            width: width,
+            height: height,
+            factor: 1.0,
+            configured: false,
+            pool: 0,
+            fd: -1,
+            memory: 0,
+            bytes: 0,
+            buffers: [],
+            bw: 0,
+            bh: 0,
+            px: -1.0,
+            py: -1.0,
+        }
+        if let err(e) = w.setup(title, app_id) {
+            w.close()
+            fail e
+        }
+        return w
+    }
+
+    fn core(self, name: str) -> usize {
+        return unsafe { self.wl.symbol(name).addr() }
+    }
+
+    /// The version the compositor offers, at most `most`.
+    fn version(self, global: usize, most: u32) -> u32 {
+        return u32.wrap(self.words[global + 1]).min(most)
+    }
+
+    fn listen(mut self, proxy: usize, kind: u64) {
+        // Each proxy gets a slot: its kind, then the address of `words`.
+        var i: usize = 0
+        while i < SLOTS and self.slots[i * 2] != 0 {
+            i += 1
+        }
+        if i == SLOTS or proxy == 0 {
+            return
+        }
+        self.slots[i * 2] = kind
+        unsafe {
+            self.slots[i * 2 + 1] = u64(self.words.as_ptr().addr())
+            let slot = self.slots.as_ptr().addr() + i * 16
+            _ = (self.f.add_dispatcher)(proxy, cinder_wl_event, slot, 0)
+        }
+    }
+
+    /// Sends a request. `args` are the request's arguments as `union wl_argument`; a new object's
+    /// place is 0, and `iface` says what it is.
+    fn send(self, proxy: usize, opcode: u32, args: List<u64>, iface: usize = 0, version: u32 = 0, destroy: bool = false) -> usize {
+        var a = args.copy()
+        a.push(0)
+        unsafe {
+            let v = if iface != 0 and version == 0 { (self.f.get_version)(proxy) } else { version }
+            return (self.f.marshal)(proxy, opcode, iface, v, if destroy { 1 } else { 0 }, a.as_mut_ptr().addr())
+        }
+    }
+
+    /// Sends a request that makes an object, and listens to its events as `kind`.
+    fn create(mut self, proxy: usize, opcode: u32, args: List<u64>, iface: usize, kind: u64 = 0, version: u32 = 0) -> usize {
+        let made = self.send(proxy, opcode, args, iface, version)
+        if kind != 0 {
+            self.listen(made, kind)
+        }
+        return made
+    }
+
+    fn bind(mut self, global: usize, name: str, iface: usize, version: u32, kind: u64 = 0) -> usize {
+        if self.words[global] == 0 or iface == 0 or version == 0 {
+            return 0
+        }
+        let text = cstr(String(name))
+        let id = u64.wrap(self.words[global])
+        let registry = self.registry
+        let at = unsafe { u64(text.as_ptr().addr()) }
+        return self.create(registry, 0, [id, at, u64(version), 0], iface, kind, version)
+    }
+
+    fn roundtrip(self) -> bool {
+        return unsafe { (self.f.roundtrip)(self.display) } >= 0
+    }
+
+    fn setup(mut self, title: String, app_id: String) ! Error {
+        let display = self.display
+        let registry_iface = self.core("wl_registry_interface")
+        self.registry = self.create(display, 1, [0], registry_iface, K_REGISTRY)
+        if not self.roundtrip() {
+            fail "The Wayland connection failed."
+        }
+        if self.words[G_COMPOSITOR] == 0 or self.words[G_SHM] == 0 or self.words[G_WM] == 0 {
+            fail "The compositor has no xdg-shell."
+        }
+        let compositor_iface = self.core("wl_compositor_interface")
+        let compositor_version = self.version(G_COMPOSITOR, 6).min(self.lib_version(compositor_iface))
+        self.compositor = self.bind(G_COMPOSITOR, "wl_compositor", compositor_iface, compositor_version)
+        let shm_iface = self.core("wl_shm_interface")
+        self.shm = self.bind(G_SHM, "wl_shm", shm_iface, 1)
+        let wm_iface = self.protocols.iface("xdg_wm_base")
+        self.wm = self.bind(G_WM, "xdg_wm_base", wm_iface, 1, K_WM)
+        let seat_iface = self.core("wl_seat_interface")
+        let seat_version = self.version(G_SEAT, 5).min(self.lib_version(seat_iface))
+        self.seat = self.bind(G_SEAT, "wl_seat", seat_iface, seat_version, K_SEAT)
+        let output_iface = self.core("wl_output_interface")
+        let output_most = self.lib_version(output_iface).min(2)
+        let outputs = usize.wrap(self.words[OUT_COUNT])
+        let output_name = cstr("wl_output")
+        let output_text = unsafe { u64(output_name.as_ptr().addr()) }
+        let registry = self.registry
+        for i in 0..outputs {
+            let o = OUT_BASE + i * OUT_SIZE
+            let v = u32.wrap(self.words[o + 1]).min(output_most)
+            let id = u64.wrap(self.words[o])
+            let proxy = self.create(registry, 0, [id, output_text, u64(v), 0], output_iface, K_OUTPUT + u64(i), v)
+            self.words[o + 2] = i64.wrap(proxy)
+            self.outputs.push(proxy)
+        }
+        if self.compositor == 0 or self.shm == 0 or self.wm == 0 {
+            fail "The compositor is missing a required interface."
+        }
+        // Wait for the seat's capabilities and the outputs' scales.
+        _ = self.roundtrip()
+        let cursor_iface = self.protocols.iface("wp_cursor_shape_manager_v1")
+        self.cursors = self.bind(G_CURSOR, "wp_cursor_shape_manager_v1", cursor_iface, 1)
+        self.follow_seat()
+
+        let compositor = self.compositor
+        let surface_iface = self.core("wl_surface_interface")
+        let surface = self.create(compositor, 0, [0], surface_iface, K_SURFACE)
+        self.surface = surface
+        let viewporter_iface = self.protocols.iface("wp_viewporter")
+        let viewporter = self.bind(G_VIEWPORTER, "wp_viewporter", viewporter_iface, 1)
+        let fractions_iface = self.protocols.iface("wp_fractional_scale_manager_v1")
+        let fractions = self.bind(G_FRACTION, "wp_fractional_scale_manager_v1", fractions_iface, 1)
+        if viewporter != 0 and fractions != 0 {
+            let viewport_iface = self.protocols.iface("wp_viewport")
+            self.viewport = self.create(viewporter, 1, [0, u64(surface)], viewport_iface)
+            let fraction_iface = self.protocols.iface("wp_fractional_scale_v1")
+            self.fraction = self.create(fractions, 1, [0, u64(surface)], fraction_iface, K_FRACTION)
+        }
+        let wm = self.wm
+        let xsurface_iface = self.protocols.iface("xdg_surface")
+        let xsurface = self.create(wm, 2, [0, u64(surface)], xsurface_iface, K_XSURFACE)
+        self.xsurface = xsurface
+        let toplevel_iface = self.protocols.iface("xdg_toplevel")
+        let toplevel = self.create(xsurface, 1, [0], toplevel_iface, K_TOPLEVEL)
+        self.toplevel = toplevel
+        let t = cstr(title)
+        let a = cstr(app_id)
+        unsafe {
+            _ = self.send(toplevel, 2, [u64(t.as_ptr().addr())])
+            _ = self.send(toplevel, 3, [u64(a.as_ptr().addr())])
+        }
+        // The same minimum and maximum size makes tiling compositors float the window.
+        let w = u64.wrap(i64(self.width))
+        let h = u64.wrap(i64(self.height))
+        _ = self.send(toplevel, 7, [w, h])
+        _ = self.send(toplevel, 8, [w, h])
+        _ = self.send(xsurface, 3, [0, 0, w, h])
+        let decorations_iface = self.protocols.iface("zxdg_decoration_manager_v1")
+        let decorations = self.bind(G_DECO, "zxdg_decoration_manager_v1", decorations_iface, 1)
+        if decorations != 0 {
+            let iface = self.protocols.iface("zxdg_toplevel_decoration_v1")
+            let decoration = self.create(decorations, 1, [0, u64(toplevel)], iface, K_DECO)
+            self.decoration = decoration
+            _ = self.send(decoration, 1, [2])
+        }
+        _ = self.send(surface, 6, [])
+        if not self.roundtrip() {
+            fail "The Wayland connection failed."
+        }
+    }
+
+    /// Makes or drops the pointer and the keyboard as the seat gains or loses them, which happens
+    /// when a mouse is plugged in or out.
+    fn follow_seat(mut self) {
+        let seat = self.seat
+        if seat == 0 {
+            return
+        }
+        let caps = self.words[W_CAPS]
+        if caps & 1 != 0 and self.pointer == 0 {
+            let iface = self.core("wl_pointer_interface")
+            let pointer = self.create(seat, 0, [0], iface, K_POINTER)
+            self.pointer = pointer
+            let cursors = self.cursors
+            if cursors != 0 and pointer != 0 {
+                let device_iface = self.protocols.iface("wp_cursor_shape_device_v1")
+                self.cursor = self.create(cursors, 1, [0, u64(pointer)], device_iface)
+            }
+        } else if caps & 1 == 0 and self.pointer != 0 {
+            if self.cursor != 0 {
+                _ = self.send(self.cursor, 0, [], destroy: true)
+                self.cursor = 0
+            }
+            let pointer = self.pointer
+            // wl_pointer.release is request 1; request 0 is set_cursor.
+            self.release(pointer, K_POINTER, 1)
+            self.pointer = 0
+            self.words[W_ENTER_SERIAL] = 0
+        }
+        if caps & 2 != 0 and self.keyboard == 0 {
+            let iface = self.core("wl_keyboard_interface")
+            self.keyboard = self.create(seat, 1, [0], iface, K_KEYBOARD)
+        } else if caps & 2 == 0 and self.keyboard != 0 {
+            let keyboard = self.keyboard
+            self.release(keyboard, K_KEYBOARD, 0)
+            self.keyboard = 0
+        }
+    }
+
+    /// Releases a seat's pointer or keyboard and frees its slot. `release` is request `opcode`
+    /// from version 3; before that the proxy is only dropped on this side.
+    fn release(mut self, proxy: usize, kind: u64, opcode: u32) {
+        if unsafe { (self.f.get_version)(proxy) } >= 3 {
+            _ = self.send(proxy, opcode, [], destroy: true)
+        } else {
+            unsafe { (self.f.proxy_destroy)(proxy) }
+        }
+        for i in 0..SLOTS {
+            if self.slots[i * 2] == kind {
+                self.slots[i * 2] = 0
+            }
+        }
+    }
+
+    /// Reads the keyboard's keymap, `size` bytes of xkb text in `fd`, into libxkbcommon.
+    fn read_keymap(mut self, fd: i32, size: usize) {
+        let x = self.xkb else return
+        if size == 0 or self.xkb_context == 0 {
+            return
+        }
+        unsafe {
+            let text = (self.f.mmap)(0, size, 1, 2, fd, 0)
+            if u64(text) == u64.MAX or text == 0 {
+                return
+            }
+            let keymap = (x.keymap_new)(self.xkb_context, text, 1, 0)
+            _ = (self.f.munmap)(text, size)
+            if keymap == 0 {
+                return
+            }
+            let state = (x.state_new)(keymap)
+            if state == 0 {
+                (x.keymap_unref)(keymap)
+                return
+            }
+            self.drop_keymap()
+            self.xkb_keymap = keymap
+            self.xkb_state = state
+        }
+    }
+
+    fn drop_keymap(mut self) {
+        let x = self.xkb else return
+        unsafe {
+            if self.xkb_state != 0 {
+                (x.state_unref)(self.xkb_state)
+            }
+            if self.xkb_keymap != 0 {
+                (x.keymap_unref)(self.xkb_keymap)
+            }
+        }
+        self.xkb_state = 0
+        self.xkb_keymap = 0
+    }
+
+    /// The keysym for evdev code `code` in the current keymap, or 0 when there's none.
+    fn key_sym(self, code: i64) -> u32 {
+        let x = self.xkb else return 0
+        if self.xkb_state == 0 {
+            return 0
+        }
+        // xkb keycodes are evdev codes plus 8.
+        return unsafe { (x.key_sym)(self.xkb_state, u32.wrap(code + 8)) }
+    }
+
+    fn lib_version(self, iface: usize) -> u32 {
+        // `struct wl_interface` keeps its version after the name's pointer.
+        var v: List<i32> = [0]
+        unsafe {
+            _ = (self.f.memcpy)(v.as_mut_ptr().addr(), iface + 8, 4)
+        }
+        return u32.wrap(v[0])
+    }
+
+    fn surface_version(self) -> u32 {
+        return unsafe { (self.f.get_version)(self.surface) }
+    }
+
+    /// The scale the compositor asks for: a fraction when it can say one, otherwise the largest
+    /// integer scale of the outputs the window is on.
+    fn wanted(self) -> f64 {
+        if self.fraction != 0 and self.words[W_FRACTION] > 0 {
+            return f64(i32.wrap(self.words[W_FRACTION])) / 120.0
+        }
+        if self.words[W_PREFERRED] > 0 {
+            return f64(i32.wrap(self.words[W_PREFERRED]))
+        }
+        var best: i64 = 0
+        var any: i64 = 1
+        let n = usize.wrap(self.words[OUT_COUNT])
+        for i in 0..n {
+            let o = OUT_BASE + i * OUT_SIZE
+            any = any.max(self.words[o + 3])
+            if self.words[o + 4] != 0 {
+                best = best.max(self.words[o + 3])
+            }
+        }
+        return f64(i32.wrap(if best > 0 { best } else if n == 1 { any } else { 1 }))
+    }
+
+    fn release_buffers(mut self) {
+        for b in self.buffers {
+            _ = self.send(b, 0, [], destroy: true)
+        }
+        self.buffers = []
+        // The dispatcher slots of old buffers are reused.
+        for i in 0..SLOTS {
+            let k = self.slots[i * 2]
+            if k == K_BUFFER or k == K_BUFFER + 1 {
+                self.slots[i * 2] = 0
+            }
+        }
+        if self.pool != 0 {
+            _ = self.send(self.pool, 1, [], destroy: true)
+            self.pool = 0
+        }
+        unsafe {
+            if self.memory != 0 {
+                _ = (self.f.munmap)(self.memory, self.bytes)
+                self.memory = 0
+            }
+            if self.fd >= 0 {
+                _ = (self.f.close)(self.fd)
+                self.fd = -1
+            }
+        }
+    }
+
+    fn make_buffers(mut self) -> bool {
+        self.release_buffers()
+        let bw = i32.wrap(i64.round(f64(self.width) * self.factor))
+        let bh = i32.wrap(i64.round(f64(self.height) * self.factor))
+        let stride = usize.wrap(bw) * 4
+        let one = stride * usize.wrap(bh)
+        let name = cstr("cinder")
+        unsafe {
+            let fd = (self.f.memfd_create)(name.as_ptr().addr(), 1)
+            if fd < 0 {
+                return false
+            }
+            self.fd = fd
+            if (self.f.ftruncate)(fd, i64.wrap(one * 2)) != 0 {
+                return false
+            }
+            let memory = (self.f.mmap)(0, one * 2, 3, 1, fd, 0)
+            if u64(memory) == u64.MAX or memory == 0 {
+                return false
+            }
+            self.memory = memory
+        }
+        self.bytes = one * 2
+        self.pool = self.send(self.shm, 0, [0, u64.wrap(i64(self.fd)), u64(one * 2)], self.core("wl_shm_pool_interface"))
+        for i in 0usize..2 {
+            let b = self.send(self.pool, 0, [0, u64(one * i), u64.wrap(i64(bw)), u64.wrap(i64(bh)), u64(stride), XRGB8888], self.core("wl_buffer_interface"))
+            self.listen(b, K_BUFFER + u64(i))
+            self.buffers.push(b)
+            self.words[W_BUSY + i] = 0
+        }
+        self.bw = bw
+        self.bh = bh
+        return true
+    }
+
+    fn pump(self, timeout_ms: i32) -> bool {
+        unsafe {
+            while (self.f.prepare_read)(self.display) != 0 {
+                if (self.f.dispatch_pending)(self.display) < 0 {
+                    return false
+                }
+            }
+            _ = (self.f.flush)(self.display)
+            let ready = self.words[Q_COUNT] > 0 or self.words[W_CONFIGURE] != 0 or self.words[W_CLOSE] != 0
+            var fds: List<u64> = [u64.wrap(i64((self.f.get_fd)(self.display))) | (1 << 32)]
+            let n = (self.f.poll)(fds.as_mut_ptr().addr(), 1, if ready { 0 } else { timeout_ms })
+            if n > 0 {
+                if (self.f.read_events)(self.display) < 0 {
+                    return false
+                }
+            } else {
+                (self.f.cancel_read)(self.display)
+            }
+            if (self.f.dispatch_pending)(self.display) < 0 {
+                return false
+            }
+            return (self.f.get_error)(self.display) == 0
+        }
+    }
+
+    fn drain(mut self, out: mut List<Input>) {
+        if self.words[W_PING] != 0 {
+            self.words[W_PING] = 0
+            _ = self.send(self.wm, 3, [u64.wrap(self.words[W_PING_SERIAL])])
+        }
+        if self.words[W_KEYMAP_FD] > 0 {
+            let fd = i32.wrap(self.words[W_KEYMAP_FD] - 1)
+            self.words[W_KEYMAP_FD] = 0
+            let size = usize.wrap(self.words[W_KEYMAP_SIZE])
+            self.read_keymap(fd, size)
+            unsafe {
+                _ = (self.f.close)(fd)
+            }
+        }
+        if self.words[W_MODS_SET] != 0 {
+            self.words[W_MODS_SET] = 0
+            if let x = self.xkb {
+                if self.xkb_state != 0 {
+                    let depressed = u32.wrap(self.words[W_MODS])
+                    let latched = u32.wrap(self.words[W_LATCHED])
+                    let locked = u32.wrap(self.words[W_LOCKED])
+                    let group = u32.wrap(self.words[W_GROUP])
+                    unsafe {
+                        _ = (x.update_mask)(self.xkb_state, depressed, latched, locked, 0, 0, group)
+                    }
+                }
+            }
+        }
+        self.follow_seat()
+        var redraw = false
+        if self.words[W_CONFIGURE] != 0 {
+            self.words[W_CONFIGURE] = 0
+            _ = self.send(self.xsurface, 4, [u64.wrap(self.words[W_SERIAL])])
+            self.configured = true
+            redraw = true
+        }
+        if self.configured {
+            let want = self.wanted()
+            if want != self.factor or self.buffers.is_empty() {
+                self.factor = want
+                if self.make_buffers() {
+                    redraw = true
+                }
+            }
+        }
+        let n = usize.wrap(self.words[Q_COUNT])
+        for i in 0..n {
+            let at = Q_BASE + i * 3
+            let kind = self.words[at]
+            let a = self.words[at + 1]
+            let b = self.words[at + 2]
+            if kind == E_ENTER or kind == E_MOVE {
+                self.px = f64(i32.wrap(a)) / 256.0
+                self.py = f64(i32.wrap(b)) / 256.0
+                if kind == E_ENTER and self.cursor != 0 {
+                    _ = self.send(self.cursor, 1, [u64.wrap(self.words[W_ENTER_SERIAL]), 1])
+                }
+                out.push(Input.Move { x: self.px, y: self.py })
+            } else if kind == E_LEAVE {
+                self.px = -1.0
+                self.py = -1.0
+                out.push(Input.Leave)
+            } else if kind == E_BUTTON and a == BTN_LEFT {
+                if b == 1 {
+                    out.push(Input.Press { x: self.px, y: self.py })
+                } else {
+                    out.push(Input.Release { x: self.px, y: self.py })
+                }
+            } else if kind == E_KEY and b == 1 {
+                let shift = self.words[W_MODS] & 1 != 0
+                let sym = self.key_sym(a)
+                let key = if sym != 0 { key_for(u64(sym), shift) } else { evdev_key(a, shift) }
+                if let k = key {
+                    out.push(Input.Key(k))
+                }
+            }
+        }
+        self.words[Q_COUNT] = 0
+        if self.words[W_CLOSE] != 0 {
+            self.words[W_CLOSE] = 0
+            out.push(Input.Close)
+        }
+        if redraw {
+            out.push(Input.Redraw)
+        }
+    }
+}
+
+impl Backend for Wayland {
+    fn scale(self) -> f64 {
+        return self.factor
+    }
+
+    fn decorated(self) -> bool {
+        return self.words[W_DECO] == 2
+    }
+
+    fn wait(mut self, timeout_ms: i32, out: mut List<Input>) -> bool {
+        if not self.pump(timeout_ms) {
+            return false
+        }
+        self.drain(mut out)
+        return true
+    }
+
+    fn present(mut self, canvas: Canvas) -> bool {
+        if not self.configured or self.buffers.len() != 2 or canvas.width != usize.wrap(self.bw) or canvas.height != usize.wrap(self.bh) {
+            return false
+        }
+        var i: usize = 0
+        while i < 2 and self.words[W_BUSY + i] != 0 {
+            i += 1
+        }
+        if i == 2 {
+            return false
+        }
+        let one = self.bytes / 2
+        unsafe {
+            _ = (self.f.memcpy)(self.memory + one * i, canvas.pixels.as_ptr().addr(), one)
+        }
+        self.words[W_BUSY + i] = 1
+        _ = self.send(self.surface, 1, [u64(self.buffers[i]), 0, 0])
+        let version = self.surface_version()
+        if self.viewport != 0 {
+            _ = self.send(self.viewport, 2, [u64.wrap(i64(self.width)), u64.wrap(i64(self.height))])
+        } else if version >= 3 {
+            _ = self.send(self.surface, 8, [u64.wrap(i64.round(self.factor))])
+        }
+        if version >= 4 {
+            _ = self.send(self.surface, 9, [0, 0, u64.wrap(i64(self.bw)), u64.wrap(i64(self.bh))])
+        } else {
+            _ = self.send(self.surface, 2, [0, 0, u64.wrap(i64(self.width)), u64.wrap(i64(self.height))])
+        }
+        _ = self.send(self.surface, 6, [])
+        unsafe {
+            _ = (self.f.flush)(self.display)
+        }
+        return true
+    }
+
+    fn drag(mut self) {
+        if self.seat != 0 {
+            _ = self.send(self.toplevel, 5, [u64(self.seat), u64.wrap(self.words[W_BUTTON_SERIAL])])
+        }
+    }
+
+    fn hand(mut self, on: bool) {
+        if self.cursor != 0 and self.words[W_ENTER_SERIAL] != 0 {
+            _ = self.send(self.cursor, 1, [u64.wrap(self.words[W_ENTER_SERIAL]), if on { 4 } else { 1 }])
+        }
+    }
+
+    fn close(mut self) {
+        if self.display == 0 {
+            return
+        }
+        self.release_buffers()
+        self.drop_keymap()
+        if let x = self.xkb {
+            if self.xkb_context != 0 {
+                unsafe {
+                    (x.context_unref)(self.xkb_context)
+                }
+            }
+        }
+        self.xkb_context = 0
+        unsafe {
+            (self.f.disconnect)(self.display)
+        }
+        self.display = 0
+    }
+}

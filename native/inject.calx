@@ -1,0 +1,1259 @@
+module native.inject
+
+import manifest.{native_plugins}
+import native.config.{config_dir, plugin_on, set_plugin}
+import native.discord.{ButtonSpec, Element, Gpui, Menu, PAYLOAD_WORDS, Text, pair_thunk, shared_string, static_text}
+import native.plan.{PLAN_VERSION}
+import native.assets.{button_lottie, cinder_icon, prepare_assets}
+import native.composer.{composer_button_spec, composer_button_unused, composer_handlers, composer_hooked, composer_plugins, make_composer}
+import native.sidebar.{add_group, read_groups}
+import native.dispatch.{MainPoster, main_poster, make_dispatch}
+import native.ui_mount.{composer_buttons, make_ui, menu_built, menu_input, start_ui}
+import native.ui_views.{start_ui_views}
+import native.hook.{CTX_RAX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, image_base, install_hook, peek, read_mem}
+import native.settings.{EXPERIMENTS_PAGE, NOT_OURS, PLUGINS_PAGE, Row, SWITCH_WORDS, Settings}
+import native.store_page.{PluginOn, STORE_BUTTONS, make_store_page, store_click, store_draw, store_rows, store_shows, store_text, store_update}
+import native.settings_kit.{Kit}
+import native.video.{engine_call, prepare_video, start_video}
+import native.media.{start_media}
+import native.audio.{audio_handlers, start_audio}
+import native.call_idle.{call_idle_handlers, start_call_idle}
+import native.voice.{start_voice}
+import native.net.{net_handlers, start_network}
+import native.saved
+import native.app.{app_pre, hand_poster, make_app, start_app}
+import native.inspect.{start_devtools}
+import native.views.{start_views}
+import native.native_plugins.{native_guard, native_switch, prepare_native, start_native}
+import native.experiments_live.{experiments_client, experiments_plan, keep_poster, keep_start_poster, start_experiments}
+import native.experiments_page.{Calls, experiments_click, experiments_draw, experiments_rows, is_page_index}
+import native.theme.{start_theme, theme_switched}
+import native.theme_file.{with_themes}
+import native.host
+import std.bytes.{hex}
+import std.env.{variable}
+import std.fs.{append_text, exists, make_dir_all, metadata, read_link, read_text, write_text}
+import std.process.{Command}
+import std.thread.{Task, sleep}
+import std.toml.{Toml, parse}
+
+extern "C" fn getpid() -> i32
+extern "C" fn getuid() -> u32
+extern "C" fn cinder_ptr(addr: u64) -> *u8
+
+// What runs once Calx has panicked can't be Calx (native/panic_rt.c): the
+// hook says why in the log and keeps the start counted by the guard.
+@link("cinder_panic")
+extern "C" {
+    fn cinder_panic_log(path: *const u8)
+    fn cinder_panic_guard(path: *const u8, text: *const u8)
+    fn cinder_start_good() -> i32
+}
+
+/// `s` with a NUL after it, for C.
+fn c_text(s: String) -> List<u8> {
+    var b = s.to_bytes()
+    b.push(0)
+    return b
+}
+
+/// What every hook handler reaches through the `state` pointer its stub passes.
+pub struct State {
+    pub log: String
+    pub base: u64
+    pub names: List<String>
+    pub roles: List<String>
+    pub trampolines: List<u64>
+    pub calls: List<u64>
+    pub probes: List<u64>
+    pub gpui: Gpui?
+    pub button: ButtonSpec?
+    pub failures: u64
+    pub clicks: u64
+    pub menu: Menu?
+    /// An id a hook's pre handler read for its post handler.
+    pub pending: List<u64>
+    pub actions: List<Action>
+    /// Where the message menu's input keeps the message id and its channel id.
+    pub message_id: u64
+    pub message_channel: u64
+    /// The channel id a hook's pre handler read with `pending`.
+    pub pending_extra: List<u64>
+    pub plugins: List<PluginSwitch>
+    pub addr: u64
+    pub settings: Settings?
+    /// The sidebar names of Cinder's pages, and the title of the local
+    /// plugins' section.
+    pub page_name: Text
+    pub plugins_name: Text
+    pub plugins_title: Text
+    /// The settings host entity that showed Cinder's page last.
+    pub entity: u64
+    pub page_renders: u64
+    /// What each button on the settings page runs, by its index.
+    pub buttons: List<String>
+    /// Cinder's composer menu (native/composer.calx), or 0 without one.
+    pub composer: u64
+    /// The plugins with composer items. The composer shows Cinder's button
+    /// while one of them is on.
+    pub composer_plugins: List<String>
+    /// Cinder's side of GPUI's main-thread dispatch (native/dispatch.calx), or 0.
+    pub dispatch: u64
+    /// The plugin store's rows on the settings page (native/store_page.calx), or 0.
+    pub store: u64
+    /// The icon Cinder's menu items show, for plugins installed later.
+    pub item_icon: u64?
+}
+
+/// A plugin's context menu item.
+pub struct Action {
+    /// "message", "user", "channel" or "server": the menu it goes in and
+    /// what its id names.
+    pub target: String
+    pub label: Text
+    pub id: Text
+    pub icon: u64?
+    /// The plugin that runs it and the plugin's function.
+    pub plugin: String
+    pub export: String
+}
+
+/// A plugin as the settings page lists it.
+pub struct PluginSwitch {
+    pub name: String
+    pub label: Text
+    pub desc: Text
+    pub id: Text
+    pub on: bool
+}
+
+/// Whether plugin `name` is installed and on.
+fn plugin_allows(list: List<PluginSwitch>, name: String) -> bool {
+    for p in list {
+        if p.name == name {
+            return p.on
+        }
+    }
+    return false
+}
+
+/// Runs `export` of plugin `name` for `id` and `extra` with Cinder's tool,
+/// which runs it sandboxed, and gives the text it made.
+fn run_plugin(name: String, export: String, id: u64, extra: u64) -> String ! Error {
+    let tool = variable("CINDER_TOOL") else fail "Cinder's tool isn't known"
+    let out = match Command.new(tool.copy()).args(["action", name.copy(), export.copy(), "{id}", "{extra}"]).timeout(5000).output() {
+        ok(o) => o,
+        err(_) => fail "cannot run {tool}",
+    }
+    if not out.status.success() {
+        fail "{name}: {out.error_text().trim()}"
+    }
+    return out.text()
+}
+
+/// Whether `id` looks like a Discord snowflake: made after 2015 and before 2080.
+fn snowflake(id: u64) -> bool {
+    return id >= (1 << 22) and (id >> 22) < (1 << 41)
+}
+
+pub fn log_line(path: String, text: String) {
+    if let err(_) = append_text(path, "{text}\n") {
+        return
+    }
+}
+
+fn number(t: Toml, key: String) -> u64 ! String {
+    let v = t.get(key.copy()) else fail "plan entry lacks {key}"
+    let n = v.as_i64() else fail "{key} isn't an integer"
+    return u64.wrap(n)
+}
+
+fn word(t: Toml, key: String, fallback: u64) -> u64 {
+    let v = t.get(key) else return fallback
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+fn string(t: Toml, key: String, fallback: own String) -> String {
+    let v = t.get(key) else return fallback
+    return v.as_str() ?? fallback
+}
+
+/// The GNU build ID of the running executable, read from its note in memory.
+fn running_build_id(base: u64) -> String {
+    let head = read_mem(base, 64)
+    let phoff = usize.wrap(le64(head, 32))
+    let phnum = usize(head[56]) | (usize(head[57]) << 8)
+    let table = read_mem(base + u64(phoff), phnum * 56)
+    for i in 0..phnum {
+        let at = i * 56
+        if le32(table, at) != 4 {
+            continue
+        }
+        let vaddr = le64(table, at + 16)
+        let size = usize.wrap(le64(table, at + 40))
+        let note = read_mem(base + vaddr, size)
+        var p: usize = 0
+        while p + 12 <= note.len() {
+            let namesz = usize(le32(note, p))
+            let descsz = usize(le32(note, p + 4))
+            let kind = le32(note, p + 8)
+            let desc = p + 12 + ((namesz + 3) / 4) * 4
+            if kind == 3 and desc + descsz <= note.len() {
+                return hex(note[desc..desc + descsz])
+            }
+            p = desc + ((descsz + 3) / 4) * 4
+        }
+    }
+    return ""
+}
+
+fn le32(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+}
+
+fn le64(b: List<u8>, at: usize) -> u64 {
+    return u64(le32(b, at)) | (u64(le32(b, at + 4)) << 32)
+}
+
+@export_c("cinder_pre", on_panic: 0)
+fn pre(id: u64, ctx: *u64, state: *u8) -> i32 {
+    var skip = 0
+    unsafe {
+        var s = state.cast<State>().to_box()
+        let i = usize.wrap(id)
+        // The message menu drops its input before returning, so read the
+        // message id on the way in.
+        if s.value.roles[i] == "menu_message" and s.value.message_id != 0 {
+            s.value.pending[i] = peek(ctx_get(ctx, 1) + s.value.message_id)
+            if s.value.message_channel != 0 {
+                s.value.pending_extra[i] = peek(ctx_get(ctx, 1) + s.value.message_channel)
+            }
+            menu_input(ctx_get(ctx, 1), s.value.pending[i], s.value.pending_extra[i])
+        } else if s.value.roles[i] == "page_visible" {
+            // Discord hides the pages Cinder's pages take the place of.
+            if let st = s.value.settings {
+                let which = st.which(ctx_get(ctx, 0))
+                if which != NOT_OURS {
+                    // Without GPUI's functions Cinder can't draw its
+                    // Experiments page, so it is hidden: Discord's staff
+                    // page is never shown in its place.
+                    let shown = match s.value.gpui {
+                        some(_) => true,
+                        none => which != EXPERIMENTS_PAGE,
+                    }
+                    ctx_set(ctx, CTX_RAX, if shown { 1 } else { 0 })
+                    skip = 1
+                }
+            }
+        } else if s.value.roles[i] == "page_name" {
+            if let st = s.value.settings {
+                let which = st.which(ctx_get(ctx, 1))
+                // Discord names its own Experiments page.
+                if which != NOT_OURS and which != EXPERIMENTS_PAGE {
+                    shared_string(ctx_get(ctx, 0), if which == PLUGINS_PAGE { s.value.plugins_name } else { s.value.page_name })
+                    ctx_set(ctx, CTX_RAX, ctx_get(ctx, 0))
+                    skip = 1
+                }
+            }
+        } else if s.value.roles[i] == "settings_page" {
+            skip = settings_page(mut s.value, ctx)
+        } else if s.value.roles[i] == "experiments_client" {
+            experiments_client(ctx_get(ctx, 0))
+        } else if s.value.roles[i].starts_with("app_") {
+            skip = app_pre(s.value.roles[i].copy(), ctx)
+            // The first app hook after the poster exists hands it to
+            // experiments, so experiments.set needn't wait for its page.
+            let poster = hand_poster()
+            if poster != none {
+                keep_start_poster(poster)
+            }
+        }
+        if s.value.probes[i] > 0 and s.value.calls[i] < 3 {
+            var regs = String("")
+            for r in 0usize..6 {
+                regs.push_str(" {ctx_get(ctx, r):x}")
+            }
+            let ret = peek(ctx_get(ctx, CTX_STACK) - 8)
+            let rva = ret - s.value.base
+            log_line(s.value.log.copy(), "{s.value.names[i]} enter args{regs} from 0x{rva:x}")
+        }
+        _ = s.into_ptr()
+    }
+    return skip
+}
+
+/// Draws one of Cinder's pages in place of the page the settings host
+/// would show, when that is a page Cinder took over. Gives 1 when it did.
+unsafe fn settings_page(s: mut State, ctx: *u64) -> i32 {
+    let st = s.settings else return 0
+    let gpui = s.gpui else return 0
+    unsafe {
+        let args = ctx_get(ctx, 2)
+        let page_host = peek(args)
+        let which = st.which(peek(page_host + st.page_offset))
+        if which == NOT_OURS {
+            return 0
+        }
+        s.entity = peek(peek(args + 0x20) + 8)
+        // Cinder's Experiments page (native/experiments_page.calx) in place
+        // of Discord's staff page, which is never drawn.
+        if which == EXPERIMENTS_PAGE {
+            keep_poster(main_poster(s.dispatch, peek(peek(args + 0x20)), st.notify), s.entity)
+        }
+        if s.store != 0 and store_update(s.store, s.dispatch, peek(peek(args + 0x20)), st.notify, s.entity) {
+            reload_plugins(mut s)
+        }
+        let out = ctx_get(ctx, 0)
+        s.page_renders += 1
+        // Cinder's and the Plugins page, where this build has every piece
+        // they're drawn from; the older rows otherwise.
+        let kit = Kit { gpui: gpui, st: st }
+        if which == EXPERIMENTS_PAGE and kit.ready() {
+            let calls = Calls { state: s.addr, button: st.button_vtable, switch: st.vtable }
+            // While the page's state is busy, an empty page; it's drawn again soon.
+            let e = experiments_draw(kit, calls, false) ?? kit.col().done()
+            e.write(out)
+            if s.page_renders == 1 {
+                log_line(s.log.copy(), "settings: Cinder's Experiments page shown")
+            }
+            ctx_set(ctx, CTX_RAX, out)
+            return 1
+        }
+        if which != EXPERIMENTS_PAGE and s.store != 0 and kit.ready() {
+            store_draw(s.store, kit, which == PLUGINS_PAGE, page_host + st.page_offset, s.addr, s.entity, peek(peek(args + 0x20)), out)
+            if s.page_renders == 1 {
+                log_line(s.log.copy(), "settings: Cinder's page shown")
+            }
+            ctx_set(ctx, CTX_RAX, out)
+            return 1
+        }
+        let rows = if which == EXPERIMENTS_PAGE { experiments_rows() } else if which == PLUGINS_PAGE or st.plugins_page == 0 { plugin_rows(s) } else { [] }
+        if not st.render(gpui, rows, s.addr, out) {
+            log_line(s.log.copy(), "settings: Cinder's page didn't build")
+            // Never fall back to Discord's staff Experiments page.
+            if which != EXPERIMENTS_PAGE or peek(out) == 0 {
+                return 0
+            }
+        }
+        if s.page_renders == 1 {
+            log_line(s.log.copy(), "settings: Cinder's page shown")
+        }
+        ctx_set(ctx, CTX_RAX, out)
+    }
+    return 1
+}
+
+/// The plugins: local plugins' switches, then the store's rows.
+fn plugin_rows(s: State) -> List<Row> {
+    var rows: List<Row> = []
+    // Plugins from the store have their switch on the store's rows.
+    var local: List<Row> = []
+    var switches: List<PluginOn> = []
+    for (j, p) in s.plugins.enumerate() {
+        if s.store != 0 and store_shows(s.store, p.name.copy()) {
+            switches.push(PluginOn { name: p.name.copy(), index: u64(j), on: p.on })
+        } else {
+            local.push(Row.switch(p.label, p.desc, p.id, u64(j), p.on))
+        }
+    }
+    if not local.is_empty() {
+        rows.push(Row.section(s.plugins_title))
+        rows.extend(local)
+    }
+    if s.store != 0 {
+        rows.extend(store_rows(s.store, switches))
+    }
+    return rows
+}
+
+/// A button on Cinder's page was clicked: `data` holds the state and the
+/// button's index into `buttons`.
+@export_c("cinder_button", on_panic: 0)
+fn button_clicked(data: u64, event: u64, window: u64, app: u64) -> i32 {
+    _ = event
+    _ = window
+    unsafe {
+        let s = cinder_ptr(peek(data)).cast<State>().to_box()
+        let k = usize.wrap(peek(data + 8))
+        if is_page_index(peek(data + 8)) {
+            if experiments_click(peek(data + 8), false, s.value.menu, window, app) {
+                if let st = s.value.settings {
+                    st.refresh(app, s.value.entity)
+                }
+            }
+        } else if peek(data + 8) >= STORE_BUTTONS and s.value.store != 0 {
+            if let st = s.value.settings {
+                let poster = main_poster(s.value.dispatch, app, st.notify)
+                if store_click(s.value.store, peek(data + 8), poster, s.value.entity, switch_plugin) {
+                    st.refresh(app, s.value.entity)
+                }
+            }
+        } else if k < s.value.buttons.len() {
+            let what = s.value.buttons[k].copy()
+            log_line(s.value.log.copy(), "settings: button {what}")
+            var poster: MainPoster? = none
+            if let st = s.value.settings {
+                poster = main_poster(s.value.dispatch, app, st.notify)
+            }
+            if let p = poster {
+                // Off the UI thread; the page redraws from the main thread after.
+                _ = Thread.spawn(ButtonJob { what: what.copy(), log: s.value.log.copy(), entity: s.value.entity, poster: p })
+            } else {
+                match run_button(what.copy()) {
+                    ok => {},
+                    err(e) => log_line(s.value.log.copy(), "settings: {what}: {e}"),
+                }
+                if let st = s.value.settings {
+                    st.refresh(app, s.value.entity)
+                }
+            }
+        }
+        _ = s.into_ptr()
+    }
+    return 0
+}
+
+/// A settings button's command, run on a thread of its own.
+struct ButtonJob {
+    what: String
+    log: String
+    entity: u64
+    poster: MainPoster
+}
+
+impl Task for ButtonJob {
+    fn run(own self) {
+        match run_button(self.what.copy()) {
+            ok => {},
+            err(e) => log_line(self.log.copy(), "settings: {self.what}: {e}"),
+        }
+        var p = self.poster
+        if not p.refresh(self.entity) {
+            log_line(self.log.copy(), "settings: {self.what}: cannot post the page's refresh")
+        }
+    }
+}
+
+/// Runs a button's command with Cinder's tool: its words, space separated.
+fn run_button(what: String) ! Error {
+    let tool = variable("CINDER_TOOL") else fail "Cinder's tool isn't known"
+    var args: List<String> = []
+    for w in what.split(" ") {
+        args.push(w.copy())
+    }
+    let out = match Command.new(tool.copy()).args(args).timeout(30000).output() {
+        ok(o) => o,
+        err(_) => fail "cannot run {tool}",
+    }
+    if not out.status.success() {
+        fail "{out.error_text().trim()}"
+    }
+}
+
+/// The installed plugins, as switches for the settings page and as items
+/// for the menus they declare.
+fn add_plugins(s: mut State, plan: Toml, statics: mut Statics) ! String {
+    let icon = item_icon(plan)
+    s.item_icon = icon
+    for p in with_themes(native_plugins(config_dir()), config_dir()) {
+        s.plugins.push(PluginSwitch {
+            name: p.name.copy(),
+            label: try static_text(mut statics, p.name.copy()),
+            desc: Text { ptr: 0, len: 0 },
+            id: try static_text(mut statics, "cinder-plugin-{p.name}"),
+            on: plugin_on(p.name.copy()),
+        })
+        for m in p.menus {
+            s.actions.push(Action {
+                target: m.target.copy(),
+                label: try static_text(mut statics, m.label.copy()),
+                id: try static_text(mut statics, "cinder-{p.name}-{m.export}"),
+                icon: icon,
+                plugin: p.name.copy(),
+                export: m.export.copy(),
+            })
+        }
+    }
+}
+
+/// Reads the installed plugins again after the store changed them, with
+/// their text kept by the store page.
+fn reload_plugins(s: mut State) {
+    var plugins: List<PluginSwitch> = []
+    var actions: List<Action> = []
+    for p in with_themes(native_plugins(config_dir()), config_dir()) {
+        plugins.push(PluginSwitch {
+            name: p.name.copy(),
+            label: store_text(s.store, p.name.copy()),
+            desc: Text { ptr: 0, len: 0 },
+            id: store_text(s.store, "cinder-plugin-{p.name}"),
+            on: plugin_on(p.name.copy()),
+        })
+        if s.menu == none {
+            continue
+        }
+        for m in p.menus {
+            actions.push(Action {
+                target: m.target.copy(),
+                label: store_text(s.store, m.label.copy()),
+                id: store_text(s.store, "cinder-{p.name}-{m.export}"),
+                icon: s.item_icon,
+                plugin: p.name.copy(),
+                export: m.export.copy(),
+            })
+        }
+    }
+    log_line(s.log.copy(), "plugins: {plugins.len()} installed")
+    s.plugins = plugins
+    s.actions = actions
+}
+
+/// Turns plugin `name` on or off from the Plugins page: saves it, and
+/// starts or stops what can change while Discord runs. Gives what to say
+/// about it, or "".
+fn switch_plugin(name: String, on: bool) -> String {
+    if let err(e) = set_plugin(name.copy(), on) {
+        return "{e}"
+    }
+    let said = native_switch(name.copy(), on)
+    theme_switched(name.copy(), on)
+    return said
+}
+
+/// A switch on Cinder's page changed: `data` holds the state and the
+/// switch's index, a plugin's. Saves the change and draws the page again.
+@export_c("cinder_switch", on_panic: 0)
+fn switch_changed(data: u64, checked: u8, window: u64, app: u64) -> i32 {
+    _ = window
+    let on = checked != 0
+    unsafe {
+        var s = cinder_ptr(peek(data)).cast<State>().to_box()
+        let k = usize.wrap(peek(data + 8))
+        if is_page_index(peek(data + 8)) {
+            _ = experiments_click(peek(data + 8), on, s.value.menu, window, app)
+        } else if k < s.value.plugins.len() {
+            s.value.plugins[k].on = on
+            let name = s.value.plugins[k].name.copy()
+            match set_plugin(name.copy(), on) {
+                ok => log_line(s.value.log.copy(), "settings: plugin {name} {if on { "on" } else { "off" }}"),
+                err(e) => log_line(s.value.log.copy(), "settings: {e}"),
+            }
+            _ = native_switch(name.copy(), on)
+            theme_switched(name.copy(), on)
+        }
+        if let st = s.value.settings {
+            st.refresh(app, s.value.entity)
+        }
+        _ = s.into_ptr()
+    }
+    return 0
+}
+
+@export_c("cinder_post", on_panic: 0)
+fn post(id: u64, ctx: *u64, state: *u8) -> i32 {
+    unsafe {
+        var s = state.cast<State>().to_box()
+        let i = usize.wrap(id)
+        s.value.calls[i] += 1
+        let n = s.value.calls[i]
+        let probe = s.value.probes[i]
+        if probe > 0 and n <= 3 {
+            let out = ctx_get(ctx, 0)
+            var words = String("")
+            var at: u64 = 0
+            while at < probe {
+                words.push_str(" {peek(out + at):x}")
+                at += 8
+            }
+            log_line(s.value.log.copy(), "{s.value.names[i]} return rax {ctx_get(ctx, CTX_RAX):x} out{words}")
+        }
+        let role = s.value.roles[i].copy()
+        if role == "composer_slot" {
+            composer_slot(mut s.value, ctx_get(ctx, 0), ctx_get(ctx, 2), ctx_get(ctx, 4), n)
+        } else if role == "menu_message" {
+            menu_items(s.value, "message", ctx_get(ctx, 0), s.value.pending[i], s.value.pending_extra[i], n)
+        } else if role == "menu_user" {
+            menu_items(s.value, "user", ctx_get(ctx, 0), ctx_get(ctx, 1), 0, n)
+        } else if role == "menu_channel" {
+            menu_items(s.value, "channel", ctx_get(ctx, 0), ctx_get(ctx, 1), 0, n)
+        } else if role == "menu_guild" {
+            menu_items(s.value, "server", ctx_get(ctx, 0), ctx_get(ctx, 1), 0, n)
+        } else if role == "video_engine" {
+            engine_call(s.value.names[i].copy(), n)
+        }
+        // Plugin UI (native/ui_mount.calx).
+        if role.starts_with("menu_") {
+            menu_built(role.copy(), ctx_get(ctx, 0), if role == "menu_message" { s.value.pending[i] } else { ctx_get(ctx, 1) }, s.value.pending_extra[i])
+        } else if role == "composer_slot" {
+            _ = composer_buttons(ctx_get(ctx, 0), ctx_get(ctx, 1), ctx_get(ctx, 2), ctx_get(ctx, 3), ctx_get(ctx, 4))
+        }
+        if n == 1 or n % 500 == 0 {
+            log_line(s.value.log.copy(), "{s.value.names[i]} called {n} times")
+        }
+        _ = s.into_ptr()
+    }
+    return 0
+}
+
+/// Puts Cinder's button after the element a composer slot rendered, in a
+/// row Discord lays out like the rest of the composer's buttons, with the
+/// same gap between them, while a plugin with composer items is on. The
+/// button opens the menu of those items.
+fn composer_slot(s: mut State, out: u64, props: u64, cx: u64, n: u64) {
+    let gpui = s.gpui else return
+    let base_spec = s.button else return
+    if s.failures > 0 or s.composer == 0 or not s.composer_plugins.any(|name| plugin_allows(s.plugins, name.copy())) {
+        return
+    }
+    if n == 1 {
+        log_line(s.log.copy(), "composer: building Cinder button")
+    }
+    // Each frame's button holds the pane its menu opens in.
+    let spec = composer_button_spec(s.composer, base_spec, cx) ?? base_spec
+    let mine = gpui.composer_button(spec, peek(props)) else {
+        if spec.rc != base_spec.rc {
+            composer_button_unused(s.composer, spec.rc)
+        }
+        s.failures += 1
+        log_line(s.log.copy(), "composer: Discord's button kept a click handler, leaving the composer alone")
+        return
+    }
+    if peek(out) == 0 {
+        mine.write(out)
+    } else {
+        let original = Element.read(out)
+        let row = gpui.row([original, mine], gpui.button_gap())
+        row.write(out)
+    }
+    if n == 1 {
+        log_line(s.log.copy(), "composer: Cinder button added")
+    }
+}
+
+/// Adds Cinder's items for `target` to the end of the menu Discord just
+/// built at `vec`, for the thing with id `id` (and `extra`, a message's channel).
+fn menu_items(s: State, target: str, vec: u64, id: u64, extra: u64, n: u64) {
+    let menu = s.menu else return
+    if not snowflake(id) {
+        if n == 1 {
+            log_line(s.log.copy(), "{target} menu: {id:x} isn't an id, leaving the menu alone")
+        }
+        return
+    }
+    var first = true
+    for (k, a) in s.actions.enumerate() {
+        if a.target != target or not plugin_allows(s.plugins, a.plugin.copy()) {
+            continue
+        }
+        if first {
+            menu.push_separator(vec)
+            first = false
+        }
+        if not menu.push_action(vec, a.label, a.id, a.icon, [s.addr, u64(k), id, extra]) {
+            log_line(s.log.copy(), "{target} menu: Discord's allocator failed")
+            return
+        }
+    }
+    if n == 1 {
+        log_line(s.log.copy(), "{target} menu: Cinder items added")
+    }
+}
+
+/// Runs a Cinder menu item: `data` holds the state, the action and the id.
+@export_c("cinder_menu_click", on_panic: 0)
+fn menu_click(data: u64, event: u64, window: u64, cx: u64) -> i32 {
+    _ = event
+    unsafe {
+        let s = cinder_ptr(peek(data)).cast<State>().to_box()
+        let k = usize.wrap(peek(data + 8))
+        let id = peek(data + 16)
+        let extra = peek(data + 24)
+        if k < s.value.actions.len() {
+            let a = s.value.actions[k].copy()
+            let target = "{a.plugin} {a.target}"
+            match run_plugin(a.plugin.copy(), a.export.copy(), id, extra) {
+                ok(text) => {
+                    if let m = s.value.menu {
+                        m.copy_to_clipboard(text.copy(), window, cx)
+                    }
+                    log_line(s.value.log.copy(), "{target} menu: copied {text}")
+                },
+                err(e) => log_line(s.value.log.copy(), "{target} menu: {e}"),
+            }
+        }
+        _ = s.into_ptr()
+    }
+    return 0
+}
+
+@export_c("cinder_click", on_panic: 0)
+fn click(data: u64, event: u64, window: u64, cx: u64) -> i32 {
+    _ = event
+    _ = window
+    _ = cx
+    unsafe {
+        var s = cinder_ptr(peek(data)).cast<State>().to_box()
+        s.value.clicks += 1
+        log_line(s.value.log.copy(), "Cinder button clicked ({s.value.clicks})")
+        _ = s.into_ptr()
+    }
+    return 0
+}
+
+@export_c("cinder_noop", on_panic: 0)
+fn noop(data: u64) -> i32 {
+    _ = data
+    return 0
+}
+
+fn read_gpui(plan: Toml, base: u64) -> Gpui? {
+    let t = plan.get("gpui") else return none
+    return some(Gpui {
+        div_new: base + word(t, "div_new", 0),
+        flex: base + word(t, "flex", 0),
+        interactivity: word(t, "div_interactivity", 0),
+        style_box: word(t, "style_box", 0),
+        push_any: base + word(t, "push_any", 0),
+        div_into_any: base + word(t, "div_into_any", 0),
+        button_new: base + word(t, "button_new", 0),
+        button_hit: base + word(t, "button_hit", 0),
+        button_slot: base + word(t, "button_slot", 0),
+        element_id: base + word(t, "element_id", 0),
+        button_id: base + word(t, "button_id", 0),
+        button_into_any: base + word(t, "button_into_any", 0),
+        hit_edges: base + word(t, "hit_edges", 0),
+        div_loc: base + word(t, "div_loc", 0),
+        button_loc: base + word(t, "button_loc", 0),
+        div_children: word(t, "div_children", 0),
+        button_size: word(t, "button_size", 0),
+        button_click: word(t, "button_click", 0),
+        style_align_items: word(t, "style_align_items", 0),
+        style_gap: word(t, "style_gap", 0),
+        button_gap_fn: if word(t, "button_gap_fn", 0) == 0 { 0 } else { base + word(t, "button_gap_fn", 0) },
+        button_gap_units: word(t, "button_gap_units", 0),
+    })
+}
+
+/// Discord's menu functions from the plan's `[menu]` table, or none when
+/// any is missing. `pair` and `vtable` are filled in later.
+fn read_menu(plan: Toml, base: u64) -> Menu? {
+    let t = plan.get("menu") else return none
+    let keys = ["item_size", "props_offset", "props_new", "with_id", "with_icon", "smol_new", "alloc", "grow_one", "copy_text", "toasts", "message_id"]
+    for k in keys {
+        if word(t, k, 0) == 0 {
+            return none
+        }
+    }
+    return some(Menu {
+        item_size: word(t, "item_size", 0),
+        props_offset: word(t, "props_offset", 0),
+        props_new: base + word(t, "props_new", 0),
+        with_id: base + word(t, "with_id", 0),
+        with_icon: base + word(t, "with_icon", 0),
+        smol_new: base + word(t, "smol_new", 0),
+        alloc: base + word(t, "alloc", 0),
+        grow_one: base + word(t, "grow_one", 0),
+        copy_text: base + word(t, "copy_text", 0),
+        toasts: base + word(t, "toasts", 0),
+        pair: 0,
+        vtable: 0,
+    })
+}
+
+/// Discord's settings page functions from the plan's `[settings]` table, or
+/// none when any is missing. `vtable` is filled in later.
+fn read_settings(plan: Toml, base: u64) -> Settings? {
+    let t = plan.get("settings") else return none
+    let keys = ["page", "page_offset", "desc_text", "text_any", "child_text", "child_div", "flex_col", "section_heading", "rows_body", "divider", "switch_new", "switch_label", "switch_desc", "switch_div", "switch_change", "switch_base", "mana_button", "button_click", "action_row", "notify"]
+    for k in keys {
+        if word(t, k, 0) == 0 {
+            return none
+        }
+    }
+    let alloc = word(plan.get("menu") ?? Toml.Table(LinkedMap()), "alloc", 0)
+    if alloc == 0 {
+        return none
+    }
+    return some(Settings {
+        page: word(t, "page", 0),
+        plugins_page: word(t, "plugins_page", 0),
+        experiments_page: word(t, "experiments_page", 0),
+        page_offset: word(t, "page_offset", 0),
+        desc_text: base + word(t, "desc_text", 0),
+        text_any: base + word(t, "text_any", 0),
+        child_text: base + word(t, "child_text", 0),
+        child_div: base + word(t, "child_div", 0),
+        flex_col: base + word(t, "flex_col", 0),
+        section_heading: base + word(t, "section_heading", 0),
+        rows_body: base + word(t, "rows_body", 0),
+        divider: base + word(t, "divider", 0),
+        switch_new: base + word(t, "switch_new", 0),
+        switch_label: base + word(t, "switch_label", 0),
+        switch_desc: base + word(t, "switch_desc", 0),
+        switch_div: base + word(t, "switch_div", 0),
+        switch_change: word(t, "switch_change", 0),
+        switch_base: word(t, "switch_base", 0),
+        button_new: base + word(t, "mana_button", 0),
+        button_click: word(t, "button_click", 0),
+        action_row: base + word(t, "action_row", 0),
+        child_button: if word(t, "child_button", 0) == 0 { 0 } else { base + word(t, "child_button", 0) },
+        child_switch: if word(t, "child_switch", 0) == 0 { 0 } else { base + word(t, "child_switch", 0) },
+        notify: base + word(t, "notify", 0),
+        alloc: base + alloc,
+        text_new: if word(t, "text_new", 0) == 0 { 0 } else { base + word(t, "text_new", 0) },
+        img_new: if word(t, "img_new", 0) == 0 { 0 } else { base + word(t, "img_new", 0) },
+        img_any: if word(t, "img_any", 0) == 0 { 0 } else { base + word(t, "img_any", 0) },
+        div_id: if word(t, "div_id", 0) == 0 { 0 } else { base + word(t, "div_id", 0) },
+        clicks: word(t, "clicks", 0),
+        vtable: 0,
+        button_vtable: 0,
+    })
+}
+
+/// `st` with Cinder's switch vtable, and the page's static text in `s`.
+fn make_settings(st: Settings, s: mut State, statics: mut Statics) -> Settings ! String {
+    let switch_fn: extern "C" fn(u64, u8, u64, u64) -> i32 = switch_changed
+    let switch_addr = unsafe { u64(switch_fn.addr()) }
+    let vtable = try statics.words([0, SWITCH_WORDS * 8, 8, switch_addr, switch_addr, switch_addr])
+    s.page_name = try static_text(mut statics, "Cinder")
+    s.plugins_name = try static_text(mut statics, "Plugins")
+    s.plugins_title = s.plugins_name
+    let button_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = button_clicked
+    let button_addr = unsafe { u64(button_fn.addr()) }
+    let button_vtable = try statics.words([0, SWITCH_WORDS * 8, 8, button_addr, button_addr, button_addr])
+    var out = st
+    out.vtable = vtable
+    out.button_vtable = button_vtable
+    return out
+}
+
+/// `m` with Cinder's pair thunk and click vtable.
+fn make_menu(m: Menu, arena: mut CodeArena, statics: mut Statics) -> Menu ! String {
+    let click_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = menu_click
+    let click_addr = unsafe { u64(click_fn.addr()) }
+    // Discord frees each item's Rc with this size and alignment and skips
+    // a null drop_in_place.
+    let vtable = try statics.words([0, PAYLOAD_WORDS * 8, 8, click_addr, click_addr, click_addr])
+    let pair = try arena.put(pair_thunk())
+    return Menu {
+        item_size: m.item_size,
+        props_offset: m.props_offset,
+        props_new: m.props_new,
+        with_id: m.with_id,
+        with_icon: m.with_icon,
+        smol_new: m.smol_new,
+        alloc: m.alloc,
+        grow_one: m.grow_one,
+        copy_text: m.copy_text,
+        toasts: m.toasts,
+        pair: pair,
+        vtable: vtable,
+    }
+}
+
+/// The icon plugins' menu items show: Cinder's logo, or Discord's clock
+/// when this build can't show it.
+fn item_icon(plan: Toml) -> u64? {
+    if let logo = cinder_icon(plan) {
+        return some(logo)
+    }
+    let icons = plan.get("icons") ?? Toml.Table(LinkedMap())
+    let clock = icons.get("Clock") else return none
+    return some(u64.wrap(clock.as_i64() ?? 0))
+}
+
+/// Cinder's own button data, in memory that never moves or goes away:
+/// its ids and tooltip, its lottie icon definition, and a pinned `Rc`
+/// whose vtable sends clicks to `click`.
+fn make_button(plan: Toml, statics: mut Statics, base: u64, state_addr: u64) -> ButtonSpec ! String {
+    let t = plan.get("button") ?? Toml.Table(LinkedMap())
+    let g = plan.get("gpui") ?? Toml.Table(LinkedMap())
+    let icon_path = try static_text(mut statics, string(t, "icon", button_lottie(plan) ?? "lottie/icons/Settings.json"))
+    let segments = base + word(g, "icon_segments", word(t, "icon_segments", 0))
+    let segment_count = word(g, "icon_segment_count", word(t, "icon_segment_count", 0))
+    let icon = try statics.words([icon_path.ptr, icon_path.len, segments, segment_count])
+    let click_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = click
+    let noop_fn: extern "C" fn(u64) -> i32 = noop
+    let click_addr = unsafe { u64(click_fn.addr()) }
+    let noop_addr = unsafe { u64(noop_fn.addr()) }
+    let vtable = try statics.words([noop_addr, 8, 8, click_addr, click_addr, click_addr, noop_addr])
+    let pinned: u64 = 1 << 60
+    let rc = try statics.words([pinned, pinned, state_addr])
+    return ButtonSpec {
+        id: try static_text(mut statics, "cinder"),
+        element_id: try static_text(mut statics, "cinder-button"),
+        label: try static_text(mut statics, string(t, "label", "Cinder")),
+        icon: icon,
+        rc: rc,
+        vtable: vtable,
+    }
+}
+
+/// Where Cinder keeps per-build plans, start counts and its log.
+pub fn cache_dir() -> String {
+    if let d = variable("CINDER_CACHE") {
+        return d
+    }
+    let cache = variable("XDG_CACHE_HOME") ?? String()
+    if cache.starts_with("/") {
+        return "{cache}/cinder"
+    }
+    let home = variable("HOME") ?? String()
+    if home.starts_with("/") {
+        return "{home}/.cache/cinder"
+    }
+    return "/tmp/cinder-{unsafe { getuid() }}"
+}
+
+/// The plan for `build`: CINDER_PLAN when set, else the cached one, which
+/// Cinder's tool writes the first time this build runs.
+fn load_plan(log: String, build: String) -> Toml ! String {
+    let cached = "{cache_dir()}/plans/{build}.v{PLAN_VERSION}.toml"
+    let path = variable("CINDER_PLAN") ?? cached
+    if not exists(path.copy()) {
+        let tool = variable("CINDER_TOOL") else fail "no plan for build {build}"
+        // A release whose locators failed on this build doesn't try again
+        // on every start; a new release does.
+        let failed = "{cache_dir()}/plans/{build}.v{PLAN_VERSION}.failed"
+        let before = match read_text(failed.copy()) {
+            ok(t) => t ?? "",
+            err(_) => "",
+        }
+        let key = release()
+        if before.trim() == key {
+            fail "locating failed before for build {build}; Cinder stays off until it updates"
+        }
+        let link = match read_link("/proc/self/exe") {
+            ok(l) => l,
+            err(_) => fail "cannot read /proc/self/exe",
+        }
+        let exe = link else fail "cannot read /proc/self/exe"
+        log_line(log.copy(), "locating Discord's UI in build {build}")
+        let problem = match Command.new(tool.copy()).args(["locate", exe.target.copy(), path.copy()]).timeout(60000).output() {
+            ok(o) => if o.status.success() { String() } else { o.error_text().trim() },
+            err(_) => "cannot run {tool} or it timed out",
+        }
+        if not problem.is_empty() {
+            if let err(_) = write_text(failed.copy(), "{key}\n") {
+                log_line(log.copy(), "cannot write {failed}")
+            }
+            fail "locating failed: {problem}"
+        }
+    }
+    let text_ = match read_text(path.copy()) {
+        ok(t) => t ?? "",
+        err(_) => fail "cannot read {path}",
+    }
+    return match parse(text_) {
+        ok(t) => t,
+        err(_) => fail "{path} isn't TOML",
+    }
+}
+
+/// Counts starts that haven't yet shown Discord's UI with Cinder in it.
+/// After two, Cinder stays out of this build so a bad hook can't keep
+/// Discord from opening.
+fn guard(build: String) -> String ! String {
+    let path = "{cache_dir()}/plans/{build}.starts"
+    let text_ = match read_text(path.copy()) {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    // A different Cinder release gets its own tries.
+    let key = release()
+    let lines = text_.trim().split("\n")
+    let same = lines.len() == 2 and lines[1] == key
+    let n = if same { u32.parse(lines[0].copy()) ?? 0 } else { 0 }
+    if n >= 2 {
+        fail "the last {n} starts with Cinder didn't get to Discord's UI, so Cinder stays off for this build"
+    }
+    let marked = "{n + 1}\n{key}\n"
+    if let err(_) = write_text(path.copy(), marked.copy()) {
+        fail "cannot write {path}"
+    }
+    // A panic later writes it back, if the start was marked good by then.
+    let path_c = c_text(path.copy())
+    let marked_c = c_text(marked)
+    unsafe { cinder_panic_guard(path_c.as_ptr(), marked_c.as_ptr()) }
+    return path
+}
+
+/// Names the installed Cinder release: the tool's path, size and modified
+/// time, so an update written over the same path still counts as new.
+fn release() -> String {
+    let tool = variable("CINDER_TOOL") ?? String()
+    return match metadata(tool.copy()) {
+        ok(m) => "{tool} {m.size} {m.modified.unix_ms}",
+        err(_) => tool,
+    }
+}
+
+/// Marks this start good once Phoenix has stayed up for a while with Cinder in it.
+struct Settled {
+    guard: String
+    log: String
+}
+
+impl Task for Settled {
+    fn run(own self) {
+        unsafe { sleep(20000000000) }
+        // Not after a panic: Cinder has stopped, so the start counts.
+        let rc = unsafe { cinder_start_good() }
+        if rc == 0 {
+            log_line(self.log.copy(), "start marked good")
+        } else if rc < 0 {
+            log_line(self.log.copy(), "cannot clear {self.guard}")
+        }
+    }
+}
+
+fn start_hooks(log: String) -> i32 ! String {
+    let base = image_base()
+    let have = running_build_id(base)
+    if have.is_empty() {
+        fail "Phoenix has no build ID"
+    }
+    if let err(_) = make_dir_all("{cache_dir()}/plans") {
+        fail "cannot make {cache_dir()}/plans"
+    }
+    let plan = try load_plan(log.copy(), have.copy())
+    let want = string(plan, "build_id", "")
+    if want != have {
+        fail "plan is for build {want}, running {have}"
+    }
+    // A native plugin that crashed Discord is turned off before Cinder's own
+    // guard counts the crash against Cinder.
+    native_guard(cache_dir(), have.copy(), log.copy())
+    let guard_path = try guard(have.copy())
+    let image_size = try number(plan, "image_size")
+    var arena = try CodeArena.near(base, image_size, 1024 * 1024)
+    var statics = try Statics.new(1024 * 1024)
+    // Cinder's icon and the files Discord's asset loader gets from Cinder.
+    let assets = prepare_assets(plan, mut statics, log.copy())
+    let hooks = plan.get("hook") ?? Toml.Array([])
+    var state = State {
+        log: log.copy(),
+        base: base,
+        names: [],
+        roles: [],
+        trampolines: [],
+        calls: [],
+        probes: [],
+        gpui: read_gpui(plan, base),
+        button: none,
+        failures: 0,
+        clicks: 0,
+        menu: read_menu(plan, base),
+        pending: [],
+        actions: [],
+        message_id: word(plan.get("menu") ?? Toml.Table(LinkedMap()), "message_id", 0),
+        message_channel: word(plan.get("menu") ?? Toml.Table(LinkedMap()), "message_channel", 0),
+        pending_extra: [],
+        plugins: [],
+        addr: 0,
+        settings: read_settings(plan, base),
+        page_name: Text { ptr: 0, len: 0 },
+        plugins_name: Text { ptr: 0, len: 0 },
+        plugins_title: Text { ptr: 0, len: 0 },
+        entity: 0,
+        page_renders: 0,
+        buttons: [],
+        composer: 0,
+        composer_plugins: [],
+        dispatch: 0,
+        store: 0,
+        item_icon: none,
+    }
+    var specs: List<(u64, u32)> = []
+    // Each hook's role and whether it hooks one call instruction.
+    var kinds: List<(String, bool)> = []
+    var i: usize = 0
+    loop {
+        let h = hooks.at(i) else break
+        state.names.push(string(h, "name", "?"))
+        state.roles.push(string(h, "role", "count"))
+        state.trampolines.push(0)
+        state.calls.push(0)
+        state.probes.push(word(h, "probe", 0))
+        state.pending.push(0)
+        state.pending_extra.push(0)
+        specs.push((try number(h, "offset"), u32.wrap(try number(h, "stack_args"))))
+        kinds.push((string(h, "role", "count"), word(h, "call_site", 0) == 1))
+        i += 1
+    }
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = post
+    let pre_addr = unsafe { u64(pre_fn.addr()) }
+    let post_addr = unsafe { u64(post_fn.addr()) }
+    var installed = 0
+    unsafe {
+        let boxed = Box(state).into_ptr()
+        let state_addr = u64(boxed.addr())
+        var s = boxed.to_box()
+        if let _g = s.value.gpui {
+            match make_button(plan, mut statics, base, state_addr) {
+                ok(b) => s.value.button = some(b),
+                err(e) => log_line(log.copy(), "no Cinder button: {e}"),
+            }
+        }
+        s.value.addr = state_addr
+        if let m = s.value.menu {
+            match make_menu(m, mut arena, mut statics) {
+                ok(r) => {
+                    s.value.menu = some(r)
+                    if let err(e) = add_plugins(mut s.value, plan, mut statics) {
+                        log_line(log.copy(), "plugins: {e}")
+                    }
+                    log_line(log.copy(), "plugins: {s.value.plugins.len()} installed")
+                },
+                err(e) => {
+                    s.value.menu = none
+                    log_line(log.copy(), "no Cinder menu items: {e}")
+                },
+            }
+        } else {
+            log_line(log.copy(), "no Cinder menu items: Discord's menu functions weren't located")
+        }
+        if let m = s.value.menu {
+            match make_composer(plan, base, m, mut statics, log.copy()) {
+                ok(addr) => {
+                    s.value.composer = addr
+                    s.value.composer_plugins = composer_plugins(addr)
+                },
+                err(e) => log_line(log.copy(), "no composer menu: {e}"),
+            }
+        }
+        let composer = s.value.composer
+        if let st = s.value.settings {
+            match make_settings(st, mut s.value, mut statics) {
+                ok(made) => {
+                    var full = made
+                    // Cinder's own sidebar group, or both pages on one.
+                    if let g = read_groups(plan, base) {
+                        var pages: List<u8> = [u8.wrap(full.page), u8.wrap(full.plugins_page)]
+                        if full.experiments_page != 0 {
+                            pages.push(u8.wrap(full.experiments_page))
+                        }
+                        match add_group(g, pages, mut statics) {
+                            ok => log_line(log.copy(), "settings: Cinder's sidebar group added"),
+                            err(e) => {
+                                full.plugins_page = 0
+                                full.experiments_page = 0
+                                log_line(log.copy(), "settings: no sidebar group: {e}")
+                            },
+                        }
+                    } else {
+                        full.plugins_page = 0
+                        full.experiments_page = 0
+                    }
+                    s.value.settings = some(full)
+                    match make_store_page(log.copy(), "{cache_dir()}/plans/{have}.v{PLAN_VERSION}.layer") {
+                        ok(addr) => s.value.store = addr,
+                        err(e) => log_line(log.copy(), "no plugin store page: {e}"),
+                    }
+                },
+                err(e) => {
+                    s.value.settings = none
+                    log_line(log.copy(), "no Cinder settings page: {e}")
+                },
+            }
+        } else {
+            log_line(log.copy(), "no Cinder settings page: Discord's settings functions weren't located")
+        }
+        match make_dispatch(plan, base, mut arena, mut statics, log.copy()) {
+            ok(addr) => s.value.dispatch = addr,
+            err(e) => log_line(log.copy(), "no main-thread posting, buttons run in place: {e}"),
+        }
+        if let err(e) = make_ui(plan, base, s.value.gpui, s.value.menu, s.value.dispatch, composer, log.copy()) {
+            log_line(log.copy(), "no plugin UI: {e}")
+        }
+        start_theme(plan, base, mut arena, log.copy(), s.value.dispatch)
+        // Here rather than in start(): views needs the plan, after make_ui.
+        start_views(plan, base, log.copy())
+        make_app(plan, base, s.value.dispatch, log.copy())
+        if let err(e) = experiments_plan(plan, base, log.copy()) {
+            log_line(log.copy(), e)
+        }
+        let back = s.into_ptr()
+        var done: List<u64> = []
+        for j in 0..specs.len() {
+            let spec = specs[j]
+            let pane = composer_handlers(composer, kinds[j].0, mut statics)
+            let h = pane ?? audio_handlers(kinds[j].0, mut statics) ?? call_idle_handlers(kinds[j].0, mut statics) ?? net_handlers(plan, base, kinds[j].0, spec.0, mut statics) ?? assets.handlers(j, state_addr, pre_addr, post_addr)
+            match install_hook(mut arena, base + spec.0, u64(j), h.0, h.1, h.2, spec.1, kinds[j].1) {
+                ok(t) => {
+                    if let p = pane {
+                        composer_hooked(p.0, t)
+                    }
+                    done.push(t)
+                    log_line(log.copy(), "hooked {j} at 0x{spec.0:x}")
+                    installed += 1
+                },
+                err(e) => {
+                    done.push(0)
+                    log_line(log.copy(), "hook {j} failed: {e}")
+                },
+            }
+        }
+        // Before Discord's assets are patched too: an arena that can't run
+        // takes its hooks out, and Cinder stays off.
+        try arena.seal()
+        assets.apply(base, done, mut statics, log.copy())
+        var s2 = back.to_box()
+        s2.value.trampolines = done
+        _ = s2.into_ptr()
+    }
+    _ = prepare_native(plan, base, have.copy(), cache_dir(), log.copy())
+    prepare_video(plan, base, log.copy())
+    _ = unsafe { Thread.spawn(Settled { guard: guard_path, log: log.copy() }) }
+    return installed
+}
+
+@export_c("cinder_native_start", on_panic: -1)
+fn start() -> i32 {
+    let log = variable("CINDER_LOG") ?? "{cache_dir()}/native.log"
+    let log_c = c_text(log.copy())
+    unsafe { cinder_panic_log(log_c.as_ptr()) }
+    let pid = unsafe { getpid() }
+    if let err(_) = make_dir_all(cache_dir()) {
+        return -1
+    }
+    if let err(_) = write_text(log.copy(), "cinder native loaded in pid {pid}\n") {
+        return -1
+    }
+    match start_hooks(log.copy()) {
+        ok(n) => {
+            log_line(log.copy(), "{n} hooks installed")
+            start_ui()
+            start_ui_views()
+            start_video()
+            start_app()
+            start_media()
+            start_audio(log.copy())
+            start_voice()
+            start_call_idle()
+            start_devtools()
+            start_network(log.copy())
+            // Before Phoenix's main opens its store (docs/plugins/network.md).
+            saved.start(log.copy())
+            start_experiments()
+            // After every area's start, before the plugin host's.
+            let natives = start_native()
+            if natives > 0 {
+                log_line(log.copy(), "{natives} native plugins started")
+            }
+            // The plugin host goes last, so every area's points and
+            // capabilities exist before a plugin's init subscribes.
+            let hosted = host.start(host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{cache_dir()}/plugins", persist: true, only: [], dev: true })
+            log_line(log.copy(), "{hosted.started.len()} WebAssembly plugins starting")
+            for (name, why) in hosted.problems {
+                log_line(log.copy(), "plugin {name} didn't start: {why}")
+            }
+            return n
+        },
+        err(e) => {
+            log_line(log, "not hooking: {e}")
+            return -1
+        },
+    }
+}

@@ -1,0 +1,334 @@
+module native.discord
+
+import native.hook.{Statics, copy_mem, peek, poke, write_bytes}
+
+// Made by the preload shim: Calx has no way to turn an address into a pointer.
+extern "C" fn cinder_ptr(addr: u64) -> *u8
+
+/// Discord's own GPUI and Mana functions, by absolute address, and the
+/// struct offsets that go with them. Every value comes from the plan the
+/// launcher located for this exact build.
+pub struct Gpui {
+    pub div_new: u64
+    pub flex: u64
+    pub interactivity: u64
+    pub style_box: u64
+    pub push_any: u64
+    pub div_into_any: u64
+    pub button_new: u64
+    pub button_hit: u64
+    pub button_slot: u64
+    pub element_id: u64
+    pub button_id: u64
+    pub button_into_any: u64
+    pub hit_edges: u64
+    pub div_loc: u64
+    pub button_loc: u64
+    pub div_children: u64
+    pub button_size: u64
+    pub button_click: u64
+    pub style_align_items: u64
+    pub style_gap: u64
+    /// Discord's `spacing(n)` and the `n` its composer button row's gap
+    /// uses, or 0 when the plan has none.
+    pub button_gap_fn: u64
+    pub button_gap_units: u64
+}
+
+/// A Discord struct being built: zeroed, 16-byte aligned scratch memory.
+pub struct Scratch {
+    words: List<u64>
+}
+
+impl Scratch {
+    pub fn new(bytes: u64) -> Scratch {
+        return Scratch { words: [0u64; usize.wrap(bytes / 8 + 4)] }
+    }
+
+    pub fn at(mut self) -> u64 {
+        let raw = unsafe { u64(self.words.as_mut_ptr().addr()) }
+        return (raw + 15) & ~(15)
+    }
+}
+
+pub fn call2(f: u64, a: u64, b: u64) -> u64 {
+    unsafe {
+        let g = cinder_ptr(f).to_fn<extern "C" fn(u64, u64) -> u64>()
+        return g(a, b)
+    }
+}
+
+pub fn call3(f: u64, a: u64, b: u64, c: u64) -> u64 {
+    unsafe {
+        let g = cinder_ptr(f).to_fn<extern "C" fn(u64, u64, u64) -> u64>()
+        return g(a, b, c)
+    }
+}
+
+pub fn call4(f: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    unsafe {
+        let g = cinder_ptr(f).to_fn<extern "C" fn(u64, u64, u64, u64) -> u64>()
+        return g(a, b, c, d)
+    }
+}
+
+fn call7(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g6: u32, h: u64) -> u64 {
+    unsafe {
+        let g = cinder_ptr(f).to_fn<extern "C" fn(u64, u64, u64, u64, u64, u32, u64) -> u64>()
+        return g(a, b, c, d, e, g6, h)
+    }
+}
+
+/// An `AnyElement`, four words, moved out of Discord's memory.
+pub struct Element {
+    pub words: List<u64>
+}
+
+impl Element {
+    pub fn read(addr: u64) -> Element {
+        return Element { words: [peek(addr), peek(addr + 8), peek(addr + 16), peek(addr + 24)] }
+    }
+
+    /// Writes the element at `addr`, which takes it over.
+    pub fn write(self, addr: u64) {
+        for i in 0usize..4 {
+            poke(addr + u64(i) * 8, self.words[i])
+        }
+    }
+}
+
+/// A static `&str` in memory that outlives every frame.
+pub struct Text {
+    pub ptr: u64
+    pub len: u64
+}
+
+pub fn static_text(statics: mut Statics, s: String) -> Text ! String {
+    let bytes = s.to_bytes()
+    let ptr = try statics.put(bytes.copy())
+    return Text { ptr: ptr, len: u64(bytes.len()) }
+}
+
+/// Writes a `SharedString::Static` for `t` at `addr` (24 bytes).
+pub fn shared_string(addr: u64, t: Text) {
+    poke(addr, 0x18)
+    poke(addr + 8, t.ptr)
+    poke(addr + 16, t.len)
+}
+
+/// GPUI's `ElementId::Name` tag, as Discord's own ids carry it.
+const ELEMENT_NAME: u64 = 2
+
+/// Writes `ElementId::Name` for `t` at `addr` (0x28 bytes): the tag, then
+/// a `SharedString::Static`. Made here rather than by the `element_id`
+/// function the plan finds: in Phoenix 2.0.101652, called from a settings
+/// page, that one writes an AnyElement instead, and Discord crashed laying
+/// out the Div that took it as its id.
+pub fn element_name(addr: u64, t: Text) {
+    poke(addr, ELEMENT_NAME)
+    shared_string(addr + 8, t)
+    poke(addr + 32, 0)
+}
+
+/// What a composer button needs: its ids, tooltip, lottie icon definition,
+/// and the pinned `Rc<dyn Fn>` Discord calls when it is clicked.
+pub struct ButtonSpec {
+    pub id: Text
+    pub element_id: Text
+    pub label: Text
+    pub icon: u64
+    pub rc: u64
+    pub vtable: u64
+}
+
+impl Gpui {
+    /// A composer button made by Discord's own component, as the Apps
+    /// button is, with Cinder's id, tooltip, icon and click handler.
+    pub fn composer_button(self, spec: ButtonSpec, context: u64) -> Element? {
+        var a = Scratch.new(self.button_size + 0x40)
+        var b = Scratch.new(self.button_size + 0x40)
+        var label = Scratch.new(24)
+        var id = Scratch.new(0x40)
+        var out = Scratch.new(32)
+        let pa = a.at()
+        let pb = b.at()
+        shared_string(label.at(), spec.label)
+        _ = call7(self.button_new, pa, spec.id.ptr, spec.id.len, spec.icon, label.at(), 0, context)
+        _ = call3(self.button_hit, pb, pa, self.hit_edges)
+        _ = call4(self.button_slot, pa, pb, 4, 0)
+        if peek(pa + self.button_click) != 0 or peek(pa + self.button_click - 16) != 0 {
+            return none
+        }
+        poke(pa + self.button_click, spec.rc)
+        poke(pa + self.button_click + 8, spec.vtable)
+        element_name(id.at(), spec.element_id)
+        _ = call3(self.button_id, pb, pa, id.at())
+        _ = call3(self.button_into_any, out.at(), pb, self.button_loc)
+        let e = Element.read(out.at())
+        if e.words[0] == 0 {
+            return none
+        }
+        return some(e)
+    }
+
+    /// The gap Discord puts between the composer's buttons, in pixels, as
+    /// it works it out for this frame. 0 when the plan didn't find it.
+    pub fn button_gap(self) -> f32 {
+        if self.button_gap_fn == 0 {
+            return 0.0
+        }
+        unsafe {
+            let spacing = cinder_ptr(self.button_gap_fn).to_fn<extern "C" fn(u32) -> f32>()
+            return spacing(u32.wrap(self.button_gap_units))
+        }
+    }
+
+    /// A flex row Discord lays out, holding `children` in order.
+    pub fn row(self, children: List<Element>, gap_px: f32) -> Element {
+        var a = Scratch.new(0x100)
+        var b = Scratch.new(0x100)
+        var out = Scratch.new(32)
+        var child = Scratch.new(32)
+        let pa = a.at()
+        let pb = b.at()
+        _ = call2(self.div_new, pa, self.div_loc)
+        _ = call2(self.flex, pb, pa)
+        let style = peek(peek(pb + self.interactivity) + self.style_box)
+        poke_u8(style + self.style_align_items, 4)
+        let gap = (u64(gap_px.to_bits()) << 32)
+        poke(style + self.style_gap, gap)
+        poke(style + self.style_gap + 8, gap)
+        for c in children {
+            c.write(child.at())
+            _ = call2(self.push_any, pb + self.div_children, child.at())
+        }
+        _ = call2(self.div_into_any, out.at(), pb)
+        return Element.read(out.at())
+    }
+}
+
+pub fn poke_u8(addr: u64, v: u8) {
+    write_bytes(addr, [v])
+}
+
+/// Discord's context menu items, by absolute address: `MenuItem` setters,
+/// its allocator, and the helper its "Copy ID" items use to copy text and
+/// say so. `pair` is Cinder's thunk for functions that return two words.
+pub struct Menu {
+    pub item_size: u64
+    pub props_offset: u64
+    pub props_new: u64
+    pub with_id: u64
+    pub with_icon: u64
+    pub smol_new: u64
+    pub alloc: u64
+    pub grow_one: u64
+    pub copy_text: u64
+    pub toasts: u64
+    pub pair: u64
+    pub vtable: u64
+}
+
+/// The `MenuItem` tags this build uses for a clickable action and a separator.
+const ACTION: u64 = 2
+const SEPARATOR: u64 = 4
+
+/// Words in every Cinder item's click payload: the state, an action, an id
+/// and a second id (a message's channel).
+pub const PAYLOAD_WORDS: u64 = 4
+
+impl Menu {
+    /// Moves the item at `item` to the end of the `Vec<MenuItem>` at `vec`.
+    fn push(self, vec: u64, item: u64) {
+        if peek(vec + 16) == peek(vec) {
+            _ = call2(self.grow_one, vec, 0)
+        }
+        let len = peek(vec + 16)
+        copy_mem(peek(vec + 8) + len * self.item_size, item, self.item_size)
+        poke(vec + 16, len + 1)
+    }
+
+    /// Adds a separator unless the menu is empty or already ends with one.
+    pub fn push_separator(self, vec: u64) {
+        let len = peek(vec + 16)
+        if len == 0 or peek(peek(vec + 8) + (len - 1) * self.item_size) == SEPARATOR {
+            return
+        }
+        var item = Scratch.new(self.item_size)
+        poke(item.at(), SEPARATOR)
+        self.push(vec, item.at())
+    }
+
+    /// Adds a clickable item labelled `label`, with Discord's icon `icon`
+    /// (`none` for no icon). Discord calls `click` with `payload` when it is clicked.
+    pub fn push_action(self, vec: u64, label: Text, id: Text, icon: u64?, payload: List<u64>) -> bool {
+        let rc = call2(self.alloc, 16 + PAYLOAD_WORDS * 8, 8)
+        if rc == 0 {
+            return false
+        }
+        poke(rc, 1)
+        poke(rc + 8, 1)
+        for (n, w) in payload.enumerate() {
+            poke(rc + 16 + u64(n) * 8, w)
+        }
+        var a = Scratch.new(self.item_size)
+        var b = Scratch.new(self.item_size)
+        var name = Scratch.new(24)
+        _ = call3(self.smol_new, name.at(), label.ptr, label.len)
+        let pa = a.at()
+        let pb = b.at()
+        poke(pa, ACTION)
+        poke(pa + self.props_offset - 24, 0)
+        poke(pa + self.props_offset - 16, rc)
+        poke(pa + self.props_offset - 8, self.vtable)
+        _ = call4(self.props_new, pa + self.props_offset, name.at(), 0, 0)
+        _ = call4(self.with_id, pb, pa, id.ptr, id.len)
+        if let i = icon {
+            _ = call3(self.with_icon, pa, pb, i)
+            self.push(vec, pa)
+        } else {
+            self.push(vec, pb)
+        }
+        return true
+    }
+
+    /// Copies `text` the way Discord's "Copy ID" items do, toast included.
+    /// `window` and `cx` are what Discord passed the click handler.
+    pub fn copy_to_clipboard(self, text: String, window: u64, cx: u64) {
+        let bytes = text.to_bytes()
+        let n = u64(bytes.len())
+        if n == 0 {
+            return
+        }
+        let p = call2(self.alloc, n, 1)
+        if p == 0 {
+            return
+        }
+        write_bytes(p, bytes)
+        let app = peek(cx)
+        var pair = Scratch.new(16)
+        _ = call4(self.pair, self.toasts, window, app, pair.at())
+        var s = Scratch.new(24)
+        poke(s.at(), n)
+        poke(s.at() + 8, p)
+        poke(s.at() + 16, n)
+        _ = call4(self.copy_text, s.at(), peek(pair.at()), peek(pair.at() + 8), app)
+    }
+}
+
+/// Machine code for `pair(f, a, b, out)`: calls `f(a, b)` and stores the
+/// two words it returns in rax and rdx at `out`.
+pub fn pair_thunk() -> List<u8> {
+    return [
+        0x53,
+        0x48, 0x89, 0xCB,
+        0x48, 0x89, 0xF8,
+        0x48, 0x89, 0xF7,
+        0x48, 0x89, 0xD6,
+        0xFF, 0xD0,
+        0x48, 0x89, 0x03,
+        0x48, 0x89, 0x53, 0x08,
+        0x5B,
+        0xC3,
+    ]
+}

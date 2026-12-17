@@ -1,0 +1,230 @@
+module native.ui_locate
+
+import native.elf.{Image}
+import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RCX, RDX, RSI, STORE8, function_loading, hexs, is_location, steps_in, steps_wide}
+
+/// The StyleRefinement fields plugin layouts set, as the plan names them,
+/// and the names its Debug impl prints them as.
+const STYLE_FIELDS: [str; 16] = ["padding", "margin", "size", "min_size", "max_size", "flex_grow", "flex_shrink", "flex_wrap", "justify_content", "align_self", "border_widths", "corner_radii", "border_color", "background", "opacity", "overflow"]
+
+/// Each field's offset in StyleRefinement, read from its Debug impl: every
+/// field is printed with `lea name(%rip), %rsi`, `mov $len, %edx` and
+/// `lea offset(%self), %rcx`, within a few instructions of each other.
+fn style_offsets(image: Image) -> List<(String, u64)> {
+    var out: List<(String, u64)> = []
+    let f = function_loading(image, "StyleRefinement") else return out
+    let ss = steps_in(image, f)
+    for k in 0..ss.len() {
+        if ss[k].kind != LEA_RIP or ss[k].reg != RSI {
+            continue
+        }
+        var off: u64 = 0
+        var have_off = false
+        var j = k
+        var back: usize = 0
+        while j > 0 and back < 6 {
+            j -= 1
+            back += 1
+            if ss[j].kind == LEA and ss[j].reg == RCX and not have_off {
+                off = ss[j].disp
+                have_off = true
+            }
+        }
+        if not have_off {
+            continue
+        }
+        // A name is the field's only if its length is the one moved into
+        // edx next to it, so "size" isn't taken from "size_hint".
+        let lo = if k >= 4 { k - 4 } else { 0 }
+        let hi = if k + 4 < ss.len() { k + 4 } else { ss.len() }
+        for name in STYLE_FIELDS {
+            let n = name.len()
+            if out.any(|p| p.0 == name) or image.text_at(ss[k].target, n) != name {
+                continue
+            }
+            if ss[lo..hi].any(|s| s.kind == MOV_IMM and s.reg == RDX and s.disp == u64(n)) {
+                out.push((String(name), off))
+            }
+        }
+    }
+    return out
+}
+
+/// The value of `key = 0x...` among a locator's plan lines.
+fn line_value(lines: List<String>, key: str) -> u64 {
+    let prefix = "{key} = 0x"
+    for l in lines {
+        if l.starts_with(prefix) {
+            return u64.parse_radix(l[prefix.len()..l.len()].copy(), 16) ?? 0
+        }
+    }
+    return 0
+}
+
+/// The `Location` Mana's description text passes `Text::new`, and the
+/// offset of the text colour it stores right after: `movl $imm, disp32(%r14)`.
+fn text_parts(image: Image, desc_text: u64, text_new: u64) -> (u64, u64) {
+    let f = image.function(desc_text) else return (0, 0)
+    let ss = steps_in(image, f)
+    var loc: u64 = 0
+    var call_end: u64 = 0
+    for k in 0..ss.len() {
+        if ss[k].kind == LEA_RIP and ss[k].reg == RCX and is_location(image, ss[k].target) {
+            loc = ss[k].target
+        }
+        if ss[k].kind == CALL and ss[k].target == text_new and loc != 0 {
+            // The call through the GOT is 6 bytes.
+            call_end = ss[k].at + 6
+            break
+        }
+    }
+    if call_end == 0 {
+        return (0, 0)
+    }
+    // 41 C7 86 disp32 imm32: movl $imm, disp32(%r14).
+    let code = image.slice_at(call_end, 11)
+    if code[0] != 0x41 or code[1] != 0xC7 or code[2] != 0x86 {
+        return (loc, 0)
+    }
+    let disp = u64(code[3]) | (u64(code[4]) << 8) | (u64(code[5]) << 16) | (u64(code[6]) << 24)
+    return (loc, disp)
+}
+
+/// Mana's checkbox and radio indicators, as the plan names them, by the
+/// type name their `into_any` hands GPUI.
+const INDICATORS: [(str, str); 2] = [("checkbox", "mana_gpui::components::checkbox_indicator::CheckboxIndicator"), ("radio", "mana_gpui::components::radio_indicator::RadioIndicator")]
+
+/// Whether `f` looks like an indicator's `new(out, &ElementId, checked)`:
+/// a few instructions that copy the id and store `checked` from `dl`.
+fn is_indicator_new(image: Image, f: u64) -> bool {
+    let r = image.function(f) else return false
+    if r.start != f or r.end - r.start > 0x80 {
+        return false
+    }
+    return steps_wide(image, r).any(|s| s.kind == STORE8 and s.reg == RDX and s.base == 7)
+}
+
+/// Each indicator's `into_any` and `new`. Several functions load a type
+/// name (its layout and paint too); `into_any` is the one most callers
+/// call right after `new`, the tiny function that fills the struct.
+fn indicators(image: Image) -> List<(u64, u64)> {
+    var out: List<(u64, u64)> = [(0, 0), (0, 0)]
+    var names: List<(u64, usize)> = []
+    var targets: List<u64> = []
+    for (i, t) in INDICATORS.enumerate() {
+        for h in image.find_bytes(".rodata", t.1.to_bytes()) {
+            names.push((h, i))
+            targets.push(h)
+        }
+    }
+    targets.sort()
+    // (loader, which indicator)
+    var loaders: List<(u64, usize)> = []
+    for r in image.rip_refs(targets) {
+        let f = image.function(r.1) else continue
+        let n = names.find(|p| p.0 == r.0) else continue
+        if not loaders.any(|l| l.0 == f.start) {
+            loaders.push((f.start, n.1))
+        }
+    }
+    // Code that calls a loader, through the GOT or directly.
+    var slots: List<u64> = []
+    var starts: List<u64> = []
+    for l in loaders {
+        slots.extend(image.pointers_to(l.0))
+        starts.push(l.0)
+    }
+    slots.sort()
+    starts.sort()
+    var sites: List<u64> = []
+    for r in image.rip_refs(slots) {
+        sites.push(r.1)
+    }
+    for r in image.branches_to(starts) {
+        sites.push(r.1)
+    }
+    // (loader, call before it, times)
+    var tally: List<(u64, u64, usize)> = []
+    var seen: List<u64> = []
+    for at in sites {
+        let range = image.function(at) else continue
+        if seen.contains(range.start) {
+            continue
+        }
+        seen.push(range.start)
+        let ss = steps_in(image, range)
+        for k in 0..ss.len() {
+            if ss[k].kind != CALL or not starts.contains(ss[k].target) {
+                continue
+            }
+            var j = k
+            var back: usize = 0
+            while j > 0 and back < 8 {
+                j -= 1
+                back += 1
+                if ss[j].kind == CALL {
+                    let pair = (ss[k].target, ss[j].target)
+                    var counted = false
+                    for t in 0..tally.len() {
+                        if tally[t].0 == pair.0 and tally[t].1 == pair.1 {
+                            tally[t].2 += 1
+                            counted = true
+                        }
+                    }
+                    if not counted {
+                        tally.push((pair.0, pair.1, 1))
+                    }
+                    break
+                }
+            }
+        }
+    }
+    var best: List<usize> = [0, 0]
+    for t in tally {
+        let l = loaders.find(|l| l.0 == t.0) else continue
+        if t.2 > best[l.1] and is_indicator_new(image, t.1) {
+            best[l.1] = t.2
+            out[l.1] = (t.0, t.1)
+        }
+    }
+    return out
+}
+
+/// The plan's `[ui]` entries: StyleRefinement offsets for the layout props
+/// of docs/plugins/ui.md, and what Mana's Text needs beyond `[settings]`.
+/// `settings` is the settings locator's lines, which hold Text::new.
+pub fn locate_ui(image: Image, settings: List<String>, found: mut Found) -> bool {
+    let offsets = style_offsets(image)
+    for name in STYLE_FIELDS {
+        if let p = offsets.find(|p| p.0 == name) {
+            found.lines.push("style_{name} = {hexs(p.1)}")
+        } else {
+            found.problems.push("ui: StyleRefinement has no {name}")
+        }
+    }
+    let desc_text = line_value(settings, "desc_text")
+    let text_new = line_value(settings, "text_new")
+    if desc_text != 0 and text_new != 0 {
+        let parts = text_parts(image, desc_text, text_new)
+        if parts.0 != 0 {
+            found.lines.push("text_loc = {hexs(parts.0)}")
+        } else {
+            found.problems.push("ui: the description text's Location wasn't found")
+        }
+        if parts.1 != 0 and parts.1 < 0x1000 {
+            found.lines.push("text_color = {hexs(parts.1)}")
+        } else {
+            found.problems.push("ui: Mana Text's colour wasn't found")
+        }
+    }
+    for (i, pair) in indicators(image).enumerate() {
+        let name = INDICATORS[i].0
+        if pair.0 != 0 {
+            found.lines.push("{name}_any = {hexs(pair.0)}")
+            found.lines.push("{name}_new = {hexs(pair.1)}")
+        } else {
+            found.problems.push("ui: Mana's {name} indicator wasn't found")
+        }
+    }
+    return found.problems.is_empty()
+}

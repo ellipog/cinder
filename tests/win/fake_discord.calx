@@ -1,0 +1,91 @@
+module tests.win.fake_discord
+
+// A stand-in for Discord.exe in tests/win/launch.calx. Each run notes
+// whether cinder.dll was loaded before its main ran. Started as Phoenix with
+// no arguments, it starts what a restart would: Phoenix again, the Electron
+// client, Discord's launcher (which starts Phoenix), and Phoenix paused.
+
+import phoenix.{selected_version}
+import platform.win32.{Kernel32, folder_of, wide}
+import std.c.{CLibrary}
+import std.env.{args, variable}
+import std.fs
+import std.process.{Command, Stdio, current_exe}
+import std.thread.{sleep}
+
+fn note(text: String) {
+    let path = variable("CINDER_TEST_LOG") ?? String()
+    if path.is_empty() {
+        return
+    }
+    if let err(_) = fs.append_text(path, "{text}\n") {
+        return
+    }
+}
+
+fn has_cinder() -> bool {
+    let lib = match unsafe { CLibrary.open("kernel32.dll") } {
+        ok(found) => found,
+        err(_) => return false,
+    }
+    let name = wide("cinder.dll")
+    return unsafe { lib.symbol("GetModuleHandleW").to_fn<extern "C" fn(*const u16) -> u64>()(name.as_ptr()) } != 0
+}
+
+fn run(exe: String, list: List<String>) ! Error {
+    let status = try Command.new(exe).args(list).stdin(Stdio.Null).timeout(60000).status()
+    if not status.success() {
+        fail "{exe} {list} failed"
+    }
+}
+
+/// The Phoenix that Discord's launcher in `root` starts.
+fn phoenix_in(root: String) -> String ! Error {
+    let text = try fs.read_text("{root}\\install-state\\phoenix.toml")
+    let version = selected_version(text ?? String()) else fail "no Phoenix in {root}"
+    return "{root}\\phoenix-{version}\\Discord.exe"
+}
+
+/// Starts Phoenix paused through kernel32's own CreateProcessW, which
+/// cinder.dll hooks through kernel32's imports, and checks it stays paused.
+fn paused(k: Kernel32, exe: String) ! Error {
+    let dir = folder_of(exe) ?? String()
+    let child = try k.start_paused(exe, ["paused"], dir)
+    unsafe { sleep(1000000000) }
+    let log = variable("CINDER_TEST_LOG") ?? String()
+    let text = (try fs.read_text(log)) ?? String()
+    let stayed = if text.contains("run paused ") { "no" } else { "yes" }
+    note("paused child stayed paused: {stayed}")
+    _ = unsafe { (k.resume_thread)(child.thread) }
+    let wait = unsafe { (k.wait)(child.process, 60000) }
+    k.close(child.thread)
+    k.close(child.process)
+    if wait != 0 {
+        fail "the paused child didn't end"
+    }
+}
+
+fn main() ! Error {
+    let loaded = has_cinder()
+    let argv = args()
+    let mode = if argv.is_empty() { String("main") } else { argv[0].copy() }
+    let k = try Kernel32.open()
+    let pid = unsafe { (k.current_process_id)() }
+    let exe = current_exe()
+    let cinder = if loaded { "yes" } else { "no" }
+    note("run {mode} pid {pid} cinder {cinder} {exe}")
+    if mode == "main" {
+        let dir = folder_of(exe) else fail "no folder"
+        let root = folder_of(dir) else fail "no root"
+        try run(exe, ["restart"])
+        try run("{root}\\app-1.0.9\\Discord.exe", ["electron"])
+        try run("{root}\\Discord.exe", ["launcher"])
+        try run("cmd.exe", ["/c", "exit", "0"])
+        try paused(k, exe)
+    } else if mode == "launcher" {
+        let root = folder_of(exe) else fail "no root"
+        let phoenix = try phoenix_in(root)
+        try run(phoenix, ["via-launcher"])
+    }
+    note("done {mode} pid {pid}")
+}

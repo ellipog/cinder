@@ -1,0 +1,456 @@
+@font-face {
+  font-family: "Cinder Cut";
+  src: url("CinderCut.woff2") format("woff2");
+  font-display: block;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #15100e;
+  --fg: #ffffff;
+  --text: #ece4e0;
+  --muted: #a08f88;
+  --surface: rgb(255 255 255 / 0.07);
+  --surface-hover: rgb(255 255 255 / 0.13);
+  --ember: #ff6416;
+  --ember-hot: #ffb12e;
+  --halo-near: rgb(255 92 16 / 0.5);
+  --halo-far: rgb(190 30 12 / 0.14);
+  --spill: 0.7;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", Ubuntu, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", "Fira Mono", Menlo, Consolas, monospace;
+  --cut: 7px;
+  --pad: clamp(1rem, 4vw, 4rem);
+  --gap: clamp(2rem, 6vw, 7rem);
+  --mark: min(40vw, 62vh, 33rem);
+  --side: 33rem;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f1efed;
+    --fg: #000000;
+    --text: #1f1b19;
+    --muted: #605753;
+    --surface: rgb(0 0 0 / 0.06);
+    --surface-hover: rgb(0 0 0 / 0.11);
+    --halo-near: rgb(255 112 28 / 0.26);
+    --halo-far: rgb(255 80 20 / 0.05);
+    --spill: 1;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html {
+  height: 100%;
+  font-size: clamp(14px, 0.42vw + 0.62vh + 6px, 18px);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100%;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: 1fr auto;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 1rem/1.5 var(--sans);
+  overflow-x: clip;
+}
+
+a { color: inherit; }
+
+:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 3px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Layout */
+
+main {
+  display: grid;
+  grid-template-columns: var(--mark) minmax(0, var(--side));
+  justify-content: center;
+  align-items: center;
+  column-gap: var(--gap);
+  padding: clamp(1rem, 4vh, 3.5rem) var(--pad) clamp(0.5rem, 2vh, 1.5rem);
+}
+
+.side {
+  position: relative;
+  min-width: 0;
+}
+
+/* The logo and its ember */
+
+.mark {
+  position: relative;
+  width: var(--mark);
+  aspect-ratio: 1;
+  color: var(--fg);
+}
+
+.logo {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.halo {
+  position: absolute;
+  inset: -34%;
+  background: radial-gradient(closest-side at 48% 50%, var(--halo-near) 30%, var(--halo-far) 66%, transparent 100%);
+  pointer-events: none;
+  animation: ignite 1.8s cubic-bezier(.2, .7, .2, 1) both, breathe 5.5s 1.8s ease-in-out infinite alternate;
+}
+
+.flicker {
+  opacity: 0;
+  animation: flicker 3.4s 1.2s linear infinite;
+}
+
+.spill-layer { opacity: var(--spill); }
+
+.spill { animation: spill 3.4s 1.2s linear infinite; }
+
+.sparks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  filter: drop-shadow(0 0 3px var(--ember));
+}
+
+.sparks span {
+  position: absolute;
+  left: var(--x);
+  top: var(--y);
+  width: var(--s);
+  height: var(--s);
+  background: linear-gradient(var(--ember-hot), var(--ember));
+  clip-path: polygon(50% 0, 100% 45%, 55% 100%, 0 60%);
+  opacity: 0;
+  animation: rise var(--t) var(--d) linear infinite;
+}
+
+@keyframes ignite {
+  from { opacity: 0; transform: scale(0.6); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes breathe {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0.7; transform: scale(0.95); }
+}
+
+@keyframes flicker {
+  0%, 100% { opacity: 0; }
+  12% { opacity: 0.7; }
+  18% { opacity: 0.25; }
+  31% { opacity: 0.9; }
+  46% { opacity: 0.4; }
+  58% { opacity: 0.8; }
+  70% { opacity: 0.15; }
+  84% { opacity: 0.6; }
+}
+
+@keyframes spill {
+  0%, 100% { opacity: 0.6; }
+  12% { opacity: 0.85; }
+  18% { opacity: 0.7; }
+  31% { opacity: 1; }
+  46% { opacity: 0.75; }
+  58% { opacity: 0.95; }
+  70% { opacity: 0.65; }
+  84% { opacity: 0.85; }
+}
+
+@keyframes rise {
+  0% { opacity: 0; transform: translate(0, 0) rotate(0deg); }
+  12% { opacity: 1; }
+  70% { opacity: 0.7; }
+  100% {
+    opacity: 0;
+    transform: translate(var(--dx), calc(var(--rise) * var(--mark) * -1)) rotate(220deg);
+  }
+}
+
+/* Title */
+
+h1 {
+  margin: 0 0 0 -0.04em;
+  color: var(--fg);
+  font: 400 clamp(4.5rem, 15vh, 9rem)/0.86 "Cinder Cut", var(--sans);
+}
+
+.what {
+  margin: 1.4rem 0 0;
+  max-width: 30rem;
+  font-size: 1.125rem;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+/* Install */
+
+.install { margin-top: clamp(1.25rem, 4.5vh, 2.5rem); }
+
+.tabs {
+  display: flex;
+  gap: 1.25rem;
+  margin-bottom: 0.6rem;
+}
+
+.tabs button {
+  position: relative;
+  padding: 0.2rem 0 0.35rem;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: 500 0.9rem/1.2 var(--sans);
+  cursor: pointer;
+}
+
+.tabs button:hover { color: var(--text); }
+
+.tabs button[aria-selected="true"] { color: var(--fg); }
+
+.tabs button[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--ember-hot), var(--ember));
+  clip-path: polygon(0 0, 100% 30%, 96% 100%, 3% 80%);
+}
+
+.command {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.5rem 0.5rem 1rem;
+  background: var(--surface);
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, var(--cut) 100%, 0 calc(100% - var(--cut)));
+}
+
+.command code {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+  font: 400 0.875rem/1.5 var(--mono);
+  overflow-wrap: anywhere;
+  user-select: all;
+  -webkit-user-select: all;
+}
+
+.command .nowrap { white-space: nowrap; }
+
+.copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  flex: none;
+  padding: 0.45rem 0.7rem;
+  border: 0;
+  background: var(--surface);
+  color: var(--text);
+  font: 500 0.85rem/1 var(--sans);
+  cursor: pointer;
+  clip-path: polygon(0 0, calc(100% - 4px) 0, 100% 4px, 100% 100%, 4px 100%, 0 calc(100% - 4px));
+}
+
+.copy:hover { background: var(--surface-hover); color: var(--fg); }
+
+.copy svg { width: 0.9rem; height: 0.9rem; }
+
+.copy .icon-done,
+.copy[data-copied] .icon-copy { display: none; }
+
+.copy[data-copied] .icon-done { display: block; }
+
+.copy[data-copied] { color: var(--ember); }
+
+.downloads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.download {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.65rem 1rem;
+  background: var(--surface);
+  color: var(--fg);
+  font: 500 0.95rem/1.2 var(--sans);
+  text-decoration: none;
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, var(--cut) 100%, 0 calc(100% - var(--cut)));
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.download:hover { background: var(--surface-hover); }
+
+.download.primary {
+  background: var(--fg);
+  color: var(--bg);
+  font-weight: 600;
+}
+
+.download.primary:hover { background: var(--ember); color: #000; }
+
+.download svg { width: 1rem; height: 1rem; flex: none; }
+
+.download .arch { font-weight: 400; opacity: 0.75; }
+
+/* Footer */
+
+footer {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 2rem;
+  width: min(100% - 2 * var(--pad), var(--mark) + var(--gap) + var(--side));
+  margin-inline: auto;
+  padding-bottom: clamp(0.9rem, 3vh, 1.75rem);
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+footer p {
+  margin: 0;
+  max-width: 60rem;
+  text-wrap: pretty;
+}
+
+footer nav {
+  display: flex;
+  flex: none;
+  gap: 1.25rem;
+}
+
+footer a {
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+  text-underline-offset: 0.2em;
+}
+
+footer a:hover { color: var(--fg); }
+
+/* Narrow and portrait screens */
+
+@media (max-width: 760px), (max-aspect-ratio: 4/5) {
+  :root {
+    --pad: 1.25rem;
+    --mark: min(56vw, 30vh, 17rem);
+    --side: 24rem;
+  }
+
+  main {
+    grid-template-columns: minmax(0, var(--side));
+    justify-items: center;
+    align-content: center;
+    padding-top: clamp(1.5rem, 7vh, 4rem);
+    text-align: center;
+  }
+
+  /* The wordmark sits in the bottom of the ember's glow. */
+  .mark { margin-bottom: calc(var(--mark) * -0.1); }
+
+  .side {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 100%;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: clamp(3.75rem, 21vw, 6rem);
+  }
+
+  .what {
+    margin-top: 0.9rem;
+    max-width: 19rem;
+    color: var(--muted);
+    font-size: 0.95rem;
+  }
+
+  .install {
+    width: 100%;
+    margin-top: clamp(1.5rem, 5vh, 2.5rem);
+  }
+
+  .tabs { justify-content: center; }
+
+  .command {
+    padding-left: 0.85rem;
+    text-align: left;
+  }
+
+  .command code { font-size: 0.8rem; }
+
+  .copy { padding: 0.55rem; }
+
+  .copy span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .downloads {
+    display: grid;
+    grid-template-columns: 1fr auto;
+  }
+
+  .download {
+    justify-content: center;
+    padding-block: 0.8rem;
+  }
+
+  footer {
+    flex-direction: column;
+    align-items: center;
+    gap: 0.6rem;
+    width: min(100% - 2 * var(--pad), var(--side));
+    padding-top: 1.5rem;
+    font-size: 0.7rem;
+    text-align: center;
+  }
+}
+
+@media (max-width: 760px) and (max-height: 700px) {
+  :root { --mark: min(44vw, 24vh, 13rem); }
+
+  h1 { font-size: clamp(3.25rem, 18vw, 5rem); }
+
+  .install { margin-top: 1.25rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .halo, .flicker, .spill { animation: none; }
+  .flicker { opacity: 0.35; }
+  .sparks { display: none; }
+  .download { transition: none; }
+}

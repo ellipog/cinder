@@ -1,0 +1,1297 @@
+module native.app
+
+// The app area (docs/plugins/app.md): where Discord is and taking it
+// somewhere else, keyboard shortcuts, the window and its title, the links
+// Discord opens, and desktop notifications, for plugins through the bus.
+//
+// Five hooks feed it (native/app_locate.calx): the window title, every input
+// event, every link Discord opens, every channel it opens, and a start-up
+// function that hands over the App. Work that must run on Discord's main
+// thread (opening a link, pressing keys, the window's own methods) is queued
+// here and run from GPUI's main loop between events (native/dispatch.calx).
+//
+// Hooks run on Discord's main thread and capabilities on plugin threads, so
+// the state is one box whose address native/app_core.c keeps behind a spin
+// lock. Nothing calls Discord or the bus while holding it.
+
+import native.app_os.{notify_command, run_notify}
+import native.bus
+import native.bus.{Call, Reply}
+import native.discord.{call2, call3}
+import native.dispatch.{CALL, MainJob, MainPoster, main_poster}
+import native.hook.{CTX_RAX, CTX_RDX, ctx_get, ctx_set, peek, poke, read_mem, write_bytes}
+import native.keys.{Combo, parse_combo}
+import native.nav.{location_json, route_url}
+import std.env.{os, variable}
+import std.fs.{append_text}
+import std.json.{Json, parse}
+import std.thread.{Task, sleep}
+import std.time.{Timestamp}
+import std.toml.{Toml}
+
+@link("cinder_app")
+extern "C" {
+    fn cinder_app_set(at: u64)
+    fn cinder_app_lock() -> u64
+    fn cinder_app_unlock()
+    fn cinder_app_ptr(at: u64) -> *u8
+}
+
+/// GPUI's `PlatformInput` tags for key events.
+const KEY_DOWN: u64 = 7
+/// Bytes in a `PlatformInput`, which the input closure takes by value.
+const INPUT_BYTES: usize = 0x48
+/// Where a key event keeps its key (a Rust `String`: capacity, pointer,
+/// length) and its modifiers (control, alt, shift, platform, function).
+const KEY_AT: u64 = 0x08
+const MODIFIERS_AT: u64 = 0x38
+/// Where it keeps the text the key types, an `Option<String>` whose
+/// capacity word is 1 << 63 for none.
+const TYPED_AT: u64 = 0x20
+const NO_STRING: u64 = 1 << 63
+/// How long a capability waits for the main thread.
+const MAIN_NS: u64 = 3000000000
+
+/// Main-thread work a capability asked for.
+const WORK_LINK: u8 = 1
+const WORK_KEYS: u8 = 2
+const WORK_WINDOW: u8 = 3
+
+/// The window methods, as their vtable slots' distance from `set_title`'s,
+/// in GPUI's `PlatformWindow` order.
+const ACTIVATE: i64 = -0x20
+const IS_ACTIVE: i64 = -0x18
+const MINIMIZE: i64 = 0x10
+const ZOOM: i64 = 0x18
+const TOGGLE_FULLSCREEN: i64 = 0x20
+const IS_FULLSCREEN: i64 = 0x28
+
+struct Bind {
+    plugin: String
+    id: String
+    combo: Combo
+}
+
+struct Work {
+    kind: u8
+    text: String
+    combo: Combo?
+    reply: Sender<String>
+}
+
+struct AppState {
+    log: String
+    trace: bool
+    /// Rebased from the plan; 0 when not located.
+    open_link: u64
+    input: u64
+    platform: u64
+    platform_vtable: u64
+    title_slot: u64
+    alloc: u64
+    dispatch: u64
+    notify: u64
+    /// What the hooks handed over.
+    app: u64
+    poster: MainPoster?
+    window: u64
+    window_vtable: u64
+    closure: u64
+    title: String
+    channel: u64
+    binds: List<Bind>
+    work: List<Work>
+    /// Text Discord reads during a call a filter changed, kept until the next.
+    title_bytes: List<u8>
+    link_bytes: List<u8>
+    /// Set while Cinder itself opens a link or presses keys, so its own
+    /// work doesn't go through the filters again.
+    ours: bool
+    traced: u64
+    /// Whether `hand_poster` has given the poster out.
+    poster_given: bool
+    /// The search field that has the keyboard (a `FIELD_` number, 0 for
+    /// none), what's typed in each, and the entity whose page draws it.
+    field: u8
+    field_texts: List<String>
+    field_entity: u64
+    /// Counts focusing, so a blinker from before stops.
+    field_turn: u64
+    field_caret: bool
+    /// When the field's page last drew, and when it was last asked to.
+    field_drawn_at: i64
+    field_asked_at: i64
+    /// How each field last let go by a key: 0 it didn't, `END_ENTER` or
+    /// `END_ESCAPE`.
+    field_ends: List<u8>
+    /// The field takes a shortcut, not text: the next key pressed is its value.
+    field_shortcut: bool
+    /// The dialog open on one of Cinder's pages (a `MODAL_` number, 0 for
+    /// none), the entity whose page draws it, its pulse's turn, and when
+    /// its page last drew and was last asked to.
+    modal: u8
+    modal_entity: u64
+    modal_turn: u64
+    modal_drawn_at: i64
+    modal_asked_at: i64
+}
+
+// ---------------------------------------------------------------------------
+// The state.
+
+fn take() -> Box<AppState>? {
+    unsafe {
+        let at = cinder_app_lock()
+        if at == 0 {
+            return none
+        }
+        return some(cinder_app_ptr(at).cast<AppState>().to_box())
+    }
+}
+
+fn give(b: own Box<AppState>) {
+    unsafe {
+        _ = b.into_ptr()
+        cinder_app_unlock()
+    }
+}
+
+fn note(log: String, text: String) {
+    if let err(_) = append_text(log, "app: {text}\n") {
+        return
+    }
+}
+
+fn word(t: Toml, key: str) -> u64 {
+    let v = t.get(key) else return 0
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+/// Reads the plan's [app] table. Called once from start-up, before the
+/// hooks are installed. `dispatch` is native/dispatch.calx's side.
+pub fn make_app(plan: Toml, base: u64, dispatch: u64, log: String) {
+    let empty = Toml.Table(LinkedMap())
+    let t = plan.get("app") ?? empty.copy()
+    let notify = word(plan.get("settings") ?? empty.copy(), "notify")
+    let alloc = word(plan.get("menu") ?? empty.copy(), "alloc")
+    let s = AppState {
+        log: log.copy(),
+        trace: (variable("CINDER_APP_TRACE") ?? String()) == "1",
+        open_link: rebased(t, "open_link", base),
+        input: rebased(t, "input", base),
+        platform: word(t, "platform"),
+        platform_vtable: word(t, "platform_vtable"),
+        title_slot: word(t, "title_slot"),
+        alloc: if alloc == 0 { 0 } else { base + alloc },
+        dispatch: dispatch,
+        notify: if notify == 0 { 0 } else { base + notify },
+        app: 0,
+        poster: none,
+        window: 0,
+        window_vtable: 0,
+        closure: 0,
+        title: String(),
+        channel: 0,
+        binds: [],
+        work: [],
+        title_bytes: [],
+        link_bytes: [],
+        ours: false,
+        traced: 0,
+        poster_given: false,
+        field: 0,
+        field_texts: [String(), String(), String(), String()],
+        field_entity: 0,
+        field_turn: 0,
+        field_caret: false,
+        field_drawn_at: 0,
+        field_asked_at: 0,
+        field_ends: [0u8, 0u8, 0u8, 0u8],
+        field_shortcut: false,
+        modal: 0,
+        modal_entity: 0,
+        modal_turn: 0,
+        modal_drawn_at: 0,
+        modal_asked_at: 0,
+    }
+    unsafe {
+        let p = Box(s).into_ptr()
+        cinder_app_set(u64(p.addr()))
+    }
+}
+
+/// Frees the area's state, which otherwise lives as long as Discord. For
+/// tests, as `bus.reset` is: hooks that fire after it do nothing.
+pub fn reset_app() {
+    unsafe {
+        let at = cinder_app_lock()
+        if at == 0 {
+            return
+        }
+        cinder_app_set(0)
+        _ = cinder_app_ptr(at).cast<AppState>().to_box()
+        cinder_app_unlock()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Start-up: the points, capabilities and permissions plugins see.
+
+/// The points app offers, each with the permission subscribing needs.
+pub fn points() -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    out.push((String("nav.changed"), String("nav.read")))
+    out.push((String("window.title"), String("window.manage")))
+    out.push((String("keys.down"), String("keys.read")))
+    out.push((String("keys.pressed"), String("keys.app")))
+    out.push((String("links.open"), String("links.handle")))
+    return out
+}
+
+/// The main-thread poster, once it exists, given out a single time. Areas
+/// that need Discord's main thread before their own hooks run (experiments,
+/// for `experiments.set`) get it this way.
+pub fn hand_poster() -> MainPoster? {
+    var s = take() else return none
+    if s.value.poster == none or s.value.poster_given {
+        give(s)
+        return none
+    }
+    s.value.poster_given = true
+    let p = s.value.poster.copy()
+    give(s)
+    return p
+}
+
+/// Offers app's points and capabilities. Called once from Cinder's
+/// start-up, before Phoenix's main.
+pub fn start_app() {
+    for p in points() {
+        _ = bus.offer(p.0.copy(), p.1.copy())
+    }
+    _ = bus.provide("nav.open", "nav.open", nav_open)
+    _ = bus.provide("nav.location", "nav.read", nav_location)
+    _ = bus.provide("keys.bind", "keys.app", keys_bind)
+    _ = bus.provide("keys.unbind", "keys.app", keys_unbind)
+    _ = bus.provide("keys.run", "keys.run", keys_run)
+    _ = bus.provide("search.open", "search.open", search_open)
+    _ = bus.provide("search.switcher", "search.open", search_switcher)
+    _ = bus.provide("window.get", "nav.read", window_get)
+    _ = bus.provide("window.set", "window.manage", window_set)
+    _ = bus.provide("notify.show", "notify.show", notify_show)
+}
+
+// ---------------------------------------------------------------------------
+// Hooks. inject.calx's `pre` hands every hook whose role starts with `app_`
+// here. Gives 1 to skip Discord's function, as the hook stub reads it.
+
+pub unsafe fn app_pre(role: String, ctx: *u64) -> i32 {
+    unsafe {
+        if role == "app_input" {
+            return on_input(ctx)
+        }
+        if role == "app_title" {
+            return on_title(ctx)
+        }
+        if role == "app_link" {
+            return on_link(ctx)
+        }
+        if role == "app_nav" {
+            on_navigate(ctx_get(ctx, 1))
+            return 0
+        }
+        if role == "app_init" {
+            on_init(ctx_get(ctx, 0))
+        }
+        return 0
+    }
+}
+
+/// The App, from a start-up function GPUI called inside an update, which
+/// lets main-thread work be posted from then on.
+fn on_init(app: u64) {
+    // Inside an update the App's cell is borrowed: anything else isn't it.
+    if app == 0 or peek(app - 8) != u64.MAX {
+        return
+    }
+    let s = take() else return
+    let first = s.value.app == 0
+    let dispatch = s.value.dispatch
+    let notify = s.value.notify
+    let log = s.value.log.copy()
+    give(s)
+    if not first {
+        return
+    }
+    let poster = main_poster(dispatch, app, notify)
+    var s2 = take() else return
+    s2.value.app = app
+    s2.value.poster = poster.copy()
+    give(s2)
+    note(log, if poster == none { String("no main-thread work: dispatch is off") } else { String("main-thread work on") })
+}
+
+fn on_navigate(channel: u64) {
+    var s = take() else return
+    s.value.channel = channel
+    let title = s.value.title.copy()
+    let log = s.value.log.copy()
+    let trace = s.value.trace
+    give(s)
+    if trace {
+        note(log, "navigate {channel}")
+    }
+    if bus.wants("nav.changed") {
+        bus.emit("nav.changed", location_json(channel, title))
+    }
+}
+
+/// The channel Discord last opened, or 0 before any or before the app
+/// area started.
+pub fn current_channel() -> u64 {
+    let s = take() else return 0
+    let channel = s.value.channel
+    give(s)
+    return channel
+}
+
+/// `Window::set_window_title(window, ptr, len)`.
+unsafe fn on_title(ctx: *u64) -> i32 {
+    unsafe {
+        let window = ctx_get(ctx, 0)
+        let text = String.from_utf8(read_mem(ctx_get(ctx, 1), usize.wrap(ctx_get(ctx, 2)))) ?? String()
+        var s = take() else return 0
+        let changed = s.value.title != text
+        s.value.title = text.copy()
+        s.value.window = window
+        if s.value.platform_vtable != 0 {
+            s.value.window_vtable = peek(window + s.value.platform_vtable)
+        }
+        let channel = s.value.channel
+        let log = s.value.log.copy()
+        let trace = s.value.trace
+        give(s)
+        if trace and changed {
+            note(log.copy(), "title {Json.Str(text.copy())}")
+        }
+        var skip = 0
+        if bus.wants("window.title") {
+            match bus.filter("window.title", "\{\"title\":{Json.Str(text.copy())}\}") {
+                some(answer) => {
+                    let j = json_of(answer)
+                    if let t = (j.get("title") ?? Json.Null).as_str() {
+                        if t != text and t.len() <= 1000 {
+                            let bytes = t.to_bytes()
+                            let ptr = u64(bytes.as_ptr().addr())
+                            let n = u64(bytes.len())
+                            var k = take() else return 0
+                            // Discord copies the title during the call; the bytes
+                            // stay until the next title.
+                            k.value.title_bytes = bytes
+                            give(k)
+                            ctx_set(ctx, 1, ptr)
+                            ctx_set(ctx, 2, n)
+                            // Lets a harness run confirm the rename without a screenshot.
+                            if trace {
+                                note(log.copy(), "title shown as {Json.Str(t.copy())}")
+                            }
+                        }
+                    }
+                },
+                // A plugin dropped it: the window keeps its title.
+                none => skip = 1,
+            }
+        }
+        if changed and bus.wants("nav.changed") {
+            bus.emit("nav.changed", location_json(channel, text))
+        }
+        return skip
+    }
+}
+
+/// Phoenix's "open this link" `(ptr, len, cx)`.
+unsafe fn on_link(ctx: *u64) -> i32 {
+    unsafe {
+        let url = String.from_utf8(read_mem(ctx_get(ctx, 0), usize.wrap(ctx_get(ctx, 1)))) ?? String()
+        let s = take() else return 0
+        let ours = s.value.ours
+        let log = s.value.log.copy()
+        let trace = s.value.trace
+        let app = s.value.app
+        give(s)
+        if trace {
+            note(log.copy(), "link {Json.Str(url.copy())}{if ours { " (Cinder's)" } else { "" }}, cx {if ctx_get(ctx, 2) == app { "is" } else { "isn't" }} the App")
+        }
+        if ours or not bus.wants("links.open") {
+            return 0
+        }
+        let answer = bus.filter("links.open", "\{\"url\":{Json.Str(url.copy())}\}") else {
+            note(log, "a plugin kept Discord from opening a link")
+            ctx_set(ctx, CTX_RAX, 0)
+            return 1
+        }
+        let j = json_of(answer)
+        let t = (j.get("url") ?? Json.Null).as_str() else return 0
+        if t == url or t.len() > 2000 {
+            return 0
+        }
+        let bytes = t.to_bytes()
+        let ptr = u64(bytes.as_ptr().addr())
+        let n = u64(bytes.len())
+        var k = take() else return 0
+        k.value.link_bytes = bytes
+        give(k)
+        ctx_set(ctx, 0, ptr)
+        ctx_set(ctx, 1, n)
+        return 0
+    }
+}
+
+/// The key a key event names, with its modifiers.
+fn combo_at(input: u64) -> Combo {
+    let key = String.from_utf8(read_mem(peek(input + KEY_AT + 8), usize.wrap(peek(input + KEY_AT + 16)))) ?? String()
+    let m = read_mem(input + MODIFIERS_AT, 4)
+    return Combo { key: key, ctrl: m[0] != 0, alt: m[1] != 0, shift: m[2] != 0, meta: m[3] != 0 }
+}
+
+/// GPUI's input closure `(closure, &PlatformInput)`. A key a plugin bound,
+/// or one a `keys.down` filter dropped, doesn't reach Discord.
+unsafe fn on_input(ctx: *u64) -> i32 {
+    unsafe {
+        let input = ctx_get(ctx, 1)
+        let tag = peek(input) & 0xFFFFFFFF
+        if tag != KEY_DOWN {
+            // Any event, even the pointer moving, tells keys.run the window's
+            // input closure.
+            var w = take() else return 0
+            w.value.closure = ctx_get(ctx, 0)
+            give(w)
+            return 0
+        }
+        let combo = combo_at(input)
+        var s = take() else return 0
+        s.value.closure = ctx_get(ctx, 0)
+        let ours = s.value.ours
+        // A focused search field types the key instead of Discord, unless
+        // its page has gone without letting go.
+        if s.value.field != 0 and not ours {
+            let now = now_ms()
+            if field_gone(s.value.field_drawn_at, s.value.field_asked_at, now) {
+                s.value.field = 0
+            } else {
+                let at = usize(s.value.field)
+                let (text, did) = if s.value.field_shortcut { shortcut_key(s.value.field_texts[at].copy(), combo) } else { edit_text(s.value.field_texts[at].copy(), combo, typed_at(input)) }
+                if did != KEY_PASS {
+                    s.value.field_texts[at] = text
+                    if did == KEY_DONE {
+                        s.value.field = 0
+                        s.value.field_ends[at] = if combo.key.to_lower_root() == "escape" { END_ESCAPE } else { END_ENTER }
+                    }
+                    s.value.field_caret = true
+                    if s.value.field_drawn_at >= s.value.field_asked_at {
+                        s.value.field_asked_at = now
+                    }
+                    let poster = s.value.poster.copy()
+                    let entity = s.value.field_entity
+                    give(s)
+                    if let p = poster {
+                        var pp = p
+                        _ = pp.refresh(entity)
+                    }
+                    // DispatchEventResult { propagate: false, default_prevented: true }
+                    ctx_set(ctx, CTX_RAX, 0)
+                    ctx_set(ctx, CTX_RDX, 1)
+                    return 1
+                }
+            }
+        }
+        // Escape closes a dialog on Cinder's pages instead of the settings,
+        // unless its page has gone without closing it.
+        if s.value.modal != 0 and not ours and plain_escape(combo) {
+            s.value.modal = 0
+            if not field_gone(s.value.modal_drawn_at, s.value.modal_asked_at, now_ms()) {
+                let poster = s.value.poster.copy()
+                let entity = s.value.modal_entity
+                give(s)
+                if let p = poster {
+                    var pp = p
+                    _ = pp.refresh(entity)
+                }
+                ctx_set(ctx, CTX_RAX, 0)
+                ctx_set(ctx, CTX_RDX, 1)
+                return 1
+            }
+        }
+        var hits: List<(String, String)> = []
+        for b in s.value.binds {
+            if b.combo.same(combo) {
+                hits.push((b.plugin.copy(), b.id.copy()))
+            }
+        }
+        let log = s.value.log.copy()
+        let trace = s.value.trace and s.value.traced < 12
+        if trace {
+            s.value.traced += 1
+        }
+        give(s)
+        if trace {
+            var words = String()
+            var at: u64 = 0
+            while at < u64(INPUT_BYTES) {
+                words.push_str(" {peek(input + at):x}")
+                at += 8
+            }
+            note(log.copy(), "key {combo.text()}{if ours { " (Cinder's)" } else { "" }}:{words}")
+        }
+        if ours {
+            return 0
+        }
+        // Only the plugin that bound a shortcut hears it. A plugin that
+        // stopped loses its shortcuts, and the key goes on to Discord.
+        var drop = false
+        var gone: List<String> = []
+        for h in hits {
+            if bus.tell(h.0.copy(), "keys.pressed", "\{\"id\":{Json.Str(h.1.copy())},\"keys\":{Json.Str(combo.text())}\}") {
+                drop = true
+            } else {
+                gone.push(h.0.copy())
+            }
+        }
+        if not gone.is_empty() {
+            var k = take() else return 0
+            var kept: List<Bind> = []
+            for b in k.value.binds {
+                if not gone.contains(b.plugin) {
+                    kept.push(b.copy())
+                }
+            }
+            k.value.binds = kept
+            give(k)
+        }
+        if not drop and bus.wants("keys.down") and bus.filter("keys.down", combo.json()) == none {
+            drop = true
+        }
+        if drop {
+            // DispatchEventResult { propagate: false, default_prevented: true }
+            ctx_set(ctx, CTX_RAX, 0)
+            ctx_set(ctx, CTX_RDX, 1)
+            return 1
+        }
+        return 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search fields. Cinder's pages draw their own, since Discord has no text
+// input Cinder can build yet. While one has the keyboard, the keys that
+// type go to it and not to Discord. It lets go on Escape or Enter, when a
+// click elsewhere on Cinder's pages says so, and when its page stops
+// drawing: a blinker redraws the page for the caret, and a page that
+// doesn't draw when asked has gone.
+
+/// The fields: the Plugins and Experiments pages' searches, and the text
+/// setting being changed in a plugin's settings.
+pub const FIELD_PLUGINS: u8 = 1
+pub const FIELD_EXPERIMENTS: u8 = 2
+pub const FIELD_SETTING: u8 = 3
+
+/// How a field let go by a key.
+pub const END_ENTER: u8 = 1
+pub const END_ESCAPE: u8 = 2
+
+/// What a key does to a field that has the keyboard: nothing, so Discord
+/// gets it; types into it; or makes it let go.
+pub const KEY_PASS: u8 = 0
+pub const KEY_EDIT: u8 = 1
+pub const KEY_DONE: u8 = 2
+
+/// The longest search, in characters.
+const FIELD_MAX: usize = 100
+const BLINK_MS: u64 = 530
+/// How long a page may take to draw when asked before it counts as gone.
+const GONE_MS: i64 = 350
+
+fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+/// The text a key event types, if Discord says.
+fn typed_at(input: u64) -> String? {
+    let cap = peek(input + TYPED_AT)
+    let ptr = peek(input + TYPED_AT + 8)
+    let len = peek(input + TYPED_AT + 16)
+    if cap == NO_STRING or ptr == 0 or len == 0 or len > 16 {
+        return none
+    }
+    return String.from_utf8(read_mem(ptr, usize.wrap(len)))
+}
+
+fn letters(s: String) -> List<String> {
+    var out: List<String> = []
+    for c in s.chars() {
+        out.push("{c}")
+    }
+    return out
+}
+
+/// `s` without its last character.
+fn drop_last(s: String) -> String {
+    let l = letters(s)
+    var out = String()
+    for (i, c) in l.enumerate() {
+        if i + 1 < l.len() {
+            out.push_str(c)
+        }
+    }
+    return out
+}
+
+/// `s` without its last word, and the spaces after it.
+fn drop_word(s: String) -> String {
+    var out = s.trim_end().copy()
+    while not out.is_empty() and not out.ends_with(" ") {
+        out = drop_last(out)
+    }
+    return out
+}
+
+/// Whether `s` is text a field takes: no control characters.
+fn printable(s: String) -> bool {
+    for c in s.chars() {
+        if c < ' ' or c == '\u{7f}' {
+            return false
+        }
+    }
+    return not s.is_empty()
+}
+
+/// What `combo` does to a field holding `text`, when the key types
+/// `typed`: the text after it, and a `KEY_` outcome.
+pub fn edit_text(text: String, combo: Combo, typed: String?) -> (String, u8) {
+    let key = combo.key.to_lower_root()
+    if combo.alt or combo.meta {
+        return (text.copy(), KEY_PASS)
+    }
+    if combo.ctrl {
+        if key == "backspace" {
+            return (drop_word(text), KEY_EDIT)
+        }
+        return (text.copy(), KEY_PASS)
+    }
+    if key == "escape" or key == "enter" {
+        return (text.copy(), KEY_DONE)
+    }
+    if key == "backspace" {
+        return (drop_last(text), KEY_EDIT)
+    }
+    var add = typed.copy() ?? String()
+    if add.is_empty() {
+        if key == "space" {
+            add = String(" ")
+        } else if letters(combo.key.copy()).len() == 1 {
+            add = if combo.shift { combo.key.to_upper_root() } else { combo.key.copy() }
+        }
+    }
+    if not printable(add) {
+        return (text.copy(), KEY_PASS)
+    }
+    if letters(text.copy()).len() + letters(add.copy()).len() > FIELD_MAX {
+        return (text.copy(), KEY_EDIT)
+    }
+    return ("{text}{add}", KEY_EDIT)
+}
+
+/// Whether the page was asked to draw, hasn't, and has had time to.
+pub fn field_gone(drawn_at: i64, asked_at: i64, now: i64) -> bool {
+    return asked_at > drawn_at and now - asked_at > GONE_MS
+}
+
+fn field_slot(owner: u8) -> usize? {
+    return if owner == FIELD_PLUGINS or owner == FIELD_EXPERIMENTS or owner == FIELD_SETTING { some(usize(owner)) } else { none }
+}
+
+fn plain_escape(c: Combo) -> bool {
+    return c.key.to_lower_root() == "escape" and not c.ctrl and not c.alt and not c.shift and not c.meta
+}
+
+/// A shortcut as a setting shows it: `Ctrl+Shift+K`, `F5`.
+pub fn shortcut_text(c: Combo) -> String {
+    var parts: List<String> = []
+    if c.ctrl {
+        parts.push(String("Ctrl"))
+    }
+    if c.alt {
+        parts.push(String("Alt"))
+    }
+    if c.shift {
+        parts.push(String("Shift"))
+    }
+    if c.meta {
+        parts.push(String("Super"))
+    }
+    var key = String()
+    for (i, ch) in letters(c.key.copy()).enumerate() {
+        key.push_str(if i == 0 { ch.to_upper_root() } else { ch.copy() })
+    }
+    parts.push(key)
+    return parts.join("+")
+}
+
+/// What `combo` does to a field that takes a shortcut: Escape lets go
+/// without one, and any other key is the shortcut.
+pub fn shortcut_key(text: String, combo: Combo) -> (String, u8) {
+    if plain_escape(combo) {
+        return (text.copy(), KEY_DONE)
+    }
+    if combo.key.is_empty() {
+        return (text.copy(), KEY_PASS)
+    }
+    return (shortcut_text(combo), KEY_DONE)
+}
+
+/// Gives `owner`'s field the keyboard. `entity` is what draws its page;
+/// `poster` is the page's, for when app has none of its own yet.
+pub fn field_focus(owner: u8, entity: u64, poster: MainPoster?) {
+    field_take(owner, entity, poster, false)
+}
+
+/// As `field_focus`; when `shortcut`, the next key pressed is the field's
+/// text, the way a shortcut setting takes it.
+pub fn field_take(owner: u8, entity: u64, poster: MainPoster?, shortcut: bool) {
+    let at = field_slot(owner) else return
+    var s = take() else return
+    if s.value.poster == none {
+        s.value.poster = poster.copy()
+    }
+    // Without a poster the page couldn't show what's typed.
+    if s.value.poster == none {
+        give(s)
+        return
+    }
+    let fresh = s.value.field != owner
+    s.value.field = owner
+    s.value.field_entity = entity
+    s.value.field_shortcut = shortcut
+    s.value.field_ends[at] = 0
+    s.value.field_caret = true
+    let now = now_ms()
+    s.value.field_drawn_at = now
+    s.value.field_asked_at = now
+    if fresh {
+        s.value.field_turn += 1
+    }
+    let turn = s.value.field_turn
+    give(s)
+    if fresh {
+        _ = unsafe { Thread.spawn(Blink { turn: turn }) }
+    }
+}
+
+/// Takes the keyboard back from `owner`'s field. Gives whether it had it.
+pub fn field_blur(owner: u8) -> bool {
+    var s = take() else return false
+    let had = s.value.field != 0 and s.value.field == owner
+    if had {
+        s.value.field = 0
+    }
+    give(s)
+    return had
+}
+
+/// What's typed in `owner`'s field.
+pub fn field_text(owner: u8) -> String {
+    let at = field_slot(owner) else return String()
+    let s = take() else return String()
+    let t = s.value.field_texts[at].copy()
+    give(s)
+    return t
+}
+
+pub fn field_set(owner: u8, text: String) {
+    let at = field_slot(owner) else return
+    var s = take() else return
+    s.value.field_texts[at] = text.copy()
+    give(s)
+}
+
+/// How `owner`'s field last let go by a key, `END_ENTER` or `END_ESCAPE`,
+/// told once; 0 when it hasn't since this was last asked.
+pub fn field_finished(owner: u8) -> u8 {
+    let at = field_slot(owner) else return 0
+    var s = take() else return 0
+    let end = s.value.field_ends[at]
+    s.value.field_ends[at] = 0
+    give(s)
+    return end
+}
+
+/// Called as `owner`'s page draws: whether its field has the keyboard,
+/// and whether the caret shows.
+pub fn field_drawn(owner: u8) -> (bool, bool) {
+    var s = take() else return (false, false)
+    if s.value.field == 0 or s.value.field != owner {
+        give(s)
+        return (false, false)
+    }
+    s.value.field_drawn_at = now_ms()
+    let caret = s.value.field_caret
+    give(s)
+    return (true, caret)
+}
+
+/// Blinks the caret of the field that has the keyboard, and lets go when
+/// its page has gone.
+struct Blink {
+    turn: u64
+}
+
+impl Task for Blink {
+    fn run(own self) {
+        loop {
+            unsafe { sleep(BLINK_MS * 1000000) }
+            var s = take() else return
+            if s.value.field == 0 or s.value.field_turn != self.turn {
+                give(s)
+                return
+            }
+            let now = now_ms()
+            if field_gone(s.value.field_drawn_at, s.value.field_asked_at, now) {
+                s.value.field = 0
+                give(s)
+                return
+            }
+            s.value.field_caret = not s.value.field_caret
+            if s.value.field_drawn_at >= s.value.field_asked_at {
+                s.value.field_asked_at = now
+            }
+            let poster = s.value.poster.copy()
+            let entity = s.value.field_entity
+            give(s)
+            if let p = poster {
+                var pp = p
+                _ = pp.refresh(entity)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs on Cinder's pages. Escape closes the one that's open instead of
+// Discord's settings. A pulse draws its page now and then, and a page that
+// doesn't draw when asked has gone, which closes the dialog too, so Escape
+// goes back to Discord.
+
+/// The pages with a dialog.
+pub const MODAL_PLUGINS: u8 = 1
+
+const PULSE_MS: u64 = 700
+
+/// Opens `owner`'s dialog, drawn by `entity`'s page. Gives false when
+/// there's no poster to draw it with; Escape stays Discord's then.
+pub fn modal_open(owner: u8, entity: u64, poster: MainPoster?) -> bool {
+    var s = take() else return false
+    if s.value.poster == none {
+        s.value.poster = poster.copy()
+    }
+    if s.value.poster == none or owner == 0 {
+        give(s)
+        return false
+    }
+    let fresh = s.value.modal != owner
+    s.value.modal = owner
+    s.value.modal_entity = entity
+    let now = now_ms()
+    s.value.modal_drawn_at = now
+    s.value.modal_asked_at = now
+    if fresh {
+        s.value.modal_turn += 1
+    }
+    let turn = s.value.modal_turn
+    give(s)
+    if fresh {
+        _ = unsafe { Thread.spawn(Pulse { turn: turn }) }
+    }
+    return true
+}
+
+pub fn modal_close(owner: u8) {
+    var s = take() else return
+    if s.value.modal == owner {
+        s.value.modal = 0
+    }
+    give(s)
+}
+
+/// Called as `owner`'s page draws: whether its dialog is still open.
+pub fn modal_drawn(owner: u8) -> bool {
+    var s = take() else return false
+    let open = s.value.modal != 0 and s.value.modal == owner
+    if open {
+        s.value.modal_drawn_at = now_ms()
+    }
+    give(s)
+    return open
+}
+
+/// Draws the open dialog's page now and then, and closes the dialog when
+/// its page has gone.
+struct Pulse {
+    turn: u64
+}
+
+impl Task for Pulse {
+    fn run(own self) {
+        loop {
+            unsafe { sleep(PULSE_MS * 1000000) }
+            var s = take() else return
+            if s.value.modal == 0 or s.value.modal_turn != self.turn {
+                give(s)
+                return
+            }
+            let now = now_ms()
+            if field_gone(s.value.modal_drawn_at, s.value.modal_asked_at, now) {
+                s.value.modal = 0
+                give(s)
+                return
+            }
+            if s.value.modal_drawn_at >= s.value.modal_asked_at {
+                s.value.modal_asked_at = now
+            }
+            let poster = s.value.poster.copy()
+            let entity = s.value.modal_entity
+            give(s)
+            if let p = poster {
+                var pp = p
+                _ = pp.refresh(entity)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main-thread work.
+
+fn call1(f: u64, a: u64) -> u64 {
+    unsafe {
+        let g = cinder_app_ptr(f).to_fn<extern "C" fn(u64) -> u64>()
+        return g(a)
+    }
+}
+
+/// Queues `kind` for the main thread and waits for it. Gives "" when done,
+/// or why not.
+fn on_main(kind: u8, text: String, combo: Combo?) -> String {
+    var r: Receiver<String> = Receiver()
+    var poster: MainPoster? = none
+    var s = take() else return String("the app area isn't running")
+    if s.value.poster != none {
+        s.value.work.push(Work { kind: kind, text: text.copy(), combo: combo.copy(), reply: r.sender() })
+        poster = s.value.poster.copy()
+    }
+    give(s)
+    var p = poster else return String("Discord hasn't started yet")
+    let f: extern "C" fn(u64) -> u64 = app_main
+    let addr = unsafe { u64(f.addr()) }
+    if not p.post(MainJob { kind: CALL, entity: addr, tries: 0 }) {
+        return String("can't reach Discord's main thread")
+    }
+    return unsafe { r.wait_for(MAIN_NS) } ?? String("Discord's main thread didn't answer")
+}
+
+/// Runs the queued work on the main thread, between GPUI's events, with the
+/// App's cell borrowed as inside an update (native/dispatch.calx's `CALL`).
+@export_c("cinder_app_main", on_panic: 0)
+fn app_main(app: u64) -> u64 {
+    if app == 0 or peek(app - 8) != u64.MAX {
+        return 0
+    }
+    var work: List<Work> = []
+    var open_link: u64 = 0
+    var input: u64 = 0
+    var closure: u64 = 0
+    var alloc: u64 = 0
+    var window: u64 = 0
+    var window_vtable: u64 = 0
+    var platform: u64 = 0
+    var platform_vtable: u64 = 0
+    var title_slot: u64 = 0
+    var s = take() else return 0
+    while not s.value.work.is_empty() {
+        work.push(s.value.work.remove(0))
+    }
+    open_link = s.value.open_link
+    input = s.value.input
+    closure = s.value.closure
+    alloc = s.value.alloc
+    window = s.value.window
+    window_vtable = s.value.window_vtable
+    platform = s.value.platform
+    platform_vtable = s.value.platform_vtable
+    title_slot = s.value.title_slot
+    s.value.ours = true
+    give(s)
+    for w in work {
+        var answer = String()
+        if w.kind == WORK_LINK {
+            if open_link == 0 {
+                answer = String("Discord's link opener wasn't found")
+            } else {
+                let bytes = w.text.to_bytes()
+                let ptr = unsafe { u64(bytes.as_ptr().addr()) }
+                _ = call3(open_link, ptr, u64(bytes.len()), app)
+            }
+        } else if w.kind == WORK_KEYS {
+            // The input closure borrows the App itself, as it does when the
+            // system calls it, so the cell is free during the call.
+            poke(app - 8, 0)
+            answer = press(input, closure, alloc, w.combo)
+            poke(app - 8, u64.MAX)
+        } else if w.kind == WORK_WINDOW {
+            answer = window_call(w.text.copy(), window, window_vtable, platform, platform_vtable, title_slot)
+        }
+        var reply = w.reply.copy()
+        reply.send(answer)
+    }
+    var done = take() else return 0
+    done.value.ours = false
+    give(done)
+    return 0
+}
+
+/// Calls one of the window's methods. `action` is `focus`, `minimize`,
+/// `maximize`, `fullscreen`, or `state`, which gives
+/// `{"focused":..,"fullscreen":..}` after a `=`.
+fn window_call(action: String, window: u64, vtable: u64, platform: u64, platform_vtable: u64, title_slot: u64) -> String {
+    if window == 0 or platform_vtable == 0 or title_slot == 0 {
+        return String("Discord's window wasn't found")
+    }
+    // A window that closed since its last title has another vtable, or none.
+    let vt = peek(window + platform_vtable)
+    if vt != vtable {
+        return String("Discord's window closed")
+    }
+    let data = peek(window + platform)
+    if action == "state" {
+        let focused = (call1(method(vt, title_slot, IS_ACTIVE), data) & 1) == 1
+        let full = (call1(method(vt, title_slot, IS_FULLSCREEN), data) & 1) == 1
+        return "=\{\"focused\":{focused},\"fullscreen\":{full}\}"
+    }
+    let d = if action == "focus" { ACTIVATE } else if action == "minimize" { MINIMIZE } else if action == "maximize" { ZOOM } else if action == "fullscreen" { TOGGLE_FULLSCREEN } else { 0 }
+    if d == 0 {
+        return "no window action \"{action}\""
+    }
+    _ = call1(method(vt, title_slot, d), data)
+    return String()
+}
+
+/// The window method `d` bytes from `set_title` in the vtable `vt`.
+fn method(vt: u64, title_slot: u64, d: i64) -> u64 {
+    return peek(u64.wrap(i64.wrap(vt + title_slot) + d))
+}
+
+fn rebased(t: Toml, key: str, base: u64) -> u64 {
+    let w = word(t, key)
+    return if w == 0 { 0 } else { base + w }
+}
+
+/// Feeds Discord a key press, as the system would: a key-down event through
+/// the input closure. Discord takes the event and frees its key text, so
+/// the text is in Discord's own allocator.
+fn press(input: u64, closure: u64, alloc: u64, combo: Combo?) -> String {
+    let c = combo else return String("no keys")
+    if input == 0 or closure == 0 {
+        return String("press a key in Discord once first, so Cinder finds its window")
+    }
+    if alloc == 0 {
+        return String("Discord's allocator wasn't found")
+    }
+    let key = c.key.to_bytes()
+    let text = call2(alloc, u64(key.len()), 1)
+    if text == 0 {
+        return String("out of memory")
+    }
+    write_bytes(text, key.copy())
+    var event: List<u8> = []
+    for _ in 0usize..INPUT_BYTES {
+        event.push(0)
+    }
+    let ev = unsafe { u64(event.as_ptr().addr()) }
+    poke(ev, KEY_DOWN)
+    poke(ev + KEY_AT, u64(key.len()))
+    poke(ev + KEY_AT + 8, text)
+    poke(ev + KEY_AT + 16, u64(key.len()))
+    // key_char: none, Option<String>'s empty niche.
+    poke(ev + 0x20, 0x8000000000000000)
+    write_bytes(ev + MODIFIERS_AT, [if c.ctrl { 1 } else { 0 }, if c.alt { 1 } else { 0 }, if c.shift { 1 } else { 0 }, if c.meta { 1 } else { 0 }])
+    _ = call2(input, closure, ev)
+    return String()
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities. Each runs on the calling plugin's thread.
+
+fn args_of(c: Call) -> Json {
+    return json_of(c.json.copy())
+}
+
+fn json_of(text: String) -> Json {
+    return match parse(text) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn done_or(answer: String) -> Reply {
+    if answer.is_empty() {
+        return Reply.Done(String("\{\}"))
+    }
+    return Reply.Failed(answer.copy())
+}
+
+/// nav.open: `{"url"}`, `{"channel", "guild"?, "message"?}`, `{"guild"}` or
+/// `{"page": "friends" | "message-requests"}`.
+fn nav_open(c: Call) -> Reply {
+    let url = match route_url(args_of(c)) {
+        ok(u) => u,
+        err(e) => return Reply.Failed(e),
+    }
+    return done_or(on_main(WORK_LINK, url, none))
+}
+
+fn nav_location(c: Call) -> Reply {
+    _ = c
+    let s = take() else return Reply.Failed("the app area isn't running")
+    let out = location_json(s.value.channel, s.value.title.copy())
+    give(s)
+    return Reply.Done(out)
+}
+
+/// The shortcut a call names: `{"keys": "Ctrl+K"}`, or `{"setting": key}`
+/// for one of the plugin's own `keybind` settings.
+fn combo_of(c: Call, args: Json) -> Combo ! String {
+    var text = String()
+    if let k = (args.get("keys") ?? Json.Null).as_str() {
+        text = k.copy()
+    } else if let key = (args.get("setting") ?? Json.Null).as_str() {
+        let got = try bus.call("settings.get", "\{\"plugin\":{Json.Str(c.plugin.copy())},\"key\":{Json.Str(key.copy())}\}")
+        let j = json_of(got)
+        let v = (j.get("value") ?? j).as_str() else fail "setting {key} isn't a keybind"
+        text = v.copy()
+    } else {
+        fail "needs keys, such as \"Ctrl+Shift+K\", or a keybind setting"
+    }
+    return try parse_combo(text, os() == "macos")
+}
+
+/// keys.bind `{"id", "keys" | "setting"}`: `keys.pressed` tells the plugin
+/// when it's pressed in Discord, and Discord doesn't see the key.
+fn keys_bind(c: Call) -> Reply {
+    let args = args_of(c)
+    let id = (args.get("id") ?? Json.Null).as_str() ?? String()
+    if id.is_empty() or id.len() > 64 {
+        return Reply.Failed("keys.bind needs an id")
+    }
+    let combo = match combo_of(c, args) {
+        ok(k) => k,
+        err(e) => return Reply.Failed(e),
+    }
+    let text = combo.json()
+    var s = take() else return Reply.Failed("the app area isn't running")
+    var kept: List<Bind> = []
+    for b in s.value.binds {
+        if not (b.plugin == c.plugin and b.id == id) {
+            kept.push(b.copy())
+        }
+    }
+    kept.push(Bind { plugin: c.plugin.copy(), id: id.copy(), combo: combo })
+    s.value.binds = kept
+    give(s)
+    return Reply.Done(text)
+}
+
+/// keys.unbind `{"id"}`, or `{}` for all of the plugin's shortcuts.
+fn keys_unbind(c: Call) -> Reply {
+    let id = (args_of(c).get("id") ?? Json.Null).as_str()
+    var s = take() else return Reply.Failed("the app area isn't running")
+    var kept: List<Bind> = []
+    for b in s.value.binds {
+        let mine = b.plugin == c.plugin and (id == none or some(b.id.copy()) == id)
+        if not mine {
+            kept.push(b.copy())
+        }
+    }
+    s.value.binds = kept
+    give(s)
+    return Reply.Done(String("\{\}"))
+}
+
+/// keys.run `{"keys": "Mod+K"}`: presses the keys in Discord's window.
+fn keys_run(c: Call) -> Reply {
+    let combo = match combo_of(c, args_of(c)) {
+        ok(k) => k,
+        err(e) => return Reply.Failed(e),
+    }
+    return done_or(on_main(WORK_KEYS, String(), some(combo)))
+}
+
+fn mod_key(key: str) -> Combo {
+    let mac = os() == "macos"
+    return Combo { key: String(key), ctrl: not mac, alt: false, shift: false, meta: mac }
+}
+
+/// search.open: Discord's message search, as Mod+F opens it.
+fn search_open(c: Call) -> Reply {
+    _ = c
+    return done_or(on_main(WORK_KEYS, String(), some(mod_key("f"))))
+}
+
+/// search.switcher: the quick switcher, as Mod+K opens it.
+fn search_switcher(c: Call) -> Reply {
+    _ = c
+    return done_or(on_main(WORK_KEYS, String(), some(mod_key("k"))))
+}
+
+/// window.get: `{"title", "focused", "fullscreen"}`.
+fn window_get(c: Call) -> Reply {
+    _ = c
+    let answer = on_main(WORK_WINDOW, String("state"), none)
+    if not answer.starts_with("=") {
+        return Reply.Failed(answer)
+    }
+    var title = String()
+    let s = take() else return Reply.Failed("the app area isn't running")
+    title = s.value.title.copy()
+    give(s)
+    let state = json_of(answer[1..].copy())
+    let focused = (state.get("focused") ?? Json.Null).as_bool() ?? false
+    let full = (state.get("fullscreen") ?? Json.Null).as_bool() ?? false
+    return Reply.Done("\{\"title\":{Json.Str(title)},\"focused\":{focused},\"fullscreen\":{full}\}")
+}
+
+/// window.set `{"action": "focus" | "minimize" | "maximize" | "fullscreen"}`.
+/// `fullscreen` toggles.
+fn window_set(c: Call) -> Reply {
+    let action = (args_of(c).get("action") ?? Json.Null).as_str() ?? String()
+    if action != "focus" and action != "minimize" and action != "maximize" and action != "fullscreen" {
+        return Reply.Failed("window.set needs an action: focus, minimize, maximize or fullscreen")
+    }
+    return done_or(on_main(WORK_WINDOW, action, none))
+}
+
+/// notify.show `{"title", "body"?}`: a desktop notification from Discord.
+fn notify_show(c: Call) -> Reply {
+    let args = args_of(c)
+    let title = (args.get("title") ?? Json.Null).as_str() ?? String()
+    let body = (args.get("body") ?? Json.Null).as_str() ?? String()
+    if title.is_empty() or title.len() > 200 or body.len() > 2000 {
+        return Reply.Failed("notify.show needs a title of at most 200 bytes and a body of at most 2000")
+    }
+    let cmd = match notify_command(os(), title, body, variable("CINDER_APP_BUS")) {
+        ok(k) => k,
+        err(e) => return Reply.Failed(e),
+    }
+    return match run_notify(cmd) {
+        ok => Reply.Done(String("\{\}")),
+        err(e) => Reply.Failed(e),
+    }
+}

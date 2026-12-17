@@ -1,0 +1,74 @@
+module native.inspect_files
+
+// Where dev mode keeps its files, shared by `cinder-dev` (tools/dev.calx)
+// and Cinder inside Phoenix (native/inspect_dev.calx). Each plugin in dev
+// mode has a folder, <cache>/dev/<plugin>/:
+//
+//   manifest.toml  the plugin's manifest, copied at each build
+//   plugin.wasm    the built plugin (plugin.so, .dll or .dylib when native)
+//   generation     a number cinder-dev raises after each build; Cinder
+//                  (re)starts the plugin when it changes
+//   alive          touched by cinder-dev every second; Cinder stops the
+//                  plugin when it's older than STALE_MS, so a dev plugin
+//                  never outlives its cinder-dev
+//   log            the plugin's log lines, written by Cinder
+//   trace          one JSON line per job the bus gave the plugin and per
+//                  capability it called, written by Cinder
+
+import std.env.{os, variable}
+
+/// How old `alive` may be before Cinder stops the plugin.
+pub const STALE_MS: i64 = 5000
+/// How big `trace` and `log` grow before Cinder starts them again, keeping
+/// the last one as `trace.old` and `log.old`.
+pub const ROTATE_BYTES: u64 = 8388608
+
+/// Cinder's cache folder: CINDER_CACHE, else the system's place for it.
+pub fn cache_root() -> String? {
+    let chosen = variable("CINDER_CACHE") ?? String()
+    if not chosen.is_empty() {
+        return some(chosen)
+    }
+    let home = variable("HOME") ?? String()
+    if os() == "windows" {
+        let local = variable("LOCALAPPDATA") ?? String()
+        if local.is_empty() {
+            return none
+        }
+        return some("{local}\\Cinder\\cache")
+    }
+    if os() == "macos" {
+        if home.starts_with("/") {
+            return some("{home}/Library/Caches/Cinder")
+        }
+        return none
+    }
+    let xdg = variable("XDG_CACHE_HOME") ?? String()
+    if xdg.starts_with("/") {
+        return some("{xdg}/cinder")
+    }
+    if home.starts_with("/") {
+        return some("{home}/.cache/cinder")
+    }
+    return none
+}
+
+/// The folder that holds a folder per plugin in dev mode.
+pub fn dev_root() -> String? {
+    let cache = cache_root() else return none
+    return some("{cache}/dev")
+}
+
+/// The built plugin's file name in its dev folder.
+pub fn built_name(native: bool) -> String {
+    if not native {
+        return "plugin.wasm"
+    }
+    if os() == "windows" {
+        return "plugin.dll"
+    }
+    if os() == "macos" {
+        return "plugin.dylib"
+    }
+    return "plugin.so"
+}

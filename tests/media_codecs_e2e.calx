@@ -1,0 +1,407 @@
+module tests.media_codecs_e2e
+
+// The media_codecs example's AAC decoder end to end, without Discord.
+// Cinder's loader starts the plugin (build/media_codecs_test.so) as
+// Discord's start does, this process loads GStreamer and starts it as
+// Phoenix does, and then Phoenix's own checks and pipeline run on AAC that
+// ffmpeg made: the samples that come out must be ffmpeg's own decode of it.
+// Then the element as a plugin file (build/gst/libgstcinderaac.so) decodes
+// MP4s with gst-launch-1.0, through libavcodec and through libfdk-aac.
+// tests/media_codecs_h265.calx does the same for H.265. `make
+// test-media-codecs` builds both, sets the folders below and gives
+// GStreamer only the system plugins it needs; it needs ffmpeg and
+// GStreamer's base, good and bad plugins.
+
+import native.native_plugins.{prepare_native, start_native}
+import sdk_native.{read_bytes, read_u64, rust_str, write_u64}
+import std.bytes.{hex}
+import std.c.{CLibrary}
+import std.env.{variable}
+import std.fs.{copy, make_dir_all, read, read_text, write_text}
+import std.process.{Command}
+import std.toml.{parse}
+
+extern "C" {
+    fn strlen(s: u64) -> u64
+    fn calloc(n: u64, size: u64) -> u64
+}
+
+fn folder(name: String) -> String {
+    let v = variable(name.copy()) ?? ""
+    assert(not v.is_empty(), "{name} isn't set: run it with make test-media-codecs")
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// Samples.
+
+/// Runs ffmpeg quietly, or fails the test with what it printed.
+fn ffmpeg(args: List<String>) {
+    var all: List<String> = ["-hide_banner", "-loglevel", "error", "-y"]
+    all.extend(args)
+    let out = Command.new("ffmpeg").args(all).output()!
+    assert(out.status.success(), "ffmpeg failed: {out.error_text()}")
+}
+
+/// `seconds` of AAC at 48 kHz in `file`, one sine per channel.
+fn make_aac(file: String, channels: u32, seconds: u32) {
+    var args: List<String> = []
+    for c in 0..channels {
+        args.extend(["-f", "lavfi", "-i", "sine=frequency={300 + 110 * c}:sample_rate=48000:duration={seconds}"])
+    }
+    var inputs = String()
+    for c in 0..channels {
+        inputs = "{inputs}[{c}]"
+    }
+    let layout = if channels == 6 { ",channelmap=channel_layout=5.1" } else { "" }
+    if channels > 1 {
+        args.extend(["-filter_complex", "{inputs}amerge=inputs={channels}{layout}"])
+    }
+    args.extend(["-c:a", "aac", "-b:a", "192k", file.copy()])
+    ffmpeg(args)
+}
+
+/// ffmpeg's own decode of `file`, as F32LE bytes.
+fn reference(file: String) -> List<u8> {
+    let out = "{file}.f32"
+    ffmpeg(["-i", file.copy(), "-f", "f32le", out.copy()])
+    return read(out)!
+}
+
+/// An ADTS file's frames, with and without their headers, and the stream's
+/// AudioSpecificConfig.
+struct Adts {
+    rate: u32
+    channels: u32
+    config: List<u8>
+    frames: List<List<u8>>
+    raw: List<List<u8>>
+}
+
+fn adts(b: List<u8>) -> Adts {
+    let rates: List<u32> = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    var s = Adts { rate: 0, channels: 0, config: [], frames: [], raw: [] }
+    var at: usize = 0
+    while at + 7 <= b.len() {
+        assert(b[at] == 0xFF and (b[at + 1] & 0xF6) == 0xF0, "no ADTS header at {at}")
+        let header: usize = if (b[at + 1] & 1) == 1 { 7 } else { 9 }
+        let len = (usize(b[at + 3] & 3) << 11) | (usize(b[at + 4]) << 3) | (usize(b[at + 5]) >> 5)
+        assert(len > header and at + len <= b.len(), "bad ADTS frame at {at}")
+        if s.config.is_empty() {
+            let b2 = u32(b[at + 2])
+            let b3 = u32(b[at + 3])
+            let object = (b2 >> 6) + 1
+            let index = (b2 >> 2) & 0xF
+            let layout = ((b2 & 1) << 2) | (b3 >> 6)
+            s.rate = rates[usize(index)]
+            s.channels = if layout == 7 { 8 } else { layout }
+            s.config = [u8.wrap((object << 3) | (index >> 1)), u8.wrap(((index & 1) << 7) | (layout << 3))]
+        }
+        s.frames.push(b[at..at + len])
+        s.raw.push(b[at + header..at + len])
+        at += len
+    }
+    return s
+}
+
+// ---------------------------------------------------------------------------
+// GStreamer, as Phoenix calls it.
+
+fn cstr(s: String) -> List<u8> {
+    var b = s.to_bytes()
+    b.push(0)
+    return b
+}
+
+fn addr_of(b: List<u8>) -> u64 {
+    return unsafe { u64(b.as_ptr().addr()) }
+}
+
+fn c_text(p: u64) -> String {
+    if p == 0 {
+        return String()
+    }
+    return rust_str(p, unsafe { strlen(p) })
+}
+
+struct Gst {
+    gst: CLibrary
+    app: CLibrary
+}
+
+impl Gst {
+    unsafe fn f(self, name: String) -> *u8 {
+        unsafe {
+            var p = self.gst.symbol(name.copy())
+            if p.is_null() {
+                p = self.app.symbol(name.copy())
+            }
+            assert(not p.is_null(), "GStreamer has no {name}")
+            return p
+        }
+    }
+
+    fn call1(self, name: String, a: u64) -> u64 {
+        unsafe {
+            let g = self.f(name).to_fn<extern "C" fn(u64) -> u64>()
+            return g(a)
+        }
+    }
+
+    fn call2(self, name: String, a: u64, b: u64) -> u64 {
+        unsafe {
+            let g = self.f(name).to_fn<extern "C" fn(u64, u64) -> u64>()
+            return g(a, b)
+        }
+    }
+
+    fn call3(self, name: String, a: u64, b: u64, c: u64) -> u64 {
+        unsafe {
+            let g = self.f(name).to_fn<extern "C" fn(u64, u64, u64) -> u64>()
+            return g(a, b, c)
+        }
+    }
+
+    fn call4(self, name: String, a: u64, b: u64, c: u64, d: u64) -> u64 {
+        unsafe {
+            let g = self.f(name).to_fn<extern "C" fn(u64, u64, u64, u64) -> u64>()
+            return g(a, b, c, d)
+        }
+    }
+
+    /// The first error on `pipeline`'s bus, or "".
+    fn bus_error(self, pipeline: u64) -> String {
+        let bus = self.call1("gst_element_get_bus", pipeline)
+        let msg = self.call2("gst_bus_pop_filtered", bus, 2)
+        if msg == 0 {
+            return String()
+        }
+        let out = unsafe { calloc(2, 8) }
+        _ = self.call3("gst_message_parse_error", msg, out, out + 8)
+        let gerror = read_u64(out)
+        return "{c_text(read_u64(gerror + 8))} ({c_text(read_u64(out + 8))})"
+    }
+
+    /// Whether Phoenix's check (0xfd048d0 in 2.0.101652) takes `element`
+    /// from `plugin` for `caps`.
+    fn allowed(self, element: String, plugin: String, caps: String) -> bool {
+        let name = cstr(element)
+        let factory = self.call1("gst_element_factory_find", addr_of(name))
+        if factory == 0 {
+            return false
+        }
+        let from = c_text(self.call1("gst_plugin_feature_get_plugin_name", factory))
+        let key = cstr("klass")
+        let klass = c_text(self.call2("gst_element_factory_get_metadata", factory, addr_of(key)))
+        let text = cstr(caps)
+        let c = self.call1("gst_caps_from_string", addr_of(text))
+        let sinks = (self.call2("gst_element_factory_can_sink_any_caps", factory, c) & 0xFFFFFFFF) != 0
+        _ = self.call1("gst_mini_object_unref", c)
+        _ = self.call1("gst_object_unref", factory)
+        return from == plugin and klass.contains("Decoder") and not klass.contains("Video") and not klass.contains("Demux") and sinks
+    }
+
+    /// Runs Phoenix's AAC pipeline (built at 0xfd0c170) on `s`, raw or
+    /// ADTS, and gives the F32LE samples its appsink got and their caps.
+    fn decode(self, s: Adts, as_adts: bool) -> (List<u8>, String) {
+        let format = if as_adts { "adts" } else { "raw" }
+        var caps = "audio/mpeg,mpegversion=(int)4,stream-format=(string){format},rate=(int){s.rate},channels=(int){s.channels}"
+        if not as_adts {
+            caps = "{caps},codec_data=(buffer){hex(s.config)}"
+        }
+        let parse_ = if as_adts { "aacparse ! " } else { "" }
+        let desc = cstr("appsrc name=src format=time is-live=false caps=\"{caps}\" ! {parse_}avdec_aac ! audioconvert ! audio/x-raw,format=F32LE,layout=interleaved ! appsink name=sink sync=false")
+        let pipeline = self.call2("gst_parse_launch", addr_of(desc), 0)
+        assert(pipeline != 0, "the pipeline doesn't parse")
+        let src_name = cstr("src")
+        let sink_name = cstr("sink")
+        let src = self.call2("gst_bin_get_by_name", pipeline, addr_of(src_name))
+        let sink = self.call2("gst_bin_get_by_name", pipeline, addr_of(sink_name))
+        assert(src != 0 and sink != 0)
+        assert((self.call2("gst_element_set_state", pipeline, 4) & 0xFFFFFFFF) != 0, "the pipeline won't play")
+        let frames = if as_adts { s.frames.copy() } else { s.raw.copy() }
+        var n: u64 = 0
+        for f in frames {
+            let buf = self.call3("gst_buffer_new_allocate", 0, u64(f.len()), 0)
+            _ = self.call4("gst_buffer_fill", buf, 0, addr_of(f), u64(f.len()))
+            // GstBuffer's pts and duration.
+            write_u64(buf + 72, n * 1024 * 1000000000 / u64(s.rate))
+            write_u64(buf + 88, 1024 * 1000000000 / u64(s.rate))
+            assert((self.call2("gst_app_src_push_buffer", src, buf) & 0xFFFFFFFF) == 0, "appsrc refused a buffer")
+            n += 1
+        }
+        _ = self.call1("gst_app_src_end_of_stream", src)
+        var pcm: List<u8> = []
+        var out_caps = String()
+        let map = unsafe { calloc(32, 8) }
+        loop {
+            let sample = self.call2("gst_app_sink_try_pull_sample", sink, 10000000000)
+            if sample == 0 {
+                break
+            }
+            if out_caps.is_empty() {
+                out_caps = c_text(self.call1("gst_caps_to_string", self.call1("gst_sample_get_caps", sample)))
+            }
+            let buf = self.call1("gst_sample_get_buffer", sample)
+            assert((self.call3("gst_buffer_map", buf, map, 1) & 0xFFFFFFFF) != 0)
+            pcm.extend(read_bytes(read_u64(map + 16), read_u64(map + 24)))
+            _ = self.call2("gst_buffer_unmap", buf, map)
+            _ = self.call1("gst_mini_object_unref", sample)
+        }
+        let eos = (self.call1("gst_app_sink_is_eos", sink) & 0xFFFFFFFF) != 0
+        let why = self.bus_error(pipeline)
+        _ = self.call2("gst_element_set_state", pipeline, 1)
+        _ = self.call1("gst_object_unref", src)
+        _ = self.call1("gst_object_unref", sink)
+        _ = self.call1("gst_object_unref", pipeline)
+        assert(why.is_empty(), "the pipeline failed: {why}")
+        assert(eos, "the pipeline didn't finish")
+        return (pcm, out_caps)
+    }
+}
+
+fn log_line(log: String, part: String) -> String {
+    let text = match read_text(log) {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    for l in text.split("\n") {
+        if l.contains(part) {
+            return l.copy()
+        }
+    }
+    return String()
+}
+
+/// The plugin starts with Cinder and registers avdec_aac and v4l2slh265dec
+/// once Phoenix's way of starting GStreamer runs. avdec_aac passes
+/// Phoenix's checks, and Phoenix's pipeline then gives exactly ffmpeg's
+/// samples, raw and ADTS, stereo and 5.1.
+@test
+fn plays_aac_in_phoenix_pipeline() ! Error {
+    let dir = folder("CODECS_TEST_DIR")
+    let config = folder("CINDER_CONFIG")
+    _ = folder("GST_REGISTRY_1_0")
+    _ = folder("GST_PLUGIN_SYSTEM_PATH_1_0")
+    let stereo = "{dir}/stereo.aac"
+    let surround = "{dir}/surround.aac"
+    make_aac(stereo.copy(), 2, 3)
+    make_aac(surround.copy(), 6, 2)
+
+    // Installed and started as in Discord.
+    try make_dir_all("{config}/plugins")
+    try copy("plugins/media_codecs/plugin.toml", "{config}/plugins/media_codecs.toml")
+    try copy("build/media_codecs_test.so", "{config}/plugins/media_codecs.so")
+    try write_text("{config}/native.toml", "[plugins]\nmedia_codecs = true\n")
+    let log = "{config}/native.log"
+    assert(prepare_native(try parse(""), 0, "e2e", "{config}/cache", log.copy()))
+    assert(start_native() == 1)
+    assert(log_line(log.copy(), "native plugin media_codecs started") != "")
+
+    // Phoenix loads GStreamer and its app library, then starts it.
+    let g = Gst { gst: try unsafe { CLibrary.open("libgstreamer-1.0.so.0") }, app: try unsafe { CLibrary.open("libgstapp-1.0.so.0") } }
+    assert((g.call3("gst_init_check", 0, 0, 0) & 0xFFFFFFFF) != 0)
+    let aac = log_line(log.copy(), "AAC")
+    assert(aac.starts_with("media_codecs: avdec_aac decodes AAC with "), "the plugin said: {aac}")
+    let h265 = log_line(log.copy(), "H.265")
+    assert(h265.starts_with("media_codecs: v4l2slh265dec decodes H.265 with libavcodec") and not h265.contains(" but "), "the plugin said: {h265}")
+
+    // Phoenix's checks, with the caps it asks about.
+    let s = adts(try read(stereo.copy()))
+    let raw_caps = "audio/mpeg,mpegversion=(int)4,stream-format=(string)raw,rate=(int)48000,channels=(int)2,codec_data=(buffer){hex(s.config)}"
+    assert(g.allowed("avdec_aac", "libav", raw_caps))
+    assert(g.allowed("avdec_aac", "libav", "audio/mpeg,mpegversion=(int)4"))
+    assert(not g.allowed("avdec_aac", "libav", "audio/mpeg,mpegversion=(int)1"))
+    assert(not g.allowed("avdec_aac", "fdkaac", raw_caps))
+
+    // Phoenix's pipeline.
+    for file in [stereo.copy(), surround.copy()] {
+        let a = adts(try read(file.copy()))
+        let want = reference(file.copy())
+        for as_adts in [false, true] {
+            let got = g.decode(a, as_adts)
+            assert(got.1.contains("rate=(int)48000") and got.1.contains("channels=(int){a.channels}"), "caps {got.1}")
+            assert(got.0.len() == want.len(), "{file}: {got.0.len()} bytes, ffmpeg gave {want.len()}")
+            assert(got.0 == want, "{file} as {if as_adts { "ADTS" } else { "raw" }}: the samples aren't ffmpeg's")
+        }
+    }
+
+    // Starting again changes nothing and says nothing more.
+    assert((g.call3("gst_init_check", 0, 0, 0) & 0xFFFFFFFF) != 0)
+    let text = try read_text(log.copy()) ?? ""
+    var lines = 0
+    for l in text.split("\n") {
+        if l.starts_with("media_codecs: ") {
+            lines += 1
+        }
+    }
+    assert(lines == 2, "the plugin logged {lines} lines")
+}
+
+// ---------------------------------------------------------------------------
+// The element as a plugin file, with gst-launch-1.0.
+
+/// The largest difference between two F32LE sample lists, over the frames
+/// both have; a pair longer than a frame apart in length counts as 1.
+fn largest_difference(a: List<u8>, b: List<u8>, channels: usize) -> f32 {
+    let frame = channels * 4
+    let longer = if a.len() > b.len() { a.len() - b.len() } else { b.len() - a.len() }
+    if longer > frame {
+        return 1.0
+    }
+    var worst: f32 = 0.0
+    var i: usize = 0
+    while i + 4 <= a.len() and i + 4 <= b.len() {
+        let x = f32.from_bits(u32(a[i]) | (u32(a[i + 1]) << 8) | (u32(a[i + 2]) << 16) | (u32(a[i + 3]) << 24))
+        let y = f32.from_bits(u32(b[i]) | (u32(b[i + 1]) << 8) | (u32(b[i + 2]) << 16) | (u32(b[i + 3]) << 24))
+        let d = if x > y { x - y } else { y - x }
+        if d > worst {
+            worst = d
+        }
+        i += 4
+    }
+    return worst
+}
+
+/// What a WAV file's data chunk holds.
+fn wav_data(b: List<u8>) -> List<u8> {
+    var at: usize = 12
+    while at + 8 <= b.len() {
+        let size = usize(b[at + 4]) | (usize(b[at + 5]) << 8) | (usize(b[at + 6]) << 16) | (usize(b[at + 7]) << 24)
+        if b[at..at + 4] == "data".to_bytes() {
+            let end = if at + 8 + size > b.len() { b.len() } else { at + 8 + size }
+            return b[at + 8..end]
+        }
+        at += 8 + size + (size & 1)
+    }
+    return []
+}
+
+/// gst-launch-1.0 finds avdec_aac in the plugin file, in a plugin named
+/// libav, and decodes an MP4's AAC (raw, with codec_data, from qtdemux) to
+/// what ffmpeg gives, with either decoder. libfdk-aac gives 16-bit samples
+/// and downmixes 5.1 to stereo.
+@test
+fn plugin_file_decodes_mp4() ! Error {
+    let dir = folder("CODECS_TEST_DIR")
+    let plugins = folder("CODECS_GST_PLUGINS")
+    let registry = "{dir}/launch-aac-registry.bin"
+    let mp4 = "{dir}/stereo.m4a"
+    make_aac(mp4.copy(), 2, 3)
+    let want = reference(mp4.copy())
+
+    let inspect = try Command.new("gst-inspect-1.0").arg("avdec_aac").env("GST_PLUGIN_PATH_1_0", plugins.copy()).env("GST_REGISTRY_1_0", registry.copy()).output()
+    assert(inspect.status.success(), "gst-inspect-1.0: {inspect.error_text()}")
+    let shown = inspect.text()
+    assert(shown.contains("Klass                    Codec/Decoder/Audio") and shown.contains("Name                     libav"), shown)
+
+    for backend in ["avcodec", "fdk"] {
+        let wav = "{dir}/stereo-{backend}.wav"
+        let launch = try Command.new("gst-launch-1.0").args(["-q", "filesrc", "location={mp4}", "!", "qtdemux", "!", "aacparse", "!", "avdec_aac", "!", "audioconvert", "!", "wavenc", "!", "filesink", "location={wav}"]).env("GST_PLUGIN_PATH_1_0", plugins.copy()).env("GST_REGISTRY_1_0", registry.copy()).env("CINDER_AAC_BACKEND", backend).output()
+        assert(launch.status.success(), "gst-launch-1.0 with {backend}: {launch.error_text()}")
+        let got = wav_data(try read(wav))
+        let worst = largest_difference(got, want.copy(), 2)
+        let allowed: f32 = if backend == "fdk" { 0.0001 } else { 0.0 }
+        assert(worst <= allowed, "{backend}: samples differ from ffmpeg's by up to {worst}")
+    }
+}

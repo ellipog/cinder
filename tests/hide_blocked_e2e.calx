@@ -1,0 +1,550 @@
+module tests.hide_blocked_e2e
+
+// The Hide Blocked Users example end to end: examples/plugins/hide_blocked,
+// built to build/hide_blocked.wasm, runs in the plugin host as it does
+// inside Discord, beside the network area's real state cache. Gateway
+// dispatches go through the plugins' filters and then into the cache, as
+// the receive hook sends them, and HTTP requests and answers go through
+// `http.request` and `http.response` as the HTTP hooks send them, so
+// nothing reaches Discord. `discord.request` is a fake that answers
+// `/users/@me/relationships`. Run it with `make test-hide-blocked`, which
+// gives it an empty CINDER_CONFIG folder and CINDER_WASMTIME.
+
+import std.env.{variable}
+import std.fs
+import std.json.{Json, parse}
+import std.thread
+import std.time.{Instant}
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir}
+import native.host
+import native.net
+import native.net_state
+import native.net_state.{FEED_GATEWAY, Feed}
+import native.saved
+import native.config.{set_plugin}
+import std.sqlite.{Database}
+
+@link("cinder_net")
+extern "C" {
+    fn cinder_net_reset()
+}
+
+const PLUGIN: str = "hide_blocked"
+const CREATE: str = "gateway.receive.MESSAGE_CREATE"
+const REACTION_ADD: str = "gateway.receive.MESSAGE_REACTION_ADD"
+const REQUEST: str = "http.request"
+const RESPONSE: str = "http.response"
+
+const API: str = "https://discord.com/api/v9"
+const ME: str = "10"
+const FRIEND: str = "20"
+const BLOCKED: str = "30"
+const IGNORED: str = "40"
+
+/// What the fake Discord gives for the account's relationships: one
+/// blocked, one friend, one friend who's ignored.
+const RELATIONSHIPS: str = #"[{"id":"30","type":2,"user":{"id":"30","username":"blocked"}},{"id":"20","type":1,"user":{"id":"20","username":"friend"}},{"id":"40","type":1,"user_ignored":true,"user":{"id":"40","username":"ignored"}}]"#
+
+/// READY after Discord reconnects: 30 isn't blocked any more, 50 is.
+const READY: str = #"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"10","username":"me"},"users":[{"id":"20","username":"friend"},{"id":"50","username":"other"}],"guilds":[{"id":"1","properties":{"name":"Home"},"channels":[{"id":"100","name":"general","type":0}],"threads":[],"roles":[]}],"merged_members":[],"private_channels":[],"relationships":[{"id":"20","type":1,"user_id":"20"},{"id":"50","type":2,"user_id":"50"}]}}"#
+
+fn text_of(j: Json, key: String) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? ""
+}
+
+fn json_of(source: String) -> Json {
+    return match parse(source) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn sleep_ms(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+/// Adds a line to `timing` in the test's config folder.
+fn note(line: String) {
+    if let err(e) = fs.append_text("{config_dir()}/timing", line) {
+        println("timing: {e}")
+    }
+}
+
+fn options() -> host.Options {
+    return host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{config_dir()}/logs", persist: false, only: [PLUGIN], dev: false }
+}
+
+fn install() ! String {
+    let plugins = "{config_dir()}/plugins"
+    if let err(e) = fs.make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("examples/plugins/hide_blocked/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("build/hide_blocked.wasm", "{plugins}/{PLUGIN}.wasm") {
+        fail "build/hide_blocked.wasm: {e}"
+    }
+}
+
+/// `discord.request` as the test sees it: each call's JSON, a line each,
+/// and the relationships for `/users/@me/relationships`.
+fn fake_api(c: Call) -> Reply {
+    if let err(e) = fs.append_text("{config_dir()}/asked", "{c.json}\n") {
+        return Reply.Failed("{e}")
+    }
+    if text_of(json_of(c.json.copy()), "path") != "/users/@me/relationships" {
+        return Reply.Done(#"{"status":404,"headers":{},"json":{"message":"404: Not Found","code":0}}"#)
+    }
+    return Reply.Done(#"{"status":200,"headers":{"content-type":"application/json"},"json":#{RELATIONSHIPS}}"#)
+}
+
+fn asked() -> List<String> {
+    return match fs.read_text("{config_dir()}/asked") {
+        ok(some(t)) => t.lines().map(|l| l.copy()),
+        _ => [],
+    }
+}
+
+/// Waits up to `ms` for `point` to be wanted or not.
+fn wanted(point: String, on: bool, ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if bus.wants(point.copy()) == on {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+/// Who the plugin keeps as hidden, as " id id ".
+fn hidden() -> String {
+    let j = match fs.read_text("{config_dir()}/data/{PLUGIN}/storage.json") {
+        ok(some(t)) => json_of(t),
+        _ => Json.Null,
+    }
+    return text_of(j, "hidden")
+}
+
+/// Waits up to 5 s for the plugin to hide `want`.
+fn hidden_is(want: str) -> bool {
+    for _ in 0..500 {
+        if hidden() == want {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("hidden: \"{hidden()}\", wanted \"{want}\"")
+    return false
+}
+
+/// Whose saved messages the plugin asked Cinder to remove, as Cinder keeps
+/// them.
+fn named() -> String {
+    return match fs.read_text("{config_dir()}/saved-messages/authors/{PLUGIN}.json") {
+        ok(some(t)) => t,
+        _ => String("none"),
+    }
+}
+
+/// Waits up to 5 s for the plugin to have named `want`.
+fn named_is(want: str) -> bool {
+    for _ in 0..500 {
+        if named() == want {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("named: {named()}, wanted {want}")
+    return false
+}
+
+/// A Phoenix store in LIBDISCORD_DATA_DIR with saved messages by 70, 20
+/// and 70. Gives its path.
+fn phoenix_store() -> String ! String {
+    let data = variable("LIBDISCORD_DATA_DIR") else fail "run it with make test-hide-blocked, which sets LIBDISCORD_DATA_DIR"
+    let dir = "{data}/store/{ME}"
+    if let err(e) = fs.make_dir_all(dir.copy()) {
+        fail "{e}"
+    }
+    let path = "{dir}/cache.sqlite"
+    let db = match Database.open(path.copy()) {
+        ok(d) => d,
+        err(e) => fail "{e.message}",
+    }
+    var sql = [String("create table meta (k text primary key not null, v blob not null) without rowid"), String("create table messages (k text primary key not null, v blob not null)")].to_list()
+    for (id, author) in [("7002", "70"), ("7003", "20"), ("7004", "70")] {
+        sql.push("insert into messages (k, v) values ('00000000000000000100:0000000000000000{id}', cast('{message(String(id), String(author), "saved")}' as blob))")
+    }
+    for s in sql {
+        if let err(e) = db.execute(s.copy()) {
+            fail "{e.message}"
+        }
+    }
+    if let err(e) = db.close() {
+        fail "{e.message}"
+    }
+    return path
+}
+
+/// The authors of the saved messages in the store at `path`, in order.
+fn saved_by(path: String) -> String ! String {
+    let db = match Database.open_read(path) {
+        ok(d) => d,
+        err(e) => fail "{e.message}",
+    }
+    let rows = match db.query("select json_extract(cast(v as text), '$.author.id') from messages order by k") {
+        ok(r) => r,
+        err(e) => fail "{e.message}",
+    }
+    var out = List<String>()
+    for r in rows {
+        out.push(r[0].as_text() ?? "?")
+    }
+    if let err(e) = db.close() {
+        fail "{e.message}"
+    }
+    return out.join(",")
+}
+
+fn set(key: str, value: str) ! String {
+    _ = try bus.call("settings.set", #"{"plugin":"hide_blocked","key":"#{key}","value":#{value}}"#)
+}
+
+// ---------------------------------------------------------------------------
+// The gateway.
+
+/// The slowest filter call so far, in nanoseconds, and where.
+struct Slowest {
+    ns: u64
+    what: String
+}
+
+fn timed(slowest: mut Slowest, what: String, start: Instant) {
+    let took = unsafe { Instant.now() }.nanos_since(start)
+    if took > slowest.ns {
+        slowest.ns = took
+        slowest.what = what.copy()
+    }
+}
+
+/// Runs gateway dispatch `source` through the plugins as the receive hook
+/// does, then gives the cache what Discord reads. Gives that.
+fn send(slowest: mut Slowest, source: String) -> String {
+    let t = text_of(json_of(source.copy()), "t")
+    let point = "gateway.receive.{t}"
+    var value = source.copy()
+    var dropped = false
+    let start = unsafe { Instant.now() }
+    if bus.wants(point.copy()) {
+        match bus.filter(point, source.copy()) {
+            some(v) => value = v,
+            none => dropped = true,
+        }
+    }
+    timed(mut slowest, t, start)
+    let read = if dropped or value != source { net.received(source.copy(), value, dropped) ?? source.copy() } else { value }
+    net_state.update(Feed { kind: FEED_GATEWAY, text: read.copy(), url: String() })
+    return read
+}
+
+fn gone(read: String) -> bool {
+    return read.starts_with(#"{"t":"CINDER_DROPPED""#)
+}
+
+fn user(id: String) -> String {
+    return #"{"id":"#{id}","username":"u#{id}"}"#
+}
+
+/// A message's JSON, as Discord sends it.
+fn message(id: String, author: String, content: str) -> String {
+    return #"{"id":"#{id}","channel_id":"100","guild_id":"1","author":#{user(author)},"content":"#{content}","attachments":[],"embeds":[],"timestamp":"2026-12-17T10:00:00+00:00","type":0}"#
+}
+
+fn reply(id: String, author: String, to: String) -> String {
+    let quoted = message(to.copy(), quoted_author(to), "quoted")
+    return #"{"id":"#{id}","channel_id":"100","guild_id":"1","author":#{user(author)},"content":"re","type":19,"message_reference":{"message_id":"#{to}","channel_id":"100","guild_id":"1"},"referenced_message":#{quoted}}"#
+}
+
+/// Who wrote the message a reply in this test quotes: ids below 2000 are
+/// the blocked user's.
+fn quoted_author(id: String) -> String {
+    return if (i64.parse(id) ?? 0) < 2000 { String(BLOCKED) } else { String(FRIEND) }
+}
+
+fn dispatch(t: str, d: String) -> String {
+    return #"{"t":"#{t}","s":5,"op":0,"d":#{d}}"#
+}
+
+// ---------------------------------------------------------------------------
+// HTTP.
+
+/// Runs a request through `http.request` as the HTTP hook does. Gives the
+/// URL that goes out, or "" when a plugin cancelled it.
+fn request(slowest: mut Slowest, method: str, url: String) -> String {
+    let payload = #"{"method":"#{method}","url":"#{url}","headers":{"user-agent":"Discord-Test/1.0"},"body":null,"body_size":0}"#
+    let start = unsafe { Instant.now() }
+    let answer = bus.filter(REQUEST, payload) else return String()
+    timed(mut slowest, "request {url}", start)
+    return text_of(json_of(answer), "url")
+}
+
+/// Runs an answer through `http.response` as the HTTP hook does. Gives the
+/// body Discord reads.
+fn respond(slowest: mut Slowest, method: str, url: String, status: i64, body: String) -> String {
+    var o = LinkedMap<String, Json>()
+    o.insert("url", Json.Str(url.copy()))
+    o.insert("method", Json.Str(String(method)))
+    o.insert("status", Json.Int(status))
+    o.insert("body", Json.Str(body.copy()))
+    let payload = "{Json.Object(o)}"
+    let start = unsafe { Instant.now() }
+    let answer = bus.filter(RESPONSE, payload) ?? String()
+    timed(mut slowest, "response {url}", start)
+    return text_of(json_of(answer), "body")
+}
+
+/// A page of history, newest first: `n` messages down from `top`. Every
+/// fourth is the blocked user's.
+fn page_body(top: i64, n: i64) -> String {
+    var parts = List<String>()
+    for i in 0..n {
+        let id = top - i
+        parts.push(message("{id}", if id % 4 == 0 { String(BLOCKED) } else { String(FRIEND) }, "m"))
+    }
+    return "[{parts.join(",")}]"
+}
+
+fn ids(body: String) -> List<i64> {
+    var out = List<i64>()
+    if let Json.Array(list) = json_of(body) {
+        for m in list {
+            out.push(i64.parse(text_of(m, "id")) ?? -1)
+        }
+    }
+    return out
+}
+
+/// Whether `list` is newest first and has none of the blocked user's.
+fn clean(list: List<i64>) -> bool {
+    for (i, id) in list.enumerate() {
+        if id % 4 == 0 or (i > 0 and id >= list[i - 1]) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The friend's ids down from `top`, newest first: what's left of a page.
+fn friends_from(top: i64, n: usize) -> List<i64> {
+    var out = List<i64>()
+    var id = top
+    while out.len() < n {
+        if id % 4 != 0 {
+            out.push(id)
+        }
+        id -= 1
+    }
+    return out
+}
+
+fn newer_than(list: List<i64>, id: i64) -> usize {
+    var n: usize = 0
+    for x in list {
+        if x > id {
+            n += 1
+        }
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+
+@test
+fn hides_blocked_users() ! String {
+    if variable("CINDER_CONFIG") == none {
+        fail "run it with make test-hide-blocked, which sets CINDER_CONFIG"
+    }
+    try install()
+    // What network's start offers and provides, without the hooks or the
+    // cache's worker: the test feeds the cache itself. The cache isn't on
+    // yet, as in a Discord where no plugin wanted it before READY.
+    unsafe { cinder_net_reset() }
+    for p in net.points() {
+        assert(bus.offer(p.0, p.1))
+    }
+    assert(bus.provide("state.get", "state.read", net_state.state_get))
+    assert(bus.provide("state.list", "state.read", net_state.state_list))
+    assert(bus.provide("discord.request", "", fake_api))
+    saved.provide()
+    assert(bus.watch("state.", net.on_state))
+    var slow = Slowest { ns: 0, what: String() }
+
+    // Started after READY: the cache turns on and asks Discord who the
+    // relationships are, and the plugin hides the blocked user.
+    var h = host.start(options())
+    assert(h.started == [PLUGIN] and h.problems.is_empty())
+    assert(hidden_is(" 30 "))
+    assert(named_is(#"["30"]"#))
+    assert(asked() == [#"{"method":"GET","path":"/users/@me/relationships"}"#])
+    assert(not net_state.cache_complete())
+    assert(wanted(CREATE, true, 5000) and wanted(REACTION_ADD, true, 5000) and wanted(REQUEST, true, 5000) and wanted(RESPONSE, true, 5000))
+
+    // Their messages and edits go; everyone else's stay as they are.
+    assert(gone(send(mut slow, dispatch("MESSAGE_CREATE", message("1001", BLOCKED, "hi")))))
+    assert(gone(send(mut slow, dispatch("MESSAGE_UPDATE", message("1001", BLOCKED, "hi again")))))
+    let friends = dispatch("MESSAGE_CREATE", message("2001", FRIEND, "<@30> hello"))
+    assert(send(mut slow, friends.copy()) == friends)
+    let mine = dispatch("MESSAGE_CREATE", message("2002", ME, "hello"))
+    assert(send(mut slow, mine.copy()) == mine)
+    // A reply to theirs is a message of its own; to anyone else's, a reply.
+    let answered = json_of(send(mut slow, dispatch("MESSAGE_CREATE", reply("2003", FRIEND, "1001")))).get("d") ?? Json.Null
+    assert(text_of(answered, "id") == "2003" and answered.get("referenced_message") == none and answered.get("message_reference") == none)
+    assert((answered.get("type") ?? Json.Null).as_i64() == some(0))
+    let normal = dispatch("MESSAGE_CREATE", reply("2004", FRIEND, "2001"))
+    assert(send(mut slow, normal.copy()) == normal)
+    // Their reply to someone else goes.
+    assert(gone(send(mut slow, dispatch("MESSAGE_CREATE", reply("1002", BLOCKED, "2002")))))
+    // A thread started from their message: its first message goes.
+    let starter = #"{"id":"2005","channel_id":"300","author":#{user(FRIEND)},"content":"","type":21,"message_reference":{"message_id":"1001","channel_id":"100"},"referenced_message":#{message("1001", BLOCKED, "hi")}}"#
+    assert(gone(send(mut slow, dispatch("MESSAGE_CREATE", starter))))
+    // Typing and reactions.
+    assert(gone(send(mut slow, dispatch("TYPING_START", #"{"channel_id":"100","guild_id":"1","user_id":"30","timestamp":1}"#))))
+    let typing = dispatch("TYPING_START", #"{"channel_id":"100","guild_id":"1","user_id":"20","timestamp":1}"#)
+    assert(send(mut slow, typing.copy()) == typing)
+    let theirs_reacted = #"{"user_id":"30","channel_id":"100","message_id":"2001","guild_id":"1","emoji":{"id":null,"name":"x"}}"#
+    assert(gone(send(mut slow, dispatch("MESSAGE_REACTION_ADD", theirs_reacted))))
+    assert(gone(send(mut slow, dispatch("MESSAGE_REACTION_REMOVE", theirs_reacted))))
+    let reacted = dispatch("MESSAGE_REACTION_ADD", #"{"user_id":"20","channel_id":"100","message_id":"2001","guild_id":"1","emoji":{"id":null,"name":"x"}}"#)
+    assert(send(mut slow, reacted.copy()) == reacted)
+
+    // History: a page asked for with fewer than 100 asks for 100, and the
+    // answer is cut to what was asked for once theirs are out.
+    let history = "{API}/channels/100/messages"
+    assert(request(mut slow, "GET", "{history}?before=9000&limit=50") == "{history}?before=9000&limit=100")
+    let before = ids(respond(mut slow, "GET", "{history}?before=9000&limit=100", 200, page_body(8999, 100)))
+    assert(before == friends_from(8999, 50))
+    assert(request(mut slow, "GET", "{history}?after=8000&limit=50") == "{history}?after=8000&limit=100")
+    let after = ids(respond(mut slow, "GET", "{history}?after=8000&limit=100", 200, page_body(8100, 100)))
+    assert(after.len() == 50 and clean(after.copy()) and after[49] == 8001 and after[0] == 8066)
+    assert(request(mut slow, "GET", "{history}?around=7050&limit=50") == "{history}?around=7050&limit=100")
+    let around = ids(respond(mut slow, "GET", "{history}?around=7050&limit=100", 200, page_body(7099, 100)))
+    assert(around.len() == 50 and clean(around.copy()) and around.contains(7050))
+    assert(newer_than(around, 7050) == 25)
+    // The newest page, with no limit given: Discord's 50.
+    assert(request(mut slow, "GET", history.copy()) == "{history}?limit=100")
+    assert(ids(respond(mut slow, "GET", "{history}?limit=100", 200, page_body(6099, 100))) == friends_from(6099, 50))
+    // Asked for 100: only theirs go.
+    assert(request(mut slow, "GET", "{history}?before=5000&limit=100") == "{history}?before=5000&limit=100")
+    let full = ids(respond(mut slow, "GET", "{history}?before=5000&limit=100", 200, page_body(4999, 100)))
+    assert(full.len() == 75 and clean(full))
+    // A page raised once, then asked for with 100: not cut to the first.
+    _ = request(mut slow, "GET", "{history}?before=4000&limit=50")
+    _ = request(mut slow, "GET", "{history}?before=4000&limit=100")
+    assert(ids(respond(mut slow, "GET", "{history}?before=4000&limit=100", 200, page_body(3999, 100))).len() == 75)
+    // Not a 200, or not something it filters: left as it is.
+    assert(respond(mut slow, "GET", "{history}?limit=100", 403, #"{"message":"Missing Access","code":50001}"#) == #"{"message":"Missing Access","code":50001}"#)
+    let me_body = #"{"id":"10","username":"me","bio":"30"}"#
+    assert(respond(mut slow, "GET", "{API}/users/@me", 200, me_body) == me_body)
+    assert(request(mut slow, "POST", "{history}") == "{history}")
+
+    // Recent mentions, DM previews, the old and new pins, search and who
+    // reacted.
+    let two = "[{message("1003", BLOCKED, "@me")},{message("2006", FRIEND, "@me")}]"
+    assert(ids(respond(mut slow, "GET", "{API}/users/@me/mentions?limit=25", 200, two.copy())) == [2006])
+    assert(ids(respond(mut slow, "POST", "{API}/channels/preload-messages", 200, two.copy())) == [2006])
+    assert(ids(respond(mut slow, "GET", "{API}/channels/100/pins", 200, two)) == [2006])
+    let pins = #"{"items":[{"pinned_at":"2026-12-17T10:00:00+00:00","message":#{message("1003", BLOCKED, "p")}},{"pinned_at":"2026-12-17T09:00:00+00:00","message":#{message("2006", FRIEND, "q")}}],"has_more":false}"#
+    let pinned = json_of(respond(mut slow, "GET", "{API}/channels/100/messages/pins?limit=50", 200, pins))
+    assert(((pinned.get("items") ?? Json.Null).len()) == 1 and text_of((pinned.get("items") ?? Json.Null).at(0) ?? Json.Null, "pinned_at") == "2026-12-17T09:00:00+00:00")
+    let search = #"{"total_results":2,"messages":[[#{message("1003", BLOCKED, "x")}],[#{message("2006", FRIEND, "x")}]],"analytics_id":"a"}"#
+    let found = json_of(respond(mut slow, "GET", "{API}/guilds/1/messages/search?content=x", 200, search))
+    assert((found.get("total_results") ?? Json.Null).as_i64() == some(1) and (found.get("messages") ?? Json.Null).len() == 1)
+    let users = #"[{"id":"30","username":"blocked"},{"id":"20","username":"friend"}]"#
+    assert(respond(mut slow, "GET", "{API}/channels/100/messages/2001/reactions/x?limit=100", 200, users) == #"[{"id":"20","username":"friend"}]"#)
+
+    // The switches: replies keep their quotes, reactions are left alone,
+    // and ignored users are hidden too.
+    try set("replies", "false")
+    var quoted = false
+    for _ in 0..500 {
+        let r = json_of(send(mut slow, dispatch("MESSAGE_CREATE", reply("2007", FRIEND, "1001")))).get("d") ?? Json.Null
+        if r.get("referenced_message") != none {
+            quoted = true
+            break
+        }
+        sleep_ms(10)
+    }
+    assert(quoted)
+    try set("reactions", "false")
+    assert(wanted(REACTION_ADD, false, 5000) and wanted("gateway.receive.MESSAGE_REACTION_REMOVE", false, 5000))
+    assert(respond(mut slow, "GET", "{API}/channels/100/messages/2001/reactions/x?limit=100", 200, users) == users)
+    assert(wanted(CREATE, true, 100))
+    try set("ignored", "true")
+    assert(hidden_is(" 30 40 "))
+    assert(named_is(#"["30","40"]"#))
+    assert(gone(send(mut slow, dispatch("MESSAGE_CREATE", message("4001", IGNORED, "hi")))))
+    try set("ignored", "false")
+    assert(hidden_is(" 30 "))
+    try set("reactions", "true")
+    assert(wanted(REACTION_ADD, true, 5000))
+
+    // READY says who's blocked now: 50, and not 30.
+    assert(send(mut slow, String(READY)) == READY)
+    assert(hidden_is(" 50 "))
+    assert(net_state.cache_complete())
+    let back = dispatch("MESSAGE_CREATE", message("1004", BLOCKED, "back"))
+    assert(send(mut slow, back.copy()) == back)
+    assert(gone(send(mut slow, dispatch("MESSAGE_CREATE", message("5001", String("50"), "hi")))))
+
+    // Blocked and unblocked while Discord is open.
+    _ = send(mut slow, dispatch("RELATIONSHIP_ADD", #"{"id":"60","type":2,"user":{"id":"60","username":"later"}}"#))
+    assert(hidden_is(" 50 60 "))
+    assert(gone(send(mut slow, dispatch("MESSAGE_CREATE", message("6001", String("60"), "hi")))))
+    _ = send(mut slow, dispatch("RELATIONSHIP_REMOVE", #"{"id":"60","type":2}"#))
+    assert(hidden_is(" 50 "))
+    let unblocked = dispatch("MESSAGE_CREATE", message("6002", String("60"), "hi"))
+    assert(send(mut slow, unblocked.copy()) == unblocked)
+    // A friend blocked: the relationship changes type.
+    _ = send(mut slow, dispatch("RELATIONSHIP_UPDATE", #"{"id":"20","type":2}"#))
+    assert(hidden_is(" 50 20 "))
+    // With nobody hidden, the filters aren't subscribed at all.
+    _ = send(mut slow, dispatch("RELATIONSHIP_REMOVE", #"{"id":"20"}"#))
+    _ = send(mut slow, dispatch("RELATIONSHIP_REMOVE", #"{"id":"50"}"#))
+    assert(hidden_is(""))
+    assert(named_is("[]"))
+    assert(wanted(CREATE, false, 5000) and wanted(REQUEST, false, 5000) and wanted(RESPONSE, false, 5000) and wanted(REACTION_ADD, false, 5000))
+    assert(bus.wants("state.ready") and bus.wants("state.relationship"))
+    assert(request(mut slow, "GET", "{history}?limit=50") == "{history}?limit=50")
+
+    // Restarted: who's hidden comes from the cache READY filled.
+    _ = send(mut slow, dispatch("RELATIONSHIP_ADD", #"{"id":"70","type":2,"user_id":"70"}"#))
+    assert(hidden_is(" 70 "))
+    host.stop(h)
+    h = host.start(options())
+    assert(h.started == [PLUGIN] and h.problems.is_empty())
+    assert(wanted(CREATE, true, 10000))
+    assert(gone(send(mut slow, dispatch("MESSAGE_CREATE", message("7001", String("70"), "hi")))))
+    // The cache was complete, so Discord was asked only the first time.
+    assert(asked().len() == 1)
+
+    // Discord's next start: before Discord reads its saved messages, Cinder
+    // takes out the ones by who the plugin names, and keeps the rest.
+    assert(named_is(#"["70"]"#))
+    try set_plugin(PLUGIN, true)
+    let store = try phoenix_store()
+    saved.start("{config_dir()}/native.log")
+    assert(try saved_by(store.copy()) == "20")
+
+    note("hide_blocked slowest filter: {slow.ns / 1000} us ({slow.what})\n")
+    println("slowest filter: {slow.ns / 1000} us ({slow.what})")
+    // Each filter has 50 ms before the host gives up on it.
+    assert(slow.ns < 50000000)
+
+    host.stop(h)
+    bus.reset()
+    net_state.cache_reset()
+    unsafe { cinder_net_reset() }
+}
