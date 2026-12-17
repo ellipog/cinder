@@ -1,0 +1,26 @@
+// Writes the logo's alpha as a raw SIZE by SIZE mask of bytes, a row at a time,
+// for the installer window, which shrinks it to the size it draws without
+// decoding a PNG.
+//
+//     calx tools/logo_mask.calx brand/cinder-logo-256.png 112 window/cinder-logo-112.alpha
+import std.env.{args}
+import std.fs
+import std.image.{Filter, Image}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() != 3 {
+        fail "usage: calx tools/logo_mask.calx LOGO.png SIZE OUT"
+    }
+    let n = usize.parse(a[1]) else fail "SIZE is a number of pixels"
+    let logo = try Image.decode(try fs.read(a[0]))
+    let small = logo.resize(n, n, Filter.Lanczos)
+    var out = List<u8>()
+    for y in 0..n {
+        for x in 0..n {
+            out.push(small.get(x, y).a)
+        }
+    }
+    try fs.write(a[2], out)
+    println("{a[2]}: {n} by {n}, {out.len()} bytes")
+}

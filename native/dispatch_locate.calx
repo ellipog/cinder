@@ -1,0 +1,288 @@
+module native.dispatch_locate
+
+import native.elf.{Image, Range}
+import native.locate.{CALL, Found, JUMP, LOAD, MOV_IMM, MOV_REG, RDI, RDX, RSI, RSP, Step, function_loading, functions_at, hexs, steps_in, steps_wide}
+
+/// The panic message of GPUI Linux's `LinuxDispatcher::dispatch`, which
+/// panics when its background queue is gone.
+const ANCHOR: str = "blocking sender returned without value"
+/// GPUI Linux's platform file. Its event loop runs main-thread tasks in an
+/// idle callback that hands each task's metadata to the profiler first.
+const PLATFORM: str = "gpui-pre-linux/src/linux/platform.rs"
+/// Cinder keeps a word of its own right after a task's header
+/// (native/dispatch.calx), so every field Discord reads must come before it.
+pub const HEADER: u64 = 0x40
+
+/// `PlatformDispatcher`'s vtable for `LinuxDispatcher`: where it starts, the
+/// offsets of `is_main_thread` and `dispatch_on_main_thread` in it, and the
+/// priority `dispatch_on_main_thread_when_idle` posts with.
+struct Methods {
+    vtable: u64
+    is_main: u64
+    main: u64
+    priority: u64
+}
+
+/// Where an `async_task` header keeps its vtable, the vtable's `run`, and
+/// the `RunnableMeta` the main loop reads: the spawn `Location` and the
+/// spawn `Instant`'s seconds and nanoseconds.
+struct TaskShape {
+    vtable: u64
+    run: u64
+    location: u64
+    secs: u64
+    nanos: u64
+}
+
+/// The target of the first call in `ss` that isn't to `skip`.
+fn first_call_except(ss: List<Step>, skip: u64) -> u64 {
+    for s in ss {
+        if s.kind == CALL and s.target != skip {
+            return s.target
+        }
+    }
+    return 0
+}
+
+/// The start of the Rust vtable that holds a method pointer at `slot`:
+/// the nearest `drop_in_place`, size, align triple before it, with only
+/// function pointers between.
+fn vtable_start(image: Image, slot: u64) -> u64? {
+    var w = slot - 8
+    for _ in 0..16 {
+        let align = image.u64_at(w)
+        let size = image.u64_at(w - 8)
+        let drop = image.u64_at(w - 16)
+        let pow2 = align >= 1 and align <= 4096 and (align & (align - 1)) == 0
+        if pow2 and size >= 8 and size < 0x10000 and size % align == 0 and (drop == 0 or image.is_function_start(drop)) {
+            return some(w - 16)
+        }
+        if not image.is_function_start(align) {
+            return none
+        }
+        w -= 8
+    }
+    return none
+}
+
+/// The steps of the function that starts at `addr`, or none.
+fn method(image: Image, addr: u64) -> List<Step>? {
+    if not image.is_function_start(addr) {
+        return none
+    }
+    let f = image.function(addr) else return none
+    if f.end - f.start > 0x200 {
+        return none
+    }
+    return some(steps_in(image, f))
+}
+
+/// Whether `ss` calls `send`, then tail-jumps (the event loop's ping), and
+/// passes its own priority along rather than a fixed one.
+fn posts_main(ss: List<Step>, send: u64) -> bool {
+    var sent = false
+    for s in ss {
+        if s.kind == MOV_IMM and s.reg == RSI and not sent {
+            return false
+        }
+        if s.kind == CALL and s.target == send {
+            sent = true
+        }
+        if s.kind == JUMP and sent {
+            return true
+        }
+    }
+    return false
+}
+
+/// The fixed priority `ss` passes to `send`, when it does.
+fn fixed_priority(ss: List<Step>, send: u64) -> u64? {
+    var imm: u64? = none
+    for s in ss {
+        if s.kind == MOV_IMM and s.reg == RSI {
+            imm = some(s.disp)
+        }
+        if s.kind == CALL and s.target == send {
+            return imm
+        }
+    }
+    return none
+}
+
+fn dispatcher(image: Image) -> Methods ! String {
+    let cold = function_loading(image, ANCHOR) else fail "the dispatcher's panic message wasn't found"
+    var callers: List<Range> = []
+    for b in image.branches_to([cold.start]) {
+        let f = image.function(b.1) else continue
+        let calls_it = steps_in(image, f).any(|s| s.at == b.1 and s.kind == CALL and s.target == cold.start)
+        if calls_it and not callers.any(|g| g.start == f.start) {
+            callers.push(f)
+        }
+    }
+    if callers.len() != 1 {
+        fail "{callers.len()} functions call the dispatcher's panic, expected 1"
+    }
+    let dispatch = callers[0]
+    let send = first_call_except(steps_in(image, dispatch), cold.start)
+    if send == 0 {
+        fail "dispatch at {hexs(dispatch.start)} sends nothing"
+    }
+    var out: List<Methods> = []
+    for slot in image.pointers_to(dispatch.start) {
+        let v = vtable_start(image, slot) else continue
+        // PlatformDispatcher's methods begin is_main_thread, dispatch,
+        // dispatch_on_main_thread.
+        if slot != v + 0x20 {
+            continue
+        }
+        let is_main = image.u64_at(v + 0x18)
+        let main_ss = method(image, image.u64_at(v + 0x28)) else continue
+        let is_main_ss = method(image, is_main) else continue
+        if not posts_main(main_ss, send) or is_main_ss.any(|s| s.kind == CALL and s.target == send) {
+            continue
+        }
+        // dispatch_on_main_thread_when_idle: the same send with a fixed priority.
+        var priority: u64? = none
+        var at = v + 0x30
+        while at < v + 0x18 + 16 * 8 and priority == none {
+            let ss = method(image, image.u64_at(at)) else break
+            priority = fixed_priority(ss, send)
+            at += 8
+        }
+        let p = priority else continue
+        // Priority::RealtimeAudio (0) panics in send.
+        if p == 0 or p > 8 {
+            continue
+        }
+        out.push(Methods { vtable: v, is_main: 0x18, main: 0x28, priority: p })
+    }
+    if out.len() != 1 {
+        fail "{out.len()} LinuxDispatcher vtables match, expected 1"
+    }
+    return out[0]
+}
+
+/// `async_task`'s `Runnable::run`, `mov rax, [rdi+d1]; jmp [rax+d2]`, as
+/// the header's vtable offset and the vtable's `run` offset.
+fn run_offsets(image: Image, addr: u64) -> (u64, u64)? {
+    if not image.is_function_start(addr) {
+        return none
+    }
+    let b = image.slice_at(addr, 7)
+    if b.len() != 7 or b[0] != 0x48 or b[1] != 0x8B or b[2] != 0x47 or b[4] != 0xFF or b[5] != 0x60 or b[3] >= 0x80 or b[6] >= 0x80 {
+        return none
+    }
+    return some((u64(b[3]), u64(b[6])))
+}
+
+/// The metadata loads before the profiler call at `j`, from the register
+/// that call `k` then runs: the location into rdx, the spawn time's
+/// seconds into rdi and nanoseconds into esi.
+fn metadata(ss: List<Step>, j: usize, k: usize) -> (u64, u64, u64)? {
+    var task: u8? = none
+    for i in j + 1..k {
+        if ss[i].kind == MOV_REG and ss[i].reg == RDI {
+            task = some(ss[i].base)
+        }
+    }
+    let r = task else return none
+    var location: u64? = none
+    var secs: u64? = none
+    var nanos: u64? = none
+    var i = j
+    var seen = 0
+    while i > 0 and seen < 8 {
+        i -= 1
+        seen += 1
+        let s = ss[i]
+        if s.kind == CALL {
+            break
+        }
+        if s.kind != LOAD or s.base != r or s.base == RSP {
+            continue
+        }
+        if s.reg == RDX and location == none {
+            location = some(s.disp)
+        } else if s.reg == RDI and secs == none {
+            secs = some(s.disp)
+        } else if s.reg == RSI and nanos == none {
+            nanos = some(s.disp)
+        }
+    }
+    let l = location else return none
+    let sc = secs else return none
+    let n = nanos else return none
+    return some((l, sc, n))
+}
+
+fn task_shape(image: Image) -> TaskShape ! String {
+    var out: List<TaskShape> = []
+    for f in functions_at(image, PLATFORM) {
+        let ss = steps_wide(image, f)
+        var last_call: usize? = none
+        for k in 0..ss.len() {
+            if ss[k].kind != CALL {
+                continue
+            }
+            if let j = last_call {
+                if let run = run_offsets(image, ss[k].target) {
+                    if let meta = metadata(ss, j, k) {
+                        out.push(TaskShape { vtable: run.0, run: run.1, location: meta.0, secs: meta.1, nanos: meta.2 })
+                    }
+                }
+            }
+            last_call = some(k)
+        }
+    }
+    if out.is_empty() {
+        fail "the main loop's task call wasn't found in {PLATFORM}"
+    }
+    let t = out[0]
+    for o in out {
+        if o.vtable != t.vtable or o.run != t.run or o.location != t.location or o.secs != t.secs or o.nanos != t.nanos {
+            fail "the main loop's task calls disagree on the task layout"
+        }
+    }
+    // Words, and the nanoseconds' u32, all before Cinder's word and apart.
+    let fields = [(t.vtable, 8u64), (t.location, 8u64), (t.secs, 8u64), (t.nanos, 4u64)]
+    for (a, x) in fields.enumerate() {
+        if x.0 + x.1 > HEADER {
+            fail "task field at {hexs(x.0)} is past Cinder's word at {hexs(HEADER)}"
+        }
+        for (b, y) in fields.enumerate() {
+            if a != b and x.0 < y.0 + y.1 and y.0 < x.0 + x.1 {
+                fail "task fields overlap at {hexs(x.0)}"
+            }
+        }
+    }
+    return t
+}
+
+/// The plan's `[dispatch]` table: how Cinder posts work to GPUI's main
+/// thread. Without it Cinder runs that work in place, as before.
+pub fn locate_dispatch(image: Image, found: mut Found) -> bool {
+    let m = match dispatcher(image) {
+        ok(v) => v,
+        err(e) => {
+            found.problems.push("dispatch: {e}")
+            return false
+        },
+    }
+    let t = match task_shape(image) {
+        ok(v) => v,
+        err(e) => {
+            found.problems.push("dispatch: {e}")
+            return false
+        },
+    }
+    found.lines.push("vtable = {hexs(m.vtable)}")
+    found.lines.push("is_main = {hexs(m.is_main)}")
+    found.lines.push("main = {hexs(m.main)}")
+    found.lines.push("priority = {m.priority}")
+    found.lines.push("task_vtable = {hexs(t.vtable)}")
+    found.lines.push("task_run = {hexs(t.run)}")
+    found.lines.push("task_location = {hexs(t.location)}")
+    found.lines.push("task_secs = {hexs(t.secs)}")
+    found.lines.push("task_nanos = {hexs(t.nanos)}")
+    return true
+}

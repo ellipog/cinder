@@ -1,0 +1,361 @@
+// Cuts a TrueType font down to the characters the installer window draws:
+// printable ASCII, Latin-1 and a few quotes. It keeps the outlines, metrics,
+// OS/2 and name tables, drops the layout tables, and writes the kerning that
+// GPOS gave as a `kern` table, which std.font reads.
+//
+//     calx tools/subset_font.calx Inter-Regular.ttf window/Inter-Regular.ttf
+import std.bytes.{i16_be, put_i16_be, put_u16_be, put_u32_be, set_u32_be, u16_be, u32_be}
+import std.env.{args}
+import std.font.{Font}
+import std.fs
+
+/// The characters kept: printable ASCII, Latin-1, and ‘ ’ “ ” • … ‹ ›.
+fn characters() -> List<u32> {
+    var out = List<u32>()
+    for c in 0x20u32..0x7F {
+        out.push(c)
+    }
+    for c in 0xA0u32..0x100 {
+        out.push(c)
+    }
+    for c in [0x2018u32, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026, 0x2039, 0x203A] {
+        out.push(c)
+    }
+    return out
+}
+
+struct Table {
+    tag: String
+    at: usize
+    len: usize
+}
+
+fn tables(d: List<u8>) -> List<Table> {
+    var out = List<Table>()
+    let n = usize(u16_be(d, 4))
+    for i in 0..n {
+        let r = 12 + i * 16
+        out.push(Table { tag: String.from_utf8(d[r..r + 4]) ?? String(), at: usize(u32_be(d, r + 8)), len: usize(u32_be(d, r + 12)) })
+    }
+    return out
+}
+
+fn find(all: List<Table>, tag: str) -> Table ! Error {
+    for t in all {
+        if t.tag == tag {
+            return Table { tag: t.tag.copy(), at: t.at, len: t.len }
+        }
+    }
+    fail "The font has no {tag} table."
+}
+
+fn part(d: List<u8>, t: Table) -> List<u8> {
+    return d[t.at..t.at + t.len].copy()
+}
+
+/// Where glyph `g`'s outline is in glyf, from loca.
+fn span(d: List<u8>, loca: Table, long: bool, g: usize) -> (usize, usize) {
+    if long {
+        return (usize(u32_be(d, loca.at + g * 4)), usize(u32_be(d, loca.at + g * 4 + 4)))
+    }
+    return (usize(u16_be(d, loca.at + g * 2)) * 2, usize(u16_be(d, loca.at + g * 2 + 2)) * 2)
+}
+
+/// The places in a composite glyph that hold its components' glyph numbers.
+fn components(glyph: List<u8>) -> List<usize> {
+    var out = List<usize>()
+    if glyph.len() < 10 or i16_be(glyph, 0) >= 0 {
+        return out
+    }
+    var at: usize = 10
+    while at + 4 <= glyph.len() {
+        let flags = u16_be(glyph, at)
+        out.push(at + 2)
+        at += 4
+        at += if flags & 0x1 != 0 { 4usize } else { 2usize }
+        if flags & 0x8 != 0 {
+            at += 2
+        } else if flags & 0x40 != 0 {
+            at += 4
+        } else if flags & 0x80 != 0 {
+            at += 8
+        }
+        if flags & 0x20 == 0 {
+            break
+        }
+    }
+    return out
+}
+
+fn checksum(t: List<u8>) -> u32 {
+    var sum: u32 = 0
+    var i: usize = 0
+    while i < t.len() {
+        var word: u32 = 0
+        for k in 0usize..4 {
+            word = (word << 8) | (if i + k < t.len() { u32(t[i + k]) } else { 0u32 })
+        }
+        sum = sum.wrapping_add(word)
+        i += 4
+    }
+    return sum
+}
+
+/// A cmap with one Windows Unicode format 4 subtable, a segment per character.
+fn cmap(map: List<(u32, u16)>) -> List<u8> {
+    let segs = map.len() + 1
+    var sub = List<u8>()
+    put_u16_be(mut sub, 4)
+    put_u16_be(mut sub, u16.wrap(16 + segs * 8))
+    put_u16_be(mut sub, 0)
+    put_u16_be(mut sub, u16.wrap(segs * 2))
+    var power: usize = 1
+    var log: u16 = 0
+    while power * 2 <= segs {
+        power *= 2
+        log += 1
+    }
+    put_u16_be(mut sub, u16.wrap(power * 2))
+    put_u16_be(mut sub, log)
+    put_u16_be(mut sub, u16.wrap(segs * 2 - power * 2))
+    for m in map {
+        put_u16_be(mut sub, u16.wrap(m.0))
+    }
+    put_u16_be(mut sub, 0xFFFF)
+    put_u16_be(mut sub, 0)
+    for m in map {
+        put_u16_be(mut sub, u16.wrap(m.0))
+    }
+    put_u16_be(mut sub, 0xFFFF)
+    for m in map {
+        put_u16_be(mut sub, u16.wrap(u32(m.1).wrapping_sub(m.0)))
+    }
+    put_u16_be(mut sub, 1)
+    for _ in 0..segs {
+        put_u16_be(mut sub, 0)
+    }
+    var out = List<u8>()
+    put_u16_be(mut out, 0)
+    put_u16_be(mut out, 2)
+    put_u16_be(mut out, 0)
+    put_u16_be(mut out, 3)
+    put_u32_be(mut out, 20)
+    put_u16_be(mut out, 3)
+    put_u16_be(mut out, 1)
+    put_u32_be(mut out, 20)
+    out.extend(sub)
+    return out
+}
+
+/// A kern table with one horizontal format 0 subtable.
+fn kern(pairs: List<(u32, i16)>) -> List<u8> {
+    let n = pairs.len()
+    var power: usize = 1
+    var log: u16 = 0
+    while power * 2 <= n {
+        power *= 2
+        log += 1
+    }
+    var out = List<u8>()
+    put_u16_be(mut out, 0)
+    put_u16_be(mut out, 1)
+    put_u16_be(mut out, 0)
+    put_u16_be(mut out, u16.wrap(14 + n * 6))
+    put_u16_be(mut out, 1)
+    put_u16_be(mut out, u16.wrap(n))
+    put_u16_be(mut out, u16.wrap(power * 6))
+    put_u16_be(mut out, log)
+    put_u16_be(mut out, u16.wrap((n - power) * 6))
+    for p in pairs {
+        put_u32_be(mut out, p.0)
+        put_i16_be(mut out, p.1)
+    }
+    return out
+}
+
+fn subset(from: String, to: String) ! Error {
+    let d = try fs.read(from)
+    let font = match Font.decode(d.copy()) {
+        ok(f) => f,
+        err(reason) => fail reason,
+    }
+    let all = tables(d)
+    let head = try find(all, "head")
+    let hhea = try find(all, "hhea")
+    let hmtx = try find(all, "hmtx")
+    let maxp = try find(all, "maxp")
+    let loca = try find(all, "loca")
+    let glyf = try find(all, "glyf")
+    let post = try find(all, "post")
+    let os2 = try find(all, "OS/2")
+    let name = try find(all, "name")
+    let long = i16_be(d, head.at + 50) != 0
+    let count = usize(u16_be(d, maxp.at + 4))
+    let metrics = usize(u16_be(d, hhea.at + 34))
+
+    // The glyphs: .notdef, each character's, and the parts of composite ones.
+    var keep: List<bool> = [false; count]
+    keep[0] = true
+    var chars = List<(u32, u32)>()
+    for c in characters() {
+        let r = rune.try_from(c) ?? ' '
+        let g = font.glyph_index(r)
+        if g != 0 {
+            keep[usize(g)] = true
+            chars.push((c, g))
+        }
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for g in 0..count {
+            if not keep[g] {
+                continue
+            }
+            let (a, b) = span(d, loca, long, g)
+            let glyph = d[glyf.at + a..glyf.at + b].copy()
+            for at in components(glyph) {
+                let part_glyph = usize(u16_be(glyph, at))
+                if part_glyph < count and not keep[part_glyph] {
+                    keep[part_glyph] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    var new_id: List<u32> = [0; count]
+    var order = List<usize>()
+    for g in 0..count {
+        if keep[g] {
+            new_id[g] = u32.wrap(order.len())
+            order.push(g)
+        }
+    }
+    let n = order.len()
+
+    // glyf and a long loca, with composites pointing at the new numbers.
+    var new_glyf = List<u8>()
+    var new_loca = List<u8>()
+    for g in order {
+        put_u32_be(mut new_loca, u32.wrap(new_glyf.len()))
+        let (a, b) = span(d, loca, long, g)
+        var glyph = d[glyf.at + a..glyf.at + b].copy()
+        for at in components(glyph.copy()) {
+            let old = usize(u16_be(glyph, at))
+            let id = u16.wrap(new_id[old])
+            glyph[at] = u8.wrap(u32(id) >> 8)
+            glyph[at + 1] = u8.wrap(id & 0xFF)
+        }
+        new_glyf.extend(glyph)
+        while new_glyf.len() % 4 != 0 {
+            new_glyf.push(0)
+        }
+    }
+    put_u32_be(mut new_loca, u32.wrap(new_glyf.len()))
+
+    var new_hmtx = List<u8>()
+    for g in order {
+        let advance = if g < metrics { u16_be(d, hmtx.at + g * 4) } else { u16_be(d, hmtx.at + (metrics - 1) * 4) }
+        let lsb = if g < metrics { i16_be(d, hmtx.at + g * 4 + 2) } else { i16_be(d, hmtx.at + metrics * 4 + (g - metrics) * 2) }
+        put_u16_be(mut new_hmtx, advance)
+        put_i16_be(mut new_hmtx, lsb)
+    }
+    var new_hhea = part(d, hhea)
+    new_hhea[34] = u8.wrap(n >> 8)
+    new_hhea[35] = u8.wrap(n & 0xFF)
+    var new_maxp = part(d, maxp)
+    new_maxp[4] = u8.wrap(n >> 8)
+    new_maxp[5] = u8.wrap(n & 0xFF)
+    var new_head = part(d, head)
+    set_u32_be(mut new_head, 8, 0)
+    new_head[50] = 0
+    new_head[51] = 1
+    var new_post = d[post.at..post.at + 32].copy()
+    set_u32_be(mut new_post, 0, 0x00030000)
+
+    var map = List<(u32, u16)>()
+    for c in chars {
+        map.push((c.0, u16.wrap(new_id[usize(c.1)])))
+    }
+    map.sort_by_key(|m| m.0)
+
+    // Kerning as GPOS gives it, in font units, for every pair of kept characters.
+    let em = f64(font.units_per_em())
+    var pairs = List<(u32, i16)>()
+    var seen = Set<u32>()
+    for a in chars {
+        for b in chars {
+            let ra = rune.try_from(a.0) ?? ' '
+            let rb = rune.try_from(b.0) ?? ' '
+            let units = i64.round(font.kerning(ra, rb, em))
+            if units != 0 {
+                let key = (new_id[usize(a.1)] << 16) | new_id[usize(b.1)]
+                if not seen.contains(key) {
+                    seen.insert(key)
+                    pairs.push((key, i16.wrap(units)))
+                }
+            }
+        }
+    }
+    pairs.sort_by_key(|p| p.0)
+    if 14 + pairs.len() * 6 > 0xFFFF {
+        fail "Too many kerning pairs for one kern subtable: {pairs.len()}."
+    }
+
+    var out_tables = List<(String, List<u8>)>()
+    out_tables.push((String("OS/2"), part(d, os2)))
+    out_tables.push((String("cmap"), cmap(map)))
+    out_tables.push((String("glyf"), new_glyf))
+    out_tables.push((String("head"), new_head))
+    out_tables.push((String("hhea"), new_hhea))
+    out_tables.push((String("hmtx"), new_hmtx))
+    out_tables.push((String("kern"), kern(pairs)))
+    out_tables.push((String("loca"), new_loca))
+    out_tables.push((String("maxp"), new_maxp))
+    out_tables.push((String("name"), part(d, name)))
+    out_tables.push((String("post"), new_post))
+
+    let count_tables = out_tables.len()
+    var power: usize = 1
+    var log: u16 = 0
+    while power * 2 <= count_tables {
+        power *= 2
+        log += 1
+    }
+    var out = List<u8>()
+    put_u32_be(mut out, 0x00010000)
+    put_u16_be(mut out, u16.wrap(count_tables))
+    put_u16_be(mut out, u16.wrap(power * 16))
+    put_u16_be(mut out, log)
+    put_u16_be(mut out, u16.wrap((count_tables - power) * 16))
+    var offset = 12 + count_tables * 16
+    var head_at: usize = 0
+    for t in out_tables {
+        out.extend(t.0.to_bytes())
+        put_u32_be(mut out, checksum(t.1))
+        put_u32_be(mut out, u32.wrap(offset))
+        put_u32_be(mut out, u32.wrap(t.1.len()))
+        if t.0 == "head" {
+            head_at = offset
+        }
+        offset += (t.1.len() + 3) / 4 * 4
+    }
+    for t in out_tables {
+        out.extend(t.1)
+        while out.len() % 4 != 0 {
+            out.push(0)
+        }
+    }
+    let adjust = 0xB1B0AFBAu32.wrapping_sub(checksum(out))
+    set_u32_be(mut out, head_at + 8, adjust)
+    try fs.write(to, out)
+    println("{to}: {n} glyphs, {pairs.len()} kerning pairs, {out.len()} bytes")
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() != 2 {
+        fail "usage: calx tools/subset_font.calx IN.ttf OUT.ttf"
+    }
+    try subset(a[0], a[1])
+}

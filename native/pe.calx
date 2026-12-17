@@ -1,0 +1,462 @@
+module native.pe
+
+import native.layout.{Area, Layout, fixed_name}
+import native.x86.{Branch, decode}
+import std.bytes.{hex, u16_le, u32_le, u64_le}
+
+// Reads a PE32+ executable (x86-64 or ARM64) into a `Layout`. Addresses are
+// virtual addresses at the preferred ImageBase, which is what the absolute
+// pointers in the file hold, so nothing has to be applied.
+
+const AMD64: u16 = 0x8664
+const ARM64: u16 = 0xAA64
+const PE32_PLUS: u16 = 0x20B
+
+const DIR_EXCEPTION: usize = 3
+const DIR_BASERELOC: usize = 5
+const DIR_DEBUG: usize = 6
+const DIR_IAT: usize = 12
+
+const CODEVIEW: u32 = 2
+const REL_DIR64: u32 = 10
+const UNW_FLAG_CHAININFO: u32 = 4
+const NOP: u32 = 0xD503201F
+
+pub fn is_pe(bytes: List<u8>) -> bool {
+    return bytes.len() >= 64 and bytes[0] == 0x4D and bytes[1] == 0x5A
+}
+
+struct Headers {
+    opt: usize
+    dirs: usize
+    ndirs: usize
+}
+
+pub fn layout(bytes: List<u8>) -> Layout ! String {
+    let pe = usize(u32_le(bytes, 0x3C))
+    if pe + 24 > bytes.len() or bytes[pe] != 0x50 or bytes[pe + 1] != 0x45 or bytes[pe + 2] != 0 or bytes[pe + 3] != 0 {
+        fail "MZ file without a PE header"
+    }
+    let machine = u16_le(bytes, pe + 4)
+    let nsec = usize(u16_le(bytes, pe + 6))
+    let optsz = usize(u16_le(bytes, pe + 20))
+    let opt = pe + 24
+    if opt + optsz + nsec * 40 > bytes.len() {
+        fail "truncated PE headers"
+    }
+    if u16_le(bytes, opt) != PE32_PLUS {
+        fail "not a PE32+ (64-bit) executable"
+    }
+    var out = if machine == AMD64 {
+        Layout.new("pe", "x86_64", "win64", u64_le(bytes, opt + 24))
+    } else if machine == ARM64 {
+        Layout.new("pe", "arm64", "win-arm64", u64_le(bytes, opt + 24))
+    } else {
+        fail "PE machine 0x{machine:x} is neither x86-64 nor ARM64"
+    }
+    let h = Headers { opt: opt, dirs: opt + 112, ndirs: usize(u32_le(bytes, opt + 108)) }
+    let base = out.base
+    out.segments.push(Area { name: "headers", addr: base, offset: 0, size: u64(u32_le(bytes, opt + 60)), flags: 4 })
+    for i in 0..nsec {
+        let at = opt + optsz + i * 40
+        let vsize = u64(u32_le(bytes, at + 8))
+        let rva = u64(u32_le(bytes, at + 12))
+        let raw_size = u64(u32_le(bytes, at + 16))
+        let raw_at = u64(u32_le(bytes, at + 20))
+        let chars = u32_le(bytes, at + 36)
+        // Only the bytes in the file: VirtualSize past SizeOfRawData is zero
+        // fill, and SizeOfRawData past VirtualSize is alignment padding.
+        let size = if vsize == 0 or raw_size < vsize { raw_size } else { vsize }
+        let name = fixed_name(bytes, at, 8)
+        let x: u32 = if (chars & 0x20000000) != 0 { 1 } else { 0 }
+        let w: u32 = if (chars & 0x80000000) != 0 { 2 } else { 0 }
+        let r: u32 = if (chars & 0x40000000) != 0 { 4 } else { 0 }
+        out.sections.push(Area { name: name.copy(), addr: base + rva, offset: raw_at, size: size, flags: 0 })
+        if size > 0 {
+            out.segments.push(Area { name: name, addr: base + rva, offset: raw_at, size: size, flags: x | w | r })
+        }
+    }
+    out.alias(".rodata", ".rdata")
+    out.alias(".data.rel.ro", ".rdata")
+    let iat = dir(bytes, h, DIR_IAT)
+    if iat.1 > 0 {
+        if let at = out.offset_of(base + iat.0) {
+            out.aliases.push(Area { name: ".got", addr: base + iat.0, offset: u64(at), size: iat.1, flags: 0 })
+        }
+    }
+    out.build_id = rsds_id(bytes, out, dir(bytes, h, DIR_DEBUG))
+    out.pointers = base_relocations(bytes, out, dir(bytes, h, DIR_BASERELOC))
+    let pdata = dir(bytes, h, DIR_EXCEPTION)
+    if out.arch == "x86_64" {
+        try x64_functions(bytes, mut out, pdata)
+    } else {
+        try arm64_functions(bytes, mut out, pdata)
+    }
+    return out
+}
+
+/// `(rva, size)` of data directory `k`, or `(0, 0)`.
+fn dir(bytes: List<u8>, h: Headers, k: usize) -> (u64, u64) {
+    if k >= h.ndirs {
+        return (0, 0)
+    }
+    let at = h.dirs + k * 8
+    return (u64(u32_le(bytes, at)), u64(u32_le(bytes, at + 4)))
+}
+
+/// The CodeView RSDS record as the symbol server keys it: the GUID in its
+/// text order, then the age, all lowercase hex.
+fn rsds_id(bytes: List<u8>, out: Layout, debug: (u64, u64)) -> String {
+    let at = out.offset_of(out.base + debug.0) else return ""
+    let n = usize.wrap(debug.1) / 28
+    for k in 0..n {
+        let e = at + k * 28
+        if u32_le(bytes, e + 12) != CODEVIEW {
+            continue
+        }
+        let r = usize(u32_le(bytes, e + 24))
+        if r + 24 > bytes.len() or bytes[r] != 0x52 or bytes[r + 1] != 0x53 or bytes[r + 2] != 0x44 or bytes[r + 3] != 0x53 {
+            continue
+        }
+        let d1 = u32_le(bytes, r + 4)
+        let d2 = u16_le(bytes, r + 8)
+        let d3 = u16_le(bytes, r + 10)
+        let age = u32_le(bytes, r + 20)
+        return "{d1:08x}{d2:04x}{d3:04x}{hex(bytes[r + 12..r + 20])}{age:x}"
+    }
+    return ""
+}
+
+/// `(target, slot)` for every DIR64 base relocation. The slots already hold
+/// the target at the preferred base.
+fn base_relocations(bytes: List<u8>, out: Layout, reloc: (u64, u64)) -> List<(u64, u64)> {
+    var pointers: List<(u64, u64)> = []
+    let start = out.offset_of(out.base + reloc.0) else return pointers
+    let end = start + usize.wrap(reloc.1)
+    pointers.reserve(usize.wrap(reloc.1) / 2)
+    var at = start
+    while at + 8 <= end {
+        let page = u64(u32_le(bytes, at))
+        let size = usize(u32_le(bytes, at + 4))
+        if size < 8 {
+            break
+        }
+        let page_at = out.offset_of(out.base + page)
+        var e = at + 8
+        while e + 2 <= at + size {
+            let entry = u32(u16_le(bytes, e))
+            if entry >> 12 == REL_DIR64 {
+                let slot = out.base + page + u64(entry & 0xFFF)
+                if let p = page_at {
+                    let file_at = p + usize(entry & 0xFFF)
+                    if file_at + 8 <= bytes.len() {
+                        pointers.push((u64_le(bytes, file_at), slot))
+                    }
+                }
+            }
+            e += 2
+        }
+        at += size
+    }
+    pointers.sort()
+    return pointers
+}
+
+/// x64 `.pdata`: one RUNTIME_FUNCTION (begin, end, unwind info) per range.
+/// A range whose unwind info chains to another (UNW_FLAG_CHAININFO, or an
+/// UnwindData with bit 0 set) is a part of that function: when it starts
+/// where the previous range of the same function ends it is merged into it,
+/// and otherwise (a split-off cold part) it stays a range of its own.
+fn x64_functions(bytes: List<u8>, out: mut Layout, pdata: (u64, u64)) ! String {
+    let at = out.offset_of(out.base + pdata.0) else fail "missing .pdata"
+    let count = usize.wrap(pdata.1) / 12
+    var starts: List<u64> = []
+    var ends: List<u64> = []
+    starts.reserve(count)
+    ends.reserve(count)
+    var root: u64 = 0
+    var chained: usize = 0
+    var merged: usize = 0
+    for i in 0..count {
+        let e = at + i * 12
+        let begin = out.base + u64(u32_le(bytes, e))
+        let end = out.base + u64(u32_le(bytes, e + 4))
+        if end <= begin {
+            continue
+        }
+        let parent = chain_root(bytes, out, u64(u32_le(bytes, e + 8)))
+        if parent != 0 {
+            chained += 1
+            if not starts.is_empty() and out.base + parent == root and ends[ends.len() - 1] == begin {
+                ends[ends.len() - 1] = end
+                merged += 1
+                continue
+            }
+        }
+        root = if parent != 0 { out.base + parent } else { begin }
+        starts.push(begin)
+        ends.push(end)
+    }
+    out.notes.push(".pdata: {count} entries, {chained} chained, {merged} merged into the range before, {starts.len()} ranges")
+    out.starts = starts
+    out.ends = ends
+    leaf_functions(bytes, mut out, false)
+}
+
+/// Leaf functions (no stack frame, no calls, no saved registers) and
+/// thunks need no `.pdata` entry, so they sit in the gaps between the
+/// ranges. Each gap is swept: padding (`int3` on x64, zero or NOP words on
+/// ARM64) is skipped, and a function ends at an unconditional jump, a
+/// return or a trap when no forward branch inside it is still pending, or
+/// when the next address is a direct call target (`call rel32` on x64, BL
+/// on ARM64). The call targets catch tail calls into the next leaf function,
+/// whose `jmp` or `b` otherwise looks like a forward branch inside this one.
+/// On x64, bytes that don't decode end the gap as one range.
+fn leaf_functions(bytes: List<u8>, out: mut Layout, arm64: bool) {
+    let text = out.find(".text") else return
+    let text_end = text.addr + text.size
+    let calls = call_targets(bytes, text, arm64)
+    var starts: List<u64> = []
+    var ends: List<u64> = []
+    starts.reserve(out.starts.len() + out.starts.len() / 4)
+    ends.reserve(out.starts.len() + out.starts.len() / 4)
+    var leaves: usize = 0
+    var gap_from = text.addr
+    for i in 0..out.starts.len() + 1 {
+        let gap_to = if i < out.starts.len() { out.starts[i] } else { text_end }
+        if gap_to > gap_from and gap_from >= text.addr and gap_to <= text_end {
+            let delta = text.addr - text.offset
+            let from = usize.wrap(gap_from - delta)
+            let to = usize.wrap(gap_to - delta)
+            let pieces = if arm64 { sweep_arm64(bytes, from, to, calls) } else { sweep(bytes, from, to, calls) }
+            for piece in pieces {
+                starts.push(u64(piece.0) + delta)
+                ends.push(u64(piece.1) + delta)
+                leaves += 1
+            }
+        }
+        if i < out.starts.len() {
+            starts.push(out.starts[i])
+            ends.push(out.ends[i])
+            gap_from = out.ends[i]
+        }
+    }
+    out.notes.push("leaf functions between .pdata ranges: {leaves}")
+    out.starts = starts
+    out.ends = ends
+}
+
+/// File offsets of the direct call targets in `.text`, sorted. On x64 every
+/// `E8` byte counts, so some are noise; the sweep only asks about offsets
+/// right after a decoded return or jump.
+fn call_targets(bytes: List<u8>, text: Area, arm64: bool) -> List<usize> {
+    var out: List<usize> = []
+    let start = usize.wrap(text.offset)
+    let end = start + usize.wrap(text.size)
+    if arm64 {
+        var i = start
+        while i + 4 <= end {
+            let w = u32_le(bytes, i)
+            if (w & 0xFC000000) == 0x94000000 {
+                let t = i64.wrap(i) + sext(w & 0x3FFFFFF, 26) * 4
+                if t >= i64.wrap(start) and t < i64.wrap(end) {
+                    out.push(usize.wrap(t))
+                }
+            }
+            i += 4
+        }
+    } else {
+        var i = start
+        while i + 5 <= end {
+            if bytes[i] == 0xE8 {
+                let t = i64.wrap(i + 5) + i64(i32.wrap(u32_le(bytes, i + 1)))
+                if t >= i64.wrap(start) and t < i64.wrap(end) {
+                    out.push(usize.wrap(t))
+                }
+            }
+            i += 1
+        }
+    }
+    out.sort()
+    return out
+}
+
+fn has(sorted: List<usize>, x: usize) -> bool {
+    var lo: usize = 0
+    var hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < x {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo < sorted.len() and sorted[lo] == x
+}
+
+/// The ARM64 functions in the file bytes `[from, to)`, as file offset
+/// ranges. A function ends at BR, RET, B, BRK or UDF.
+fn sweep_arm64(bytes: List<u8>, from: usize, to: usize, calls: List<usize>) -> List<(usize, usize)> {
+    var out: List<(usize, usize)> = []
+    var p = (from + 3) & ~3usize
+    while p + 4 <= to {
+        while p + 4 <= to and (u32_le(bytes, p) == 0 or u32_le(bytes, p) == NOP) {
+            p += 4
+        }
+        if p + 4 > to {
+            break
+        }
+        let start = p
+        var reach = p
+        while p + 4 <= to {
+            let w = u32_le(bytes, p)
+            var rel: i64 = 0
+            var branch = false
+            if (w & 0xFC000000) == 0x14000000 {
+                rel = sext(w & 0x3FFFFFF, 26) * 4
+                branch = true
+            } else if (w & 0xFF000010) == 0x54000000 or (w & 0x7E000000) == 0x34000000 {
+                rel = sext((w >> 5) & 0x7FFFF, 19) * 4
+                branch = true
+            } else if (w & 0x7E000000) == 0x36000000 {
+                rel = sext((w >> 5) & 0x3FFF, 14) * 4
+                branch = true
+            }
+            if branch {
+                let target = i64.wrap(p) + rel
+                if target > i64.wrap(reach) and target < i64.wrap(to) {
+                    reach = usize.wrap(target)
+                }
+            }
+            let ends = (w & 0xFFFFFC1F) == 0xD61F0000 or (w & 0xFFFFFC1F) == 0xD65F0000 or (w & 0xFC000000) == 0x14000000 or (w & 0xFFE0001F) == 0xD4200000 or (w & 0xFFFF0000) == 0
+            p += 4
+            if ends and (p > reach or has(calls, p)) {
+                break
+            }
+        }
+        out.push((start, p))
+    }
+    return out
+}
+
+fn sext(v: u32, bits: u32) -> i64 {
+    let shift = 64 - u64(bits)
+    return i64.wrap(u64(v) << shift) >> shift
+}
+
+/// The x64 functions in the file bytes `[from, to)`, as file offset ranges.
+fn sweep(bytes: List<u8>, from: usize, to: usize, calls: List<usize>) -> List<(usize, usize)> {
+    var out: List<(usize, usize)> = []
+    var p = from
+    while p < to {
+        while p < to and bytes[p] == 0xCC {
+            p += 1
+        }
+        if p >= to {
+            break
+        }
+        let start = p
+        var reach = p
+        while p < to {
+            let insn = decode(bytes, p)
+            if insn.len == 0 or p + insn.len > to {
+                p = to
+                break
+            }
+            let next = p + insn.len
+            if insn.branch == Branch.Short or insn.branch == Branch.Jump or insn.branch == Branch.Cond {
+                let rel = if insn.branch == Branch.Short {
+                    i64(i8.wrap(bytes[p + insn.branch_at]))
+                } else {
+                    i64(i32.wrap(u32_le(bytes, p + insn.branch_at)))
+                }
+                let target = i64.wrap(next) + rel
+                if target > i64.wrap(reach) and target < i64.wrap(to) {
+                    reach = usize.wrap(target)
+                }
+            }
+            let op = insn.opcode
+            let ext = (u32(insn.modrm) >> 3) & 7
+            let ends = if insn.map == 0 {
+                op == 0xC3 or op == 0xC2 or op == 0xE9 or op == 0xEB or op == 0xCC or (op == 0xFF and insn.has_modrm and (ext == 4 or ext == 5))
+            } else {
+                insn.map == 1 and op == 0x0B
+            }
+            p = next
+            if ends and (p > reach or has(calls, p)) {
+                break
+            }
+        }
+        out.push((start, p))
+    }
+    return out
+}
+
+/// The begin RVA of the function a chained unwind entry belongs to, or 0
+/// for an unchained one.
+fn chain_root(bytes: List<u8>, out: Layout, unwind: u64) -> u64 {
+    var u = unwind
+    var root: u64 = 0
+    for _depth in 0..32 {
+        if (u & 1) != 0 {
+            let rf = out.offset_of(out.base + (u & ~1u64)) else return root
+            root = u64(u32_le(bytes, rf))
+            u = u64(u32_le(bytes, rf + 8))
+            continue
+        }
+        let at = out.offset_of(out.base + u) else return root
+        if ((u32(bytes[at]) >> 3) & UNW_FLAG_CHAININFO) == 0 {
+            return root
+        }
+        let codes = (usize(bytes[at + 2]) + 1) & ~1usize
+        let rf = at + 4 + codes * 2
+        root = u64(u32_le(bytes, rf))
+        u = u64(u32_le(bytes, rf + 8))
+    }
+    return root
+}
+
+/// ARM64 `.pdata`: (begin, unwind data) pairs. The length is in the packed
+/// unwind word (flag 1 or 2) or the first word of the `.xdata` record
+/// (flag 0). Flag 2 marks a fragment without a prolog; one that starts where
+/// the previous range ends is merged into it.
+fn arm64_functions(bytes: List<u8>, out: mut Layout, pdata: (u64, u64)) ! String {
+    let at = out.offset_of(out.base + pdata.0) else fail "missing .pdata"
+    let count = usize.wrap(pdata.1) / 8
+    var starts: List<u64> = []
+    var ends: List<u64> = []
+    starts.reserve(count)
+    ends.reserve(count)
+    var merged: usize = 0
+    for i in 0..count {
+        let e = at + i * 8
+        let begin = out.base + u64(u32_le(bytes, e))
+        let data = u32_le(bytes, e + 4)
+        let flag = data & 3
+        var words: u64 = 0
+        if flag == 0 {
+            let x = out.offset_of(out.base + u64(data)) else continue
+            words = u64(u32_le(bytes, x) & 0x3FFFF)
+        } else if flag == 1 or flag == 2 {
+            words = u64((data >> 2) & 0x7FF)
+        } else {
+            continue
+        }
+        let end = begin + words * 4
+        if end <= begin {
+            continue
+        }
+        if flag == 2 and not starts.is_empty() and ends[ends.len() - 1] == begin {
+            ends[ends.len() - 1] = end
+            merged += 1
+            continue
+        }
+        starts.push(begin)
+        ends.push(end)
+    }
+    out.notes.push(".pdata: {count} entries, {merged} prolog-less fragments merged into the range before, {starts.len()} ranges")
+    out.starts = starts
+    out.ends = ends
+    leaf_functions(bytes, mut out, true)
+}

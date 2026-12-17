@@ -1,0 +1,54 @@
+module examples.plugins.save_image.plugin
+
+// Adds Save image to the menu of an image in a message, and saves the image
+// to the Downloads folder. docs/plugins/media.md describes the menu's
+// context and files.save.
+
+import sdk.{KEEP, call_json, contribute, event, menu_item, object, subscribe, text_of, toast, ui_event, warn}
+import std.json.{Json}
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    match subscribe("menu.image") {
+        ok => return 0,
+        err(e) => {
+            warn("menu.image: {e}")
+            return 1
+        },
+    }
+}
+
+@export_c("cinder_filter")
+fn on_filter(point: i32, json: i32) -> i32 {
+    let e = event(point, json)
+    if e.name != "menu.image" {
+        return KEEP
+    }
+    return contribute(menu_item("Save image", "save").icon("Download"))
+}
+
+@export_c("cinder_ui")
+fn on_ui(handler: i32, json: i32) -> i32 {
+    let e = ui_event(handler, json)
+    if e.handler != "save" or e.kind != "click" {
+        return 0
+    }
+    // An embed's url is the image on its own site; Discord's copy is at
+    // proxy_url, which files.save accepts.
+    let key = if text_of(e.context, "kind") == "embed" { "proxy_url" } else { "url" }
+    var args: List<(String, Json)> = [("url", Json.Str(text_of(e.context, key)))]
+    let name = text_of(e.context, "filename")
+    if not name.is_empty() {
+        args.push(("filename", Json.Str(name)))
+    }
+    // Saving can take longer than the menu waits for an answer, so the
+    // toast goes through ui.toast instead.
+    let (text, kind) = match call_json("files.save", object(args)) {
+        ok(r) => ("Saved to {text_of(r, "path")}", "success"),
+        err(why) => ("Couldn't save the image: {why}", "error"),
+    }
+    if let err(why) = toast(text, kind) {
+        warn("toast: {why}")
+    }
+    return 0
+}

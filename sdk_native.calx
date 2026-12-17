@@ -1,0 +1,1194 @@
+module sdk_native
+
+// The SDK for native plugins: Calx shared libraries that Cinder loads into
+// Discord Phoenix. They can find any function in Phoenix or a library it
+// loads, hook it, call it, and read and write its memory, with nothing
+// between them and Discord. docs/plugins/native.md has the whole API and
+// worked examples.
+//
+// A plugin builds with `calx build --cdylib` from the repository root (or
+// `cinder-dev FOLDER`, or `make build/plugins/NAME.so` for the examples) and
+// exports `cinder_native_v1(api: u64) -> i32`. Everything here is safe to
+// call from any thread.
+
+import native.discord.{Gpui}
+import native.elf.{Image, Range}
+import native.hook.{peek, poke, read_mem, write_bytes}
+import native.locate.{CALL, functions_at, functions_at_line, steps_in}
+import native.native_plugins_abi.{ABI_AAPCS64, ABI_WIN64, API_VERSION, CTX_RET, CTX_RET2, CTX_STACK, CTX_VEC, CTX_VEC_RET, CTX_WORDS, CTX_X6, E_RECORD, E_USER, HOOK_CALL, HOOK_FUNCTION, HOOK_SLOT, OP_BUS_CALL, OP_BUS_EMIT, OP_BUS_FILTER, OP_BUS_OFFER, OP_BUS_PERMISSION, OP_BUS_PROVIDE, OP_BUS_WANTS, OP_HOOK, OP_LOG, OP_MODULE, OP_ON_MODULE, OP_POST_MAIN, OP_TEXT, OP_UNHOOK, R_ABI, R_INVOKE, R_ORIGINAL, R_STACK, R_TARGET, TEXT_BUILD_ID, TEXT_CACHE, TEXT_DATA, TEXT_EXE, TEXT_LIBRARY, TEXT_NAME, TEXT_PLAN, T_ABI, T_BASE, T_HANDLE, T_INVOKE, T_REQUEST, T_VERSION}
+import std.fs.{make_dir_all, metadata, read_text, write_text}
+import std.toml.{Toml, parse}
+import std.toml.{write as toml_write}
+
+// libcinder exports these (native/native_plugins_rt.c): this Calx can't
+// make a pointer from an address yet, and every patch in Discord goes
+// through libcinder's one patch lock.
+extern "C" fn cinder_native_ptr(addr: u64) -> *u8
+extern "C" fn cinder_native_patch(addr: u64, old: u64, now: u64, n: u64, prot: i32) -> i32
+
+extern "C" {
+    fn malloc(n: u64) -> u64
+    fn free(p: u64)
+    fn getpid() -> i32
+    fn process_vm_readv(pid: i32, local: u64, liovcnt: u64, remote: u64, riovcnt: u64, flags: u64) -> i64
+}
+
+/// A before callback that gives this answers the call itself: the original
+/// and any replace callback don't run, and the caller gets the return value
+/// the callback set.
+pub const SKIP: i32 = 1
+/// What callbacks give otherwise.
+pub const GO_ON: i32 = 0
+
+/// How much a permission a plugin adds lets other plugins do.
+pub const RISK_LOW: u64 = 0
+pub const RISK_MEDIUM: u64 = 1
+pub const RISK_HIGH: u64 = 2
+
+// ---------------------------------------------------------------------------
+// The API table.
+
+/// Cinder's side, from the table `cinder_native_v1` gets. Copy it freely and
+/// keep it wherever your callbacks can reach it.
+pub struct Api {
+    pub table: u64
+}
+
+/// The callbacks of a hook, each `extern "C" fn(ctx: u64, entry: u64, phase:
+/// u64) -> i32` made with `callback`, or 0.
+pub struct Hooks {
+    /// Runs before the original, in load order. It can change arguments, or
+    /// set the return value and give `SKIP`.
+    pub before: u64
+    /// Runs instead of the original. It can call the original itself with
+    /// `Call.call_original`. Only the first plugin's replace runs.
+    pub replace: u64
+    /// Runs after the original, in load order. It can read and change the
+    /// return value.
+    pub after: u64
+    /// A word callbacks get back as `Call.user`, such as a boxed state's address.
+    pub user: u64
+    /// How many stack argument words the original takes, past the
+    /// registers. Cinder copies at least 8.
+    pub stack_args: u64
+}
+
+impl Hooks {
+    /// No callbacks yet: set the fields you use.
+    pub fn new() -> Hooks {
+        return Hooks { before: 0, replace: 0, after: 0, user: 0, stack_args: 0 }
+    }
+}
+
+/// A hook in place; `Api.unhook` takes it off.
+pub struct Hook {
+    pub entry: u64
+}
+
+/// The address of a callback, for `Hooks`.
+pub fn callback(f: extern "C" fn(u64, u64, u64) -> i32) -> u64 {
+    return unsafe { u64(f.addr()) }
+}
+
+/// The address of a main-thread job: `f(data, app)`, `app` 0 when unknown.
+pub fn job(f: extern "C" fn(u64, u64) -> i32) -> u64 {
+    return unsafe { u64(f.addr()) }
+}
+
+/// The address of a library watcher: `f(data, base, path_ptr, path_len)`.
+pub fn watcher(f: extern "C" fn(u64, u64, u64, u64) -> i32) -> u64 {
+    return unsafe { u64(f.addr()) }
+}
+
+/// The address of a capability: `f(data, caller_ptr, caller_len, json_ptr,
+/// json_len, out) -> i32`. It gives 0 and puts its JSON answer at `out` with
+/// `answer(out, text)`, or nonzero and a reason the same way.
+pub fn capability(f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> i32) -> u64 {
+    return unsafe { u64(f.addr()) }
+}
+
+fn words_at(words: List<u64>) -> u64 {
+    return unsafe { u64(words.as_ptr().addr()) }
+}
+
+fn str_words(s: String) -> (u64, u64) {
+    return (unsafe { u64(s.as_ptr().addr()) }, u64(s.len()))
+}
+
+/// Text Cinder handed over with `malloc`, which this frees.
+fn taken(p: u64, n: u64) -> String {
+    if p == 0 {
+        return String()
+    }
+    let s = String.from_utf8(read_mem(p, usize.wrap(n))) ?? String()
+    unsafe { free(p) }
+    return s
+}
+
+/// Puts `text` at a capability's `out`, as Cinder takes it.
+pub fn answer(out: u64, text: String) {
+    let b = text.to_bytes()
+    let p = unsafe { malloc(u64(b.len()) + 1) }
+    if p == 0 {
+        return
+    }
+    write_bytes(p, b)
+    write_bytes(p + u64(b.len()), [0])
+    poke(out, p)
+    poke(out + 8, u64(b.len()))
+}
+
+impl Api {
+    /// The table `cinder_native_v1` got. Fails if this Cinder is older than
+    /// the SDK the plugin was built with.
+    pub fn from(table: u64) -> Api ! String {
+        if table == 0 or peek(table + T_VERSION * 8) < API_VERSION {
+            fail "this Cinder is too old for this plugin"
+        }
+        return Api { table: table }
+    }
+
+    fn word(self, i: u64) -> u64 {
+        return peek(self.table + i * 8)
+    }
+
+    fn request(self, op: u64, words: List<u64>) -> i64 {
+        unsafe {
+            let g = cinder_native_ptr(self.word(T_REQUEST)).to_fn<extern "C" fn(u64, u64, u64) -> i64>()
+            return g(self.word(T_HANDLE), op, words_at(words))
+        }
+    }
+
+    /// Where Phoenix's executable is loaded: add a plan's or locator's
+    /// offset to it.
+    pub fn base(self) -> u64 {
+        return self.word(T_BASE)
+    }
+
+    /// The calling convention, one of native_plugins_abi.calx's `ABI_` values.
+    pub fn abi(self) -> u64 {
+        return self.word(T_ABI)
+    }
+
+    /// A line in Cinder's log, after the plugin's name.
+    pub fn log(self, text: String) {
+        let t = str_words(text)
+        _ = self.request(OP_LOG, [t.0, t.1])
+    }
+
+    fn add(self, kind: u64, target: u64, h: Hooks) -> Hook ! String {
+        var why: List<u64> = [0, 0]
+        let err_at = unsafe { u64(why.as_mut_ptr().addr()) }
+        let e = self.request(OP_HOOK, [kind, target, h.before, h.after, h.replace, h.user, h.stack_args, err_at])
+        if e <= 0 {
+            let reason = taken(why[0], why[1])
+            fail if reason.is_empty() { "cannot hook 0x{target:x}" } else { reason }
+        }
+        return Hook { entry: u64.wrap(e) }
+    }
+
+    /// Hooks the function starting at `target`, for every caller.
+    pub fn hook(self, target: u64, h: Hooks) -> Hook ! String {
+        return try self.add(HOOK_FUNCTION, target, h)
+    }
+
+    /// Hooks one call instruction at `site` (`call rel32` or `call
+    /// [rip+x]`): only that caller's calls.
+    pub fn hook_call(self, site: u64, h: Hooks) -> Hook ! String {
+        return try self.add(HOOK_CALL, site, h)
+    }
+
+    /// Hooks the function pointer at `slot`, such as a vtable entry: calls
+    /// through it.
+    pub fn hook_slot(self, slot: u64, h: Hooks) -> Hook ! String {
+        return try self.add(HOOK_SLOT, slot, h)
+    }
+
+    /// Takes a hook off. Calls already inside it finish normally.
+    pub fn unhook(self, h: Hook) -> bool {
+        return self.request(OP_UNHOOK, [h.entry]) == 0
+    }
+
+    /// Calls the function at `f` with integer or pointer arguments, and
+    /// gives what it returns in its first return register.
+    pub fn call(self, f: u64, ints: List<u64>) -> u64 {
+        var a = Args.new(self.abi())
+        for v in ints {
+            a.int(v)
+        }
+        self.call_with(f, mut a)
+        return a.ret()
+    }
+
+    /// Calls `f` with `args`, which get its return registers.
+    pub fn call_with(self, f: u64, args: mut Args) {
+        args.place()
+        unsafe {
+            let g = cinder_native_ptr(self.word(T_INVOKE)).to_fn<extern "C" fn(u64, u64, u64) -> u64>()
+            _ = g(f, args.ctx_at(), u64(args.stack.len()))
+        }
+    }
+
+    /// Runs `f(data, app)` on GPUI's main thread soon (`job` makes `f`).
+    /// False when this build's dispatcher wasn't located.
+    pub fn post_main(self, f: u64, data: u64) -> bool {
+        return self.request(OP_POST_MAIN, [f, data]) == 0
+    }
+
+    /// Calls `f(data, base, path_ptr, path_len)` (`watcher` makes it) for
+    /// the library named `file` (such as "libdiscord_media_core.so") if it's
+    /// loaded, and each time it loads, after it's relocated and before its
+    /// constructors run. Don't load libraries from `f`.
+    pub fn on_module(self, file: String, f: u64, data: u64) -> bool {
+        let t = str_words(file)
+        return self.request(OP_ON_MODULE, [t.0, t.1, f, data]) == 0
+    }
+
+    /// Where a loaded library (by file name or path) starts and ends.
+    pub fn loaded(self, file: String) -> (u64, u64)? {
+        let t = str_words(file)
+        var out: List<u64> = [0, 0]
+        let at = unsafe { u64(out.as_mut_ptr().addr()) }
+        if self.request(OP_MODULE, [t.0, t.1, at]) != 0 {
+            return none
+        }
+        return some((out[0], out[1]))
+    }
+
+    fn text(self, what: u64) -> String {
+        var out: List<u64> = [0, 0]
+        let at = unsafe { u64(out.as_mut_ptr().addr()) }
+        if self.request(OP_TEXT, [what, at]) != 0 {
+            return String()
+        }
+        return taken(out[0], out[1])
+    }
+
+    /// Phoenix's GNU build id.
+    pub fn build_id(self) -> String {
+        return self.text(TEXT_BUILD_ID)
+    }
+
+    /// The plan Cinder located for this build: a TOML file whose tables
+    /// hold offsets from `base`, such as `[gpui]`, `[menu]`, `[dispatch]`
+    /// and `[video]`.
+    pub fn plan_path(self) -> String {
+        return self.text(TEXT_PLAN)
+    }
+
+    pub fn plan(self) -> Toml? {
+        let t = match read_text(self.plan_path()) {
+            ok(s) => s ?? "",
+            err(_) => return none,
+        }
+        return match parse(t) {
+            ok(v) => some(v),
+            err(_) => none,
+        }
+    }
+
+    /// `base` plus the offset at `key` in the plan's table `table`.
+    pub fn plan_address(self, table: String, key: String) -> u64? {
+        let p = self.plan() else return none
+        let t = p.get(table) else return none
+        let v = t.get(key) else return none
+        let n = v.as_i64() else return none
+        return some(self.base() + u64.wrap(n))
+    }
+
+    /// The plugin's own folder in Cinder's cache, for locator results.
+    pub fn cache_dir(self) -> String {
+        return self.text(TEXT_CACHE)
+    }
+
+    /// The plugin's own folder for its settings and data.
+    pub fn data_dir(self) -> String {
+        return self.text(TEXT_DATA)
+    }
+
+    pub fn name(self) -> String {
+        return self.text(TEXT_NAME)
+    }
+
+    /// Phoenix's executable file.
+    pub fn exe(self) -> String {
+        return self.text(TEXT_EXE)
+    }
+
+    /// The plugin's own library file.
+    pub fn library(self) -> String {
+        return self.text(TEXT_LIBRARY)
+    }
+
+    /// Offers bus point `point` to WebAssembly plugins whose manifest lists
+    /// it and `permission` ("" for any).
+    pub fn offer(self, point: String, permission: String) -> bool {
+        let a = str_words(point)
+        let b = str_words(permission)
+        return self.request(OP_BUS_OFFER, [a.0, a.1, b.0, b.1]) == 0
+    }
+
+    /// Tells the plugins subscribed to `point` about `json`, without waiting.
+    pub fn emit(self, point: String, json: String) {
+        let a = str_words(point)
+        let b = str_words(json)
+        _ = self.request(OP_BUS_EMIT, [a.0, a.1, b.0, b.1])
+    }
+
+    /// Runs `json` through the plugins subscribed to `point`: what they made
+    /// of it, or none if one dropped it. Waits up to 50 ms per plugin.
+    pub fn filter(self, point: String, json: String) -> String? {
+        let a = str_words(point)
+        let b = str_words(json)
+        var out: List<u64> = [0, 0]
+        let at = unsafe { u64(out.as_mut_ptr().addr()) }
+        if self.request(OP_BUS_FILTER, [a.0, a.1, b.0, b.1, at]) != 1 {
+            return none
+        }
+        return some(taken(out[0], out[1]))
+    }
+
+    /// Whether any plugin is subscribed to `point`: check it before building
+    /// JSON for `emit` or `filter`.
+    pub fn wants(self, point: String) -> bool {
+        let a = str_words(point)
+        return self.request(OP_BUS_WANTS, [a.0, a.1]) == 1
+    }
+
+    /// Provides capability `name` to plugins whose manifest lists
+    /// `permission` ("" for any). `f` (`capability` makes it) runs on the
+    /// caller's worker thread.
+    pub fn provide(self, name: String, permission: String, f: u64, data: u64) -> bool {
+        let a = str_words(name)
+        let b = str_words(permission)
+        return self.request(OP_BUS_PROVIDE, [a.0, a.1, b.0, b.1, f, data]) == 0
+    }
+
+    /// Calls capability `name` with `json`, as Cinder.
+    pub fn call_capability(self, name: String, json: String) -> String ! String {
+        let a = str_words(name)
+        let b = str_words(json)
+        var out: List<u64> = [0, 0]
+        let at = unsafe { u64(out.as_mut_ptr().addr()) }
+        let rc = self.request(OP_BUS_CALL, [a.0, a.1, b.0, b.1, at])
+        let text_ = taken(out[0], out[1])
+        if rc != 0 {
+            fail text_
+        }
+        return text_
+    }
+
+    /// Adds permission `name` (`<area>.<verb>`) with the line users see when
+    /// a plugin asks for it, and its `RISK_` level.
+    pub fn add_permission(self, name: String, description: String, risk: u64) -> bool {
+        let a = str_words(name)
+        let b = str_words(description)
+        return self.request(OP_BUS_PERMISSION, [a.0, a.1, b.0, b.1, risk]) == 0
+    }
+
+    /// Discord's GPUI and Mana builders (native/discord.calx) from the plan.
+    pub fn gpui(self) -> Gpui? {
+        let p = self.plan() else return none
+        let t = p.get("gpui") else return none
+        let base = self.base()
+        if plan_word(t, "div_new") == 0 {
+            return none
+        }
+        let gap = plan_word(t, "button_gap_fn")
+        return some(Gpui {
+            div_new: base + plan_word(t, "div_new"),
+            flex: base + plan_word(t, "flex"),
+            interactivity: plan_word(t, "div_interactivity"),
+            style_box: plan_word(t, "style_box"),
+            push_any: base + plan_word(t, "push_any"),
+            div_into_any: base + plan_word(t, "div_into_any"),
+            button_new: base + plan_word(t, "button_new"),
+            button_hit: base + plan_word(t, "button_hit"),
+            button_slot: base + plan_word(t, "button_slot"),
+            element_id: base + plan_word(t, "element_id"),
+            button_id: base + plan_word(t, "button_id"),
+            button_into_any: base + plan_word(t, "button_into_any"),
+            hit_edges: base + plan_word(t, "hit_edges"),
+            div_loc: base + plan_word(t, "div_loc"),
+            button_loc: base + plan_word(t, "button_loc"),
+            div_children: plan_word(t, "div_children"),
+            button_size: plan_word(t, "button_size"),
+            button_click: plan_word(t, "button_click"),
+            style_align_items: plan_word(t, "style_align_items"),
+            style_gap: plan_word(t, "style_gap"),
+            button_gap_fn: if gap == 0 { 0 } else { base + gap },
+            button_gap_units: plan_word(t, "button_gap_units"),
+        })
+    }
+}
+
+fn plan_word(t: Toml, key: String) -> u64 {
+    let v = t.get(key) else return 0
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+// ---------------------------------------------------------------------------
+// A hooked call, as callbacks see it.
+
+/// The registers of one call to a hooked function. `arg` and the rest name
+/// arguments by position in the calling convention Cinder runs under, so the
+/// same plugin code reads arguments on Linux, Windows and arm64.
+pub struct Call {
+    pub ctx: u64
+    pub entry: u64
+}
+
+impl Call {
+    /// The call a callback got.
+    pub fn of(ctx: u64, entry: u64) -> Call {
+        return Call { ctx: ctx, entry: entry }
+    }
+
+    fn record(self) -> u64 {
+        return peek(self.entry + E_RECORD * 8)
+    }
+
+    fn abi(self) -> u64 {
+        return peek(self.record() + R_ABI * 8)
+    }
+
+    /// Where integer argument `i` is.
+    fn arg_at(self, i: u64) -> u64 {
+        let abi = self.abi()
+        let regs: u64 = if abi == ABI_WIN64 { 4 } else if abi == ABI_AAPCS64 { 8 } else { 6 }
+        if i >= regs {
+            return peek(self.ctx + CTX_STACK * 8) + (i - regs) * 8
+        }
+        if abi == ABI_AAPCS64 and i >= 6 {
+            return self.ctx + (CTX_X6 + i - 6) * 8
+        }
+        return self.ctx + i * 8
+    }
+
+    /// Integer or pointer argument `i`, counting only those.
+    pub fn arg(self, i: u64) -> u64 {
+        return peek(self.arg_at(i))
+    }
+
+    pub fn set_arg(self, i: u64, v: u64) {
+        poke(self.arg_at(i), v)
+    }
+
+    /// Floating-point argument `i` (0 to 7), counting only those.
+    pub fn float_arg(self, i: u64) -> f64 {
+        return f64.from_bits(peek(self.ctx + (CTX_VEC + i * 2) * 8))
+    }
+
+    pub fn set_float_arg(self, i: u64, v: f64) {
+        poke(self.ctx + (CTX_VEC + i * 2) * 8, v.to_bits())
+    }
+
+    /// The return value, valid in after callbacks and after `call_original`.
+    pub fn ret(self) -> u64 {
+        return peek(self.ctx + CTX_RET * 8)
+    }
+
+    pub fn set_ret(self, v: u64) {
+        poke(self.ctx + CTX_RET * 8, v)
+    }
+
+    /// The second return register, for 16-byte results.
+    pub fn ret2(self) -> u64 {
+        return peek(self.ctx + CTX_RET2 * 8)
+    }
+
+    pub fn set_ret2(self, v: u64) {
+        poke(self.ctx + CTX_RET2 * 8, v)
+    }
+
+    pub fn float_ret(self) -> f64 {
+        return f64.from_bits(peek(self.ctx + CTX_VEC_RET * 8))
+    }
+
+    pub fn set_float_ret(self, v: f64) {
+        poke(self.ctx + CTX_VEC_RET * 8, v.to_bits())
+    }
+
+    /// The `user` word the hook was made with.
+    pub fn user(self) -> u64 {
+        return peek(self.entry + E_USER * 8)
+    }
+
+    /// The hooked address.
+    pub fn target(self) -> u64 {
+        return peek(self.record() + R_TARGET * 8)
+    }
+
+    /// What calling the original calls: the moved first instructions, the
+    /// called function, or the slot's old pointer.
+    pub fn original(self) -> u64 {
+        return peek(self.record() + R_ORIGINAL * 8)
+    }
+
+    /// The address the hooked function returns to (x86-64).
+    pub fn caller(self) -> u64 {
+        return peek(peek(self.ctx + CTX_STACK * 8) - 8)
+    }
+
+    /// Runs the original with the arguments as they are now; its results
+    /// land in `ret` and the others. For replace callbacks.
+    pub fn call_original(self) {
+        let rec = self.record()
+        unsafe {
+            let g = cinder_native_ptr(peek(rec + R_INVOKE * 8)).to_fn<extern "C" fn(u64, u64, u64) -> u64>()
+            _ = g(peek(rec + R_ORIGINAL * 8), self.ctx, peek(rec + R_STACK * 8))
+        }
+    }
+}
+
+/// Arguments for `Api.call_with`, placed by the calling convention.
+pub struct Args {
+    abi: u64
+    ints: List<u64>
+    floats: List<u64>
+    words: List<u64>
+    stack: List<u64>
+}
+
+impl Args {
+    pub fn new(abi: u64) -> Args {
+        return Args { abi: abi, ints: [], floats: [], words: [0u64; usize.wrap(CTX_WORDS + 2)], stack: [] }
+    }
+
+    pub fn int(mut self, v: u64) {
+        self.ints.push(v)
+    }
+
+    pub fn float(mut self, v: f64) {
+        self.floats.push(v.to_bits())
+    }
+
+    fn place(mut self) {
+        let regs: usize = if self.abi == ABI_WIN64 { 4 } else if self.abi == ABI_AAPCS64 { 8 } else { 6 }
+        self.stack = []
+        for (i, v) in self.ints.enumerate() {
+            if i >= regs {
+                self.stack.push(v)
+            } else if self.abi == ABI_AAPCS64 and i >= 6 {
+                self.words[usize.wrap(CTX_X6) + i - 6] = v
+            } else {
+                self.words[i] = v
+            }
+        }
+        for (i, v) in self.floats.enumerate() {
+            if i < 8 {
+                self.words[usize.wrap(CTX_VEC) + i * 2] = v
+            }
+        }
+        // Windows passes floats in the integer argument's slot; the callee
+        // reads the vector register of the same position.
+        if self.stack.is_empty() {
+            self.stack.push(0)
+        }
+        let at = unsafe { u64(self.stack.as_ptr().addr()) }
+        self.words[usize.wrap(CTX_STACK)] = at
+    }
+
+    fn ctx_at(mut self) -> u64 {
+        return unsafe { u64(self.words.as_mut_ptr().addr()) }
+    }
+
+    pub fn ret(self) -> u64 {
+        return self.words[usize.wrap(CTX_RET)]
+    }
+
+    pub fn ret2(self) -> u64 {
+        return self.words[usize.wrap(CTX_RET2)]
+    }
+
+    pub fn float_ret(self) -> f64 {
+        return f64.from_bits(self.words[usize.wrap(CTX_VEC_RET)])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memory.
+
+pub fn read_u64(addr: u64) -> u64 {
+    return peek(addr)
+}
+
+pub fn write_u64(addr: u64, v: u64) {
+    poke(addr, v)
+}
+
+pub fn read_u32(addr: u64) -> u32 {
+    return u32.wrap(peek(addr))
+}
+
+pub fn read_u8(addr: u64) -> u8 {
+    return read_mem(addr, 1)[0]
+}
+
+pub fn read_f64(addr: u64) -> f64 {
+    return f64.from_bits(peek(addr))
+}
+
+pub fn read_bytes(addr: u64, n: u64) -> List<u8> {
+    return read_mem(addr, usize.wrap(n))
+}
+
+pub fn write_at(addr: u64, bytes: List<u8>) {
+    write_bytes(addr, bytes)
+}
+
+/// `n` bytes at `addr`, or none if any of them isn't readable, without
+/// faulting: for following pointers you aren't sure of.
+pub fn safe_read(addr: u64, n: u64) -> List<u8>? {
+    if n == 0 or n > (1 << 26) {
+        return none
+    }
+    var out: List<u8> = [0u8; usize.wrap(n)]
+    let local: List<u64> = [unsafe { u64(out.as_mut_ptr().addr()) }, n]
+    let remote: List<u64> = [addr, n]
+    let got = unsafe { process_vm_readv(getpid(), words_at(local), 1, words_at(remote), 1, 0) }
+    if got != i64.wrap(n) {
+        return none
+    }
+    return some(out)
+}
+
+pub fn readable(addr: u64, n: u64) -> bool {
+    return safe_read(addr, n) != none
+}
+
+/// Writes `bytes` (1 to 4096 of them) over code or read-only data at
+/// `addr`, under the lock every patch in Cinder takes, and gives each page
+/// the protection it had back after. Within one aligned 8 or 16 bytes it's
+/// one atomic swap, so a thread running that code never sees half of it.
+/// For patches that aren't hooks.
+pub fn patch_code(addr: u64, bytes: List<u8>) -> bool {
+    if bytes.is_empty() or bytes.len() > 4096 {
+        return false
+    }
+    return unsafe { cinder_native_patch(addr, 0, u64(bytes.as_ptr().addr()), u64(bytes.len()), -1) } == 0
+}
+
+// ---------------------------------------------------------------------------
+// Rust values. Rust doesn't promise its layouts; these are what Phoenix's
+// compiler laid out, and the checks fail closed when a value doesn't fit.
+
+fn plausible(p: u64) -> bool {
+    return p >= 0x10000 and p < (1 << 47)
+}
+
+/// A `&str` or `&[u8]`: its pointer and length.
+pub fn rust_str(ptr: u64, len: u64) -> String {
+    if not plausible(ptr) or len > (1 << 24) {
+        return String()
+    }
+    let b = read_mem(ptr, usize.wrap(len))
+    return String.from_utf8(b) ?? String()
+}
+
+/// A `Vec<T>`'s buffer, length and capacity.
+pub struct RustVec {
+    pub ptr: u64
+    pub len: u64
+    pub cap: u64
+}
+
+impl RustVec {
+    /// Element `i`'s address, for elements of `size` bytes.
+    pub fn item(self, i: u64, size: u64) -> u64 {
+        return self.ptr + i * size
+    }
+}
+
+/// The `Vec` (or `String`) at `addr`: `{cap, ptr, len}` in Phoenix's
+/// builds, `{ptr, cap, len}` in some others; none when it fits neither.
+pub fn rust_vec(addr: u64) -> RustVec? {
+    let a = peek(addr)
+    let b = peek(addr + 8)
+    let c = peek(addr + 16)
+    if (plausible(b) or (b == 1 and a == 0)) and c <= a {
+        return some(RustVec { ptr: b, len: c, cap: a })
+    }
+    if plausible(a) and c <= b {
+        return some(RustVec { ptr: a, len: c, cap: b })
+    }
+    return none
+}
+
+/// The `String` at `addr`.
+pub fn rust_string(addr: u64) -> String? {
+    let v = rust_vec(addr) else return none
+    if v.len == 0 {
+        return some(String())
+    }
+    if v.len > (1 << 24) {
+        return none
+    }
+    return String.from_utf8(read_mem(v.ptr, usize.wrap(v.len)))
+}
+
+/// An `Arc<T>` or `Rc<T>` pointer points at `{strong, weak, T}`: T's
+/// address, for a T aligned to `align` (8 for most).
+pub fn arc_data(inner: u64, align: u64) -> u64 {
+    return inner + ((16 + align - 1) & ~(align - 1))
+}
+
+/// The strong and weak counts of an `Arc` or `Rc` box.
+pub fn arc_counts(inner: u64) -> (u64, u64) {
+    return (peek(inner), peek(inner + 8))
+}
+
+/// An `Option<&T>`, `Option<Box<T>>`, `Option<Arc<T>>` or
+/// `Option<NonNull<T>>` at `addr`: null is none.
+pub fn option_ptr(addr: u64) -> u64? {
+    let p = peek(addr)
+    return if p == 0 { none } else { some(p) }
+}
+
+/// An `Option<u64>`-like value at `addr` with its tag in the first word
+/// (1 is some) and the value in the next.
+pub fn option_word(addr: u64) -> u64? {
+    return if (peek(addr) & 0xFF) == 1 { some(peek(addr + 8)) } else { none }
+}
+
+// ---------------------------------------------------------------------------
+// Finding functions. A locator reads the file of Phoenix or one of its
+// libraries, which takes a few seconds and a few hundred MB for Phoenix, so
+// locate on a thread of your own and keep the results with `keep`: the next
+// start of the same build finds them in the plugin's cache without opening
+// the file.
+
+pub struct Locator {
+    /// Where the image is loaded now, and the address it was linked at.
+    pub base: u64
+    pub path: String
+    image: Image
+    opened: bool
+    link_base: u64
+    cache_file: String
+    stamp: String
+    found: Map<String, u64>
+}
+
+fn empty_image() -> Image {
+    return Image {
+        bytes: [],
+        sections: [],
+        segments: [],
+        build_id: String(),
+        starts: [],
+        fdes: [],
+        pointers: [],
+        format: String(),
+        arch: String(),
+        abi: String(),
+        base: 0,
+        ends: [],
+        aliases: [],
+        notes: [],
+    }
+}
+
+/// The GNU build id of the ELF image loaded at `base`, from its notes in
+/// memory, or "".
+pub fn build_id_at(base: u64) -> String {
+    let head = read_mem(base, 64)
+    if head[0] != 0x7F or head[1] != 0x45 or head[2] != 0x4C or head[3] != 0x46 {
+        return String()
+    }
+    let phoff = peek(base + 32)
+    let phnum = u64(head[56]) | (u64(head[57]) << 8)
+    var i: u64 = 0
+    while i < phnum and i < 64 {
+        let ph = base + phoff + i * 56
+        if (peek(ph) & 0xFFFFFFFF) == 4 {
+            let note = read_mem(base + peek(ph + 16), usize.wrap(peek(ph + 40)))
+            var p: usize = 0
+            while p + 12 <= note.len() {
+                let namesz = usize(le32(note, p))
+                let descsz = usize(le32(note, p + 4))
+                let desc = p + 12 + ((namesz + 3) / 4) * 4
+                if le32(note, p + 8) == 3 and desc + descsz <= note.len() {
+                    var out = String()
+                    for b in note[desc..desc + descsz] {
+                        out.push_str("{b:02x}")
+                    }
+                    return out
+                }
+                p = desc + ((descsz + 3) / 4) * 4
+            }
+        }
+        i += 1
+    }
+    return String()
+}
+
+fn le32(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+}
+
+fn file_stamp(path: String) -> String {
+    return match metadata(path) {
+        ok(m) => "{m.size}-{m.modified.unix_ms}",
+        err(_) => String(),
+    }
+}
+
+fn key_ok(key: String) -> bool {
+    if key.is_empty() or key.len() > 100 {
+        return false
+    }
+    for b in key.to_bytes() {
+        let good = (b >= 0x30 and b <= 0x39) or (b >= 0x41 and b <= 0x5A) or (b >= 0x61 and b <= 0x7A) or b == 0x5F or b == 0x2D
+        if not good {
+            return false
+        }
+    }
+    return true
+}
+
+impl Locator {
+    /// Phoenix's executable.
+    pub fn main(api: Api) -> Locator {
+        return Locator.make(api, "main", api.exe(), api.base())
+    }
+
+    /// A loaded library by file name, such as "libdiscord_media_core.so".
+    pub fn loaded(api: Api, file: String) -> Locator ! String {
+        let range = api.loaded(file.copy()) else fail "{file} isn't loaded"
+        let path = loaded_path(file.copy()) ?? file.copy()
+        return Locator.make(api, file, path, range.0)
+    }
+
+    /// An image at `path` loaded at `base`; `label` names its cache file.
+    pub fn at(api: Api, label: String, path: String, base: u64) -> Locator {
+        return Locator.make(api, label, path, base)
+    }
+
+    fn make(api: Api, label: String, path: String, base: u64) -> Locator {
+        let id = build_id_at(base)
+        let build = if id.is_empty() { file_stamp(path.copy()) } else { id }
+        var l = Locator {
+            base: base,
+            path: path.copy(),
+            image: empty_image(),
+            opened: false,
+            link_base: 0,
+            cache_file: "{api.cache_dir()}/{label}-{build}.toml",
+            // A rebuilt plugin may locate differently, so it starts over.
+            stamp: file_stamp(api.library()),
+            found: Map(),
+        }
+        l.load_cache()
+        return l
+    }
+
+    fn load_cache(mut self) {
+        let t = match read_text(self.cache_file.copy()) {
+            ok(s) => s ?? "",
+            err(_) => return,
+        }
+        let doc = match parse(t) {
+            ok(v) => v,
+            err(_) => return,
+        }
+        let stamp = doc.get("stamp") else return
+        if (stamp.as_str() ?? String()) != self.stamp {
+            return
+        }
+        let found = doc.get("found") else return
+        for k in found.keys() {
+            if let v = found.get(k.copy()) {
+                self.found.insert(k.copy(), u64.wrap(v.as_i64() ?? 0))
+            }
+        }
+    }
+
+    /// The address kept under `key` for this build, if any.
+    pub fn cached(self, key: String) -> u64? {
+        let rva = self.found.find(key) else return none
+        return some(self.base + rva)
+    }
+
+    /// Keeps `addr` under `key` (letters, digits, `_` and `-`) for the
+    /// next start of this build.
+    pub fn keep(mut self, key: String, addr: u64) ! String {
+        if not key_ok(key.copy()) {
+            fail "a cache key is letters, digits, _ and -"
+        }
+        self.found.insert(key.copy(), addr - self.base)
+        var table = LinkedMap<String, Toml>()
+        for (k, v) in self.found {
+            table.insert(k.copy(), Toml.Int(i64.wrap(v)))
+        }
+        var top = LinkedMap<String, Toml>()
+        top.insert("stamp", Toml.Str(self.stamp.copy()))
+        top.insert("found", Toml.Table(table))
+        let dir = self.cache_file[..self.cache_file.len() - file_of(self.cache_file).len() - 1].copy()
+        if let err(_) = make_dir_all(dir) {
+            fail "cannot make the cache folder"
+        }
+        if let err(_) = write_text(self.cache_file.copy(), toml_write(Toml.Table(top))) {
+            fail "cannot write {self.cache_file}"
+        }
+    }
+
+    /// Reads the image's file, once. Every finder below calls it.
+    pub fn open(mut self) ! String {
+        if self.opened {
+            return
+        }
+        self.image = try Image.open(self.path.copy())
+        self.link_base = self.image.base
+        self.opened = true
+    }
+
+    fn live(self, link: u64) -> u64 {
+        return self.base + (link - self.link_base)
+    }
+
+    fn link(self, live: u64) -> u64 {
+        return live - self.base + self.link_base
+    }
+
+    /// Where each copy of `text` is in read-only data.
+    pub fn strings(mut self, text: String) -> List<u64> ! String {
+        try self.open()
+        var out: List<u64> = []
+        for h in self.image.find_bytes(".rodata", text.to_bytes()) {
+            out.push(self.live(h))
+        }
+        return out
+    }
+
+    /// The instructions that load or use the address `addr` (RIP-relative).
+    pub fn refs(mut self, addr: u64) -> List<u64> ! String {
+        try self.open()
+        var out: List<u64> = []
+        for r in self.image.rip_refs([self.link(addr)]) {
+            out.push(self.live(r.1))
+        }
+        return out
+    }
+
+    /// The function containing `addr`: its start and end.
+    pub fn function(mut self, addr: u64) -> (u64, u64)? ! String {
+        try self.open()
+        let r = self.image.function(self.link(addr)) else return none
+        return some((self.live(r.start), self.live(r.end)))
+    }
+
+    /// The functions that use the string `text`.
+    pub fn functions_using(mut self, text: String) -> List<u64> ! String {
+        var out: List<u64> = []
+        for s in try self.strings(text) {
+            for r in try self.refs(s) {
+                if let f = try self.function(r) {
+                    if not out.contains(f.0) {
+                        out.push(f.0)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// The functions whose code names a panic `Location` in a Rust source
+    /// file whose path ends with `path`, such as
+    /// "crates/discord_media/src/video/encoder.rs".
+    pub fn functions_at(mut self, path: String) -> List<u64> ! String {
+        try self.open()
+        var out: List<u64> = []
+        for r in functions_at(self.image, path) {
+            out.push(self.live(r.start))
+        }
+        return out
+    }
+
+    /// The same, for one `path:line:col`.
+    pub fn functions_at_line(mut self, path: String, line: u32, col: u32) -> List<u64> ! String {
+        try self.open()
+        var out: List<u64> = []
+        for r in functions_at_line(self.image, path, line, col) {
+            out.push(self.live(r.start))
+        }
+        return out
+    }
+
+    /// The `call` and tail `jmp` instructions that reach `f`.
+    pub fn callers(mut self, f: u64) -> List<u64> ! String {
+        try self.open()
+        var out: List<u64> = []
+        for b in self.image.branches_to([self.link(f)]) {
+            out.push(self.live(b.1))
+        }
+        return out
+    }
+
+    /// The calls the function starting at `f` makes, in order: each call
+    /// instruction and the function it calls (0 when it's through a
+    /// register).
+    pub fn calls_in(mut self, f: u64) -> List<(u64, u64)> ! String {
+        try self.open()
+        var out: List<(u64, u64)> = []
+        let r = self.image.function(self.link(f)) else return out
+        for s in steps_in(self.image, Range { start: r.start, end: r.end }) {
+            if s.kind == CALL {
+                out.push((self.live(s.at), if s.target == 0 { 0 } else { self.live(s.target) }))
+            }
+        }
+        return out
+    }
+
+    /// Where the byte pattern occurs in code: hex bytes separated by spaces,
+    /// `??` for any byte, such as "48 8B 05 ?? ?? ?? ?? C3".
+    pub fn find(mut self, pattern: String) -> List<u64> ! String {
+        try self.open()
+        var want: List<(u8, bool)> = []
+        for part in pattern.split(" ") {
+            if part.is_empty() {
+                continue
+            }
+            if part == "??" or part == "?" {
+                want.push((0, false))
+            } else {
+                let b = u8.parse_radix(part.copy(), 16) else fail "{part} isn't a hex byte"
+                want.push((b, true))
+            }
+        }
+        var out: List<u64> = []
+        if want.is_empty() {
+            return out
+        }
+        let text = self.image.section(".text") else return out
+        let start = usize.wrap(text.offset)
+        let end = start + usize.wrap(text.size)
+        var i = start
+        while i + want.len() <= end {
+            var j: usize = 0
+            while j < want.len() and (not want[j].1 or self.image.bytes[i + j] == want[j].0) {
+                j += 1
+            }
+            if j == want.len() {
+                out.push(self.live(text.addr + u64(i - start)))
+            }
+            i += 1
+        }
+        return out
+    }
+
+    /// Frees the file's bytes once everything is located.
+    pub fn close(mut self) {
+        self.image = empty_image()
+        self.opened = false
+    }
+}
+
+fn file_of(path: String) -> String {
+    let parts = path.split("/")
+    return if parts.is_empty() { path.copy() } else { parts[parts.len() - 1].copy() }
+}
+
+/// A loaded library's path, from /proc/self/maps.
+fn loaded_path(file: String) -> String? {
+    let maps = match read_text("/proc/self/maps") {
+        ok(t) => t ?? "",
+        err(_) => return none,
+    }
+    for line in maps.split("\n") {
+        let at = line.find("/") else continue
+        let path = line[at..].copy()
+        if file_of(path.copy()) == file {
+            return some(path)
+        }
+    }
+    return none
+}
+
+@test
+fn vec_layouts() {
+    var words: List<u64> = [16, 0x7f0000001000, 3]
+    let at = unsafe { u64(words.as_mut_ptr().addr()) }
+    let v = rust_vec(at) ?? RustVec { ptr: 0, len: 0, cap: 0 }
+    assert(v.cap == 16 and v.len == 3 and v.ptr == 0x7f0000001000)
+    words = [0x7f0000001000, 16, 3]
+    let at2 = unsafe { u64(words.as_mut_ptr().addr()) }
+    let w = rust_vec(at2) ?? RustVec { ptr: 0, len: 0, cap: 0 }
+    assert(w.cap == 16 and w.len == 3 and w.ptr == 0x7f0000001000)
+    words = [1, 2, 3]
+    let at3 = unsafe { u64(words.as_mut_ptr().addr()) }
+    assert(rust_vec(at3) == none)
+}
+
+@test
+fn reads_safely() {
+    let b: List<u8> = [1, 2, 3, 4]
+    let at = unsafe { u64(b.as_ptr().addr()) }
+    assert(safe_read(at, 4) == some(b.copy()))
+    assert(safe_read(8, 8) == none)
+    assert(not readable(0, 1))
+}
+
+@test
+fn keys() {
+    assert(key_ok("encoder_pick-2"))
+    assert(not key_ok("a b"))
+    assert(not key_ok(""))
+}
+
+// The test links libcinder's helper with `-l cinder_native_rt`, as a
+// plugin gets it from libcinder.so.
+extern "C" {
+    fn mmap(addr: u64, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64
+    fn munmap(addr: u64, len: usize) -> i32
+    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
+}
+
+/// The permissions /proc/self/maps gives the page at `addr`, as "r-xp".
+fn test_perms(addr: u64) -> String {
+    let maps = match read_text("/proc/self/maps") {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    for line in maps.split("\n") {
+        let fields = line.split(" ")
+        if fields.len() < 2 {
+            continue
+        }
+        let range = fields[0].split("-")
+        if range.len() != 2 {
+            continue
+        }
+        let lo = u64.parse_radix(range[0].copy(), 16) ?? 0
+        let hi = u64.parse_radix(range[1].copy(), 16) ?? 0
+        if addr >= lo and addr < hi {
+            return fields[1].copy()
+        }
+    }
+    return String()
+}
+
+fn test_run(at: u64) -> u32 {
+    return unsafe { cinder_native_ptr(at).to_fn<extern "C" fn() -> u32>()() }
+}
+
+@test
+fn patches_code_and_gives_protection_back() {
+    // Code that gives 1, read and execute as Phoenix's is, then a page of
+    // read-only data, as RELRO is.
+    let at = unsafe { mmap(0, 8192, 3, 0x22, -1, 0) }
+    write_bytes(at, [0xB8, 1, 0, 0, 0, 0xC3])
+    assert(unsafe { mprotect(at, 4096, 5) } == 0)
+    assert(unsafe { mprotect(at + 4096, 4096, 1) } == 0)
+    assert(test_run(at) == 1)
+    assert(patch_code(at + 1, [7]))
+    assert(test_run(at) == 7)
+    assert(test_perms(at) == "r-xp")
+    // Across both pages: each gets its own protection back.
+    assert(patch_code(at + 4094, [1, 2, 3, 4]))
+    assert(read_mem(at + 4094, 4) == [1, 2, 3, 4])
+    assert(test_perms(at) == "r-xp" and test_perms(at + 4096) == "r--p")
+    assert(not patch_code(at, []))
+    assert(not patch_code(at, [0u8; 4097]))
+    _ = unsafe { munmap(at, 8192) }
+}

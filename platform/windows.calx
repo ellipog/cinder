@@ -1,0 +1,101 @@
+module platform.windows
+
+import desktop.{config_dir}
+import phoenix.{selected_version}
+import platform.paths.{Paths}
+import platform.win32.{Kernel32}
+import std.env.{variable}
+import std.fs
+import std.path.{parent_dir}
+import std.process.{current_exe}
+
+// Launching works: `launch` starts Phoenix paused and loads cinder.dll into
+// it (platform/win32.calx). Installing doesn't yet: a port implements here
+// what platform/linux.calx does, with the program copied to the command path
+// and a Start Menu shortcut as the launcher entry.
+
+fn folder(name: String) -> String ! Error {
+    let value = variable(name) ?? String()
+    if value.is_empty() {
+        fail "{name} isn't set."
+    }
+    return value
+}
+
+pub fn paths() -> Paths ! Error {
+    // Not `try` inside the strings: calx frees a block it never allocated when it fails there.
+    let home = try folder("USERPROFILE")
+    let local = try folder("LOCALAPPDATA")
+    let roaming = try folder("APPDATA")
+    let data = "{local}\\Cinder"
+    return Paths {
+        home: home.copy(),
+        data: data.copy(),
+        command: "{data}\\bin\\cinder.exe",
+        launcher: "{roaming}\\Microsoft\\Windows\\Start Menu\\Programs\\Cinder.lnk",
+        config: config_dir(home),
+        cache: "{data}\\cache",
+    }
+}
+
+/// Discord's data folder, which holds `phoenix-2.0.N` and the install state.
+/// It's where Squirrel puts the Electron client, and inferred, not yet seen,
+/// for Phoenix.
+fn discord_root() -> String ! Error {
+    let local = try folder("LOCALAPPDATA")
+    return "{local}\\Discord"
+}
+
+/// The Phoenix version in `root` that starts next, from Discord's install state.
+fn installed(root: String) -> String ! Error {
+    let state = "{root}\\install-state\\phoenix.toml"
+    if not fs.is_file(state) {
+        fail "no Phoenix install in {root}"
+    }
+    let text = try fs.read_text(state)
+    let version = selected_version(text ?? String()) else fail "Invalid Phoenix install state."
+    if not fs.is_file("{root}\\phoenix-{version}\\Discord.exe") {
+        fail "Phoenix {version}: missing Discord.exe."
+    }
+    return version
+}
+
+/// The Phoenix version that starts next.
+pub fn phoenix_version() -> String ! Error {
+    let root = try discord_root()
+    return try installed(root)
+}
+
+/// Starts the selected Phoenix with the Cinder release this program is in
+/// loaded into it, before any of Phoenix runs.
+pub fn launch() ! Error {
+    try launch_args([])
+}
+
+/// `launch`, passing `args` on to Phoenix.
+pub fn launch_args(args: List<String>) ! Error {
+    let root = try discord_root()
+    let version = try installed(root)
+    var tool = current_exe()
+    var dir = parent_dir(tool) else fail "Cannot locate Cinder."
+    if not fs.is_file("{dir}\\cinder.dll") {
+        // A copy outside the install, such as the download: use the installed release.
+        let p = try paths()
+        if not fs.is_file("{p.data}\\current\\cinder.dll") {
+            fail "Cinder isn't installed. Run `cinder install` first."
+        }
+        dir = try fs.real_path("{p.data}\\current")
+        tool = "{dir}\\cinder.exe"
+    }
+    let dll = "{dir}\\cinder.dll"
+    let phoenix = "{root}\\phoenix-{version}"
+    let k = try Kernel32.open()
+    // Phoenix and the Phoenix it restarts as inherit it, as on Linux.
+    try k.set_env("CINDER_TOOL", tool)
+    let child = try k.start_paused("{phoenix}\\Discord.exe", args, phoenix)
+    if let err(reason) = k.inject(child.process, dll) {
+        k.abandon(child)
+        fail "Couldn't load Cinder into Discord: {reason}"
+    }
+    k.release(child)
+}

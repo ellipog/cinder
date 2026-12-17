@@ -1,0 +1,12 @@
+// The installer window, for a start without a terminal, such as a
+// double-click. window.calx runs setup.calx's `install`, `open_discord` and
+// `uninstall` with a `Ui` of its own, and gives true once it has run. Where it
+// can't show a window, this gives false, and Cinder installs without a window
+// and then opens Discord.
+import window.{show}
+
+/// Shows the installer window and installs from it. Gives false when there's
+/// no window to show.
+pub fn run_window() -> bool {
+    return show()
+}

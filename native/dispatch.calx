@@ -1,0 +1,376 @@
+module native.dispatch
+
+import native.discord.{call3}
+import native.dispatch_locate.{HEADER}
+import native.hook.{CodeArena, Statics, peek, poke, write_bytes}
+import std.fs.{append_text}
+import std.toml.{Toml}
+
+extern "C" fn cinder_ptr(addr: u64) -> *u8
+
+// Addresses go to libc as integers.
+extern "C" {
+    fn calloc(n: u64, size: u64) -> u64
+    fn free(p: u64)
+    fn clock_gettime(clock: i32, ts: u64) -> i32
+}
+
+/// Rust's `Instant` on Linux.
+const CLOCK_MONOTONIC: i32 = 1
+/// How far into the App Cinder looks for its executors' dispatcher: `notify`
+/// reaches App+0x590, so the App is at least this big.
+const APP_BYTES: u64 = 0x598
+/// How often a refresh waits for a busy App before it's dropped.
+const TRIES: u32 = 100
+
+/// Work for GPUI's main thread.
+pub struct MainJob {
+    pub kind: u8
+    pub entity: u64
+    pub tries: u32
+}
+
+/// Notifies `entity`, as `cx.notify()` in its view does, so its windows redraw.
+pub const REFRESH: u8 = 1
+/// Calls `entity` as `extern "C" fn(app: u64) -> u64`, holding the App cell.
+pub const CALL: u8 = 2
+
+/// Posts `MainJob`s to GPUI's main thread from any thread. Each post queues
+/// the job and hands GPUI's dispatcher a task of Cinder's own, whose `run`
+/// takes every queued job on the main thread.
+pub struct MainPoster {
+    jobs: Sender<MainJob>
+    /// Where the main thread's `Dispatch` is: the word after each task's header.
+    side: u64
+    dispatcher: u64
+    /// `dispatch_on_main_thread` and the priority it posts with.
+    post_fn: u64
+    priority: u64
+    /// Cinder's task vtable and spawn `Location`, and the header offsets
+    /// they and the spawn time go at.
+    tasks: u64
+    location: u64
+    task_vtable: u64
+    location_at: u64
+    secs_at: u64
+    nanos_at: u64
+}
+
+impl MainPoster {
+    /// Runs `job` on the main thread soon, while no App update is running.
+    pub fn post(mut self, job: MainJob) -> bool {
+        let task = unsafe { calloc(1, HEADER + 8) }
+        if task == 0 {
+            return false
+        }
+        self.jobs.send(job)
+        // The header async_task's Runnable::run and GPUI's main loop read: the
+        // vtable, and RunnableMeta's location and spawn time. The rest stays
+        // zero, which Runnable::drop also takes, should GPUI drop the task.
+        poke(task + self.task_vtable, self.tasks)
+        poke(task + self.location_at, self.location)
+        var ts: List<u64> = [0, 0]
+        unsafe {
+            _ = clock_gettime(CLOCK_MONOTONIC, u64(ts.as_mut_ptr().addr()))
+        }
+        poke(task + self.secs_at, ts[0])
+        let ns = u32.wrap(ts[1])
+        write_bytes(task + self.nanos_at, [u8.wrap(ns), u8.wrap(ns >> 8), u8.wrap(ns >> 16), u8.wrap(ns >> 24)])
+        poke(task + HEADER, self.side)
+        _ = call3(self.post_fn, self.dispatcher, task, self.priority)
+        return true
+    }
+
+    /// Redraws `entity`'s windows from the main thread.
+    pub fn refresh(mut self, entity: u64) -> bool {
+        return self.post(MainJob { kind: REFRESH, entity: entity, tries: 0 })
+    }
+}
+
+/// The main thread's side, at one address only the main thread reads.
+struct Dispatch {
+    log: String
+    jobs: Receiver<MainJob>
+    to_main: Sender<MainJob>
+    /// LinuxDispatcher's vtable in memory, and the offsets of
+    /// `is_main_thread` and `dispatch_on_main_thread` in it.
+    vtable: u64
+    is_main: u64
+    main: u64
+    priority: u64
+    task_vtable: u64
+    location_at: u64
+    secs_at: u64
+    nanos_at: u64
+    tasks: u64
+    location: u64
+    /// `lock inc qword [rdi]`, for the dispatcher's `Arc` count.
+    inc: u64
+    /// 0 until the first post looks for the dispatcher, then 1 if found, 2 if not.
+    looked: u8
+    app: u64
+    /// The App's `Rc` box.
+    rc: u64
+    notify: u64
+    poster: MainPoster?
+}
+
+fn note(log: String, text: String) {
+    if let err(_) = append_text(log, "{text}\n") {
+        return
+    }
+}
+
+fn word(t: Toml, key: str) -> u64 ! String {
+    let v = t.get(key) else fail "the plan's dispatch table has no {key}"
+    let n = v.as_i64() else fail "the plan's dispatch {key} isn't a number"
+    return u64.wrap(n)
+}
+
+/// Cinder's side of GPUI's main-thread dispatch, from the plan's
+/// `[dispatch]` table, at the address it gives. `main_poster` finds the
+/// dispatcher itself later, from the App.
+pub fn make_dispatch(plan: Toml, base: u64, arena: mut CodeArena, statics: mut Statics, log: String) -> u64 ! String {
+    let t = plan.get("dispatch") else fail "GPUI's dispatcher wasn't located"
+    let run_at = try word(t, "task_run")
+    if run_at % 8 != 0 or run_at >= 0x100 {
+        fail "task run offset {run_at} is odd"
+    }
+    let run_fn: extern "C" fn(u64) -> i32 = main_run
+    let noop_fn: extern "C" fn(u64) -> i32 = main_noop
+    let run = unsafe { u64(run_fn.addr()) }
+    let noop = unsafe { u64(noop_fn.addr()) }
+    // async_task's TaskVTable: only `run` is called for a task that runs.
+    var words: List<u64> = []
+    var i: u64 = 0
+    while i < 8 or i * 8 <= run_at {
+        words.push(if i * 8 == run_at { run } else { noop })
+        i += 1
+    }
+    let tasks = try statics.words(words)
+    // A `Location` for GPUI's profiler, which keeps the pointer.
+    let file = "cinder/native/dispatch.calx".to_bytes()
+    let file_at = try statics.put(file.copy())
+    let location = try statics.words([file_at, u64(file.len()), 1 | (1 << 32)])
+    let inc = try arena.put([0xF0, 0x48, 0xFF, 0x07, 0xC3])
+    let jobs = Receiver<MainJob>()
+    let to_main = jobs.sender()
+    let d = Dispatch {
+        log: log.copy(),
+        jobs: jobs,
+        to_main: to_main,
+        vtable: base + try word(t, "vtable"),
+        is_main: try word(t, "is_main"),
+        main: try word(t, "main"),
+        priority: try word(t, "priority"),
+        task_vtable: try word(t, "task_vtable"),
+        location_at: try word(t, "task_location"),
+        secs_at: try word(t, "task_secs"),
+        nanos_at: try word(t, "task_nanos"),
+        tasks: tasks,
+        location: location,
+        inc: inc,
+        looked: 0,
+        app: 0,
+        rc: 0,
+        notify: 0,
+        poster: none,
+    }
+    unsafe {
+        let p = Box(d).into_ptr()
+        return u64(p.addr())
+    }
+}
+
+/// A poster for the main thread, or none when this build's dispatcher
+/// can't be used: then work runs in place. Call it on the main thread from
+/// a handler GPUI gave `app` to (`&mut App`, inside an update). The first
+/// call finds the dispatcher in the App and checks it.
+pub fn main_poster(addr: u64, app: u64, notify: u64) -> MainPoster? {
+    if addr == 0 or app == 0 or notify == 0 {
+        return none
+    }
+    unsafe {
+        var b = cinder_ptr(addr).cast<Dispatch>().to_box()
+        if b.value.looked == 0 {
+            b.value.looked = 2
+            match find(b.value, app, addr) {
+                ok(found) => {
+                    b.value.looked = 1
+                    b.value.app = app
+                    b.value.rc = found.1
+                    b.value.notify = notify
+                    b.value.poster = some(found.0)
+                    note(b.value.log.copy(), "dispatch: main-thread posting on")
+                },
+                err(e) => note(b.value.log.copy(), "dispatch: off, {e}"),
+            }
+        }
+        let out = if b.value.looked == 1 and b.value.app == app { b.value.poster.copy() } else { none }
+        _ = b.into_ptr()
+        return out
+    }
+}
+
+fn call1(f: u64, a: u64) -> u64 {
+    unsafe {
+        let g = cinder_ptr(f).to_fn<extern "C" fn(u64) -> u64>()
+        return g(a)
+    }
+}
+
+/// Whether `dispatcher`'s `is_main_thread` says this is the main thread.
+fn on_main(d: Dispatch, dispatcher: u64) -> bool {
+    unsafe {
+        let g = cinder_ptr(peek(d.vtable + d.is_main)).to_fn<extern "C" fn(u64) -> u8>()
+        return (g(dispatcher) & 1) == 1
+    }
+}
+
+/// Whether `n` looks like a live `Rc` or `Arc` count.
+fn count_ok(n: u64) -> bool {
+    return n > 0 and n < (1 << 20)
+}
+
+/// The App is in an `Rc<AppCell>`: `RcBox { strong, weak, AppCell }`, the
+/// `AppCell` holding `RefCell { borrow, App }` and, in newer GPUI, more.
+/// Inside an update its cell is borrowed mutably (-1), and the App keeps a
+/// `Weak` to its own box, a little before it. Its executors each hold an
+/// `Arc<dyn PlatformDispatcher>`, LinuxDispatcher's vtable beside the
+/// `ArcInner`. Gives the poster and the box.
+fn find(d: Dispatch, app: u64, side: u64) -> (MainPoster, u64) ! String {
+    let flag = peek(app - 8)
+    if flag != u64.MAX {
+        fail "the App cell isn't borrowed as expected (0x{flag:x})"
+    }
+    let align = peek(d.vtable + 16)
+    if align == 0 or align > 4096 or (align & (align - 1)) != 0 {
+        fail "the dispatcher's vtable isn't in memory where the plan says"
+    }
+    let offset = (16 + align - 1) & ~(align - 1)
+    var rc: u64 = 0
+    var arc: u64 = 0
+    var at: u64 = 0
+    while at < APP_BYTES {
+        let w = peek(app + at)
+        if rc == 0 and w < app - 8 and app - w <= 0x80 and (w & 7) == 0 and count_ok(peek(w)) and count_ok(peek(w + 8)) {
+            rc = w
+        }
+        if w == d.vtable and at >= 8 and arc == 0 {
+            let inner = peek(app + at - 8)
+            let count = if inner != 0 and (inner & 7) == 0 { peek(inner) } else { 0 }
+            if count > 0 and count < (1 << 20) and on_main(d, inner + offset) {
+                arc = inner
+            }
+        }
+        at += 8
+    }
+    if rc == 0 {
+        var near: List<String> = []
+        var k: u64 = 0x30
+        while k > 0 {
+            near.push("{peek(app - k):x}")
+            k -= 8
+        }
+        fail "the App's Weak to itself wasn't found (before the App: {near.join(" ")})"
+    }
+    if arc == 0 {
+        fail "the App's dispatcher wasn't found"
+    }
+    // Neither is ever freed while a poster can use it: one more strong
+    // count on the dispatcher, atomic since GPUI's threads share it, and one
+    // more weak count on the App's box, on the main thread that owns it.
+    _ = call1(d.inc, arc)
+    poke(rc + 8, peek(rc + 8) + 1)
+    let p = MainPoster {
+        jobs: d.to_main.copy(),
+        side: side,
+        dispatcher: arc + offset,
+        post_fn: peek(d.vtable + d.main),
+        priority: d.priority,
+        tasks: d.tasks,
+        location: d.location,
+        task_vtable: d.task_vtable,
+        location_at: d.location_at,
+        secs_at: d.secs_at,
+        nanos_at: d.nanos_at,
+    }
+    return (p, rc)
+}
+
+/// Notifies `entity` as `cx.notify()` would, holding the App cell the way
+/// `RefCell::borrow_mut` does. Gives false when the App is busy. `rc` is
+/// the App's `Rc` box, whose strong count is 0 once the App is gone.
+fn refresh(app: u64, rc: u64, notify: u64, entity: u64) -> bool {
+    if entity == 0 or peek(rc) == 0 {
+        return true
+    }
+    if peek(app - 8) != 0 {
+        return false
+    }
+    poke(app - 8, u64.MAX)
+    _ = call3(notify, app, entity & 0xFFFFFFFF, entity >> 32)
+    poke(app - 8, 0)
+    return true
+}
+
+/// Calls `f(app)` holding the App cell, as `refresh` does. Gives false
+/// when the App is busy.
+fn run_call(app: u64, rc: u64, f: u64) -> bool {
+    if f == 0 or app == 0 or peek(rc) == 0 {
+        return true
+    }
+    if peek(app - 8) != 0 {
+        return false
+    }
+    poke(app - 8, u64.MAX)
+    _ = call1(f, app)
+    poke(app - 8, 0)
+    return true
+}
+
+/// Cinder's task's `run`, called by GPUI's main loop between events, with
+/// no App update running: takes every queued job and frees the task.
+@export_c("cinder_main_run", on_panic: 0)
+fn main_run(task: u64) -> i32 {
+    let side = peek(task + HEADER)
+    unsafe { free(task) }
+    var work: List<MainJob> = []
+    var log = String()
+    var app: u64 = 0
+    var rc: u64 = 0
+    var notify: u64 = 0
+    var poster: MainPoster? = none
+    unsafe {
+        var b = cinder_ptr(side).cast<Dispatch>().to_box()
+        while let j = b.value.jobs.next() {
+            work.push(j)
+        }
+        log = b.value.log.copy()
+        app = b.value.app
+        rc = b.value.rc
+        notify = b.value.notify
+        poster = b.value.poster.copy()
+        _ = b.into_ptr()
+    }
+    for j in work {
+        let done = if j.kind == CALL { run_call(app, rc, j.entity) } else { j.kind != REFRESH or refresh(app, rc, notify, j.entity) }
+        if not done {
+            if j.tries >= TRIES {
+                note(log.copy(), "dispatch: dropped a refresh, the App stayed busy")
+            } else if let p = poster {
+                var again = p.copy()
+                _ = again.post(MainJob { kind: j.kind, entity: j.entity, tries: j.tries + 1 })
+            }
+        }
+    }
+    return 0
+}
+
+/// Every other slot of Cinder's task vtable: none is called for a task
+/// that runs once, and dropping one has nothing to free.
+@export_c("cinder_main_noop", on_panic: 0)
+fn main_noop(task: u64) -> i32 {
+    _ = task
+    return 0
+}

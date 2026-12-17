@@ -1,0 +1,23 @@
+name = "video_codec_fix"
+version = "1.0.0"
+authors = ["Cinder"]
+description = "Stops Discord offering the video codecs you pick in calls, so others send you one your computer decodes well."
+abi = 3
+trust = "wasm"
+permissions = ["video.codecs"]
+points = ["video.codecs"]
+memory = 16
+
+[[settings]]
+key = "drop"
+type = "select"
+label = "Don't use"
+multiple = true
+options = [{ value = "H265", label = "H.265 (HEVC)" }, { value = "H264", label = "H.264" }, { value = "AV1", label = "AV1" }, { value = "VP9", label = "VP9" }, { value = "VP8", label = "VP8" }]
+
+[[settings]]
+key = "no_decode"
+type = "select"
+label = "Don't receive"
+multiple = true
+options = [{ value = "H265", label = "H.265 (HEVC)" }, { value = "H264", label = "H.264" }, { value = "AV1", label = "AV1" }, { value = "VP9", label = "VP9" }, { value = "VP8", label = "VP8" }]

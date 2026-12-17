@@ -1,0 +1,384 @@
+module tools.dev
+
+// cinder-dev: runs a plugin from its folder in the Discord that Cinder is
+// in, rebuilds and reloads it when its files change, and shows its log and
+// its bus traffic (docs/plugins/devtools.md).
+//
+// It builds the plugin with calx and stages it in Cinder's cache, in
+// <cache>/dev/<plugin>/ (native/inspect_files.calx). Cinder, inside
+// Discord, watches that folder (native/inspect_dev.calx), starts the
+// plugin, and writes what the plugin logs and every job the bus gives it
+// back there, which this shows as it comes.
+
+import native.inspect_files.{built_name, dev_root}
+import std.env.{args}
+import std.fs.{Kind, absolute, copy, is_file, make_dir_all, metadata, read_part, read_text, rename, walk, write_text}
+import std.io.{flush}
+import std.json.{Json, parse}
+import std.process.{Command}
+import std.thread.{sleep}
+import std.time.{Timestamp}
+import std.toml
+
+const USAGE: str = "usage: cinder-dev FOLDER [--entry FILE] [--root DIR] [--once]\n       cinder-dev --stop NAME"
+/// How often it looks for changed files and new log and trace lines.
+const POLL_MS: u64 = 200
+/// The most characters of a payload a trace line shows.
+const SHOW: usize = 300
+
+struct Options {
+    folder: String
+    entry: String
+    root: String
+    once: bool
+}
+
+struct Plugin {
+    name: String
+    native: bool
+    manifest: String
+}
+
+/// A file it shows as it grows: where it's read up to.
+struct Tail {
+    path: String
+    at: u64
+}
+
+fn main() ! String {
+    let argv = args()
+    if argv.len() == 2 and argv[0] == "--stop" {
+        try stop(argv[1].copy())
+        return
+    }
+    let opts = try options(argv)
+    let plugin = try read_plugin(opts.folder.copy())
+    let root = dev_root() else fail "can't find Cinder's cache folder: set CINDER_CACHE"
+    let stage = "{root}/{plugin.name}"
+    try mkdir(stage.copy())
+    try touch("{stage}/alive")
+    var log = Tail { path: "{stage}/log", at: size_of("{stage}/log") }
+    var trace = Tail { path: "{stage}/trace", at: size_of("{stage}/trace") }
+    let built = try build(opts, plugin, stage.copy())
+    if opts.once {
+        if not built {
+            fail "the build failed"
+        }
+        return
+    }
+    println("watching {opts.folder}; Ctrl-C stops the plugin")
+    var stamp = stamp_of(opts.folder.copy())
+    var ticks: u64 = 0
+    loop {
+        unsafe { sleep(POLL_MS * 1000000) }
+        ticks += 1
+        if ticks % 5 == 0 {
+            try touch("{stage}/alive")
+        }
+        show_new(mut log, false)
+        show_new(mut trace, true)
+        let now = stamp_of(opts.folder.copy())
+        if now != stamp {
+            // Editors write in steps: build once it stops changing.
+            unsafe { sleep(150000000) }
+            stamp = stamp_of(opts.folder.copy())
+            println("")
+            println("changed, rebuilding")
+            _ = try build(opts, plugin, stage.copy())
+        }
+        // Shown at once even when the output goes to a file or a pipe.
+        flush()
+    }
+}
+
+fn options(argv: List<String>) -> Options ! String {
+    var opts = Options { folder: String(), entry: String(), root: String(), once: false }
+    var i: usize = 0
+    while i < argv.len() {
+        let a = argv[i].copy()
+        if a == "--once" {
+            opts.once = true
+        } else if (a == "--entry" or a == "--root") and i + 1 < argv.len() {
+            if a == "--entry" {
+                opts.entry = argv[i + 1].copy()
+            } else {
+                opts.root = argv[i + 1].copy()
+            }
+            i += 1
+        } else if a.starts_with("-") or not opts.folder.is_empty() {
+            fail USAGE
+        } else {
+            opts.folder = a
+        }
+        i += 1
+    }
+    if opts.folder.is_empty() {
+        fail USAGE
+    }
+    // Builds run inside the folder, so every path is made absolute first.
+    opts.folder = try full_path(opts.folder.copy())
+    if opts.entry.is_empty() {
+        opts.entry = "{opts.folder}/plugin.calx"
+    } else {
+        opts.entry = try full_path(opts.entry.copy())
+    }
+    if opts.root.is_empty() {
+        opts.root = opts.folder.copy()
+    } else {
+        opts.root = try full_path(opts.root.copy())
+    }
+    return opts
+}
+
+fn full_path(path: String) -> String ! String {
+    return match absolute(path.copy()) {
+        ok(p) => p,
+        err(e) => fail "{path}: {e}",
+    }
+}
+
+/// The plugin's name and tier, from plugin.toml (or manifest.toml) in its folder.
+fn read_plugin(folder: String) -> Plugin ! String {
+    var path = "{folder}/plugin.toml"
+    if not is_file(path.copy()) {
+        path = "{folder}/manifest.toml"
+    }
+    let text = match read_text(path.copy()) {
+        ok(some(t)) => t,
+        _ => fail "no plugin.toml or manifest.toml in {folder}",
+    }
+    let t = match toml.parse(text) {
+        ok(v) => v,
+        err(e) => fail "{path}: {e}",
+    }
+    let name = t.get("name")?.as_str() ?? String()
+    if not good_name(name) {
+        fail "{path}: `name` must be 1 to 64 letters, digits, `_` or `-`"
+    }
+    let trust = t.get("trust")?.as_str() ?? String()
+    return Plugin { name: name, native: trust == "native", manifest: path }
+}
+
+fn good_name(name: String) -> bool {
+    if name.is_empty() or name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte_at(i)
+        let fits = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 45
+        if not fits {
+            return false
+        }
+    }
+    return true
+}
+
+/// Builds the plugin, and when that works, puts it and its manifest in
+/// the stage and raises the generation, which makes Cinder reload it.
+/// Gives whether it built.
+fn build(opts: Options, plugin: Plugin, stage: String) -> bool ! String {
+    let file = built_name(plugin.native)
+    let fresh = "{stage}/{file}.new"
+    var argv: List<String> = ["build"]
+    if plugin.native {
+        argv.push("--cdylib")
+    } else {
+        argv.push("--target")
+        argv.push("wasm32")
+    }
+    argv.push("-o")
+    argv.push(fresh.copy())
+    argv.push(opts.entry.copy())
+    let started = unsafe { Timestamp.now() }.unix_ms
+    let out = match Command.new("calx").args(argv).dir(opts.root.copy()).output() {
+        ok(o) => o,
+        err(e) => fail "can't run calx: {e}",
+    }
+    if not out.status.success() {
+        print(out.text())
+        eprint(out.error_text())
+        println("{clock(unsafe { Timestamp.now() }.unix_ms)}  build failed; the last good build keeps running")
+        return false
+    }
+    try cp(plugin.manifest.copy(), "{stage}/manifest.toml.new")
+    try mv("{stage}/manifest.toml.new", "{stage}/manifest.toml")
+    try mv(fresh, "{stage}/{file}")
+    let before = match read_text("{stage}/generation") {
+        ok(some(t)) => u64.parse(t.trim().copy()) ?? 0,
+        _ => 0,
+    }
+    try put("{stage}/generation", "{before + 1}\n")
+    let took = unsafe { Timestamp.now() }.unix_ms - started
+    println("{clock(unsafe { Timestamp.now() }.unix_ms)}  built {plugin.name} in {took} ms (generation {before + 1}); Cinder reloads it within a second")
+    return true
+}
+
+/// Asks Cinder to stop a dev plugin now, rather than when cinder-dev has
+/// been gone a few seconds.
+fn stop(name: String) ! String {
+    if not good_name(name) {
+        fail USAGE
+    }
+    let root = dev_root() else fail "can't find Cinder's cache folder: set CINDER_CACHE"
+    let path = "{root}/{name}/generation"
+    if not is_file(path.copy()) {
+        fail "{name} isn't in dev mode"
+    }
+    try put(path, "0\n")
+    println("stopping {name}")
+}
+
+/// Something that changes when any file in the folder does: the paths,
+/// sizes and modified times, leaving out hidden folders, build/ and target/.
+fn stamp_of(folder: String) -> String {
+    let entries = match walk(folder.copy()) {
+        ok(v) => v,
+        err(_) => return String(),
+    }
+    var h: u64 = 1469598103934665603
+    for e in entries {
+        if e.kind != Kind.File or skipped(folder, e.path) {
+            continue
+        }
+        let m = match metadata(e.path.copy()) {
+            ok(m) => m,
+            err(_) => continue,
+        }
+        for i in 0..e.path.len() {
+            h = (h ^ u64(e.path.byte_at(i))) * 1099511628211
+        }
+        h = (h ^ m.size) * 1099511628211
+        h = (h ^ u64.wrap(m.modified.unix_ms)) * 1099511628211
+    }
+    return "{h}"
+}
+
+fn skipped(folder: String, path: String) -> bool {
+    let inner = path[folder.len()..].copy()
+    return inner.contains("/.") or inner.starts_with("/build/") or inner.starts_with("/target/")
+}
+
+/// Prints the lines added to `tail` since last time.
+fn show_new(tail: mut Tail, is_trace: bool) {
+    let size = size_of(tail.path.copy())
+    if size < tail.at {
+        // Cinder started the file again.
+        tail.at = 0
+    }
+    if size == tail.at {
+        return
+    }
+    let bytes = match read_part(tail.path.copy(), tail.at, usize.wrap(size - tail.at)) {
+        ok(b) => b,
+        err(_) => return,
+    }
+    // Only whole lines; the rest waits for its newline.
+    var end = bytes.len()
+    while end > 0 and bytes[end - 1] != 10 {
+        end -= 1
+    }
+    if end == 0 {
+        return
+    }
+    let text = String.from_utf8(bytes[0..end].copy()) ?? String()
+    tail.at += u64(end)
+    for line in text.lines() {
+        if is_trace {
+            println(trace_text(line.copy()))
+        } else {
+            println("  log  {line}")
+        }
+    }
+}
+
+/// A trace line as it's shown: when, what kind of job, its point, handler
+/// or capability, the answer and the time it took, then what went in and
+/// what came out.
+fn trace_text(line: String) -> String {
+    let v = match parse(line.copy()) {
+        ok(j) => j,
+        err(_) => return line.copy(),
+    }
+    let at = v.get("at")?.as_i64() ?? 0
+    let kind = v.get("kind")?.as_str() ?? "?"
+    let name = v.get("name")?.as_str() ?? "?"
+    let status = v.get("status")?.as_str() ?? "?"
+    let ms = v.get("ms")?.as_u64() ?? 0
+    var out = "{clock(at)}  {pad(kind, 10)} {name}  {status}"
+    if status != "sent" {
+        out.push_str(" in {ms} ms")
+    }
+    if let input = v.get("in") {
+        out.push_str("\n      in   {short(input)}")
+    }
+    if let output = v.get("out") {
+        out.push_str("\n      out  {short(output)}")
+    }
+    return out
+}
+
+fn short(v: Json) -> String {
+    let text = if let s = v.as_str() { s } else { "{v}" }
+    if text.len() <= SHOW {
+        return text
+    }
+    var cut = SHOW
+    while cut > 0 and (text.byte_at(cut) & 0xC0) == 0x80 {
+        cut -= 1
+    }
+    return "{text[0..cut]}... ({text.len()} bytes)"
+}
+
+fn pad(s: String, n: usize) -> String {
+    if s.len() >= n {
+        return s.copy()
+    }
+    return "{s}{" ".repeat(n - s.len())}"
+}
+
+/// `HH:MM:SS.mmm` in local time.
+fn clock(unix_ms: i64) -> String {
+    let t = Timestamp { unix_ms: unix_ms }
+    let ms = unix_ms % 1000
+    let pre = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+    return "{t.format("%H:%M:%S", unsafe { t.local_offset() })}.{pre}{ms}"
+}
+
+fn size_of(path: String) -> u64 {
+    return match metadata(path) {
+        ok(m) => m.size,
+        err(_) => 0,
+    }
+}
+
+fn touch(path: String) ! String {
+    try put(path, String())
+}
+
+fn put(path: String, text: String) ! String {
+    match write_text(path.copy(), text) {
+        ok => {},
+        err(e) => fail "{path}: {e}",
+    }
+}
+
+fn mkdir(path: String) ! String {
+    match make_dir_all(path.copy()) {
+        ok => {},
+        err(e) => fail "{path}: {e}",
+    }
+}
+
+fn cp(from: String, to: String) ! String {
+    match copy(from.copy(), to) {
+        ok => {},
+        err(e) => fail "{from}: {e}",
+    }
+}
+
+fn mv(from: String, to: String) ! String {
+    match rename(from.copy(), to) {
+        ok => {},
+        err(e) => fail "{from}: {e}",
+    }
+}

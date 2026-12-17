@@ -1,0 +1,177 @@
+module tests.plugin_action
+
+// Drives the debug cinder-core that `make test-plugins` builds in
+// build/plugin-test, with its config in a temporary folder.
+import std.env.{variable}
+import std.fs
+import std.process.{Command, Output, Stdio}
+
+const CORE: str = "build/plugin-test/cinder"
+const ID: str = "1593540240998400005"
+const CHANNEL: str = "175928847299117063"
+
+fn core(home: String, argv: List<String>) -> Output ! Error {
+    var cmd = Command.new(String(CORE)).args(argv).env_clear()
+    cmd = cmd.env("HOME", home.copy()).env("CINDER_CONFIG", "{home}/cinder")
+    cmd = cmd.env("PATH", variable("PATH") ?? "/usr/bin:/bin")
+    return try cmd.stdin(Stdio.Null).timeout(20000).output()
+}
+
+fn expect(out: Output, code: i32, stdout: String, stderr: String) ! Error {
+    if out.status.code != some(code) or out.text() != stdout or not out.error_text().contains(stderr) {
+        fail "expected {code} [{stdout}] [{stderr}], got {out.status} [{out.text()}] [{out.error_text()}]"
+    }
+}
+
+fn action(home: String, name: String, export: String, id: String, extra: String) -> Output ! Error {
+    return try core(home, ["action", name.copy(), export.copy(), id.copy(), extra.copy()])
+}
+
+const CASES: str = ##"
+abi = 2
+permissions = []
+[[menu]]
+target = "message"
+label = "Echo"
+export = "echo"
+[[menu]]
+target = "user"
+label = "Empty"
+export = "empty"
+[[menu]]
+target = "user"
+label = "Longest"
+export = "longest"
+[[menu]]
+target = "user"
+label = "Refuses"
+export = "refuses"
+[[menu]]
+target = "channel"
+label = "Traps"
+export = "traps"
+[[menu]]
+target = "channel"
+label = "Spins"
+export = "spins"
+[[menu]]
+target = "server"
+label = "Hoards"
+export = "hoards"
+[[menu]]
+target = "server"
+label = "Narrow"
+export = "narrow"
+"##
+
+const BROKEN: str = ##"
+abi = 2
+permissions = []
+[[menu]]
+target = "user"
+label = "Too long"
+export = "too_long"
+[[menu]]
+target = "user"
+label = "Invalid"
+export = "invalid_utf8"
+[[menu]]
+target = "user"
+label = "Outside"
+export = "out_of_bounds"
+"##
+
+fn fixture() -> String ! Error {
+    let home = try fs.temp_dir()
+    let plugins = "{home}/cinder/plugins"
+    try fs.make_dir_all(plugins)
+    try fs.copy("examples/relative_time.toml", "{plugins}/Relative.toml")
+    try fs.copy("build/relative_time.wasm", "{plugins}/Relative.wasm")
+    try fs.write_text("{plugins}/Cases.toml", String(CASES))
+    try fs.copy("build/menu_cases.wasm", "{plugins}/Cases.wasm")
+    try fs.write_text("{plugins}/Broken.toml", String(BROKEN))
+    try fs.copy("build/menu_cases.wasm", "{plugins}/Broken.wasm")
+    return home
+}
+
+@test
+fn enable_run_and_disable() ! Error {
+    let home = try fixture()
+    let time = "<t:1800000000:R>"
+    try expect(try action(home, "Relative", "relative_time", ID, "0"), 3, "", "Plugin Relative is disabled")
+    try expect(try core(home, ["--enable", "Relative"]), 0, "Enabled Relative\n", "")
+    assert((try fs.read_text("{home}/cinder/native.toml")) == some(String("[plugins]\nRelative = true\n")))
+    try expect(try action(home, "Relative", "relative_time", ID, "0"), 0, time, "")
+    try expect(try action(home, "Relative", "relative_time", ID, CHANNEL), 0, time, "")
+    try expect(try action(home, "Relative", "echo", ID, "0"), 3, "", "declares no menu item for echo")
+    let listed = (try core(home, ["--list"])).text()
+    assert(listed.contains(##"{"name":"Relative","abi":2,"enabled":true,"problem":null,"menu":[{"target":"message""##))
+    assert(listed.contains(##"{"name":"Cinder","abi":1,"enabled":true"##))
+    assert(listed.contains(##"{"name":"Broken","abi":2,"enabled":false"##))
+    try expect(try core(home, ["--disable", "Relative"]), 0, "Disabled Relative\n", "")
+    try expect(try action(home, "Relative", "relative_time", ID, "0"), 3, "", "Plugin Relative is disabled")
+    try expect(try core(home, ["--disable", "Relative"]), 1, "", "Plugin is not enabled: Relative")
+    try fs.remove_dir_all(home)
+}
+
+@test
+fn enable_refuses_broken_plugins() ! Error {
+    let home = try fixture()
+    try expect(try core(home, ["--enable", "Broken"]), 1, "", "")
+    try expect(try core(home, ["--enable", "Cases"]), 1, "", "")
+    assert(not fs.exists("{home}/cinder/native.toml"))
+    try fs.write("{home}/cinder/plugins/Relative.wasm", [0u8, 97, 115, 109, 1, 0, 0, 0])
+    try expect(try core(home, ["--enable", "Relative"]), 1, "", "expected relative_time(i64, i64) -> i64")
+    assert(not fs.exists("{home}/cinder/native.toml"))
+    try fs.remove_dir_all(home)
+}
+
+@test
+fn checks_arguments_before_running() ! Error {
+    let home = try fixture()
+    try fs.write_text("{home}/cinder/native.toml", "[plugins]\nRelative = true\nCinder = true\nMissing = true\n")
+    try expect(try core(home, ["action", "Relative", "relative_time", ID]), 2, "", "usage: cinder action")
+    for (name, export, id, extra) in [
+        ("../Relative", "relative_time", ID, "0"),
+        ("Relative", "relative-time", ID, "0"),
+        ("Relative", "relative_time", "0", "0"),
+        ("Relative", "relative_time", "01", "0"),
+        ("Relative", "relative_time", ID, "-1"),
+        ("Relative", "relative_time", "9223372036854775808", "0"),
+    ] {
+        try expect(try action(home, String(name), String(export), String(id), String(extra)), 2, "", "")
+    }
+    try expect(try action(home, "Cinder", "relative_time", ID, "0"), 3, "", "Plugin Cinder is unavailable")
+    try expect(try action(home, "Missing", "relative_time", ID, "0"), 3, "", "Plugin Missing is unavailable")
+    try fs.write_text("{home}/cinder/plugins/Relative.toml", "abi = 2\npermissions = ['network']\n[[menu]]\ntarget = 'user'\nlabel = 'x'\nexport = 'relative_time'\n")
+    try expect(try action(home, "Relative", "relative_time", ID, "0"), 3, "", "must request no permissions")
+    try fs.remove_dir_all(home)
+}
+
+@test
+fn reports_bad_output() ! Error {
+    let home = try fixture()
+    try fs.write_text("{home}/cinder/native.toml", "[plugins]\nCases = true\nBroken = true\n")
+    try expect(try action(home, "Cases", "echo", "123", "456"), 0, "123 456", "")
+    try expect(try action(home, "Cases", "empty", ID, "0"), 0, "", "")
+    var longest = String("é")
+    while longest.len() < 4096 {
+        longest = "{longest}{longest}"
+    }
+    try expect(try action(home, "Cases", "longest", ID, "0"), 0, longest, "")
+    for (name, export, reason) in [
+        ("Cases", "refuses", "Plugin Cases failed: plugin reported a failure"),
+        ("Cases", "traps", "Plugin Cases failed: plugin trapped"),
+        ("Cases", "spins", "Plugin Cases failed: plugin exhausted fuel"),
+        ("Cases", "hoards", "Plugin Cases failed: plugin trapped"),
+        ("Cases", "narrow", "Plugin Cases failed: expected narrow(i64, i64) -> i64"),
+        ("Broken", "too_long", "Plugin Broken failed: plugin returned text outside its memory or over 4096 bytes"),
+        ("Broken", "out_of_bounds", "Plugin Broken failed: plugin returned text outside its memory or over 4096 bytes"),
+        ("Broken", "invalid_utf8", "Plugin Broken failed: plugin returned invalid UTF-8"),
+    ] {
+        try expect(try action(home, String(name), String(export), ID, "0"), 4, "", String(reason))
+    }
+    try fs.write("{home}/cinder/plugins/Cases.wasm", [0u8, 1, 2, 3])
+    try expect(try action(home, "Cases", "echo", ID, "0"), 4, "", "invalid WebAssembly module")
+    try fs.remove_dir_all(home)
+}

@@ -1,0 +1,790 @@
+import manifest.{MANIFEST_LIMIT, abi, bounded_read, check_manifest, load_plugin, load_v3, snowflake, valid_export, valid_name}
+import native.config.{plugin_on, set_plugin}
+import native.host_perms
+import native.theme_file.{plugin_theme, theme_only}
+import sdk.{TEXT_LIMIT}
+import std.env.{os, variable}
+import std.fs
+import std.io.{Lines, flush}
+import std.json.{json}
+import std.process.{Command, Output, Stdio}
+import std.regex.{Regex}
+import std.term.{cooked, raw}
+import std.time.{Timestamp}
+import std.toml.{toml}
+
+@toml
+struct Settings {
+    accents: List<String>?
+}
+
+@json
+struct Accent {
+    name: String
+    light: String
+    dark: String
+}
+
+@json
+struct Failure {
+    name: String
+    reason: String
+}
+
+@json
+struct Catalog {
+    accents: List<Accent>
+    failures: List<Failure>
+}
+
+@json
+struct Item {
+    target: String
+    label: String
+    export: String
+}
+
+/// A permission an ABI 3 plugin asks for, as `host.plugins` gives it.
+@json
+struct Asked {
+    name: String
+    description: String
+    /// `low`, `medium` or `high`.
+    risk: String
+}
+
+@json
+struct Entry {
+    name: String
+    /// 1 for an accent plugin, 2 for a menu plugin, 3 for one the plugin
+    /// host runs inside Discord.
+    abi: u32
+    enabled: bool
+    problem: String?
+    menu: List<Item>
+    /// ABI 3 with a valid manifest: what it asks for, `native.code` first
+    /// for a native one, and the hosts `network.fetch` may reach.
+    permissions: List<Asked>?
+    hosts: List<String>?
+}
+
+@json
+struct Inventory {
+    plugins: List<Entry>
+}
+
+struct Files {
+    manifest: String
+    wasm: String
+}
+
+const NAME: str = #"[A-Za-z0-9][A-Za-z0-9_-]{0,31}"#
+const MAX_PLUGINS: usize = 12
+
+fn files(dir: String, name: String) -> Files ! Error {
+    if name == "Cinder" {
+        return Files { manifest: "examples/cinder_accent.toml", wasm: "build/cinder_accent.wasm" }
+    }
+    let base = "{dir}/plugins/{name}"
+    if not fs.is_file("{base}.toml") or not fs.is_file("{base}.wasm") {
+        fail "Missing .toml or .wasm for {name}"
+    }
+    return Files { manifest: "{base}.toml", wasm: "{base}.wasm" }
+}
+
+fn inspect(dir: String, name: String) ! Error {
+    let paths = try files(dir, name)
+    try check_manifest(paths.manifest)
+}
+
+/// The ABI plugin `name`'s manifest asks for, or 0 when it has none.
+fn abi_of(dir: String, name: String) -> u32 {
+    if name == "Cinder" or not valid_name(name) {
+        return 0
+    }
+    let bytes = match bounded_read("{dir}/plugins/{name}.toml", MANIFEST_LIMIT) {
+        ok(b) => b,
+        err(_) => return 0,
+    }
+    let text = String.from_utf8(bytes) else return 0
+    return match abi(text) {
+        ok(n) => n,
+        err(_) => 0,
+    }
+}
+
+/// Whether plugin `name`'s manifest asks for ABI 2, which makes it a menu plugin.
+fn menu_plugin(dir: String, name: String) -> bool {
+    return abi_of(dir, name) == 2
+}
+
+/// The file an ABI 3 plugin runs from: its module, or for `trust = "native"`
+/// the library built for this system.
+fn module_file(dir: String, name: String, trust: String) -> String {
+    let base = "{dir}/plugins/{name}"
+    if trust != "native" {
+        return "{base}.wasm"
+    }
+    let sys = os()
+    return if sys == "windows" { "{base}.dll" } else if sys == "macos" { "{base}.dylib" } else { "{base}.so" }
+}
+
+/// Why the ABI 3 plugin `name` can't run, or none.
+fn hosted_problem(dir: String, name: String) -> String? {
+    let m = match load_v3(dir.copy(), name.copy()) {
+        ok(v) => v,
+        err(reason) => return some("{reason}"),
+    }
+    // A theme plugin has no module: native/theme.calx applies it.
+    if m.trust == "wasm" and theme_only(dir.copy(), name.copy()) {
+        return match plugin_theme(dir, name) {
+            ok(_) => none,
+            err(why) => some(why),
+        }
+    }
+    let binary = module_file(dir, name, m.trust)
+    if not fs.is_file(binary) {
+        return some("Missing {binary}")
+    }
+    return none
+}
+
+/// An ABI 3 plugin's entry, with what it asks for when its manifest is valid.
+fn hosted_entry(dir: String, name: String) -> Entry {
+    var entry = Entry { name: name.copy(), abi: 3, enabled: plugin_on(name), problem: hosted_problem(dir, name), menu: [], permissions: none, hosts: none }
+    if let ok(m) = load_v3(dir.copy(), name.copy()) {
+        entry.permissions = some(host_perms.asked(m.permissions, m.trust == "native", []).map(|p| Asked { name: p.name.copy(), description: p.description.copy(), risk: host_perms.risk_name(p.risk) }))
+        entry.hosts = some(m.hosts.copy())
+    }
+    return entry
+}
+
+fn menu_entry(dir: String, name: String) -> Entry {
+    var entry = Entry { name: name.copy(), abi: 2, enabled: plugin_on(name), problem: none, menu: [], permissions: none, hosts: none }
+    match load_plugin(dir, name) {
+        ok(plugin) => {
+            for m in plugin.menus {
+                entry.menu.push(Item { target: m.target.copy(), label: m.label.copy(), export: m.export.copy() })
+            }
+        },
+        err(reason) => entry.problem = some("{reason}"),
+    }
+    return entry
+}
+
+fn inventory(dir: String, enabled: List<String>) -> Inventory ! Error {
+    var names = enabled.copy()
+    if not names.contains("Cinder") {
+        names.push("Cinder")
+    }
+    let folder = "{dir}/plugins"
+    if fs.is_dir(folder) {
+        var valid = try Regex.new(NAME)
+        for file in try fs.list(folder) {
+            if file.ends_with(".wasm") or file.ends_with(".toml") {
+                let name = file[..file.len() - 5]
+                if valid.full_match(name) != none and not names.contains(name) {
+                    names.push(name.copy())
+                }
+            }
+        }
+    }
+    names.sort()
+    var entries = List<Entry>()
+    for name in names {
+        if abi_of(dir, name) == 3 {
+            entries.push(hosted_entry(dir, name))
+            continue
+        }
+        if menu_plugin(dir, name) and not enabled.contains(name) {
+            entries.push(menu_entry(dir, name))
+            continue
+        }
+        let problem: String? = match inspect(dir, name) {
+            ok => none,
+            err(reason) => some("{reason}"),
+        }
+        entries.push(Entry { name: name.copy(), abi: 1, enabled: enabled.contains(name), problem: problem, menu: [], permissions: none, hosts: none })
+    }
+    return Inventory { plugins: entries }
+}
+
+fn allowed(text: String) -> List<String> ! Error {
+    let settings = try Settings.from_toml_text(text)
+    let defaults: List<String> = ["Cinder"]
+    let names = settings.accents ?? defaults
+    if names.len() > MAX_PLUGINS {
+        fail "At most {MAX_PLUGINS} accent plugins"
+    }
+    var valid = try Regex.new(NAME)
+    for (i, name) in names.enumerate() {
+        if valid.full_match(name) == none or names[..i].contains(name) {
+            fail "Invalid or duplicate accent plugin name"
+        }
+    }
+    return names
+}
+
+const WORKER_MEMORY: u64 = 512 * 1024 * 1024
+
+fn limited(command: List<String>, timeout: u64, memory: u64) -> Output ! Error {
+    let lib = variable("CINDER_LIB") ?? "{try fs.current_dir()}/build"
+    let cmd = Command.new("prlimit").args(["--as={memory}", "--core=0", "--"]).args(command)
+    return try cmd.env("LD_LIBRARY_PATH", lib).stdin(Stdio.Null).timeout(timeout).output()
+}
+
+/// Runs menu export `export` of a plugin in the bundled runner under `root`,
+/// with the same limits as accent plugins and an empty environment.
+fn menu_worker(root: String, base: String, export: String, id: String, extra: String) -> String ! Error {
+    let lib = variable("CINDER_LIB") ?? "{root}/build"
+    let runner = "{root}/build/runner"
+    let command: List<String> = [runner, "--action", "{base}.toml", "{base}.wasm", export.copy(), id.copy(), extra.copy()]
+    let cmd = Command.new("prlimit").args(["--as={WORKER_MEMORY}", "--core=0", "--"]).args(command).env_clear()
+    let result = try cmd.env("LD_LIBRARY_PATH", lib).stdin(Stdio.Null).timeout(2000).output()
+    if result.status.timed_out {
+        fail "Plugin timed out"
+    }
+    if not result.status.success() {
+        let detail = result.error_text().trim()
+        if detail.starts_with("error: ") {
+            fail detail.trim_prefix("error: ").copy()
+        }
+        fail "Plugin worker failed"
+    }
+    let text = String.from_utf8(result.stdout.copy()) else fail "Invalid plugin output"
+    if text.len() > TEXT_LIMIT {
+        fail "Invalid plugin output"
+    }
+    return text
+}
+
+// Test IDs for the dry run before a menu plugin is enabled.
+const TEST_ID: str = "1593540240998400005"
+const TEST_CHANNEL: str = "175928847299117063"
+
+/// Runs each export menu plugin `name` declares once with test IDs.
+fn try_menu_plugin(root: String, dir: String, name: String) ! Error {
+    let plugin = try load_plugin(dir, name)
+    var tried: List<(String, bool)> = []
+    for entry in plugin.menus {
+        let message = entry.target == "message"
+        if tried.contains((entry.export.copy(), message)) {
+            continue
+        }
+        let extra = if message { TEST_CHANNEL } else { "0" }
+        _ = try menu_worker(root, "{dir}/plugins/{name}", entry.export, String(TEST_ID), String(extra))
+        tried.push((entry.export.copy(), message))
+    }
+}
+
+fn worker(manifest: String, wasm: String, light: bool) -> String ! Error {
+    let grant = if light { "--grant-light" } else { "--grant-dark" }
+    let result = try limited(["./build/runner", manifest.copy(), wasm.copy(), String(grant)], 2000, WORKER_MEMORY)
+    if result.status.timed_out {
+        fail "Plugin timed out"
+    }
+    if not result.status.success() {
+        let detail = result.error_text().trim()
+        if detail.starts_with("error: ") {
+            fail detail.trim_prefix("error: ").copy()
+        }
+        fail "Plugin worker failed"
+    }
+    let color = result.text().trim()
+    var rgb = try Regex.new(##"#[0-9A-F]{6}"##)
+    if rgb.full_match(color) == none {
+        fail "Invalid plugin output"
+    }
+    return color.copy()
+}
+
+fn evaluate_one(dir: String, name: String) -> Accent ! Error {
+    let paths = try files(dir, name)
+    return Accent {
+        name: name.copy(),
+        light: try worker(paths.manifest, paths.wasm, true),
+        dark: try worker(paths.manifest, paths.wasm, false),
+    }
+}
+
+fn evaluate(text: String, dir: String) -> Catalog ! Error {
+    var catalog = Catalog { accents: [], failures: [] }
+    for name in try allowed(text) {
+        match evaluate_one(dir, name) {
+            ok(accent) => catalog.accents.push(accent),
+            err(reason) => catalog.failures.push(Failure { name: name.copy(), reason: "{reason}" }),
+        }
+    }
+    return catalog
+}
+
+fn load(dir: String) -> String ! Error {
+    let path = "{dir}/settings.toml"
+    let kind = try fs.kind(path) else return String()
+    if kind != fs.Kind.File and kind != fs.Kind.Link {
+        fail "Expected a regular settings.toml file"
+    }
+    let text = try fs.read_text(path) else fail "settings.toml must be UTF-8"
+    return text
+}
+
+fn edit(text: String, names: List<String>) -> String ! Error {
+    let line = Settings { accents: some(names.copy()) }.to_toml_text()
+    let old = try Settings.from_toml_text(text)
+    if old.accents == none {
+        return "{line.trim_end()}\n{text}"
+    }
+    // Only replace a plain array. Keep comments, other tables and user formatting intact.
+    var assignment = try Regex.new(##"(?m)^[ \t]*accents[ \t]*=[ \t]*\[[^#\]]*\]"##)
+    let next = assignment.replace(text, line.trim_end())
+    if (try allowed(next)) != names {
+        fail "Edit the accents array in settings.toml manually to preserve its formatting"
+    }
+    return next
+}
+
+fn save(dir: String, text: String) ! Error {
+    let path = "{dir}/settings.toml"
+    if let kind = try fs.kind(path) {
+        if kind != fs.Kind.File {
+            fail "Refusing to replace a non-regular settings.toml"
+        }
+    }
+    let now = unsafe { Timestamp.now() }
+    let pending = "{dir}/.settings-{now.unix_ms}.tmp"
+    let file = try fs.create_new(pending, 0o600)
+    if let err(reason) = file.write_parts([(0u64, text.to_bytes())], true) {
+        try file.close()
+        try fs.remove_file(pending)
+        fail reason
+    }
+    try file.close()
+    if let err(reason) = fs.rename_synced(pending, path) {
+        if fs.exists(pending) {
+            try fs.remove_file(pending)
+        }
+        fail reason
+    }
+}
+
+fn change(dir: String, name: String, enable: bool) ! Error {
+    var valid = try Regex.new(NAME)
+    if valid.full_match(name) == none {
+        fail "Invalid plugin name"
+    }
+    let text = try load(dir)
+    var names = try allowed(text)
+    let index = names.position(|item| item == name)
+    if enable {
+        if index == none and names.len() == MAX_PLUGINS {
+            fail "At most {MAX_PLUGINS} accent plugins"
+        }
+        _ = try evaluate_one(dir, name)
+        if index != none {
+            return
+        }
+        names.push(name.copy())
+    } else {
+        let pos = index else fail "Plugin is not enabled: {name}"
+        _ = names.remove(pos)
+    }
+    let next = try edit(text, names)
+    if (try load(dir)) != text {
+        fail "Settings changed while validating the plugin. Retry the command."
+    }
+    try save(dir, next)
+}
+
+/// Cinder's config folder: CINDER_CONFIG when it's absolute, else the XDG
+/// config folder, as native/config.calx finds it inside Discord.
+pub fn config_dir(home: String) -> String {
+    let chosen = variable("CINDER_CONFIG") ?? String()
+    if chosen.starts_with("/") {
+        return chosen
+    }
+    let base = variable("XDG_CONFIG_HOME") ?? String()
+    return if base.starts_with("/") { "{base}/cinder" } else { "{home}/.config/cinder" }
+}
+
+// native/config.calx takes CINDER_CONFIG as it is, so a relative one would
+// name a different folder there than here.
+fn check_config_env() ! Error {
+    if let chosen = variable("CINDER_CONFIG") {
+        if not chosen.starts_with("/") {
+            fail "CINDER_CONFIG must be an absolute path"
+        }
+    }
+}
+
+pub fn accent_catalog(dir: String) -> String ! Error {
+    let catalog = try evaluate(try load(dir), dir)
+    if not catalog.failures.is_empty() {
+        let failed = catalog.failures[0].copy()
+        fail "Cannot package {failed.name}: {failed.reason}. Check ./cinder --plugins."
+    }
+    return catalog.to_json_text()
+}
+
+fn set_accent(dir: String, name: String, enable: bool) ! Error {
+    try fs.make_dir_all(dir)
+    let lock = try fs.try_lock("{dir}/.settings.lock", []) else fail "Settings are being edited"
+    if let err(reason) = change(dir, name, enable) {
+        try lock.release()
+        fail reason
+    }
+    try lock.release()
+}
+
+/// Asks in a terminal whether to go ahead after `question`: none without one.
+fn ask_terminal(question: String) -> bool? {
+    if not raw() {
+        return none
+    }
+    cooked()
+    println(question)
+    print("Turn it on? [y/N] ")
+    flush()
+    var input = Lines()
+    let answer = (input.next() ?? String()).trim().to_lower_root()
+    return some(answer == "y" or answer == "yes")
+}
+
+/// Why `cinder --enable` left plugin `name` off without a terminal to ask in.
+fn unasked(name: String, native: bool, permissions: List<String>) -> String {
+    if native {
+        return "{name} is a native plugin with full access to your account and computer. Run `cinder --enable {name} --trust-native` to turn it on."
+    }
+    return "{name} asks for permissions ({permissions.join(", ")}). Run `cinder --enable {name} --grant-permissions` to turn it on with them."
+}
+
+/// Checks that the ABI 3 plugin `name` can go on, and that it may have what
+/// it asks for: `ask` shows that and gives the answer, or none without a
+/// terminal. A `trust = "native"` one needs a yes or `trusted`
+/// (`--trust-native`), since nothing limits what its code does. A sandboxed
+/// one with permissions needs a yes or `granted` (`--grant-permissions`).
+fn hosted_ready(dir: String, name: String, trusted: bool, granted: bool, ask: fn(String) -> bool?) ! Error {
+    let m = match load_v3(dir.copy(), name.copy()) {
+        ok(v) => v,
+        err(reason) => fail "Plugin {name} is invalid: {reason}",
+    }
+    // Only for trust = "wasm": a native one still has to pass the module
+    // check, or a library added later would run without anyone agreeing
+    // to it.
+    if m.trust == "wasm" and theme_only(dir.copy(), name.copy()) {
+        if let err(why) = plugin_theme(dir.copy(), name.copy()) {
+            fail "Plugin {name} is invalid: {why}"
+        }
+    } else {
+        let binary = module_file(dir.copy(), name.copy(), m.trust.copy())
+        if not fs.is_file(binary) {
+            fail "Missing {binary}"
+        }
+    }
+    let native = m.trust == "native"
+    let asks = host_perms.asked(m.permissions, native, [])
+    if asks.is_empty() or (native and trusted) or (not native and granted) {
+        return
+    }
+    var question = if native { "{name} is a native plugin. Turning it on lets it:" } else { "Turning {name} on lets it:" }
+    for p in asks {
+        question = "{question}\n  {host_perms.said(p, m.hosts)}"
+    }
+    let agreed = ask(question) else fail unasked(name, native, m.permissions)
+    if not agreed {
+        fail "Left {name} off"
+    }
+}
+
+/// Accent plugins go in settings.toml's `accents`, menu plugins and ABI 3
+/// plugins in native.toml's `[plugins]`, where Discord reads them.
+fn set_enabled(root: String, dir: String, name: String, enable: bool, flag: String) ! Error {
+    if not valid_name(name) {
+        fail "Invalid plugin name"
+    }
+    if enable {
+        if abi_of(dir, name) == 3 {
+            try hosted_ready(dir, name, flag == "--trust-native", flag == "--grant-permissions", ask_terminal)
+            try set_plugin(name, true)
+        } else if menu_plugin(dir, name) {
+            try try_menu_plugin(root, dir, name)
+            try set_plugin(name, true)
+        } else {
+            try set_accent(dir, name, true)
+        }
+        return
+    }
+    let accent = (try allowed(try load(dir))).contains(name)
+    let menu = name != "Cinder" and plugin_on(name)
+    if not accent and not menu {
+        fail "Plugin is not enabled: {name}"
+    }
+    if accent {
+        try set_accent(dir, name, false)
+    }
+    if menu {
+        try set_plugin(name, false)
+    }
+}
+
+/// Exit statuses of `cinder action`.
+pub const ACTION_USAGE: u8 = 2
+pub const ACTION_REFUSED: u8 = 3
+pub const ACTION_FAILED: u8 = 4
+
+/// Finds the plugin files for `action`, refusing anything Discord shouldn't run.
+fn menu_target(home: String, name: String, export: String) -> String ! Error {
+    try check_config_env()
+    let dir = config_dir(home)
+    if not dir.starts_with("/") {
+        fail "Cannot find Cinder's config folder"
+    }
+    let plugin = match load_plugin(dir, name) {
+        ok(p) => p,
+        err(reason) => fail "Plugin {name} is unavailable: {reason}",
+    }
+    if not plugin_on(name) {
+        fail "Plugin {name} is disabled"
+    }
+    if not plugin.menus.any(|entry| entry.export == export) {
+        fail "Plugin {name} declares no menu item for {export}"
+    }
+    return "{dir}/plugins/{name}"
+}
+
+/// `cinder action NAME EXPORT ID EXTRA`: runs one menu export of an
+/// enabled plugin and prints its text exactly. Gives the exit status, after
+/// printing a short reason to standard error on failure.
+pub fn menu_action(root: String, home: String, argv: List<String>) -> u8 {
+    if argv.len() != 5 or not valid_name(argv[1]) or not valid_export(argv[2]) {
+        eprintln("usage: cinder action NAME EXPORT ID EXTRA")
+        return ACTION_USAGE
+    }
+    if let err(_) = snowflake(argv[3], false) {
+        eprintln("Invalid Discord ID: {argv[3]}")
+        return ACTION_USAGE
+    }
+    if let err(_) = snowflake(argv[4], true) {
+        eprintln("Invalid Discord ID: {argv[4]}")
+        return ACTION_USAGE
+    }
+    let base = match menu_target(home, argv[1], argv[2]) {
+        ok(b) => b,
+        err(reason) => {
+            eprintln("{reason}")
+            return ACTION_REFUSED
+        },
+    }
+    return match menu_worker(root, base, argv[2], argv[3], argv[4]) {
+        ok(text) => {
+            print(text)
+            0
+        },
+        err(reason) => {
+            eprintln("Plugin {argv[1]} failed: {reason}")
+            ACTION_FAILED
+        },
+    }
+}
+
+pub fn plugins(home: String, argv: List<String>) ! Error {
+    try check_config_env()
+    let dir = config_dir(home)
+    if argv[0] == "--list" {
+        let result = try inventory(dir, try allowed(try load(dir)))
+        println(result.to_json_text())
+    } else if argv[0] == "--plugins" {
+        let result = try evaluate(try load(dir), dir)
+        println(result.to_json_text())
+        if not result.failures.is_empty() {
+            fail "One or more plugins failed"
+        }
+    } else {
+        // `--trust-native` or `--grant-permissions`, which core.calx checked.
+        let flag = if argv.len() == 3 { argv[2].copy() } else { String() }
+        try set_enabled(try fs.current_dir(), dir, argv[1], argv[0] == "--enable", flag)
+        let state = if argv[0] == "--enable" { "Enabled" } else { "Disabled" }
+        println("{state} {argv[1]}")
+    }
+}
+
+@test
+fn enable_disable_and_recover() ! Error {
+    let dir = try fs.temp_dir()
+    let folder = "{dir}/plugins"
+    try fs.make_dir(folder)
+    let original = "# local\naccents = [] # explicit\n[other]\nkeep = 42\n"
+    try fs.write_text("{dir}/settings.toml", original)
+    try fs.copy("examples/cinder_accent.toml", "{folder}/Sample.toml")
+    try fs.copy("build/cinder_accent.wasm", "{folder}/Sample.wasm")
+    try fs.copy("build/limits.wasm", "{folder}/Broken.wasm")
+    try fs.copy("examples/cinder_accent.toml", "{folder}/Broken.toml")
+    let found = try inventory(dir, [])
+    assert(found.plugins.len() == 3)
+    assert(found.plugins[0].name == "Broken" and found.plugins[0].problem == none)
+    if let ok = change(dir, "Broken", true) {
+        fail "Persisted a plugin that traps"
+    }
+    assert(try load(dir) == original)
+    try change(dir, "Sample", true)
+    let saved = try load(dir)
+    assert(try allowed(saved) == ["Sample"])
+    assert(saved.ends_with(" # explicit\n[other]\nkeep = 42\n"))
+    try fs.remove_file("{folder}/Sample.wasm")
+    if let ok = change(dir, "Sample", true) {
+        fail "Reported a missing plugin as working"
+    }
+    try change(dir, "Cinder", true)
+    let partial = try evaluate(try load(dir), dir)
+    assert(partial.failures.len() == 1 and partial.failures[0].name == "Sample")
+    assert(partial.accents.len() == 1 and partial.accents[0].name == "Cinder")
+    try change(dir, "Sample", false)
+    assert(try allowed(try load(dir)) == ["Cinder"])
+    try fs.remove_dir_all(dir)
+}
+
+fn say_yes(question: String) -> bool? {
+    return some(question.contains("(native.code, high risk)"))
+}
+
+/// Yes only to the exact question a sandboxed plugin named Reader gets.
+fn say_yes_to_reader(question: String) -> bool? {
+    let lines = question.split("\n")
+    return some(lines.len() == 3 and lines[0] == "Turning Reader on lets it:" and lines[1] == "  Connect to the websites its manifest lists: api.example.com (network.fetch, high risk)" and lines[2] == "  Add buttons, menu items and panels to Discord (ui.mount, low risk)")
+}
+
+fn say_no(_: String) -> bool? {
+    return some(false)
+}
+
+fn no_terminal(_: String) -> bool? {
+    return none
+}
+
+// Stops short of set_plugin, which would write the real native.toml.
+@test
+fn hosted_plugins() ! Error {
+    let dir = try fs.temp_dir()
+    let folder = "{dir}/plugins"
+    try fs.make_dir(folder)
+    let head = "version = '1.0.0'\nauthors = ['x']\nabi = 3\n"
+    try fs.write_text("{folder}/Box.toml", "name = 'Box'\n{head}")
+    try fs.write_text("{folder}/Deep.toml", "name = 'Deep'\n{head}trust = 'native'\n")
+    try fs.write_text("{folder}/Loud.toml", "name = 'Loud'\n{head}permissions = ['native.code']\n")
+    if let ok = hosted_ready(dir, "Box", false, false, no_terminal) {
+        fail "Turned on a plugin without its module"
+    }
+    try fs.write_text("{folder}/Box.wasm", "")
+    // No permissions, so nothing to ask.
+    try hosted_ready(dir, "Box", false, false, no_terminal)
+    try fs.write_text(module_file(dir, "Deep", "native"), "")
+    try hosted_ready(dir, "Deep", true, false, no_terminal)
+    try hosted_ready(dir, "Deep", false, false, say_yes)
+    if let ok = hosted_ready(dir, "Deep", false, false, say_no) {
+        fail "Turned on a native plugin after a no"
+    }
+    match hosted_ready(dir, "Deep", false, true, no_terminal) {
+        ok => fail "Turned on a native plugin without asking",
+        err(reason) => assert("{reason}".contains("--trust-native")),
+    }
+    if let ok = hosted_ready(dir, "Loud", false, false, no_terminal) {
+        fail "Accepted native.code in permissions"
+    }
+    // A sandboxed plugin with permissions shows each one and asks.
+    try fs.write_text("{folder}/Reader.toml", "name = 'Reader'\n{head}permissions = ['network.fetch', 'ui.mount']\nhosts = ['api.example.com']\n")
+    try fs.write_text("{folder}/Reader.wasm", "")
+    try hosted_ready(dir, "Reader", false, false, say_yes_to_reader)
+    try hosted_ready(dir, "Reader", false, true, no_terminal)
+    if let ok = hosted_ready(dir, "Reader", false, false, say_no) {
+        fail "Turned on a plugin with permissions after a no"
+    }
+    match hosted_ready(dir, "Reader", true, false, no_terminal) {
+        ok => fail "Turned on a plugin with permissions without asking",
+        err(reason) => assert("{reason}".contains("(network.fetch, ui.mount)") and "{reason}".contains("--grant-permissions")),
+    }
+    // Theme plugins: a theme.toml and no module.
+    let theme = "[colors]\nbackground-brand = '#e8743b'\n"
+    try fs.write_text("{folder}/Tide.toml", "name = 'Tide'\n{head}permissions = ['theme.change']\n")
+    try fs.write_text("{folder}/Bare.toml", "name = 'Bare'\n{head}")
+    try fs.write_text("{folder}/Root.toml", "name = 'Root'\n{head}trust = 'native'\npermissions = ['theme.change']\n")
+    for t in ["Tide", "Bare", "Root"] {
+        try fs.make_dir("{folder}/{t}")
+        try fs.write_text("{folder}/{t}/theme.toml", theme)
+    }
+    try hosted_ready(dir, "Tide", false, true, no_terminal)
+    if let ok = hosted_ready(dir, "Tide", false, false, no_terminal) {
+        fail "Turned on a theme with theme.change without asking"
+    }
+    if let ok = hosted_ready(dir, "Bare", false, true, no_terminal) {
+        fail "Turned on a theme without theme.change"
+    }
+    if let ok = hosted_ready(dir, "Root", true, false, no_terminal) {
+        fail "Turned on a native plugin without its library"
+    }
+    let found = try inventory(dir, [])
+    let box = found.plugins.find(|e| e.name == "Box") else fail "Box isn't listed"
+    let loud = found.plugins.find(|e| e.name == "Loud") else fail "Loud isn't listed"
+    let tide = found.plugins.find(|e| e.name == "Tide") else fail "Tide isn't listed"
+    let bare = found.plugins.find(|e| e.name == "Bare") else fail "Bare isn't listed"
+    let deep = found.plugins.find(|e| e.name == "Deep") else fail "Deep isn't listed"
+    assert(box.abi == 3 and box.problem == none)
+    assert(loud.abi == 3 and loud.problem != none)
+    assert(tide.abi == 3 and tide.problem == none)
+    assert(bare.problem != none)
+    // --list gives what each valid ABI 3 manifest asks for.
+    let none_asked = box.permissions else fail "Box has no permissions list"
+    assert(none_asked.is_empty())
+    if let _ = loud.permissions {
+        fail "Listed permissions from an invalid manifest"
+    }
+    let deep_asks = deep.permissions else fail "Deep has no permissions list"
+    assert(deep_asks.len() == 1 and deep_asks[0].name == "native.code" and deep_asks[0].risk == "high")
+    let accent = found.plugins.find(|e| e.name == "Cinder") else fail "Cinder isn't listed"
+    if let _ = accent.hosts {
+        fail "Listed hosts for an accent plugin"
+    }
+    let text = found.to_json_text()
+    assert(text.contains(##""problem":null,"menu":[],"permissions":[{"name":"network.fetch","description":"Connect to the websites its manifest lists","risk":"high"},{"name":"ui.mount","description":"Add buttons, menu items and panels to Discord","risk":"low"}],"hosts":["api.example.com"]}"##))
+    assert(text.contains(##""permissions":null,"hosts":null}"##))
+    try fs.remove_dir_all(dir)
+}
+
+@test
+fn settings_keep_unrelated_fields() ! Error {
+    let old = "light = true\n[extra]\naccents = ['Local']\n"
+    let next = try edit(old, [])
+    assert(next.ends_with(old))
+    assert((try allowed(next)).is_empty())
+    if let ok(_) = edit("accents = [\n# note\n'Cinder']\n", []) {
+        fail "Replaced a commented array"
+    }
+}
+
+@test
+fn standalone_catalog() ! Error {
+    let defaults = try evaluate("", "")
+    assert(defaults.accents.len() == 1)
+    assert(defaults.accents[0].name == "Cinder")
+    assert(defaults.accents[0].light == "#000000")
+    assert(defaults.accents[0].dark == "#FFFFFF")
+    assert((try evaluate("accents = []", "")).accents.is_empty())
+}
+
+@test
+fn only_explicit_plugins() ! Error {
+    assert(try allowed("") == ["Cinder"])
+    assert((try allowed("accents = []")).is_empty())
+    for text in ["accents = ['../etc']", "accents = ['One', 'One']", "accents = ['x.js']"] {
+        if let ok(_) = allowed(text) {
+            fail "accepted invalid plugin name"
+        }
+    }
+}
+
+@test
+fn worker_limits_isolate_failures() ! Error {
+    let stalled = try limited(["sleep", "5"], 50, WORKER_MEMORY)
+    assert(stalled.status.timed_out)
+    let tiny = try limited(["./build/runner", "examples/cinder_accent.toml", "build/cinder_accent.wasm", "--grant-dark"], 2000, 1024 * 1024)
+    assert(not tiny.status.success())
+    assert(try worker("examples/cinder_accent.toml", "build/cinder_accent.wasm", false) == "#FFFFFF")
+}

@@ -1,0 +1,622 @@
+module platform.win32
+
+// Starting a process on Windows with cinder.dll loaded into it, for the
+// `cinder launch` command and for cinder.dll itself when Phoenix restarts.
+// kernel32 is opened as the program runs, so the Linux and macOS builds
+// link nothing of Windows. Handles and addresses are u64.
+
+import std.c.{CLibrary}
+import std.fs
+
+const CREATE_SUSPENDED: u32 = 0x4
+const MEM_COMMIT_RESERVE: u32 = 0x3000
+const MEM_RELEASE: u32 = 0x8000
+const PAGE_READWRITE: u32 = 0x04
+const WAIT_OBJECT_0: u32 = 0
+const STARTUPINFO_SIZE: usize = 104
+/// How long each step in the new process may take, in milliseconds.
+const STEP_MS: u32 = 30000
+/// GetCurrentProcess(): this process.
+pub const SELF: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// The kernel32 functions Cinder calls on Windows.
+pub struct Kernel32 {
+    pub create_process: extern "C" fn(*const u16, *u16, u64, u64, i32, u32, u64, *const u16, *u8, *u8) -> i32
+    pub resume_thread: extern "C" fn(u64) -> u32
+    pub terminate_process: extern "C" fn(u64, u32) -> i32
+    pub close_handle: extern "C" fn(u64) -> i32
+    pub last_error: extern "C" fn() -> u32
+    pub process_id: extern "C" fn(u64) -> u32
+    pub current_process_id: extern "C" fn() -> u32
+    pub virtual_alloc_ex: extern "C" fn(u64, u64, u64, u32, u32) -> u64
+    pub virtual_free_ex: extern "C" fn(u64, u64, u64, u32) -> i32
+    pub virtual_protect: extern "C" fn(u64, u64, u32, *u32) -> i32
+    pub read_memory: extern "C" fn(u64, u64, *u8, u64, u64) -> i32
+    pub write_memory: extern "C" fn(u64, u64, *const u8, u64, u64) -> i32
+    pub create_remote_thread: extern "C" fn(u64, u64, u64, u64, u64, u32, u64) -> u64
+    pub wait: extern "C" fn(u64, u32) -> u32
+    pub thread_exit_code: extern "C" fn(u64, *u32) -> i32
+    pub enum_modules: extern "C" fn(u64, *u64, u32, *u32) -> i32
+    pub module_file_name_ex: extern "C" fn(u64, u64, *u16, u32) -> u32
+    pub module_file_name: extern "C" fn(u64, *u16, u32) -> u32
+    pub module_handle_ex: extern "C" fn(u32, u64, *u64) -> i32
+    pub image_name: extern "C" fn(u64, u32, *u16, *u32) -> i32
+    pub set_variable: extern "C" fn(*const u16, *const u16) -> i32
+    /// LoadLibraryW, which a thread in another process starts at.
+    pub load_library: u64
+}
+
+const NAMES: [str; 22] = [
+    "CreateProcessW",
+    "ResumeThread",
+    "TerminateProcess",
+    "CloseHandle",
+    "GetLastError",
+    "GetProcessId",
+    "GetCurrentProcessId",
+    "VirtualAllocEx",
+    "VirtualFreeEx",
+    "VirtualProtect",
+    "ReadProcessMemory",
+    "WriteProcessMemory",
+    "CreateRemoteThread",
+    "WaitForSingleObject",
+    "GetExitCodeThread",
+    "K32EnumProcessModules",
+    "K32GetModuleFileNameExW",
+    "GetModuleFileNameW",
+    "GetModuleHandleExW",
+    "QueryFullProcessImageNameW",
+    "SetEnvironmentVariableW",
+    "LoadLibraryW",
+]
+
+impl Kernel32 {
+    pub fn open() -> Kernel32 ! Error {
+        let lib = match unsafe { CLibrary.open("kernel32.dll") } {
+            ok(found) => found,
+            err(reason) => fail reason,
+        }
+        for name in NAMES {
+            if not lib.has(name) {
+                fail "kernel32.dll has no {name}"
+            }
+        }
+        return unsafe {
+            Kernel32 {
+                create_process: lib.symbol("CreateProcessW").to_fn<extern "C" fn(*const u16, *u16, u64, u64, i32, u32, u64, *const u16, *u8, *u8) -> i32>(),
+                resume_thread: lib.symbol("ResumeThread").to_fn<extern "C" fn(u64) -> u32>(),
+                terminate_process: lib.symbol("TerminateProcess").to_fn<extern "C" fn(u64, u32) -> i32>(),
+                close_handle: lib.symbol("CloseHandle").to_fn<extern "C" fn(u64) -> i32>(),
+                last_error: lib.symbol("GetLastError").to_fn<extern "C" fn() -> u32>(),
+                process_id: lib.symbol("GetProcessId").to_fn<extern "C" fn(u64) -> u32>(),
+                current_process_id: lib.symbol("GetCurrentProcessId").to_fn<extern "C" fn() -> u32>(),
+                virtual_alloc_ex: lib.symbol("VirtualAllocEx").to_fn<extern "C" fn(u64, u64, u64, u32, u32) -> u64>(),
+                virtual_free_ex: lib.symbol("VirtualFreeEx").to_fn<extern "C" fn(u64, u64, u64, u32) -> i32>(),
+                virtual_protect: lib.symbol("VirtualProtect").to_fn<extern "C" fn(u64, u64, u32, *u32) -> i32>(),
+                read_memory: lib.symbol("ReadProcessMemory").to_fn<extern "C" fn(u64, u64, *u8, u64, u64) -> i32>(),
+                write_memory: lib.symbol("WriteProcessMemory").to_fn<extern "C" fn(u64, u64, *const u8, u64, u64) -> i32>(),
+                create_remote_thread: lib.symbol("CreateRemoteThread").to_fn<extern "C" fn(u64, u64, u64, u64, u64, u32, u64) -> u64>(),
+                wait: lib.symbol("WaitForSingleObject").to_fn<extern "C" fn(u64, u32) -> u32>(),
+                thread_exit_code: lib.symbol("GetExitCodeThread").to_fn<extern "C" fn(u64, *u32) -> i32>(),
+                enum_modules: lib.symbol("K32EnumProcessModules").to_fn<extern "C" fn(u64, *u64, u32, *u32) -> i32>(),
+                module_file_name_ex: lib.symbol("K32GetModuleFileNameExW").to_fn<extern "C" fn(u64, u64, *u16, u32) -> u32>(),
+                module_file_name: lib.symbol("GetModuleFileNameW").to_fn<extern "C" fn(u64, *u16, u32) -> u32>(),
+                module_handle_ex: lib.symbol("GetModuleHandleExW").to_fn<extern "C" fn(u32, u64, *u64) -> i32>(),
+                image_name: lib.symbol("QueryFullProcessImageNameW").to_fn<extern "C" fn(u64, u32, *u16, *u32) -> i32>(),
+                set_variable: lib.symbol("SetEnvironmentVariableW").to_fn<extern "C" fn(*const u16, *const u16) -> i32>(),
+                load_library: u64(lib.symbol("LoadLibraryW").addr()),
+            }
+        }
+    }
+
+    fn error(self) -> u32 {
+        return unsafe { (self.last_error)() }
+    }
+
+    pub fn close(self, handle: u64) {
+        if handle != 0 {
+            _ = unsafe { (self.close_handle)(handle) }
+        }
+    }
+
+    /// Sets an environment variable of this process, which the processes it
+    /// starts inherit.
+    pub fn set_env(self, name: String, value: String) ! Error {
+        let n = wide(name)
+        let v = wide(value)
+        if unsafe { (self.set_variable)(n.as_ptr(), v.as_ptr()) } == 0 {
+            fail "can't set {name} (error {self.error()})"
+        }
+    }
+
+    /// Starts `exe` with its first thread paused, so nothing of it runs yet.
+    pub fn start_paused(self, exe: String, args: List<String>, dir: String) -> Child ! Error {
+        let app = wide(exe)
+        var line = wide(command_line(exe, args))
+        let cwd = wide(dir)
+        var info: List<u8> = [0; STARTUPINFO_SIZE]
+        info[0] = u8.wrap(STARTUPINFO_SIZE)
+        var out: List<u64> = [0; 3]
+        let started = unsafe { (self.create_process)(app.as_ptr(), line.as_mut_ptr(), 0, 0, 0, CREATE_SUSPENDED, 0, cwd.as_ptr(), info.as_mut_ptr(), out.as_mut_ptr().cast<u8>()) }
+        if started == 0 {
+            fail "can't start {exe} (error {self.error()})"
+        }
+        return Child { process: out[0], thread: out[1], pid: u32.wrap(out[2]) }
+    }
+
+    /// Lets a paused child run, and lets go of its handles.
+    pub fn release(self, child: Child) {
+        _ = unsafe { (self.resume_thread)(child.thread) }
+        self.close(child.thread)
+        self.close(child.process)
+    }
+
+    /// Ends a child that couldn't start right, and lets go of its handles.
+    pub fn abandon(self, child: Child) {
+        _ = unsafe { (self.terminate_process)(child.process, 1) }
+        self.close(child.thread)
+        self.close(child.process)
+    }
+
+    /// `n` bytes of `process`'s memory at `at`.
+    pub fn read(self, process: u64, at: u64, n: usize) -> List<u8> ! Error {
+        var out: List<u8> = [0; n]
+        if n == 0 {
+            return out
+        }
+        if unsafe { (self.read_memory)(process, at, out.as_mut_ptr(), u64(n), 0) } == 0 {
+            fail "can't read {n} bytes at 0x{at:x} (error {self.error()})"
+        }
+        return out
+    }
+
+    pub fn read_u64(self, process: u64, at: u64) -> u64 ! Error {
+        return u64_at(try self.read(process, at, 8), 0)
+    }
+
+    /// Writes `bytes` into `process`'s memory at `at`.
+    pub fn write(self, process: u64, at: u64, bytes: List<u8>) ! Error {
+        if unsafe { (self.write_memory)(process, at, bytes.as_ptr(), u64(bytes.len()), 0) } == 0 {
+            fail "can't write {bytes.len()} bytes at 0x{at:x} (error {self.error()})"
+        }
+    }
+
+    /// Replaces the pointer at `at` in this process, in read-only memory too.
+    pub fn swap_pointer(self, at: u64, value: u64) ! Error {
+        var old: List<u32> = [0]
+        if unsafe { (self.virtual_protect)(at, 8, PAGE_READWRITE, old.as_mut_ptr()) } == 0 {
+            fail "can't unprotect 0x{at:x} (error {self.error()})"
+        }
+        var failed: String? = none
+        if let err(reason) = self.write(SELF, at, le64(value)) {
+            failed = some("{reason}")
+        }
+        _ = unsafe { (self.virtual_protect)(at, 8, old[0], old.as_mut_ptr()) }
+        if let reason = failed {
+            fail reason
+        }
+    }
+
+    /// The path of the program `process` runs.
+    pub fn image_of(self, process: u64) -> String ! Error {
+        var buf: List<u16> = [0; 32768]
+        var size: List<u32> = [32768]
+        if unsafe { (self.image_name)(process, 0, buf.as_mut_ptr(), size.as_mut_ptr()) } == 0 {
+            fail "can't read the process's program path (error {self.error()})"
+        }
+        return from_wide(buf, usize(size[0]))
+    }
+
+    /// The path of the module loaded at `handle` in this process, or of
+    /// this program for 0.
+    pub fn module_path(self, handle: u64) -> String ! Error {
+        var buf: List<u16> = [0; 32768]
+        let n = unsafe { (self.module_file_name)(handle, buf.as_mut_ptr(), 32768) }
+        if n == 0 or n >= 32768 {
+            fail "can't read a module's path (error {self.error()})"
+        }
+        return from_wide(buf, usize(n))
+    }
+
+    /// The module of this process that holds the address `at`.
+    pub fn module_at(self, at: u64) -> u64 ! Error {
+        // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | _UNCHANGED_REFCOUNT
+        var out: List<u64> = [0]
+        if unsafe { (self.module_handle_ex)(6, at, out.as_mut_ptr()) } == 0 {
+            fail "no module holds 0x{at:x} (error {self.error()})"
+        }
+        return out[0]
+    }
+
+    /// The load addresses of `process`'s modules, the program first.
+    pub fn modules(self, process: u64) -> List<u64> ! Error {
+        var list: List<u64> = [0; 2048]
+        var needed: List<u32> = [0]
+        if unsafe { (self.enum_modules)(process, list.as_mut_ptr(), u32.wrap(list.len() * 8), needed.as_mut_ptr()) } == 0 {
+            fail "can't list the process's modules (error {self.error()})"
+        }
+        let n = usize(needed[0]) / 8
+        list.truncate(n)
+        return list
+    }
+
+    /// The load address of the module at `path` in `process`.
+    pub fn find_module(self, process: u64, path: String) -> u64 ! Error {
+        let want = same_form(path)
+        let name = file_name(want)
+        var by_name: u64 = 0
+        for handle in try self.modules(process) {
+            var buf: List<u16> = [0; 32768]
+            let n = unsafe { (self.module_file_name_ex)(process, handle, buf.as_mut_ptr(), 32768) }
+            if n == 0 or n >= 32768 {
+                continue
+            }
+            let have = same_form(from_wide(buf, usize(n)))
+            if have == want {
+                return handle
+            }
+            if by_name == 0 and file_name(have) == name {
+                by_name = handle
+            }
+        }
+        if by_name != 0 {
+            return by_name
+        }
+        fail "{path} isn't loaded"
+    }
+
+    /// The address of what the module at `base` in `process` exports as `name`.
+    pub fn export(self, process: u64, base: u64, name: String) -> u64 ! Error {
+        let dos = try self.read(process, base, 64)
+        let nt = base + u64(u32_at(dos, 0x3C))
+        let head = try self.read(process, nt, 24 + 112 + 8)
+        if u32_at(head, 0) != 0x4550 or u16_at(head, 24) != 0x20B {
+            fail "the module at 0x{base:x} isn't a 64-bit PE image"
+        }
+        let dir = u64(u32_at(head, 24 + 112))
+        let dir_size = u64(u32_at(head, 24 + 116))
+        if dir == 0 {
+            fail "the module at 0x{base:x} exports nothing"
+        }
+        let table = try self.read(process, base + dir, 40)
+        let functions = usize(u32_at(table, 20))
+        let names = usize(u32_at(table, 24))
+        let function_at = base + u64(u32_at(table, 28))
+        let name_rvas = try self.read(process, base + u64(u32_at(table, 32)), names * 4)
+        let ordinals = try self.read(process, base + u64(u32_at(table, 36)), names * 2)
+        var want = name.to_bytes()
+        want.push(0)
+        for i in 0..names {
+            let at = base + u64(u32_at(name_rvas, i * 4))
+            let found = match self.read(process, at, want.len()) {
+                ok(bytes) => bytes,
+                err(_) => continue,
+            }
+            if found != want {
+                continue
+            }
+            let ordinal = usize(u16_at(ordinals, i * 2))
+            if ordinal >= functions {
+                break
+            }
+            let rva = u64(u32_at(try self.read(process, function_at + u64(ordinal * 4), 4), 0))
+            if rva >= dir and rva < dir + dir_size {
+                fail "{name} is forwarded to another module"
+            }
+            return base + rva
+        }
+        fail "the module at 0x{base:x} doesn't export {name}"
+    }
+
+    /// Runs the function at `start` in `process` on a new thread, with
+    /// `arg`, and waits for it. Gives the thread's exit code.
+    pub fn run_remote(self, process: u64, start: u64, arg: u64, what: String) -> u32 ! Error {
+        let thread = unsafe { (self.create_remote_thread)(process, 0, 0, start, arg, 0, 0) }
+        if thread == 0 {
+            fail "can't start {what} in it (error {self.error()})"
+        }
+        let waited = unsafe { (self.wait)(thread, STEP_MS) }
+        var code: List<u32> = [0]
+        let read = unsafe { (self.thread_exit_code)(thread, code.as_mut_ptr()) }
+        self.close(thread)
+        if waited != WAIT_OBJECT_0 {
+            fail "{what} didn't finish in {STEP_MS / 1000} seconds"
+        }
+        if read == 0 {
+            fail "can't read how {what} ended (error {self.error()})"
+        }
+        return code[0]
+    }
+
+    /// Loads the DLL at `dll` into the paused process `process`, then has a
+    /// thread of its own start the Calx runtime and run `cinder_start`, so
+    /// nothing of Cinder's runs in DllMain. Gives the DLL's load address.
+    /// `dll` must be absolute, since the process reads it from its own folder.
+    pub fn inject(self, process: u64, dll: String) -> u64 ! Error {
+        let path = wide(dll)
+        var bytes = List<u8>()
+        for unit in path {
+            bytes.push(u8.wrap(unit))
+            bytes.push(u8.wrap(u32(unit) >> 8))
+        }
+        let size = u64(bytes.len())
+        let remote = unsafe { (self.virtual_alloc_ex)(process, 0, size, MEM_COMMIT_RESERVE, PAGE_READWRITE) }
+        if remote == 0 {
+            fail "can't allocate memory in it (error {self.error()})"
+        }
+        var failed: String? = none
+        if let err(reason) = self.write(process, remote, bytes) {
+            failed = some("{reason}")
+        } else if let err(reason) = self.run_remote(process, self.load_library, remote, "LoadLibraryW") {
+            failed = some("{reason}")
+        }
+        _ = unsafe { (self.virtual_free_ex)(process, remote, 0, MEM_RELEASE) }
+        if let reason = failed {
+            fail reason
+        }
+        let base = match self.find_module(process, dll) {
+            ok(found) => found,
+            err(_) => fail "Windows didn't load {dll} into it",
+        }
+        let init = try self.export(process, base, "calx_init")
+        let start = try self.export(process, base, "cinder_start")
+        _ = try self.run_remote(process, init, 0, "calx_init")
+        let code = try self.run_remote(process, start, 0, "cinder_start")
+        if code != 0 {
+            fail "cinder_start failed with {code}"
+        }
+        return base
+    }
+}
+
+/// A process started paused, and the handles to it.
+pub struct Child {
+    pub process: u64
+    pub thread: u64
+    pub pid: u32
+}
+
+/// What a program is, for following Phoenix's restarts.
+pub enum Program {
+    /// Phoenix: `<root>\phoenix-2.0.N\Discord.exe`.
+    Phoenix
+    /// Discord's root launcher, `<root>\Discord.exe`, which starts the
+    /// selected Phoenix, as a restart through it does.
+    Launcher
+    /// Anything else, which Cinder leaves alone.
+    Other
+}
+
+/// `text` as UTF-16 with a closing 0, for Windows.
+pub fn wide(text: String) -> List<u16> {
+    var out = List<u16>()
+    for c in text.chars() {
+        out.push(u16(c))
+    }
+    out.push(0)
+    return out
+}
+
+fn push_rune(out: mut List<u8>, r: u32) {
+    if r < 0x80 {
+        out.push(u8.wrap(r))
+    } else if r < 0x800 {
+        out.push(u8.wrap(0xC0 | (r >> 6)))
+        out.push(u8.wrap(0x80 | (r & 0x3F)))
+    } else if r < 0x10000 {
+        out.push(u8.wrap(0xE0 | (r >> 12)))
+        out.push(u8.wrap(0x80 | ((r >> 6) & 0x3F)))
+        out.push(u8.wrap(0x80 | (r & 0x3F)))
+    } else {
+        out.push(u8.wrap(0xF0 | (r >> 18)))
+        out.push(u8.wrap(0x80 | ((r >> 12) & 0x3F)))
+        out.push(u8.wrap(0x80 | ((r >> 6) & 0x3F)))
+        out.push(u8.wrap(0x80 | (r & 0x3F)))
+    }
+}
+
+/// The first `n` UTF-16 units of `units` as text, with U+FFFD for a lone
+/// surrogate.
+pub fn from_wide(units: List<u16>, n: usize) -> String {
+    var bytes = List<u8>()
+    let end = if n < units.len() { n } else { units.len() }
+    var i: usize = 0
+    while i < end {
+        let u = u32(units[i])
+        i += 1
+        if u >= 0xD800 and u < 0xDC00 and i < end {
+            let low = u32(units[i])
+            if low >= 0xDC00 and low < 0xE000 {
+                i += 1
+                push_rune(mut bytes, 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00))
+                continue
+            }
+        }
+        push_rune(mut bytes, if u >= 0xD800 and u < 0xE000 { 0xFFFD } else { u })
+    }
+    return String.from_utf8(bytes) ?? String()
+}
+
+/// One argument of a Windows command line, quoted as programs split them.
+fn quote(arg: String) -> String {
+    if not arg.is_empty() and not arg.contains(" ") and not arg.contains("\t") and not arg.contains("\"") {
+        return arg.copy()
+    }
+    var out = String("\"")
+    var slashes: usize = 0
+    for r in arg.runes() {
+        if r == '\\' {
+            slashes += 1
+            continue
+        }
+        let extra = if r == '"' { slashes + 1 } else { 0 }
+        out.push_str("\\".repeat(slashes + extra))
+        slashes = 0
+        out.push(r)
+    }
+    out.push_str("\\".repeat(slashes * 2))
+    out.push_str("\"")
+    return out
+}
+
+/// The command line that starts `exe` with `args`.
+pub fn command_line(exe: String, args: List<String>) -> String {
+    var parts: List<String> = [quote(exe)]
+    for arg in args {
+        parts.push(quote(arg))
+    }
+    return parts.join(" ")
+}
+
+/// The program a command line starts: its first argument.
+pub fn first_argument(line: String) -> String {
+    let text = line.trim_start()
+    if text.starts_with("\"") {
+        let rest = text[1..].copy()
+        let end = rest.find("\"") ?? rest.len()
+        return rest[..end].copy()
+    }
+    let end = text.find(" ") ?? text.len()
+    let tab = text.find("\t") ?? text.len()
+    return text[..(if tab < end { tab } else { end })].copy()
+}
+
+/// `path` with `\` between folders, in lower case and without a `\\?\`
+/// prefix, to compare paths.
+fn same_form(path: String) -> String {
+    return path.replace("/", "\\").trim_prefix("\\\\?\\").to_lower_root()
+}
+
+/// The last part of `path`.
+pub fn file_name(path: String) -> String {
+    let p = path.replace("/", "\\")
+    let at = p.find_last("\\") else return p
+    return p[at + 1..].copy()
+}
+
+/// The folder `path` is in, or none for a bare name.
+pub fn folder_of(path: String) -> String? {
+    let p = path.replace("/", "\\")
+    let at = p.find_last("\\") else return none
+    return some(p[..at].copy())
+}
+
+/// Whether `name` is a Phoenix version folder: `phoenix-2.0.N`.
+pub fn is_phoenix_folder(name: String) -> bool {
+    let lower = name.to_lower_root()
+    if not lower.starts_with("phoenix-") {
+        return false
+    }
+    let parts = lower.trim_prefix("phoenix-").split(".")
+    if parts.len() != 3 {
+        return false
+    }
+    return parts.all(|part| not part.is_empty() and part.to_bytes().all(|b| b >= 0x30 and b <= 0x39))
+}
+
+/// Whether a program started by its name or path `named` could be Discord,
+/// before it runs: `Discord.exe`, or `Discord` with no extension.
+pub fn maybe_discord(named: String) -> bool {
+    let name = file_name(named).to_lower_root()
+    return name == "discord.exe" or name == "discord"
+}
+
+/// What the program at `image` is.
+pub fn program_kind(image: String) -> Program {
+    if file_name(image).to_lower_root() != "discord.exe" {
+        return Program.Other
+    }
+    let dir = folder_of(image) else return Program.Other
+    if is_phoenix_folder(file_name(dir)) {
+        return Program.Phoenix
+    }
+    if fs.is_file("{dir}\\install-state\\phoenix.toml") {
+        return Program.Launcher
+    }
+    return Program.Other
+}
+
+pub fn u16_at(b: List<u8>, at: usize) -> u16 {
+    if at + 2 > b.len() {
+        return 0
+    }
+    return u16.wrap(u32(b[at]) | (u32(b[at + 1]) << 8))
+}
+
+pub fn u32_at(b: List<u8>, at: usize) -> u32 {
+    if at + 4 > b.len() {
+        return 0
+    }
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+}
+
+pub fn u64_at(b: List<u8>, at: usize) -> u64 {
+    return u64(u32_at(b, at)) | (u64(u32_at(b, at + 4)) << 32)
+}
+
+fn le64(v: u64) -> List<u8> {
+    var out = List<u8>()
+    var shift: u64 = 0
+    while shift < 64 {
+        out.push(u8.wrap(v >> shift))
+        shift += 8
+    }
+    return out
+}
+
+@test
+fn wide_round_trip() {
+    for text in ["", "C:\\Users\\a b\\Discord.exe", "Ærlig ø", "\u{1F600}x"] {
+        let w = wide(text)
+        assert(w[w.len() - 1] == 0)
+        assert(from_wide(w, w.len() - 1) == text)
+    }
+    let lone: List<u16> = [0x61, 0xD800, 0x62]
+    assert(from_wide(lone, 3) == "a\u{FFFD}b")
+}
+
+@test
+fn quotes_like_windows() {
+    assert(command_line("C:\\a\\Discord.exe", []) == "C:\\a\\Discord.exe")
+    assert(command_line("C:\\a b\\Discord.exe", ["--x", ""]) == "\"C:\\a b\\Discord.exe\" --x \"\"")
+    assert(quote("say \"hi\"") == "\"say \\\"hi\\\"\"")
+    assert(quote("C:\\a b\\") == "\"C:\\a b\\\\\"")
+    assert(first_argument("\"C:\\a b\\Discord.exe\" --x") == "C:\\a b\\Discord.exe")
+    assert(first_argument("Discord.exe --x") == "Discord.exe")
+    assert(first_argument("  Discord") == "Discord")
+}
+
+@test
+fn knows_phoenix_paths() {
+    assert(is_phoenix_folder("phoenix-2.0.101652"))
+    assert(is_phoenix_folder("Phoenix-2.0.1"))
+    for name in ["phoenix-2.0", "phoenix-2.0.x", "phoenix-", "app-1.0.9", "phoenix-2..1"] {
+        assert(not is_phoenix_folder(name))
+    }
+    match program_kind("C:\\Users\\a\\AppData\\Local\\Discord\\phoenix-2.0.101652\\Discord.exe") {
+        Program.Phoenix => {},
+        _ => panic("wrong kind"),
+    }
+    match program_kind("C:/Users/a/AppData/Local/Discord/phoenix-2.0.1/DISCORD.EXE") {
+        Program.Phoenix => {},
+        _ => panic("wrong kind"),
+    }
+    for path in ["C:\\D\\phoenix-2.0.1\\discord_media.exe", "C:\\D\\app-1.0.9\\Discord.exe", "Discord.exe"] {
+        match program_kind(path) {
+            Program.Other => {},
+            _ => panic("wrong kind"),
+        }
+    }
+    assert(maybe_discord("C:\\x\\Discord.exe") and maybe_discord("discord") and not maybe_discord("Discord Helper.exe"))
+}
+
+@test
+fn reads_little_endian() {
+    let b: List<u8> = [0x4D, 0x5A, 0x90, 0x00, 1, 2, 3, 4, 5]
+    assert(u16_at(b, 0) == 0x5A4D)
+    assert(u32_at(b, 0) == 0x00905A4D)
+    assert(u64_at(b, 1) == 0x050403020100905A)
+    assert(u32_at(b, 7) == 0)
+    assert(le64(0x0102030405060708) == [8, 7, 6, 5, 4, 3, 2, 1])
+}

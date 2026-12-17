@@ -1,0 +1,529 @@
+module native.video_send
+
+// The hook behind `video.codecs`: Phoenix's voice gateway send, where op 1
+// (SELECT_PROTOCOL) goes out as JSON text. See native/video_codecs.calx
+// for what changes and native/video_send_locate.calx for where.
+//
+// The hook site is one `call *slot(%rip)` (6 bytes) that hands the
+// message's String, by pointer in rsi, to `Message::Text`. It's off
+// unless a plugin subscribes to `video.codecs` or an explicit flag asks
+// for it, so with neither Phoenix runs its own code unchanged:
+// - On the first subscriber, the call becomes `nop; call stub`, written
+//   as one atomic 8-byte swap. The stub calls `send_pre`, then the
+//   original function.
+// - When the last subscriber leaves, the original 6 bytes go back. The
+//   patched call ends where the original does, so a thread still inside
+//   the stub returns to the right place either way. The stub stays.
+// - `send_pre` reads the first 8 bytes of each message. Only op 1 goes
+//   further: it is rewritten, and the String is pointed at new text from
+//   Discord's own allocator, with the old buffer freed the same way, so
+//   Discord frees the new one as it would its own.
+
+import native.bus
+import native.hook.{CodeArena, copy_mem, ctx_get, image_base, peek, poke, read_mem, stub}
+import native.video_codecs.{TEXT_MAX, Rules, apply_codecs, apply_rules, codecs_payload, is_select_protocol, rules_from, video_names}
+import std.env.{variable}
+import std.fs.{append_text, read_text}
+import std.toml.{Toml}
+
+@link("cinder_video")
+extern "C" {
+    fn cinder_video_set_hook(at: u64)
+    fn cinder_video_hook() -> u64
+    fn cinder_video_ptr(addr: u64) -> *u8
+}
+
+// Every code patch in libcinder takes this helper's lock, which also puts
+// the page's own protection back after.
+@link("cinder_native_rt")
+extern "C" {
+    fn cinder_native_patch(addr: u64, old: u64, now: u64, n: u64, prot: i32) -> i32
+}
+
+/// The point, and the permission subscribing needs.
+pub const POINT: str = "video.codecs"
+
+/// The hook's state. Only `prepare_send` and the bus's watch notices,
+/// which come one at a time, touch it.
+struct SendHook {
+    log: String
+    base: u64
+    image_size: u64
+    /// The call instruction, the callee its GOT slot holds, and the
+    /// aligned word holding the call, as it was and as patched.
+    site: u64
+    callee: u64
+    word: u64
+    original: u64
+    patched: u64
+    /// Discord's `__rust_alloc` and `__rust_dealloc`.
+    alloc: u64
+    dealloc: u64
+    /// Whether the patch is in, and whether a flag keeps it in.
+    on: bool
+    forced: bool
+}
+
+fn word(t: Toml, key: String) -> u64 {
+    let v = t.get(key) else return 0
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+fn note(log: String, line: String) {
+    if let err(_) = append_text(log, "{line}\n") {
+        return
+    }
+}
+
+/// With CINDER_VIDEO_TRACE=1, the hook's work also goes to Cinder's log.
+fn trace_log() -> String? {
+    if (variable("CINDER_VIDEO_TRACE") ?? String()) != "1" {
+        return none
+    }
+    return variable("CINDER_LOG")
+}
+
+/// The explicit flags' rules (native/video_codecs.calx).
+fn flag_rules() -> Rules {
+    return rules_from(variable("CINDER_VIDEO_DROP_CODECS") ?? String(), variable("CINDER_VIDEO_NO_DECODE") ?? String())
+}
+
+/// The aligned word holding the 6-byte `call *slot(%rip)` at `site`, with
+/// the call turned into `nop; call entry`, from the word's bytes `now`.
+/// None when the call isn't there, doesn't fit in one aligned word, or
+/// `entry` is out of a rel32's reach.
+pub fn patch_word(site: u64, now: u64, entry: u64) -> u64? {
+    let k = site & 7
+    if k > 2 {
+        return none
+    }
+    let shift = k * 8
+    if ((now >> shift) & 0xFFFF) != 0x15FF {
+        return none
+    }
+    let d = i64.wrap(entry - (site + 6))
+    if d < -0x80000000 or d > 0x7FFFFFFF {
+        return none
+    }
+    let call: u64 = 0x90 | (0xE8 << 8) | (u64(u32.wrap(d)) << 16)
+    let mask: u64 = 0xFFFFFFFFFFFF << shift
+    return some((now & ~mask) | ((call << shift) & mask))
+}
+
+/// Reads the op 1 hook from the plan's `[video]` section and keeps it,
+/// off. Called once from Cinder's start-up, before Phoenix's main. With
+/// an explicit flag set, the hook goes in now, for checking it in a real
+/// call without a plugin.
+pub fn prepare_send(plan: Toml, base: u64, log: String) {
+    let v = plan.get("video") else return
+    let site = word(v.copy(), "voice_send")
+    let alloc = word(v.copy(), "voice_alloc")
+    let dealloc = word(v, "voice_dealloc")
+    let size = word(plan, "image_size")
+    if site == 0 or alloc == 0 or dealloc == 0 or size == 0 {
+        note(log, "video: no voice gateway send in the plan; video.codecs is off")
+        return
+    }
+    let at = base + site
+    let code = read_mem(at, 6)
+    if code[0] != 0xFF or code[1] != 0x15 {
+        note(log, "video: the voice gateway send isn't an indirect call; video.codecs is off")
+        return
+    }
+    let disp = u64(code[2]) | (u64(code[3]) << 8) | (u64(code[4]) << 16) | (u64(code[5]) << 24)
+    let slot = at + 6 + (if (code[5] & 0x80) != 0 { disp | 0xFFFFFFFF00000000 } else { disp })
+    let callee = peek(slot)
+    let aligned = at & ~(7)
+    if callee < base or callee >= base + size or patch_word(at, peek(aligned), at + 6) == none {
+        note(log, "video: the voice gateway send can't be patched; video.codecs is off")
+        return
+    }
+    var h = SendHook {
+        log: log.copy(),
+        base: base,
+        image_size: size,
+        site: at,
+        callee: callee,
+        word: aligned,
+        original: peek(aligned),
+        patched: 0,
+        alloc: base + alloc,
+        dealloc: base + dealloc,
+        on: false,
+        forced: false,
+    }
+    let rules = flag_rules()
+    if not rules.is_empty() {
+        h.forced = true
+        turn(mut h, true)
+        note(log, "video: codec flags drop [{rules.drop.join(",")}] no decode [{rules.no_decode.join(",")}]")
+    } else if trace_log() != none {
+        note(log, "video: video.codecs is ready, off until a plugin wants it")
+    }
+    unsafe {
+        let boxed = Box(h).into_ptr()
+        cinder_video_set_hook(u64(boxed.addr()))
+    }
+}
+
+/// Watches `video.codecs` (offered with video's other points), so the
+/// hook is in only while a plugin wants it.
+pub fn start_send() {
+    _ = bus.watch(POINT, on_codecs)
+}
+
+fn on_codecs(point: String, on: bool) {
+    if point != POINT {
+        return
+    }
+    let at = unsafe { cinder_video_hook() }
+    if at == 0 {
+        return
+    }
+    unsafe {
+        var h = cinder_video_ptr(at).cast<SendHook>().to_box()
+        turn(mut h.value, on)
+        _ = h.into_ptr()
+    }
+}
+
+/// Puts the patch in or takes it out. Builds the stub the first time.
+fn turn(h: mut SendHook, on: bool) {
+    if on == h.on or (not on and h.forced) {
+        return
+    }
+    if on and h.patched == 0 {
+        match build_stub(h) {
+            ok(p) => h.patched = p,
+            err(why) => {
+                note(h.log.copy(), "video: video.codecs hook not built: {why}")
+                return
+            },
+        }
+    }
+    let rc = if on { swap_word(h.word, h.original, h.patched) } else { swap_word(h.word, h.patched, h.original) }
+    if rc != 0 {
+        let why = if rc == 1 { "the code there changed" } else { "the page can't be written" }
+        note(h.log.copy(), "video: video.codecs hook not turned {if on { "on" } else { "off" }}: {why}")
+        return
+    }
+    h.on = on
+    note(h.log.copy(), "video: video.codecs hook {if on { "on" } else { "off" }}")
+}
+
+/// Swaps the aligned code word at `at` from `from` to `to` in one atomic
+/// store, so a thread running it sees the old call or the new one. Gives 0
+/// when swapped, 1 when the word held something else, 2 when the page
+/// can't be written.
+fn swap_word(at: u64, from: u64, to: u64) -> i32 {
+    var old = from
+    var now = to
+    return unsafe { cinder_native_patch(at, u64(addr_of(mut old).addr()), u64(addr_of(mut now).addr()), 8, -1) }
+}
+
+/// The stub, in its own executable page near the image, and the patched
+/// word that calls it.
+fn build_stub(h: SendHook) -> u64 ! String {
+    var arena = try CodeArena.near(h.base, h.image_size, 4096)
+    // The stub's state: Discord's alloc and dealloc.
+    var words: List<u8> = []
+    for w in [h.alloc, h.dealloc] {
+        for k in 0u64..8 {
+            words.push(u8.wrap(w >> (k * 8)))
+        }
+    }
+    let state = try arena.put(words)
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = send_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = send_post
+    let pre = unsafe { u64(pre_fn.addr()) }
+    let post = unsafe { u64(post_fn.addr()) }
+    let entry = try arena.put(stub(0, state, pre, post, h.callee, 0))
+    try arena.seal()
+    let p = patch_word(h.site, h.original, entry) else fail "the stub is out of reach"
+    return p
+}
+
+@export_c("cinder_video_send_pre", on_panic: 0)
+fn send_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
+    _ = id
+    unsafe {
+        let words = state.cast<u64>()
+        rewrite(ctx_get(ctx, 1), words.read(), words.add(1).read())
+    }
+    // Always run the original: the message is only ever changed, never
+    // held back.
+    return 0
+}
+
+@export_c("cinder_video_send_post", on_panic: 0)
+fn send_post(_id: u64, _ctx: *u64, _state: *u8) -> i32 {
+    return 0
+}
+
+/// Rewrites op 1 in the String at `s`. Anything else, or op 1 nobody
+/// changes, is left as it is.
+fn rewrite(s: u64, alloc: u64, dealloc: u64) {
+    let text = read_op1(s) else return
+    let now = decide(text.copy())
+    let trace = trace_log()
+    if now == text {
+        if let t = trace {
+            note(t, "video.codecs op 1 unchanged: {video_names(text)}")
+        }
+        return
+    }
+    let swapped = swap_string(s, now.copy(), alloc, dealloc)
+    if let t = trace {
+        let how = if swapped { "" } else { " (alloc failed, sent unchanged)" }
+        note(t, "video.codecs op 1 before: {video_names(text)} after: {video_names(now)}{how}")
+    }
+}
+
+/// The text of the String at `s` ({cap, ptr, len}) when it's op 1.
+pub fn read_op1(s: u64) -> String? {
+    if s == 0 {
+        return none
+    }
+    let cap = peek(s)
+    let ptr = peek(s + 8)
+    let len = peek(s + 16)
+    if ptr == 0 or len < 8 or len > TEXT_MAX or cap < len {
+        return none
+    }
+    if not is_select_protocol(read_mem(ptr, 8)) {
+        return none
+    }
+    return String.from_utf8(read_mem(ptr, usize.wrap(len)))
+}
+
+/// Op 1 after the flags' rules and then the subscribers' answers.
+fn decide(text: own String) -> String {
+    var now = text
+    if let t = apply_rules(now.copy(), flag_rules()) {
+        now = t
+    }
+    if bus.wants(POINT) {
+        if let payload = codecs_payload(now.copy()) {
+            // A plugin's drop gives none: op 1 can't be held back.
+            if let answer = bus.filter(POINT, payload) {
+                if let t = apply_codecs(now.copy(), answer) {
+                    now = t
+                }
+            }
+        }
+    }
+    return now
+}
+
+/// Points the String at `s` at a copy of `text` from `alloc(size,
+/// align)` and frees its old buffer with `dealloc(ptr, size, align)`.
+/// Gives false, with the String untouched, when `alloc` gives nothing.
+pub fn swap_string(s: u64, text: String, alloc: u64, dealloc: u64) -> bool {
+    let cap = peek(s)
+    let ptr = peek(s + 8)
+    let n = u64(text.len())
+    let fresh = unsafe { cinder_video_ptr(alloc).to_fn<extern "C" fn(u64, u64) -> u64>()(n, 1) }
+    if fresh == 0 {
+        return false
+    }
+    copy_mem(fresh, unsafe { u64(text.as_ptr().addr()) }, n)
+    poke(s, n)
+    poke(s + 8, fresh)
+    poke(s + 16, n)
+    if cap != 0 {
+        unsafe {
+            cinder_video_ptr(dealloc).to_fn<extern "C" fn(u64, u64, u64)>()(ptr, cap, 1)
+        }
+    }
+    return true
+}
+
+@test
+fn patch_word_swaps_only_the_call() {
+    // Phoenix 2.0.101652: the word at 0x1543bbc8 holds the lea's last byte
+    // (00), `ff 15 69 f7 ae 04` and the next instruction's first byte (0f).
+    let site: u64 = 0x1543BBC9
+    let now: u64 = 0x0F04AEF76915FF00
+    let entry: u64 = 0x1A400000
+    let p = patch_word(site, now, entry) ?? 0
+    let rel = u64(u32.wrap(i64.wrap(entry - (site + 6))))
+    assert((p & 0xFF) == 0x00)
+    assert(((p >> 8) & 0xFF) == 0x90)
+    assert(((p >> 16) & 0xFF) == 0xE8)
+    assert(((p >> 24) & 0xFFFFFFFF) == rel)
+    assert((p >> 56) == 0x0F)
+    // At the word's start and at its last fitting place.
+    assert(patch_word(0x1000, 0x0000_04AE_F769_15FF, 0x2000) != none)
+    assert(patch_word(0x1002, 0x04AE_F769_15FF_0000, 0x2000) != none)
+    // A call crossing the word, something other than `ff 15`, or a stub
+    // out of reach: none.
+    assert(patch_word(0x1003, 0x04AE_F769_15FF_0000, 0x2000) == none)
+    assert(patch_word(site, 0x0F04AEF76915E800, entry) == none)
+    assert(patch_word(site, now, site + 0x100000000) == none)
+}
+
+extern "C" {
+    fn malloc(n: u64) -> u64
+    fn free(p: u64)
+    // std.env can't set a variable yet (CLX-767).
+    fn setenv(name: u64, value: u64, overwrite: i32) -> i32
+    fn unsetenv(name: u64) -> i32
+    fn mmap(addr: u64, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64
+    fn munmap(addr: u64, len: usize) -> i32
+    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
+}
+
+/// The permissions /proc/self/maps gives the page at `addr`, as "r-xp".
+fn test_perms(addr: u64) -> String {
+    let maps = match read_text("/proc/self/maps") {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    for line in maps.split("\n") {
+        let fields = line.split(" ")
+        if fields.len() < 2 {
+            continue
+        }
+        let range = fields[0].split("-")
+        if range.len() != 2 {
+            continue
+        }
+        let lo = u64.parse_radix(range[0].copy(), 16) ?? 0
+        let hi = u64.parse_radix(range[1].copy(), 16) ?? 0
+        if addr >= lo and addr < hi {
+            return fields[1].copy()
+        }
+    }
+    return String()
+}
+
+@test
+fn swaps_words_and_gives_protection_back() {
+    // A read-only page, which must stay read-only after a swap.
+    let page = unsafe { mmap(0, 4096, 3, 0x22, -1, 0) }
+    poke(page + 8, 0x1111)
+    assert(unsafe { mprotect(page, 4096, 1) } == 0)
+    assert(swap_word(page + 8, 0x2222, 0x3333) == 1)
+    assert(swap_word(page + 8, 0x1111, 0x3333) == 0)
+    assert(peek(page + 8) == 0x3333)
+    assert(test_perms(page) == "r--p")
+    _ = unsafe { munmap(page, 4096) }
+    // Unmapped now: nothing to read the protection of.
+    assert(swap_word(page + 8, 0x3333, 0x1111) == 2)
+}
+
+/// A Rust String {cap, ptr, len} for `text`, its buffer from malloc.
+fn rust_string(text: str) -> List<u64> {
+    let n = u64(text.len())
+    let buffer = unsafe { malloc(n + 16) }
+    copy_mem(buffer, unsafe { u64(text.as_ptr().addr()) }, n)
+    return [n + 16, buffer, n]
+}
+
+fn c_text(text: str) -> List<u8> {
+    var b = String(text).to_bytes()
+    b.push(0)
+    return b
+}
+
+/// Calls the test's caller code with `s` in rdi.
+fn run_caller(caller: u64, s: u64) -> u64 {
+    return unsafe { cinder_video_ptr(caller).to_fn<extern "C" fn(u64) -> u64>()(s) }
+}
+
+@test
+fn patch_routes_the_send_through_the_hook_and_back() {
+    // Code with the send's shape: a String's address in rsi, then a 6-byte
+    // `call *slot(%rip)` to a callee, here one that gives the String's len.
+    var arena = CodeArena.near(image_base(), 0x4000000, 4096)!
+    let callee = arena.put([0x48, 0x8B, 0x46, 0x10, 0xC3])!
+    // nop; nop; push %rbx; mov %rdi,%rsi; xor %edi,%edi;
+    // call *slot(%rip); pop %rbx; ret; slot.
+    var code: List<u8> = [0x90, 0x90, 0x53, 0x48, 0x89, 0xFE, 0x31, 0xFF, 0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0x5B, 0xC3]
+    for k in 0u64..8 {
+        code.push(u8.wrap(callee >> (k * 8)))
+    }
+    let caller = arena.put(code)!
+    arena.seal()!
+    let site = caller + 8
+    let op1 = #"{"op":1,"d":{"codecs":[{"name":"opus","type":"audio","priority":1000,"payload_type":120},{"name":"H265","type":"video","priority":1000,"payload_type":103,"encode":true,"decode":true},{"name":"H264","type":"video","priority":2000,"payload_type":105,"encode":true,"decode":true}]}}"#
+    var first = rust_string(op1)
+    let first_at = unsafe { u64(first.as_mut_ptr().addr()) }
+    assert(run_caller(caller, first_at) == u64(op1.len()))
+
+    let name = c_text("CINDER_VIDEO_DROP_CODECS")
+    let value = c_text("H265")
+    _ = unsafe { setenv(u64(name.as_ptr().addr()), u64(value.as_ptr().addr()), 1) }
+    let alloc_fn: extern "C" fn(u64) -> u64 = malloc
+    let free_fn: extern "C" fn(u64) = free
+    var h = SendHook {
+        log: String(),
+        base: image_base(),
+        image_size: 0x4000000,
+        site: site,
+        callee: callee,
+        word: site & ~(7),
+        original: peek(site & ~(7)),
+        patched: 0,
+        alloc: unsafe { u64(alloc_fn.addr()) },
+        dealloc: unsafe { u64(free_fn.addr()) },
+        on: false,
+        forced: false,
+    }
+    turn(mut h, true)
+    assert(h.on)
+    assert(read_mem(site, 2) == [0x90, 0xE8] and test_perms(site) == "r-xp")
+    // Op 1 reaches the callee rewritten, in a new buffer.
+    let now = apply_rules(String(op1), rules_from(String("H265"), String())) ?? String()
+    let buffer = first[1]
+    assert(run_caller(caller, first_at) == u64(now.len()))
+    assert(first[1] != buffer)
+    assert(read_mem(first[1], now.len()) == now.to_bytes())
+    // Other messages pass as they are.
+    let beat = #"{"op":3,"d":1734000000000}"#
+    var second = rust_string(beat)
+    let second_buffer = second[1]
+    assert(run_caller(caller, unsafe { u64(second.as_mut_ptr().addr()) }) == u64(beat.len()))
+    assert(second[1] == second_buffer)
+
+    turn(mut h, false)
+    assert(not h.on)
+    assert(read_mem(site, 2) == [0xFF, 0x15] and test_perms(site) == "r-xp")
+    var third = rust_string(op1)
+    let third_buffer = third[1]
+    assert(run_caller(caller, unsafe { u64(third.as_mut_ptr().addr()) }) == u64(op1.len()))
+    assert(third[1] == third_buffer)
+    _ = unsafe { unsetenv(u64(name.as_ptr().addr())) }
+    unsafe {
+        free(first[1])
+        free(second[1])
+        free(third[1])
+    }
+}
+
+@test
+fn op1_string_is_read_and_swapped() {
+    // A Rust String {cap, ptr, len} whose buffer came from malloc stands
+    // in for Discord's; malloc and free stand in for its allocator (the
+    // extra arguments are ignored, as the C ABI allows).
+    let op1 = #"{"op":1,"d":{"codecs":[{"name":"opus","type":"audio","priority":1000,"payload_type":120},{"name":"H265","type":"video","priority":1000,"payload_type":103,"encode":true,"decode":true},{"name":"H264","type":"video","priority":2000,"payload_type":105,"encode":true,"decode":true}]}}"#
+    let n = u64(op1.len())
+    let buffer = unsafe { malloc(300) }
+    copy_mem(buffer, unsafe { u64(op1.as_ptr().addr()) }, n)
+    var string: List<u64> = [300, buffer, n]
+    let s = unsafe { u64(string.as_mut_ptr().addr()) }
+    assert(read_op1(s) == some(String(op1)))
+    let now = apply_rules(String(op1), rules_from(String("H265"), String())) ?? String()
+    let alloc_fn: extern "C" fn(u64) -> u64 = malloc
+    let free_fn: extern "C" fn(u64) = free
+    assert(swap_string(s, now.copy(), unsafe { u64(alloc_fn.addr()) }, unsafe { u64(free_fn.addr()) }))
+    let m = u64(now.len())
+    assert(string[0] == m and string[2] == m and string[1] != buffer)
+    assert(read_mem(string[1], usize.wrap(m)) == now.to_bytes())
+    assert(video_names(read_op1(s) ?? String()) == "H264")
+    unsafe { free(string[1]) }
+    // Other messages and broken Strings are left alone.
+    string[2] = 7
+    assert(read_op1(s) == none)
+    assert(read_op1(0) == none)
+}

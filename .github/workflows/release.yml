@@ -1,0 +1,101 @@
+name: Release
+
+# A tag such as v0.2.0 builds `make dist` for each system in the matrix and
+# publishes the binaries with their SHA256SUMS as that tag's GitHub release.
+# site/install.sh, site/install.ps1 and `cinder update` download from the
+# latest release.
+
+on:
+  push:
+    tags: ["v*"]
+  # Builds without publishing, to check the build.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The Calx that builds the release. Bump it on purpose, not by accident.
+  CALX_VERSION: 0.1.0-nightly.202612160808
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - asset: cinder-linux-x86_64
+            runner: ubuntu-22.04
+          # Once Cinder runs there, and the Makefile fetches the matching Wasmtime:
+          # - asset: cinder-windows-x86_64.exe
+          #   runner: windows-2025
+          # - asset: cinder-macos-arm64
+          #   runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # wasm-ld, for the bundled wasm32 plugin. Calx's toolchain doesn't carry it on Linux.
+      - name: Install lld
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lld
+
+      - name: Install Calx
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://calxlang.com/install.sh | sh
+          echo "$HOME/.calx/bin" >> "$GITHUB_PATH"
+
+      - name: Install Calx
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://calxlang.com/install.ps1 | iex
+          "$env:USERPROFILE\.calx\bin" >> $env:GITHUB_PATH
+
+      - name: Version
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "CINDER_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "CINDER_VERSION=0.0.0-dev.${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        shell: bash
+        run: make dist DIST_NAME=${{ matrix.asset }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: build/dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum cinder-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --verify-tag
+          fi

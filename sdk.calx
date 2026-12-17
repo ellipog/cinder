@@ -1,0 +1,1036 @@
+import std.bytes as bin
+import std.json as js
+import std.json.{Json}
+
+pub const LIGHT: i32 = 0
+pub const DARK: i32 = 1
+
+pub fn accent(appearance: i32, light: i32, dark: i32) -> i32 {
+    return match appearance {
+        LIGHT => light,
+        DARK => dark,
+        _ => -1,
+    }
+}
+
+/// The most bytes of text a menu export can give Cinder.
+pub const TEXT_LIMIT: usize = 4096
+
+/// What a menu export returns when it has no text to give.
+pub const FAILED: i64 = -1
+
+/// Gives `text` to Cinder from a menu export: return what this returns. Text
+/// over 4,096 bytes gives `FAILED`.
+///
+/// The text stays in the module's memory, where Cinder reads it after the
+/// call. Each call runs in a fresh instance, so it's never freed.
+pub fn reply(value: own String) -> i64 {
+    let n = value.len()
+    if n > TEXT_LIMIT {
+        return FAILED
+    }
+    unsafe {
+        let held = Box(value)
+        let at = held.value.as_ptr().addr()
+        _ = held.into_ptr()
+        return (i64.wrap(at) << 32) | i64.wrap(n)
+    }
+}
+
+/// The Unix time in milliseconds a Discord ID was made at.
+pub fn snowflake_ms(id: i64) -> u64 {
+    return (u64.wrap(id) >> 22) + 1420070400000
+}
+
+// ---------------------------------------------------------------------------
+// ABI 3 (docs/plugins/host.md). The plugin is one instance that lives as long
+// as Discord does. It exports handlers, and Cinder calls them on the plugin's
+// own thread, one at a time:
+//
+//     @export_c("cinder_init") fn init() -> i32                         0 = started
+//     @export_c("cinder_event") fn on_event(point: i32, json: i32) -> i32
+//     @export_c("cinder_filter") fn on_filter(point: i32, json: i32) -> i32
+//     @export_c("cinder_ui") fn on_ui(handler: i32, json: i32) -> i32
+//     @export_c("cinder_capability") fn on_call(name: i32, json: i32, caller: i32) -> i32
+//
+// The arguments are the inputs' lengths; `event`, `ui_event` and `request`
+// read them. Everything else here wraps the host's imports.
+
+/// What `cinder_filter` returns: pass the payload on unchanged, pass on
+/// what `answer` gave, or drop it.
+pub const KEEP: i32 = 0
+pub const REPLACE: i32 = 1
+pub const DROP: i32 = 2
+
+/// Log levels for `log`.
+pub const DEBUG: i32 = 0
+pub const INFO: i32 = 1
+pub const WARN: i32 = 2
+pub const ERROR: i32 = 3
+
+// The host's imports, module "cinder". In a native build (tests, the runner)
+// there's no host, so each gives "failed".
+
+@target("wasm32")
+@import_module("cinder", "input")
+extern "C" fn cinder_input(which: i32, ptr: *u8) -> i32
+
+@target("native")
+unsafe fn cinder_input(_which: i32, _ptr: *u8) -> i32 {
+    return -1
+}
+
+@target("wasm32")
+@import_module("cinder", "reply")
+extern "C" fn cinder_reply(ptr: *const u8, len: usize) -> i32
+
+@target("native")
+unsafe fn cinder_reply(_ptr: *const u8, _len: usize) -> i32 {
+    return 0
+}
+
+@target("wasm32")
+@import_module("cinder", "subscribe")
+extern "C" fn cinder_subscribe(ptr: *const u8, len: usize) -> i32
+
+@target("native")
+unsafe fn cinder_subscribe(_ptr: *const u8, _len: usize) -> i32 {
+    return 1
+}
+
+@target("wasm32")
+@import_module("cinder", "unsubscribe")
+extern "C" fn cinder_unsubscribe(ptr: *const u8, len: usize) -> i32
+
+@target("native")
+unsafe fn cinder_unsubscribe(_ptr: *const u8, _len: usize) -> i32 {
+    return 0
+}
+
+@target("wasm32")
+@import_module("cinder", "emit")
+extern "C" fn cinder_emit(point: *const u8, point_len: usize, json: *const u8, json_len: usize) -> i32
+
+@target("native")
+unsafe fn cinder_emit(_point: *const u8, _point_len: usize, _json: *const u8, _json_len: usize) -> i32 {
+    return 1
+}
+
+@target("wasm32")
+@import_module("cinder", "call")
+extern "C" fn cinder_call(name: *const u8, name_len: usize, json: *const u8, json_len: usize) -> i64
+
+@target("native")
+unsafe fn cinder_call(_name: *const u8, _name_len: usize, _json: *const u8, _json_len: usize) -> i64 {
+    return -1
+}
+
+@target("wasm32")
+@import_module("cinder", "result")
+extern "C" fn cinder_result(ptr: *u8) -> i32
+
+@target("native")
+unsafe fn cinder_result(_ptr: *u8) -> i32 {
+    return 0
+}
+
+@target("wasm32")
+@import_module("cinder", "log")
+extern "C" fn cinder_log(ptr: *const u8, len: usize, level: i32) -> i32
+
+@target("native")
+unsafe fn cinder_log(_ptr: *const u8, _len: usize, _level: i32) -> i32 {
+    return 0
+}
+
+@target("wasm32")
+@import_module("cinder", "storage_get")
+extern "C" fn cinder_storage_get(key: *const u8, key_len: usize) -> i64
+
+@target("native")
+unsafe fn cinder_storage_get(_key: *const u8, _key_len: usize) -> i64 {
+    return -1
+}
+
+@target("wasm32")
+@import_module("cinder", "storage_set")
+extern "C" fn cinder_storage_set(key: *const u8, key_len: usize, value: *const u8, value_len: usize) -> i32
+
+@target("native")
+unsafe fn cinder_storage_set(_key: *const u8, _key_len: usize, _value: *const u8, _value_len: usize) -> i32 {
+    return 1
+}
+
+@target("wasm32")
+@import_module("cinder", "storage_delete")
+extern "C" fn cinder_storage_delete(key: *const u8, key_len: usize) -> i32
+
+@target("native")
+unsafe fn cinder_storage_delete(_key: *const u8, _key_len: usize) -> i32 {
+    return 1
+}
+
+@target("wasm32")
+@import_module("cinder", "timer")
+extern "C" fn cinder_timer(ms: i64, repeat: i32) -> i64
+
+@target("native")
+unsafe fn cinder_timer(_ms: i64, _repeat: i32) -> i64 {
+    return -1
+}
+
+@target("wasm32")
+@import_module("cinder", "cancel")
+extern "C" fn cinder_cancel(id: i64) -> i32
+
+@target("native")
+unsafe fn cinder_cancel(_id: i64) -> i32 {
+    return 1
+}
+
+@target("wasm32")
+@import_module("cinder", "now_ms")
+extern "C" fn cinder_now_ms() -> i64
+
+@target("native")
+unsafe fn cinder_now_ms() -> i64 {
+    return 0
+}
+
+@target("wasm32")
+@import_module("cinder", "random")
+extern "C" fn cinder_random(ptr: *u8, len: usize) -> i32
+
+@target("native")
+unsafe fn cinder_random(_ptr: *u8, _len: usize) -> i32 {
+    return 1
+}
+
+@target("wasm32")
+@import_module("cinder", "state_get")
+extern "C" fn cinder_state_get(slot: i32) -> i64
+
+@target("native")
+unsafe fn cinder_state_get(_slot: i32) -> i64 {
+    return 0
+}
+
+@target("wasm32")
+@import_module("cinder", "state_set")
+extern "C" fn cinder_state_set(slot: i32, value: i64) -> i32
+
+@target("native")
+unsafe fn cinder_state_set(_slot: i32, _value: i64) -> i32 {
+    return 1
+}
+
+@target("wasm32")
+@import_module("cinder", "provide")
+extern "C" fn cinder_provide(ptr: *const u8, len: usize) -> i32
+
+@target("native")
+unsafe fn cinder_provide(_ptr: *const u8, _len: usize) -> i32 {
+    return 1
+}
+
+@target("wasm32")
+@import_module("cinder", "monotonic_ns")
+extern "C" fn cinder_monotonic_ns() -> i64
+
+@target("native")
+unsafe fn cinder_monotonic_ns() -> i64 {
+    return 0
+}
+
+/// A buffer of `n` bytes for the host to write into.
+fn buffer(n: usize) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(n)
+    for _ in 0..n {
+        out.push(0)
+    }
+    return out
+}
+
+/// The last result the host kept: a capability's answer, a stored value or
+/// why something failed. `n` is its length, which the import gave.
+fn last_result(n: i64) -> String {
+    if n <= 0 {
+        return String()
+    }
+    var buf = buffer(usize.wrap(n))
+    _ = unsafe { cinder_result(buf.as_mut_ptr()) }
+    return String.from_utf8(buf) ?? ""
+}
+
+/// What an import that gives 0 or 1 + the reason's length means.
+fn outcome(code: i32) ! String {
+    if code != 0 {
+        fail last_result(i64(code) - 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers' inputs and answers.
+
+/// Handler input `which` (0 is the first), `len` bytes long, as text.
+pub fn input(which: i32, len: i32) -> String {
+    if len <= 0 {
+        return String()
+    }
+    var buf = buffer(usize.wrap(len))
+    let n = unsafe { cinder_input(which, buf.as_mut_ptr()) }
+    if n != len {
+        return String()
+    }
+    return String.from_utf8(buf) ?? ""
+}
+
+/// What `cinder_event`, `cinder_filter` and `cinder_ui` get: the point (or
+/// the UI handler's name) and its JSON.
+pub struct Event {
+    pub name: String
+    pub json: String
+}
+
+impl Event {
+    /// The JSON, parsed. Null if it isn't valid.
+    pub fn data(self) -> Json {
+        return parse(self.json)
+    }
+
+    /// The timer's id, when this is a timer firing (point `timer`).
+    pub fn timer(self) -> i64? {
+        if self.name != "timer" {
+            return none
+        }
+        return (self.data().get("id") ?? Json.Null).as_i64()
+    }
+
+    /// The call that ended, when this is the answer to one `start_call`
+    /// started (point `host.done`).
+    pub fn finished(self) -> Finished? {
+        if self.name != "host.done" {
+            return none
+        }
+        let d = self.data()
+        let id = (d.get("id") ?? Json.Null).as_i64() else return none
+        return some(Finished { id: id, name: text_of(d, "name"), value: (d.get("value") ?? Json.Null).copy(), error: text_of(d, "error") })
+    }
+}
+
+/// A call `start_call` started, ended: `Event.finished()` gives it.
+pub struct Finished {
+    pub id: i64
+    /// The capability's name.
+    pub name: String
+    /// Its answer, or null when it failed.
+    pub value: Json
+    /// Why it failed, or empty when it didn't.
+    pub error: String
+}
+
+/// Reads a handler's two inputs: pass its two arguments.
+pub fn event(name_len: i32, json_len: i32) -> Event {
+    return Event { name: input(0, name_len), json: input(1, json_len) }
+}
+
+/// What `cinder_capability` gets: a capability the plugin provides, its JSON,
+/// and the plugin that called it (empty for Cinder).
+pub struct Request {
+    pub name: String
+    pub json: String
+    pub caller: String
+}
+
+/// Reads `cinder_capability`'s three inputs.
+pub fn request(name_len: i32, json_len: i32, caller_len: i32) -> Request {
+    return Request { name: input(0, name_len), json: input(1, json_len), caller: input(2, caller_len) }
+}
+
+/// Text as JSON, or null when it isn't JSON.
+pub fn parse(source: String) -> Json {
+    return match js.parse(source) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+/// Gives `json` as the running handler's answer.
+pub fn answer(payload: String) {
+    _ = unsafe { cinder_reply(payload.as_ptr(), payload.len()) }
+}
+
+/// From `cinder_filter`: pass on `json` in place of the payload, or for a
+/// mount point, contribute `json` (a node or a list of nodes).
+pub fn replace(payload: String) -> i32 {
+    answer(payload)
+    return REPLACE
+}
+
+/// From `cinder_filter` at a mount point: contribute `tree`.
+pub fn contribute(tree: Node) -> i32 {
+    return replace("{tree.json()}")
+}
+
+/// From `cinder_capability`: the call is done and gives `json`.
+pub fn done(payload: String) -> i32 {
+    answer(payload)
+    return 1
+}
+
+/// From `cinder_capability`: the call failed, for `why`.
+pub fn refuse(why: String) -> i32 {
+    answer(why)
+    return 0
+}
+
+/// From `cinder_ui`: show `tree` in place of this instance's contribution.
+pub fn render(tree: Node) -> i32 {
+    answer("{object([("render", tree.json())])}")
+    return 1
+}
+
+/// From `cinder_ui`: an answer with any of `render`, `close_menu`,
+/// `close_modal` and `toast` (docs/plugins/ui.md).
+pub fn answer_ui(members: own List<(String, Json)>) -> i32 {
+    answer("{object(members)}")
+    return 1
+}
+
+/// A UI event's JSON (docs/plugins/ui.md, "Events").
+pub struct UiEvent {
+    pub handler: String
+    pub point: String
+    pub instance: String
+    pub context: Json
+    pub key: String
+    /// `click`, `change`, `submit`, `hover` or `close`.
+    pub kind: String
+    pub value: Json
+}
+
+/// Reads `cinder_ui`'s inputs.
+pub fn ui_event(handler_len: i32, json_len: i32) -> UiEvent {
+    let e = event(handler_len, json_len)
+    let d = e.data()
+    return UiEvent {
+        handler: e.name.copy(),
+        point: text_of(d, "point"),
+        instance: text_of(d, "instance"),
+        context: (d.get("context") ?? Json.Null).copy(),
+        key: text_of(d, "key"),
+        kind: text_of(d, "event"),
+        value: (d.get("value") ?? Json.Null).copy(),
+    }
+}
+
+/// Member `key` of `j` as text, or empty.
+pub fn text_of(j: Json, key: String) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? ""
+}
+
+/// A JSON object from `pairs`, in their order.
+pub fn object(pairs: own List<(String, Json)>) -> Json {
+    var o = LinkedMap<String, Json>()
+    for (k, v) in pairs {
+        o.insert(k.copy(), v.copy())
+    }
+    return Json.Object(o)
+}
+
+// ---------------------------------------------------------------------------
+// Points and capabilities.
+
+/// Starts getting `point`'s events, filters or contributions. The manifest's
+/// `points` must list it, and the plugin needs the permission its offer asks.
+pub fn subscribe(point: String) ! String {
+    try outcome(unsafe { cinder_subscribe(point.as_ptr(), point.len()) })
+}
+
+pub fn unsubscribe(point: String) {
+    _ = unsafe { cinder_unsubscribe(point.as_ptr(), point.len()) }
+}
+
+/// Sends an event at one of the plugin's own points, `<Name>.<what>`.
+pub fn emit(point: String, payload: String) ! String {
+    try outcome(unsafe { cinder_emit(point.as_ptr(), point.len(), payload.as_ptr(), payload.len()) })
+}
+
+/// Calls capability `name` with `json` and gives its answer.
+pub fn call(name: String, payload: String) -> String ! String {
+    let n = unsafe { cinder_call(name.as_ptr(), name.len(), payload.as_ptr(), payload.len()) }
+    if n < 0 {
+        fail last_result(-1 - n)
+    }
+    return last_result(n)
+}
+
+/// `call` with JSON both ways.
+pub fn call_json(name: String, args: Json) -> Json ! String {
+    let got = try call(name, "{args}")
+    return match js.parse(got) {
+        ok(j) => j,
+        err(e) => fail "{name} gave invalid JSON: {e}",
+    }
+}
+
+/// Starts capability `name` with `args` without waiting for it, and gives
+/// the call's id. Its answer comes later as the event `host.done`, which
+/// `Event.finished()` reads. At most 16 run at once.
+pub fn start_call(name: String, args: Json) -> i64 ! String {
+    let got = try call_json("host.start", object([("name", Json.Str(name.copy())), ("args", args.copy())]))
+    let id = (got.get("id") ?? Json.Null).as_i64() else fail "host.start gave no id"
+    return id
+}
+
+/// Drops the answer of call `id`, which `start_call` started, so no
+/// `host.done` comes for it. False if it isn't running.
+pub fn cancel_call(id: i64) -> bool {
+    return match call_json("host.cancel", object([("id", Json.Int(id))])) {
+        ok(got) => (got.get("cancelled") ?? Json.Null).as_bool() ?? false,
+        err(_) => false,
+    }
+}
+
+/// Offers capability `name` (`<Name>.<what>`, listed in the manifest's
+/// `provides`) to other plugins. Calls reach `cinder_capability`.
+pub fn provide(name: String) ! String {
+    try outcome(unsafe { cinder_provide(name.as_ptr(), name.len()) })
+}
+
+// ---------------------------------------------------------------------------
+// Logging, time, randomness and state.
+
+/// Adds a line to the plugin's log.
+pub fn log(level: i32, line: String) {
+    _ = unsafe { cinder_log(line.as_ptr(), line.len(), level) }
+}
+
+pub fn debug(line: String) {
+    log(DEBUG, line)
+}
+
+pub fn info(line: String) {
+    log(INFO, line)
+}
+
+pub fn warn(line: String) {
+    log(WARN, line)
+}
+
+pub fn error(line: String) {
+    log(ERROR, line)
+}
+
+/// The Unix time in milliseconds.
+pub fn now_ms() -> i64 {
+    return unsafe { cinder_now_ms() }
+}
+
+/// A clock for measuring time, in nanoseconds.
+pub fn monotonic_ns() -> i64 {
+    return unsafe { cinder_monotonic_ns() }
+}
+
+/// `n` random bytes from the system, at most 65,536.
+pub fn random(n: usize) -> List<u8> {
+    var buf = buffer(n)
+    if unsafe { cinder_random(buf.as_mut_ptr(), n) } != 0 {
+        return []
+    }
+    return buf
+}
+
+/// The number in state slot `slot` (0 to 63). Slots start at 0 and keep their
+/// numbers between handler calls, since Calx has no globals.
+pub fn state(slot: i32) -> i64 {
+    return unsafe { cinder_state_get(slot) }
+}
+
+pub fn set_state(slot: i32, value: i64) {
+    _ = unsafe { cinder_state_set(slot, value) }
+}
+
+// ---------------------------------------------------------------------------
+// Timers. Each one fires `cinder_event` with point `timer` and `{"id": id}`;
+// `Event.timer()` gives the id.
+
+/// Fires once after `ms`. Gives its id, or -1 when the plugin has 64 timers.
+pub fn after(ms: i64) -> i64 {
+    return unsafe { cinder_timer(ms, 0) }
+}
+
+/// Fires every `ms` (10 or more) until it's cancelled.
+pub fn every(ms: i64) -> i64 {
+    return unsafe { cinder_timer(ms, 1) }
+}
+
+pub fn cancel(id: i64) -> bool {
+    return unsafe { cinder_cancel(id) } == 0
+}
+
+// ---------------------------------------------------------------------------
+// Storage: text by key, the plugin's own, kept across restarts (8 MiB).
+
+pub fn storage_get(key: String) -> String? {
+    let n = unsafe { cinder_storage_get(key.as_ptr(), key.len()) }
+    if n < 0 {
+        return none
+    }
+    return some(last_result(n))
+}
+
+pub fn storage_set(key: String, value: String) ! String {
+    try outcome(unsafe { cinder_storage_set(key.as_ptr(), key.len(), value.as_ptr(), value.len()) })
+}
+
+pub fn storage_delete(key: String) -> bool {
+    return unsafe { cinder_storage_delete(key.as_ptr(), key.len()) } == 0
+}
+
+pub fn storage_keys() -> List<String> {
+    var out = List<String>()
+    if let ok(Json.Array(keys)) = call_json("storage.keys", object([])) {
+        for k in keys {
+            if let s = k.as_str() {
+                out.push(s)
+            }
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Files in the plugin's own folder. Paths are names joined by `/`.
+
+pub fn file_read(path: String) -> String ! String {
+    let got = try call_json("files.read", object([("path", Json.Str(path.copy()))]))
+    return text_of(got, "data")
+}
+
+/// The file's bytes, for files that aren't text.
+pub fn file_read_bytes(path: String) -> List<u8> ! String {
+    let got = try call_json("files.read", object([("path", Json.Str(path.copy())), ("base64", Json.Bool(true))]))
+    let bytes = bin.from_base64(text_of(got, "data")) else fail "files.read gave invalid base64"
+    return bytes
+}
+
+pub fn file_write(path: String, content: String) ! String {
+    _ = try call_json("files.write", object([("path", Json.Str(path.copy())), ("data", Json.Str(content.copy()))]))
+}
+
+pub fn file_write_bytes(path: String, data: List<u8>) ! String {
+    _ = try call_json("files.write", object([("path", Json.Str(path.copy())), ("data", Json.Str(bin.base64(data))), ("base64", Json.Bool(true))]))
+}
+
+/// The names in folder `path`, or the top folder for "".
+pub fn file_list(path: String) -> List<String> ! String {
+    let got = try call_json("files.list", object([("path", Json.Str(path.copy()))]))
+    var out = List<String>()
+    if let Json.Array(names) = got {
+        for n in names {
+            if let s = n.as_str() {
+                out.push(s)
+            }
+        }
+    }
+    return out
+}
+
+pub fn file_delete(path: String) ! String {
+    _ = try call_json("files.delete", object([("path", Json.Str(path.copy()))]))
+}
+
+// ---------------------------------------------------------------------------
+// Settings the manifest declares. A change arrives as event
+// `settings.changed` with `{"key": ..., "value": ...}`.
+
+/// Every setting's value, as an object by key.
+pub fn settings() -> Json ! String {
+    return try call_json("settings.get", object([]))
+}
+
+pub fn setting(key: String) -> Json ! String {
+    return try call_json("settings.get", object([("key", Json.Str(key.copy()))]))
+}
+
+pub fn set_setting(key: String, value: Json) ! String {
+    _ = try call_json("settings.set", object([("key", Json.Str(key.copy())), ("value", value.copy())]))
+}
+
+// ---------------------------------------------------------------------------
+// network.fetch: needs the permission, and reaches only the manifest's hosts.
+
+pub struct Response {
+    pub status: i64
+    /// By lower-case name.
+    pub headers: Json
+    /// The body as text, or empty when it isn't UTF-8.
+    pub body: String
+    /// The body when it isn't UTF-8.
+    pub bytes: List<u8>
+}
+
+pub fn fetch(url: String) -> Response ! String {
+    return try fetch_with("GET", url, [], String())
+}
+
+/// A request with a method, headers and a text body.
+pub fn fetch_with(method: String, url: String, headers: own List<(String, String)>, body: String) -> Response ! String {
+    return response_of(try call_json("network.fetch", fetch_args(method, url, headers, body)))
+}
+
+/// Starts a request as `fetch_with` sends it, without waiting, and gives
+/// the call's id. `fetched` reads the answer from its `host.done` event.
+pub fn start_fetch(method: String, url: String, headers: own List<(String, String)>, body: String) -> i64 ! String {
+    return try start_call("network.fetch", fetch_args(method, url, headers, body))
+}
+
+/// The response of a network.fetch `start_fetch` started, or why it failed.
+pub fn fetched(f: Finished) -> Response ! String {
+    if not f.error.is_empty() {
+        fail f.error.copy()
+    }
+    return response_of(f.value)
+}
+
+fn fetch_args(method: String, url: String, headers: own List<(String, String)>, body: String) -> Json {
+    var hs = List<(String, Json)>()
+    for (k, v) in headers {
+        hs.push((k.copy(), Json.Str(v.copy())))
+    }
+    var args: List<(String, Json)> = [("method", Json.Str(method.copy())), ("url", Json.Str(url.copy())), ("headers", object(hs))]
+    if not body.is_empty() {
+        args.push(("body", Json.Str(body.copy())))
+    }
+    return object(args)
+}
+
+fn response_of(got: Json) -> Response {
+    var bytes = List<u8>()
+    if let raw = (got.get("body_base64") ?? Json.Null).as_str() {
+        bytes = bin.from_base64(raw) ?? []
+    }
+    return Response {
+        status: (got.get("status") ?? Json.Null).as_i64() ?? 0,
+        headers: (got.get("headers") ?? Json.Null).copy(),
+        body: text_of(got, "body"),
+        bytes: bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI (docs/plugins/ui.md): trees of Discord's own components. Build a node,
+// set what it needs with the chained setters, and give it with `contribute`,
+// `render` or `update`.
+//
+//     contribute(column([
+//         text("Translated from Norwegian").size("xs").color("text-muted"),
+//         row([button("Show original", "original").variant("secondary")]).gap(8),
+//     ]).gap(4))
+
+pub struct Node {
+    pub props: LinkedMap<String, Json>
+}
+
+/// A node of `kind` with no properties yet.
+pub fn node(kind: String) -> Node {
+    var props = LinkedMap<String, Json>()
+    props.insert("type", Json.Str(kind.copy()))
+    return Node { props: props }
+}
+
+impl Node {
+    /// Sets any property.
+    pub fn with(own self, key: String, value: own Json) -> Node {
+        var n = self
+        n.props.insert(key.copy(), value)
+        return n
+    }
+
+    pub fn json(self) -> Json {
+        return Json.Object(self.props.copy())
+    }
+
+    pub fn key(own self, key: String) -> Node {
+        return self.with("key", Json.Str(key.copy()))
+    }
+
+    pub fn gap(own self, px: i64) -> Node {
+        return self.with("gap", Json.Int(px))
+    }
+
+    pub fn padding(own self, px: i64) -> Node {
+        return self.with("padding", Json.Int(px))
+    }
+
+    pub fn width(own self, length: own Json) -> Node {
+        return self.with("width", length)
+    }
+
+    pub fn height(own self, length: own Json) -> Node {
+        return self.with("height", length)
+    }
+
+    pub fn grow(own self, share: i64) -> Node {
+        return self.with("grow", Json.Int(share))
+    }
+
+    pub fn align(own self, how: String) -> Node {
+        return self.with("align", Json.Str(how.copy()))
+    }
+
+    pub fn justify(own self, how: String) -> Node {
+        return self.with("justify", Json.Str(how.copy()))
+    }
+
+    pub fn size(own self, size: String) -> Node {
+        return self.with("size", Json.Str(size.copy()))
+    }
+
+    pub fn weight(own self, weight: String) -> Node {
+        return self.with("weight", Json.Str(weight.copy()))
+    }
+
+    pub fn color(own self, color: String) -> Node {
+        return self.with("color", Json.Str(color.copy()))
+    }
+
+    pub fn background(own self, color: String) -> Node {
+        return self.with("background", Json.Str(color.copy()))
+    }
+
+    pub fn radius(own self, px: i64) -> Node {
+        return self.with("radius", Json.Int(px))
+    }
+
+    pub fn tooltip(own self, content: String) -> Node {
+        return self.with("tooltip", Json.Str(content.copy()))
+    }
+
+    pub fn markdown(own self) -> Node {
+        return self.with("markdown", Json.Bool(true))
+    }
+
+    pub fn variant(own self, variant: String) -> Node {
+        return self.with("variant", Json.Str(variant.copy()))
+    }
+
+    pub fn icon(own self, name: String) -> Node {
+        return self.with("icon", Json.Str(name.copy()))
+    }
+
+    pub fn disabled(own self, disabled: bool) -> Node {
+        return self.with("disabled", Json.Bool(disabled))
+    }
+
+    pub fn hidden(own self, hidden: bool) -> Node {
+        return self.with("hidden", Json.Bool(hidden))
+    }
+
+    pub fn placeholder(own self, hint: String) -> Node {
+        return self.with("placeholder", Json.Str(hint.copy()))
+    }
+
+    pub fn on_click(own self, handler: String) -> Node {
+        return self.with("on_click", Json.Str(handler.copy()))
+    }
+
+    pub fn on_change(own self, handler: String) -> Node {
+        return self.with("on_change", Json.Str(handler.copy()))
+    }
+
+    pub fn on_submit(own self, handler: String) -> Node {
+        return self.with("on_submit", Json.Str(handler.copy()))
+    }
+
+    pub fn on_hover(own self, handler: String) -> Node {
+        return self.with("on_hover", Json.Str(handler.copy()))
+    }
+}
+
+fn list_of(items: own List<Node>) -> Json {
+    var out = List<Json>()
+    for n in items {
+        out.push(n.json())
+    }
+    return Json.Array(out)
+}
+
+pub fn row(children: own List<Node>) -> Node {
+    return node("row").with("children", list_of(children))
+}
+
+pub fn column(children: own List<Node>) -> Node {
+    return node("column").with("children", list_of(children))
+}
+
+pub fn spacer() -> Node {
+    return node("spacer")
+}
+
+pub fn text(content: String) -> Node {
+    return node("text").with("text", Json.Str(content.copy()))
+}
+
+/// A heading, `level` 1 to 3.
+pub fn heading(content: String, level: i64) -> Node {
+    return node("heading").with("text", Json.Str(content.copy())).with("level", Json.Int(level))
+}
+
+pub fn button(label: String, on_click: String) -> Node {
+    return node("button").with("label", Json.Str(label.copy())).on_click(on_click)
+}
+
+/// `label` is the tooltip, and what screen readers say.
+pub fn icon_button(icon_name: String, label: String, on_click: String) -> Node {
+    return node("icon_button").with("icon", Json.Str(icon_name.copy())).with("label", Json.Str(label.copy())).on_click(on_click)
+}
+
+pub fn toggle(label: String, checked: bool, on_change: String) -> Node {
+    return node("switch").with("label", Json.Str(label.copy())).with("checked", Json.Bool(checked)).on_change(on_change)
+}
+
+pub fn checkbox(label: String, checked: bool, on_change: String) -> Node {
+    return node("checkbox").with("label", Json.Str(label.copy())).with("checked", Json.Bool(checked)).on_change(on_change)
+}
+
+pub fn text_input(value: String, on_change: String) -> Node {
+    return node("text_input").with("value", Json.Str(value.copy())).on_change(on_change)
+}
+
+pub fn text_area(value: String, on_change: String) -> Node {
+    return node("text_area").with("value", Json.Str(value.copy())).on_change(on_change)
+}
+
+/// Options for `select`, `radio_group` and `tabs`: (value, label) pairs.
+fn options_of(options: own List<(String, String)>) -> Json {
+    var out = List<Json>()
+    for (value, label) in options {
+        out.push(object([("value", Json.Str(value.copy())), ("label", Json.Str(label.copy()))]))
+    }
+    return Json.Array(out)
+}
+
+pub fn select(options: own List<(String, String)>, value: String, on_change: String) -> Node {
+    return node("select").with("options", options_of(options)).with("value", Json.Str(value.copy())).on_change(on_change)
+}
+
+pub fn radio_group(options: own List<(String, String)>, value: String, on_change: String) -> Node {
+    return node("radio_group").with("options", options_of(options)).with("value", Json.Str(value.copy())).on_change(on_change)
+}
+
+pub fn tabs(items: own List<(String, String)>, value: String, on_change: String) -> Node {
+    return node("tabs").with("tabs", options_of(items)).with("value", Json.Str(value.copy())).on_change(on_change)
+}
+
+pub fn slider(min: f64, max: f64, value: f64, on_change: String) -> Node {
+    return node("slider").with("min", Json.Float(min)).with("max", Json.Float(max)).with("value", Json.Float(value)).on_change(on_change)
+}
+
+/// `src`: `https://...` (needs `ui.remote_images`), `plugin:path` or `data:`.
+pub fn image(src: String) -> Node {
+    return node("image").with("src", Json.Str(src.copy()))
+}
+
+pub fn avatar(user_id: String) -> Node {
+    return node("avatar").with("user", Json.Str(user_id.copy()))
+}
+
+/// One of Discord's icons, by name.
+pub fn icon(name: String) -> Node {
+    return node("icon").with("name", Json.Str(name.copy()))
+}
+
+pub fn divider() -> Node {
+    return node("divider")
+}
+
+pub fn spinner() -> Node {
+    return node("spinner")
+}
+
+/// A progress bar, `value` 0 to 1.
+pub fn progress(value: f64) -> Node {
+    return node("progress").with("value", Json.Float(value))
+}
+
+/// A context menu item, for the `menu.*` points.
+pub fn menu_item(label: String, on_click: String) -> Node {
+    return node("menu_item").with("label", Json.Str(label.copy())).on_click(on_click)
+}
+
+pub fn menu_separator() -> Node {
+    return node("menu_separator")
+}
+
+/// Several nodes as one contribution.
+pub fn nodes(list: own List<Node>) -> Json {
+    return list_of(list)
+}
+
+/// From `cinder_filter` at a mount point: contribute several nodes, such as
+/// menu items.
+pub fn contribute_all(list: own List<Node>) -> i32 {
+    return replace("{list_of(list)}")
+}
+
+// UI capabilities.
+
+/// Shows a toast: `kind` is `info`, `success` or `error`. Needs `ui.toast`.
+pub fn toast(message: String, kind: String) ! String {
+    _ = try call_json("ui.toast", object([("text", Json.Str(message.copy())), ("kind", Json.Str(kind.copy()))]))
+}
+
+/// Replaces what the plugin shows at `point` for `instance` ("*" for every
+/// instance). Needs `ui.mount`.
+pub fn update(point: String, instance: String, tree: Node) ! String {
+    _ = try call_json("ui.update", object([("point", Json.Str(point.copy())), ("instance", Json.Str(instance.copy())), ("tree", tree.json())]))
+}
+
+/// Opens `items` (menu items) as a menu at the plugin's composer button in
+/// `channel_id`. Only while answering a click in that channel's composer.
+/// Needs `ui.mount`.
+pub fn open_composer_menu(channel_id: String, items: own List<Node>) ! String {
+    _ = try call_json("composer.open_menu", object([("channel_id", Json.Str(channel_id.copy())), ("items", nodes(items))]))
+}
+
+/// Puts `text` at the caret of the message box in `channel_id`. Only while
+/// answering a click in that channel's composer. Needs `ui.mount`.
+pub fn insert_text(channel_id: String, content: String) ! String {
+    _ = try call_json("composer.insert", object([("channel_id", Json.Str(channel_id.copy())), ("text", Json.Str(content.copy()))]))
+}
+
+// `reply` keeps its text on purpose, so the runner's tests cover it in WebAssembly.
+@test
+fn snowflake_times() {
+    assert(reply("x".repeat(TEXT_LIMIT + 1)) == FAILED)
+    assert(snowflake_ms(1593540240998400005) / 1000 == 1800000000)
+    assert(snowflake_ms(175928847299117063) == 1462015105796)
+}
+
+@test
+fn ui_trees() {
+    let tree = column([
+        text("Translated").size("xs").color("text-muted"),
+        row([button("Show original", "original").variant("secondary")]).gap(8),
+    ]).gap(4)
+    let want = #"{"type":"column","children":[{"type":"text","text":"Translated","size":"xs","color":"text-muted"},{"type":"row","children":[{"type":"button","label":"Show original","on_click":"original","variant":"secondary"}],"gap":8}],"gap":4}"#
+    assert("{tree.json()}" == want)
+    assert("{nodes([menu_item("Save", "save"), menu_separator()])}" == #"[{"type":"menu_item","label":"Save","on_click":"save"},{"type":"menu_separator"}]"#)
+    let e = Event { name: "timer", json: #"{"id":3}"# }
+    assert(e.timer() == some(3) and Event { name: "x", json: "1" }.timer() == none)
+}
+
+@test
+fn outside_cinder() {
+    // A native build has no host: every import says it failed.
+    if let ok = subscribe("message.create") {
+        panic("a native build has no host")
+    }
+    if let ok(_) = call("x.y", "1") {
+        panic("a native build has no host")
+    }
+    assert(storage_get("a") == none)
+}

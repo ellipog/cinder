@@ -1,0 +1,91 @@
+module tests.keep_calls_e2e
+
+// The Keep Calls Going plugin end to end: plugins/keep_calls,
+// built to build/keep_calls.wasm, runs in the plugin host as it does inside
+// Discord, and answers what Cinder's idle-call hook asks when Discord finds
+// you alone in a call (native/call_idle.calx). tests/call_idle_hooks.calx
+// checks the hook itself on a stand-in for Discord's check. Run it with
+// `make test-keep-calls`, which gives it an empty CINDER_CONFIG folder and
+// CINDER_WASMTIME.
+
+import std.env.{variable}
+import std.fs
+import std.thread
+import native.bus
+import native.call_idle.{POINT, start_call_idle, verdict}
+import native.config.{config_dir}
+import native.host
+
+const PLUGIN: str = "keep_calls"
+
+fn options() -> host.Options {
+    return host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{config_dir()}/logs", persist: false, only: [PLUGIN], dev: false }
+}
+
+fn sleep_ms(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+/// Waits up to `ms` for the point to have subscribers, or none.
+fn wanted_within(want: bool, ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if bus.wants(String(POINT)) == want {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+fn install() ! String {
+    let plugins = "{config_dir()}/plugins"
+    if let err(e) = fs.make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("plugins/keep_calls/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("build/keep_calls.wasm", "{plugins}/{PLUGIN}.wasm") {
+        fail "build/keep_calls.wasm: {e}"
+    }
+}
+
+/// The plugin's log, or "".
+fn plugin_log() -> String {
+    return match fs.read_text("{config_dir()}/logs/{PLUGIN}.log") {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+}
+
+@test
+fn keeps_calls_while_it_runs() ! String {
+    if variable("CINDER_CONFIG") == none {
+        fail "run it with make test-keep-calls, which sets CINDER_CONFIG"
+    }
+    try install()
+    // What Cinder's start offers.
+    start_call_idle()
+    // Without the plugin, Discord's check stands: alone in call 42 leaves.
+    assert(verdict(1, 42) == 1)
+
+    let h = host.start(options())
+    assert(h.started == [PLUGIN] and h.problems.is_empty())
+    assert(wanted_within(true, 10000))
+    // Alone: the plugin keeps the call. Not alone: nothing to keep.
+    assert(verdict(1, 1100000000000000001) == 0)
+    assert(verdict(0, 1100000000000000001) == 0)
+    // Asked again for the same call, it still keeps it, and logs it once.
+    assert(verdict(1, 1100000000000000001) == 0)
+    assert(verdict(1, 1100000000000000002) == 0)
+    sleep_ms(300)
+    let log = plugin_log()
+    assert(log.split("kept call 1100000000000000001 going").len() == 2)
+    assert(log.contains("kept call 1100000000000000002 going"))
+
+    // Turned off: Discord leaves as it would without Cinder.
+    host.stop(h)
+    assert(wanted_within(false, 10000))
+    assert(verdict(1, 42) == 1)
+    bus.reset()
+}

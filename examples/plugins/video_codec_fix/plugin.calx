@@ -1,0 +1,103 @@
+module examples.plugins.video_codec_fix.plugin
+
+// Stops Discord offering chosen video codecs when it joins a call or a
+// stream (the `video.codecs` point), so other clients send this one a
+// codec it decodes well. It does nothing until a codec is picked in its
+// settings. See README.md. Build it with
+// `calx build --target wasm32 -o video_codec_fix.wasm examples/plugins/video_codec_fix/plugin.calx`.
+
+import std.json.{Json, parse}
+import sdk.{KEEP, event, info, object, replace, setting, subscribe, unsubscribe, warn}
+
+const POINT: str = "video.codecs"
+
+/// The codecs picked in setting `key`, in capitals.
+fn picked(key: str) -> List<String> {
+    var out: List<String> = []
+    if let ok(Json.Array(items)) = setting(String(key)) {
+        for v in items {
+            if let s = v.as_str() {
+                out.push(s.to_upper_root())
+            }
+        }
+    }
+    return out
+}
+
+/// Subscribes only while a codec is picked: with none, Discord's own code
+/// runs without the hook.
+fn sync() {
+    if picked("drop").is_empty() and picked("no_decode").is_empty() {
+        unsubscribe(String(POINT))
+        return
+    }
+    if let err(why) = subscribe(String(POINT)) {
+        warn("not subscribed to {POINT}: {why}")
+    }
+}
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    sync()
+    return 0
+}
+
+@export_c("cinder_event")
+fn on_event(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if e.name == "settings.changed" {
+        sync()
+    }
+    return 0
+}
+
+@export_c("cinder_filter")
+fn on_filter(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if e.name != POINT {
+        return KEEP
+    }
+    let answer = codecs_answer(e.data(), picked("drop"), picked("no_decode")) else return KEEP
+    info("advertising {answer}")
+    return replace(answer)
+}
+
+/// The answer to a `video.codecs` payload: its video codecs without the
+/// ones in `drop`, and with the ones in `no_decode` marked not decodable.
+/// None when that changes nothing.
+pub fn codecs_answer(payload: Json, drop: List<String>, no_decode: List<String>) -> String? {
+    let Json.Array(codecs) = payload.get("codecs") ?? Json.Null else return none
+    var out: List<Json> = []
+    var changed = false
+    for c in codecs {
+        if (c.get("type") ?? Json.Null).as_str() != some(String("video")) {
+            continue
+        }
+        let name = (c.get("name") ?? Json.Null).as_str() ?? String()
+        let upper = name.to_upper_root()
+        if drop.contains(upper) {
+            changed = true
+            continue
+        }
+        var fields: List<(String, Json)> = [(String("name"), Json.Str(name))]
+        if no_decode.contains(upper) and (c.get("decode") ?? Json.Null).as_bool() != some(false) {
+            fields.push((String("decode"), Json.Bool(false)))
+            changed = true
+        }
+        out.push(object(fields))
+    }
+    if not changed {
+        return none
+    }
+    return some("{object([(String("codecs"), Json.Array(out))])}")
+}
+
+@test
+fn drops_and_marks_codecs() {
+    let payload = parse(#"{"codecs":[{"name":"opus","type":"audio","priority":1000,"payload_type":120},{"name":"AV1","type":"video","priority":1000,"payload_type":101,"encode":true,"decode":true},{"name":"H265","type":"video","priority":2000,"payload_type":103,"encode":true,"decode":true},{"name":"H264","type":"video","priority":3000,"payload_type":105,"encode":true,"decode":true}]}"#)!
+    let out = codecs_answer(payload.copy(), [String("H265")], [String("AV1")]) ?? String()
+    assert(out == #"{"codecs":[{"name":"AV1","decode":false},{"name":"H264"}]}"#)
+    // Nothing picked, or nothing to change: no answer.
+    assert(codecs_answer(payload.copy(), [], []) == none)
+    assert(codecs_answer(payload, [String("VP8")], []) == none)
+}

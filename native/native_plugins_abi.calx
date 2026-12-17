@@ -1,0 +1,141 @@
+module native.native_plugins_abi
+
+// The C ABI between libcinder and native plugins. Both sides compile this
+// module, so the numbers here are the contract: only add to it, never
+// renumber. A plugin and a libcinder of different releases agree on
+// everything below `API_VERSION` 1.
+
+/// The version of the table `cinder_native_v1` gets.
+pub const API_VERSION: u64 = 1
+
+/// Words of the table, in order. Each is a u64.
+pub const T_VERSION: u64 = 0
+pub const T_WORDS: u64 = 1
+/// The plugin's handle, passed back with every request.
+pub const T_HANDLE: u64 = 2
+/// Where Phoenix's executable is loaded.
+pub const T_BASE: u64 = 3
+/// The calling convention hooks see registers in, one of the `ABI_` values.
+pub const T_ABI: u64 = 4
+/// `invoke(fn, ctx, nstack) -> u64`: calls `fn` with the registers in a
+/// context (see the `CTX_` words) and copies its results back into it.
+pub const T_INVOKE: u64 = 5
+/// `cas(addr, old, new) -> u64`: atomic compare-and-swap of a word, giving
+/// what was there.
+pub const T_CAS: u64 = 6
+/// `request(handle, op, req) -> i64`: everything else, by `OP_` code, with
+/// the op's words at `req`.
+pub const T_REQUEST: u64 = 7
+pub const TABLE_WORDS: u64 = 8
+
+pub const ABI_SYSV_X64: u64 = 0
+pub const ABI_WIN64: u64 = 1
+pub const ABI_AAPCS64: u64 = 2
+
+/// The context a hook callback gets, as u64 words, in the System V x86-64
+/// layout of native/hook.calx: integer argument registers, vector argument
+/// registers (two words each), the return registers, and where the stack
+/// arguments start. A Windows x64 stub fills words 0..3 with rcx rdx r8 r9
+/// and points `CTX_STACK` past the 32-byte shadow space; an arm64 stub puts
+/// x0..x5 in 0..5, x6 and x7 in `CTX_X6`, v0..v7 in the vector words and x0
+/// x1 v0 v1 in the return words.
+pub const CTX_INT: u64 = 0
+pub const CTX_VEC: u64 = 6
+pub const CTX_RET: u64 = 22
+pub const CTX_RET2: u64 = 23
+pub const CTX_VEC_RET: u64 = 24
+pub const CTX_STACK: u64 = 28
+pub const CTX_X6: u64 = 29
+pub const CTX_WORDS: u64 = 32
+
+/// Requests.
+/// [ptr, len]: a line for Cinder's log.
+pub const OP_LOG: u64 = 1
+/// [kind, target, before, after, replace, user, stack_args, err]: gives the
+/// hook's entry, or 0 with the reason at `err` (two words, `malloc`ed text).
+pub const OP_HOOK: u64 = 2
+/// [entry]: removes a hook. 0 when it was the plugin's.
+pub const OP_UNHOOK: u64 = 3
+/// [f, data]: runs `f(data, app)` on GPUI's main thread soon. 0 when queued.
+pub const OP_POST_MAIN: u64 = 4
+/// [name_ptr, name_len, f, data]: calls `f(data, base, path_ptr, path_len)`
+/// for each loaded library whose file name is `name`, now and as they load.
+pub const OP_ON_MODULE: u64 = 5
+/// [what, out]: `malloc`ed text at `out` (two words), one of the `TEXT_` values.
+pub const OP_TEXT: u64 = 6
+/// [point_ptr, point_len, perm_ptr, perm_len]: offers a bus point to
+/// WebAssembly plugins.
+pub const OP_BUS_OFFER: u64 = 7
+/// [point_ptr, point_len, json_ptr, json_len]
+pub const OP_BUS_EMIT: u64 = 8
+/// [point_ptr, point_len, json_ptr, json_len, out]: 1 and the result at
+/// `out`, or 0 when a plugin dropped it.
+pub const OP_BUS_FILTER: u64 = 9
+/// [point_ptr, point_len]: 1 when a plugin is subscribed.
+pub const OP_BUS_WANTS: u64 = 10
+/// [name_ptr, name_len, perm_ptr, perm_len, f, data]: provides capability
+/// `name`. `f(data, plugin_ptr, plugin_len, json_ptr, json_len, out) -> i32`
+/// gives 0 and JSON at `out`, or nonzero and a reason.
+pub const OP_BUS_PROVIDE: u64 = 11
+/// [name_ptr, name_len, json_ptr, json_len, out]: 0 and JSON, or -1 and a reason.
+pub const OP_BUS_CALL: u64 = 12
+/// [name_ptr, name_len, desc_ptr, desc_len, risk]
+pub const OP_BUS_PERMISSION: u64 = 13
+/// [name_ptr, name_len, out]: a loaded library's base and end at `out`
+/// (two words). 0 when it's loaded.
+pub const OP_MODULE: u64 = 14
+
+pub const TEXT_BUILD_ID: u64 = 1
+/// The path of the plan Cinder located for this build, a TOML file.
+pub const TEXT_PLAN: u64 = 2
+/// The plugin's own folder in Cinder's cache, for its locator results.
+pub const TEXT_CACHE: u64 = 3
+/// The plugin's own folder for settings and data.
+pub const TEXT_DATA: u64 = 4
+pub const TEXT_NAME: u64 = 5
+/// Phoenix's executable.
+pub const TEXT_EXE: u64 = 6
+/// The plugin's library file.
+pub const TEXT_LIBRARY: u64 = 7
+
+/// Hook kinds.
+/// A function's first instructions.
+pub const HOOK_FUNCTION: u64 = 1
+/// One call instruction (`call rel32` or `call [rip+x]`): only that caller.
+pub const HOOK_CALL: u64 = 2
+/// A function pointer in memory, such as a vtable or GOT slot.
+pub const HOOK_SLOT: u64 = 3
+
+/// What a callback is called for, its third argument.
+pub const PHASE_BEFORE: u64 = 0
+pub const PHASE_REPLACE: u64 = 1
+pub const PHASE_AFTER: u64 = 2
+
+/// A before callback that gives this skips the original (and any replace
+/// callback); the return value is what it left in the context.
+pub const SKIP: i32 = 1
+
+/// One hook target's record, as u64 words. Callbacks get the address of
+/// their entry, whose `E_RECORD` word leads here.
+pub const R_TARGET: u64 = 0
+/// What "the original" is: the trampoline, the called function, or the
+/// slot's old pointer.
+pub const R_ORIGINAL: u64 = 1
+pub const R_KIND: u64 = 2
+pub const R_STACK: u64 = 3
+pub const R_INVOKE: u64 = 4
+pub const R_ABI: u64 = 5
+pub const R_COUNT: u64 = 13
+pub const R_ENTRIES_AT: u64 = 128
+pub const MAX_ENTRIES: u64 = 16
+pub const ENTRY_BYTES: u64 = 64
+pub const RECORD_BYTES: u64 = 128 + 16 * 64
+
+/// An entry's words.
+pub const E_BEFORE: u64 = 0
+pub const E_AFTER: u64 = 1
+pub const E_REPLACE: u64 = 2
+pub const E_USER: u64 = 3
+pub const E_PLUGIN: u64 = 4
+pub const E_ACTIVE: u64 = 5
+pub const E_RECORD: u64 = 6

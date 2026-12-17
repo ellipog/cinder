@@ -1,0 +1,261 @@
+import manifest.{MANIFEST_LIMIT, MODULE_LIMIT, bounded_read, check_manifest, menu_entries, snowflake, validate}
+import sdk.{DARK, LIGHT, TEXT_LIMIT}
+import std.c.{CLibrary}
+import std.env.{args}
+import std.fs.{absolute}
+
+@link("cinder_bridge")
+@link("wasmtime")
+extern "C" {
+    fn cinder_wasm(bytes: *const u8, len: usize, memory_bytes: i64, fuel: u64, appearance: i32, color: *i32) -> i32
+    fn cinder_wasm_text(bytes: *const u8, len: usize, memory_bytes: i64, fuel: u64, name: *const u8, name_len: usize, id: i64, extra: i64, out: *u8, out_cap: usize, out_len: *usize) -> i32
+}
+
+const MEMORY_LIMIT: i64 = 16 * 1024 * 1024
+const FUEL: u64 = 100000
+// Menu exports build up to 4 KiB of text, which costs a Calx plugin about 35
+// fuel units a byte.
+const TEXT_FUEL: u64 = 1000000
+
+fn appearance_grant(grant: String) -> i32 ! Error {
+    return match grant {
+        "--grant-light" => LIGHT,
+        "--grant-dark" => DARK,
+        _ => fail "appearance.read not granted",
+    }
+}
+
+fn wasm(bytes: List<u8>, appearance: i32, memory_bytes: i64, fuel: u64) -> i32 ! String {
+    var color: i32 = -1
+    let status = unsafe {
+        cinder_wasm(bytes.as_ptr(), bytes.len(), memory_bytes, fuel, appearance, addr_of(mut color))
+    }
+    return match status {
+        0 => color,
+        1 => fail "invalid WebAssembly module",
+        2 => fail "cannot instantiate module: imports or resource limits",
+        3 => fail "expected cinder_v1_accent(i32) -> i32",
+        4 => fail "plugin exhausted fuel",
+        5 => fail "plugin trapped",
+        _ => fail "could not configure Wasmtime",
+    }
+}
+
+// ABI 2: calls `export(id, extra)` and gives the UTF-8 text it returned.
+fn text_call(bytes: List<u8>, export: String, id: i64, extra: i64, memory_bytes: i64, fuel: u64) -> String ! String {
+    var out: List<u8> = []
+    out.reserve(TEXT_LIMIT)
+    var n: usize = 0
+    let status = unsafe {
+        cinder_wasm_text(bytes.as_ptr(), bytes.len(), memory_bytes, fuel, export.as_ptr(), export.len(), id, extra, out.as_mut_ptr(), TEXT_LIMIT, addr_of(mut n))
+    }
+    if status != 0 {
+        fail match status {
+            1 => "invalid WebAssembly module",
+            2 => "cannot instantiate module: imports or resource limits",
+            3 => "expected {export}(i64, i64) -> i64",
+            4 => "plugin exhausted fuel",
+            5 => "plugin trapped",
+            7 => "plugin reported a failure",
+            8 => "plugin returned text outside its memory or over {TEXT_LIMIT} bytes",
+            9 => "module exports no memory",
+            _ => "could not configure Wasmtime",
+        }
+    }
+    unsafe {
+        out.set_len(n)
+    }
+    let text = String.from_utf8(out) else fail "plugin returned invalid UTF-8"
+    return text
+}
+
+fn action(argv: List<String>) -> String ! Error {
+    if argv.len() != 6 {
+        fail "usage: runner --action MANIFEST MODULE EXPORT ID EXTRA"
+    }
+    let text = String.from_utf8(try bounded_read(argv[1], MANIFEST_LIMIT)) else fail "invalid UTF-8 manifest"
+    let export = argv[3].copy()
+    if not (try menu_entries(text)).any(|entry| entry.export == export) {
+        fail "the manifest declares no export {export}"
+    }
+    let id = try snowflake(argv[4], false)
+    let extra = try snowflake(argv[5], true)
+    return try text_call(try bounded_read(argv[2], MODULE_LIMIT), export, id, extra, MEMORY_LIMIT, TEXT_FUEL)
+}
+
+fn native(path: String, appearance: i32) -> i32 ! String {
+    if not path.starts_with("/") or not path.ends_with(".so") {
+        fail "trusted native plugins require an absolute .so path"
+    }
+    unsafe {
+        let library = try CLibrary.open(path)
+        let entry = library.symbol("cinder_v1_accent")
+        let init = library.symbol("calx_init")
+        let shutdown = library.symbol("calx_shutdown")
+        if entry.is_null() or init.is_null() != shutdown.is_null() {
+            library.close()
+            fail "missing native entry point or incomplete Calx runtime"
+        }
+        if not init.is_null() {
+            init.to_fn<extern "C" fn()>()()
+        }
+        let color = entry.to_fn<extern "C" fn(i32) -> i32>()(appearance)
+        let status = if shutdown.is_null() { 0 } else { shutdown.to_fn<extern "C" fn() -> i32>()() }
+        library.close()
+        if status != 0 {
+            fail "native runtime exited with status {status}"
+        }
+        return color
+    }
+}
+
+fn run(argv: List<String>) -> i32 ! Error {
+    let trusted = argv.len() == 4 and argv[3] == "--trust-native"
+    if argv.len() != 3 and not trusted {
+        fail "usage: runner MANIFEST MODULE (--grant-light|--grant-dark) [--trust-native]"
+    }
+    let appearance = try appearance_grant(argv[2])
+    try check_manifest(argv[0])
+    let color = if trusted {
+        try native(argv[1], appearance)
+    } else {
+        try wasm(try bounded_read(argv[1], MODULE_LIMIT), appearance, MEMORY_LIMIT, FUEL)
+    }
+    if color < 0 or color > 0xFFFFFF {
+        fail "plugin returned an invalid RGB color"
+    }
+    return color
+}
+
+fn main() ! Error {
+    let argv = args()
+    if not argv.is_empty() and argv[0] == "--action" {
+        print(try action(argv))
+        return
+    }
+    let color = try run(argv)
+    println("#{color:06X}")
+}
+
+@test
+fn rejects_unsupported_manifests_and_missing_grants() ! Error {
+    for text in [
+        "abi = 2\npermissions = ['appearance.read']",
+        "abi = 1\npermissions = []",
+        "abi = 1\npermissions = ['appearance.read', 'network']",
+        "abi = 1",
+    ] {
+        if let ok = validate(text) {
+            fail "accepted invalid manifest: {text}"
+        }
+    }
+    if let ok(_) = appearance_grant("--trust-native") {
+        fail "accepted missing appearance grant"
+    }
+}
+
+@test
+fn same_plugin_on_both_backends() ! Error {
+    let path = try absolute("build/cinder_accent.so")
+    for grant in ["--grant-light", "--grant-dark"] {
+        let expected = if grant == "--grant-light" { 0x000000 } else { 0xFFFFFF }
+        assert(try run(["examples/cinder_accent.toml", "build/cinder_accent.wasm", String(grant)]) == expected)
+        assert(try run(["examples/cinder_accent.toml", path.copy(), String(grant), "--trust-native"]) == expected)
+    }
+    if let ok(_) = run(["examples/cinder_accent.toml", path, "--grant-dark"]) {
+        fail "loaded a native library without trust"
+    }
+}
+
+fn expect_failure(file: String, mode: i32, memory: i64, expected: String) ! Error {
+    let bytes = try bounded_read(file, MODULE_LIMIT)
+    match wasm(bytes, mode, memory, FUEL) {
+        ok(_) => fail "unexpectedly ran {file}",
+        err(message) => assert(message == expected),
+    }
+}
+
+@test
+fn sandbox_limits() ! Error {
+    try expect_failure("build/limits.wasm", DARK, MEMORY_LIMIT, "plugin exhausted fuel")
+    try expect_failure("build/limits.wasm", LIGHT, MEMORY_LIMIT, "plugin trapped")
+    try expect_failure("build/cinder_accent.wasm", LIGHT, 1, "cannot instantiate module: imports or resource limits")
+    try expect_failure("build/imports.wasm", LIGHT, MEMORY_LIMIT, "cannot instantiate module: imports or resource limits")
+    assert(try run(["examples/cinder_accent.toml", "build/cinder_accent.wasm", "--grant-dark"]) == 0xFFFFFF)
+}
+
+@test
+fn limits_linear_memory_growth() ! Error {
+    let bytes = try bounded_read("build/limits.wasm", MODULE_LIMIT)
+    assert(try wasm(bytes, 2, 64 * 1024 * 1024, FUEL) >= 32 * 1024 * 1024)
+    try expect_failure("build/limits.wasm", 2, MEMORY_LIMIT, "plugin trapped")
+}
+
+fn menu_call(export: String, memory: i64) -> String ! String {
+    let bytes = match bounded_read("build/menu_cases.wasm", MODULE_LIMIT) {
+        ok(b) => b,
+        err(reason) => fail "{reason}",
+    }
+    return try text_call(bytes, export, 123, 456, memory, TEXT_FUEL)
+}
+
+@test
+fn menu_exports_return_text() ! Error {
+    let argv: List<String> = ["--action", "examples/relative_time.toml", "build/relative_time.wasm", "relative_time", "1593540240998400005"]
+    for extra in ["0", "175928847299117063"] {
+        var full = argv.copy()
+        full.push(String(extra))
+        assert(try action(full) == "<t:1800000000:R>")
+    }
+    assert(try menu_call("echo", MEMORY_LIMIT) == "123 456")
+    assert(try menu_call("empty", MEMORY_LIMIT) == "")
+    assert(try menu_call("longest", MEMORY_LIMIT) == "é".repeat(TEXT_LIMIT / 2))
+}
+
+@test
+fn menu_exports_fail_cleanly() ! Error {
+    for (export, expected) in [
+        ("too_long", "plugin returned text outside its memory or over 4096 bytes"),
+        ("out_of_bounds", "plugin returned text outside its memory or over 4096 bytes"),
+        ("invalid_utf8", "plugin returned invalid UTF-8"),
+        ("refuses", "plugin reported a failure"),
+        ("traps", "plugin trapped"),
+        ("spins", "plugin exhausted fuel"),
+        ("hoards", "plugin trapped"),
+        ("narrow", "expected narrow(i64, i64) -> i64"),
+        ("missing", "expected missing(i64, i64) -> i64"),
+        ("memory", "expected memory(i64, i64) -> i64"),
+    ] {
+        match menu_call(String(export), MEMORY_LIMIT) {
+            ok(text) => fail "{export} gave {text}",
+            err(message) => {
+                if message != expected {
+                    fail "{export}: {message}"
+                }
+            },
+        }
+    }
+    match menu_call("echo", 1) {
+        ok(_) => fail "ran with one byte of memory",
+        err(message) => assert(message == "cannot instantiate module: imports or resource limits"),
+    }
+    let bytes = try bounded_read("examples/relative_time.toml", MANIFEST_LIMIT)
+    match text_call(bytes, "relative_time", 1, 0, MEMORY_LIMIT, TEXT_FUEL) {
+        ok(_) => fail "ran a manifest as a module",
+        err(message) => assert(message == "invalid WebAssembly module"),
+    }
+    let manifest = String("examples/relative_time.toml")
+    for argv in [
+        [String("--action"), manifest.copy(), "build/relative_time.wasm", "echo", "1", "0"],
+        [String("--action"), manifest.copy(), "build/relative_time.wasm", "relative_time", "0", "0"],
+        [String("--action"), manifest.copy(), "build/relative_time.wasm", "relative_time", "1", "-1"],
+        [String("--action"), "examples/cinder_accent.toml", "build/cinder_accent.wasm", "cinder_v1_accent", "1", "0"],
+    ] {
+        if let ok(text) = action(argv.to_list()) {
+            fail "ran {argv} and got {text}"
+        }
+    }
+    if let ok(_) = action(["--action", manifest]) {
+        fail "accepted missing arguments"
+    }
+}

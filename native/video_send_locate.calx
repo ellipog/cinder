@@ -1,0 +1,256 @@
+module native.video_send_locate
+
+// Finds where Phoenix sends a voice gateway message, for `video.codecs`
+// (native/video_send.calx), and Discord's allocator, which the hook uses
+// for the text it puts in place.
+//
+// The voice connection's driver logs each message it sends, then turns
+// the message's JSON into a String with `Display` (a Formatter with the
+// default flags, 0x60000020) and passes that String by pointer, in rsi,
+// to `Message::Text`. That call goes through the GOT as `call
+// *slot(%rip)`, 6 bytes, and is the hook site.
+//
+// The driver frees its own buffers with `__rust_dealloc(ptr, size,
+// align)`, called with the size and alignment as immediates.
+// `__rust_alloc(size, align)` is the function that ends where it starts,
+// and both load the allocator's state.
+
+import native.elf.{Image, Range}
+import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, RSP, Step, function_loading, hexs, steps, steps_in}
+
+/// The driver's log text for a message it sends.
+const SENT: str = "voice gateway ->"
+
+/// `movq $0x60000020, 0x10(%rsi)`: a Formatter's default flags.
+pub fn formatter_flags() -> List<u8> {
+    return [0x48, 0xC7, 0x46, 0x10, 0x20, 0x00, 0x00, 0x60]
+}
+
+/// `testl $0x800000, 0x10(%rsi)`: the alternate flag (`{:#}`), which
+/// serde_json's `Display for Value` tests first.
+fn alternate_test() -> List<u8> {
+    return [0xF7, 0x46, 0x10, 0x00, 0x00, 0x80, 0x00]
+}
+
+/// Offsets of `needle` in `code`.
+pub fn find_all(code: List<u8>, needle: List<u8>) -> List<usize> {
+    var out: List<usize> = []
+    if needle.is_empty() or code.len() < needle.len() {
+        return out
+    }
+    for i in 0..(code.len() - needle.len() + 1) {
+        if code[i..i + needle.len()] == needle {
+            out.push(i)
+        }
+    }
+    return out
+}
+
+/// Whether `head`, a function's first 16 bytes, is serde_json's
+/// `Display for Value`.
+pub fn is_display(head: List<u8>) -> bool {
+    return not find_all(head, alternate_test()).is_empty()
+}
+
+/// Whether `head`, a function's first bytes, is `Message::Text(String)`:
+/// `push %rbx; mov %rdi,%rbx; add $8,%rdi; call *slot(%rip)` (String
+/// into Bytes) then `movq $0,(%rbx)`, the Text tag.
+pub fn is_text_message(head: List<u8>) -> bool {
+    let start: List<u8> = [0x53, 0x48, 0x89, 0xFB, 0x48, 0x83, 0xC7, 0x08, 0xFF, 0x15]
+    let tag: List<u8> = [0x48, 0xC7, 0x03, 0x00, 0x00, 0x00, 0x00]
+    return head.len() >= 21 and head[0..10] == start and head[14..21] == tag
+}
+
+/// Whether step `k` is a GOT call that `__rust_dealloc(ptr, size, align)`
+/// would be: the size and a power-of-two alignment loaded as immediates
+/// just before it.
+pub fn dealloc_shape(ss: List<Step>, k: usize) -> bool {
+    if ss[k].kind != CALL or ss[k].disp == 0 {
+        return false
+    }
+    var size = false
+    var align = false
+    var j = k
+    while j > 0 and k - j < 4 {
+        j -= 1
+        if ss[j].kind == CALL {
+            break
+        }
+        let v = ss[j].disp
+        if ss[j].kind == MOV_IMM and ss[j].reg == RSI and v > 0 {
+            size = true
+        }
+        if ss[j].kind == MOV_IMM and ss[j].reg == RDX and v > 0 and v <= 4096 and (v & (v - 1)) == 0 {
+            align = true
+        }
+    }
+    return size and align
+}
+
+/// The hook site from the driver's steps: the first GOT call after the
+/// Formatter flags at `flags` must be `Display`, and the next must be
+/// `Message::Text` with rsi pointing at a String on the stack.
+fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
+    var k: usize = 0
+    while k < ss.len() and (ss[k].at <= flags or ss[k].kind != CALL) {
+        k += 1
+    }
+    if k >= ss.len() or ss[k].disp == 0 or not is_display(image.slice_at(ss[k].target, 16)) {
+        return none
+    }
+    var string_in_rsi = false
+    var j = k + 1
+    while j < ss.len() and ss[j].kind != CALL {
+        if ss[j].kind == LEA and ss[j].reg == RSI and ss[j].base == RSP {
+            string_in_rsi = true
+        }
+        j += 1
+    }
+    if j >= ss.len() or not string_in_rsi or ss[j].disp == 0 {
+        return none
+    }
+    let site = ss[j].at
+    if image.slice_at(site, 2) != [0xFF, 0x15] or not is_text_message(image.slice_at(ss[j].target, 21)) {
+        return none
+    }
+    return some(site)
+}
+
+/// `__rust_dealloc`: the GOT call target the driver calls most often in
+/// the dealloc shape.
+fn find_dealloc(ss: List<Step>) -> u64? {
+    var targets: List<u64> = []
+    var counts: List<u64> = []
+    for k in 0..ss.len() {
+        if not dealloc_shape(ss, k) {
+            continue
+        }
+        var known = false
+        for i in 0..targets.len() {
+            if targets[i] == ss[k].target {
+                counts[i] += 1
+                known = true
+            }
+        }
+        if not known {
+            targets.push(ss[k].target)
+            counts.push(1)
+        }
+    }
+    var best: u64? = none
+    var most: u64 = 1
+    for i in 0..targets.len() {
+        if counts[i] > most {
+            most = counts[i]
+            best = some(targets[i])
+        }
+    }
+    return best
+}
+
+fn lea_targets(ss: List<Step>) -> List<u64> {
+    var out: List<u64> = []
+    for s in ss {
+        if s.kind == LEA_RIP and not out.contains(s.target) {
+            out.push(s.target)
+        }
+    }
+    return out
+}
+
+/// `__rust_alloc` from `__rust_dealloc`: the function ending where it
+/// starts, loading the same allocator state.
+fn find_alloc(image: Image, dealloc: u64) -> u64? {
+    let before = image.function(dealloc - 1) else return none
+    if before.end != dealloc or not image.is_function_start(dealloc) {
+        return none
+    }
+    let shared = lea_targets(steps(image, dealloc))
+    if shared.is_empty() {
+        return none
+    }
+    for t in lea_targets(steps_in(image, before)) {
+        if shared.contains(t) {
+            return some(before.start)
+        }
+    }
+    return none
+}
+
+/// Adds `voice_send`, `voice_alloc` and `voice_dealloc` to video's plan
+/// lines. Gives false, with a problem, when any of them isn't found.
+pub fn locate_voice_send(image: Image, found: mut Found) -> bool {
+    let driver: Range = function_loading(image, SENT) else {
+        found.problems.push("video: the voice gateway send isn't found")
+        return false
+    }
+    let code = image.slice_at(driver.start, usize.wrap(driver.end - driver.start))
+    let ss = steps_in(image, driver)
+    var sites: List<u64> = []
+    for at in find_all(code, formatter_flags()) {
+        if let site = send_site(image, ss, driver.start + u64(at)) {
+            if not sites.contains(site) {
+                sites.push(site)
+            }
+        }
+    }
+    if sites.len() != 1 {
+        found.problems.push("video: {sites.len()} voice gateway send sites, want 1")
+        return false
+    }
+    let dealloc = find_dealloc(ss) else {
+        found.problems.push("video: Discord's dealloc isn't found")
+        return false
+    }
+    let alloc = find_alloc(image, dealloc) else {
+        found.problems.push("video: Discord's alloc isn't found")
+        return false
+    }
+    found.lines.push("voice_send = {hexs(sites[0])}")
+    found.lines.push("voice_alloc = {hexs(alloc)}")
+    found.lines.push("voice_dealloc = {hexs(dealloc)}")
+    return true
+}
+
+@test
+fn display_and_text_shapes() {
+    // Phoenix 2.0.101652's serde_json `Display for Value` starts
+    // `sub $0x38,%rsp; testl $0x800000,0x10(%rsi)`.
+    assert(is_display([0x48, 0x83, 0xEC, 0x38, 0xF7, 0x46, 0x10, 0x00, 0x00, 0x80, 0x00, 0x48, 0x89, 0x74, 0x24, 0x08]))
+    assert(not is_display([0x48, 0x83, 0xEC, 0x38, 0xF7, 0x46, 0x10, 0x00, 0x00, 0x40, 0x00, 0x48, 0x89, 0x74, 0x24, 0x08]))
+    // Its `Message::Text` constructor.
+    let text: List<u8> = [0x53, 0x48, 0x89, 0xFB, 0x48, 0x83, 0xC7, 0x08, 0xFF, 0x15, 0x88, 0x71, 0x9D, 0x02, 0x48, 0xC7, 0x03, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xD8]
+    assert(is_text_message(text.copy()))
+    // Message::Binary stores tag 1.
+    var binary = text.copy()
+    binary[17] = 1
+    assert(not is_text_message(binary))
+    assert(not is_text_message(text[0..20]))
+}
+
+@test
+fn finds_formatter_flags() {
+    // mov %rsp,%rcx; ...; movq $0x60000020,0x10(%rsi); mov %rcx,(%rsi)
+    let code: List<u8> = [0x48, 0x89, 0xE1, 0x00, 0x48, 0xC7, 0x46, 0x10, 0x20, 0x00, 0x00, 0x60, 0x48, 0x89, 0x0E]
+    assert(find_all(code.copy(), formatter_flags()) == [4])
+    assert(find_all(code[0..10], formatter_flags()).is_empty())
+}
+
+@test
+fn dealloc_shape_needs_size_and_alignment() {
+    // mov $0x148,%esi; mov $0x8,%edx; mov 0x20(%rsp),%rdi; call *slot(%rip)
+    let call = Step { at: 0x1C, kind: CALL, target: 0xFF6EA83, reg: 0, base: 0, disp: 0x19D9BE40 }
+    var ss: List<Step> = [
+        Step { at: 0x10, kind: MOV_IMM, target: 0, reg: RSI, base: 0, disp: 0x148 },
+        Step { at: 0x15, kind: MOV_IMM, target: 0, reg: RDX, base: 0, disp: 8 },
+        Step { at: 0x1A, kind: MOV_IMM, target: 0, reg: 7, base: 0, disp: 0 },
+        call,
+    ]
+    assert(dealloc_shape(ss.copy(), 3))
+    // An alignment that isn't a power of two, or a direct call: no.
+    ss[1].disp = 12
+    assert(not dealloc_shape(ss.copy(), 3))
+    ss[1].disp = 8
+    ss[3].disp = 0
+    assert(not dealloc_shape(ss, 3))
+}

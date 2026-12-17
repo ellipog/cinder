@@ -1,0 +1,493 @@
+module native.audio
+
+// Discord's audio on the plugin bus (docs/plugins/voice.md).
+//
+// Two sources:
+// - The frame tap (native/audio_core.c) sees every buffer Discord's media
+//   engine reads from the microphone and plays, through PipeWire or
+//   PulseAudio. It measures them and applies the gain plugins set; native
+//   plugins add their own frame filters to it through the C functions
+//   libcinder exports.
+// - Hooks on Phoenix's calls into the engine (native/audio_locate.calx) see
+//   which devices and volumes Discord sets, and the per-user volume the
+//   user volume slider sets, which plugins can boost past the slider's top.
+//
+// The hook handlers run on Discord's threads and return quickly: they take
+// the state's lock only to copy a few numbers, and build JSON only when a
+// plugin is subscribed.
+
+import native.bus
+import native.bus.{Call, Reply}
+import native.hook.{ctx_get, ctx_set, peek, Statics}
+import std.fs.{append_text}
+import std.json.{Json, parse}
+import std.thread.{Task, sleep}
+
+@link("cinder_audio")
+extern "C" {
+    fn cinder_audio_cell_take(i: i32) -> u64
+    fn cinder_audio_cell_put(i: i32, value: u64)
+    fn cinder_audio_ptr(addr: u64) -> *u8
+    fn cinder_audio_tap_install(engine: *const u8) -> i32
+    fn cinder_audio_tap_state() -> i32
+    fn cinder_audio_set_gain(direction: i32, factor: f32)
+    fn cinder_audio_gain(direction: i32) -> f32
+    fn cinder_audio_level(direction: i32) -> f32
+    fn cinder_audio_buffers(direction: i32) -> u64
+    fn cinder_audio_streams(out: *u8, cap: i32) -> i32
+}
+
+/// The cell in native/audio_core.c that holds `AudioState`.
+const CELL_AUDIO: i32 = 1
+/// The engine library the tap patches.
+const ENGINE: str = "libdiscord_media_core"
+/// The most a gain or a per-user boost multiplies by: 4 is +12 dB.
+pub const MAX_FACTOR: f64 = 4.0
+/// How often `audio.levels` is told the loudness.
+const LEVELS_NS: u64 = 100000000
+
+const INPUT: i32 = 0
+const OUTPUT: i32 = 1
+
+// Hook kinds, the first word of each hook's block.
+const K_INPUT_DEVICE: u64 = 1
+const K_OUTPUT_DEVICE: u64 = 2
+const K_INPUT_VOLUME: u64 = 3
+const K_OUTPUT_VOLUME: u64 = 4
+const K_USER_VOLUME: u64 = 5
+
+/// What the hooks have seen and what plugins asked for.
+struct AudioState {
+    /// The devices and volumes Discord last set, input then output.
+    devices: List<String>
+    volumes: List<f64>
+    /// Per-user volume factors plugins set, by user id.
+    boosts: List<(u64, f64)>
+    /// Hook calls seen, by kind.
+    calls: List<u64>
+}
+
+/// The points audio offers, each with the permission subscribing needs.
+pub fn points() -> List<(String, String)> {
+    return [
+        (String("audio.levels"), String("audio.levels")),
+        (String("audio.device"), String("audio.devices")),
+        (String("audio.volume"), String("audio.volume")),
+        (String("audio.user_volume"), String("audio.volume")),
+    ]
+}
+
+/// Offers audio's points and capabilities, starts the frame tap and the
+/// levels thread. Called once from Cinder's start-up, before Phoenix's
+/// main, so the tap is in before Discord loads its media engine.
+pub fn start_audio(log: String) {
+    unsafe {
+        let b = Box(AudioState { devices: [String(), String()], volumes: [-1.0, -1.0], boosts: [], calls: [0, 0, 0, 0, 0, 0] })
+        cinder_audio_cell_put(CELL_AUDIO, u64(b.into_ptr().addr()))
+    }
+    for p in points() {
+        _ = bus.offer(p.0.copy(), p.1.copy())
+    }
+    _ = bus.provide("audio.state", "audio.devices", state_capability)
+    _ = bus.provide("audio.gain.set", "audio.volume", gain_capability)
+    _ = bus.provide("audio.user_volume.boost", "audio.volume", boost_capability)
+    var name = String(ENGINE).to_bytes()
+    name.push(0)
+    let tapped = unsafe { cinder_audio_tap_install(name.as_ptr()) }
+    note(log.copy(), if tapped < 0 { "audio: the frame tap couldn't patch dlopen or the engine" } else { "audio: frame tap in ({tapped} imports so far)" })
+    _ = unsafe { Thread.spawn(Levels { log: log.copy(), told: false }) }
+}
+
+fn note(log: String, line: String) {
+    if let err(_e) = append_text(log, "{line}\n") {
+        return
+    }
+}
+
+/// A copy of the state, or none before `start_audio`. The state's lock
+/// spins, which is fine for the few loads and stores done under it.
+fn snapshot() -> AudioState? {
+    unsafe {
+        let at = cinder_audio_cell_take(CELL_AUDIO)
+        if at == 0 {
+            cinder_audio_cell_put(CELL_AUDIO, 0)
+            return none
+        }
+        let s = cinder_audio_ptr(at).cast<AudioState>().to_box()
+        let copy = AudioState { devices: s.value.devices.copy(), volumes: s.value.volumes.copy(), boosts: s.value.boosts.copy(), calls: s.value.calls.copy() }
+        cinder_audio_cell_put(CELL_AUDIO, u64(s.into_ptr().addr()))
+        return some(copy)
+    }
+}
+
+// --- Hooks -------------------------------------------------------------------
+
+fn kind_of(role: String) -> u64 {
+    let roles = ["audio_input_device", "audio_output_device", "audio_input_volume", "audio_output_volume", "user_volume"]
+    for i in 0..roles.len() {
+        if role == roles[i] {
+            return u64(i) + 1
+        }
+    }
+    return 0
+}
+
+/// The handlers for an audio hook's role, or none for other roles:
+/// `(block, pre, post)` for install_hook.
+pub fn audio_handlers(role: String, statics: mut Statics) -> (u64, u64, u64)? {
+    let kind = kind_of(role)
+    if kind == 0 {
+        return none
+    }
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = audio_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = audio_post
+    let block = match statics.words([kind]) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    unsafe {
+        return some((block, u64(pre_fn.addr()), u64(post_fn.addr())))
+    }
+}
+
+fn f32_of(word: u64) -> f32 {
+    return f32.from_bits(u32.wrap(word))
+}
+
+/// A `&str` Discord passed, if it's short and UTF-8.
+fn text_at(ptr: u64, len: u64) -> String {
+    if ptr == 0 or len == 0 or len > 512 {
+        return String()
+    }
+    var bytes = List<u8>()
+    var at: u64 = 0
+    while at < len {
+        let w = peek(ptr + at)
+        var k: u64 = 0
+        while k < 8 and at + k < len {
+            bytes.push(u8.wrap(w >> (k * 8)))
+            k += 1
+        }
+        at += 8
+    }
+    return String.from_utf8(bytes) ?? String()
+}
+
+/// The factor for `user` and what it makes of `volume`.
+pub fn boosted(boosts: List<(u64, f64)>, user: u64, volume: f32) -> f32 {
+    for b in boosts {
+        if b.0 == user {
+            return f32.nearest(f64(volume) * b.1)
+        }
+    }
+    return volume
+}
+
+/// What a hook's call carries, read on Discord's thread.
+struct Seen {
+    kind: u64
+    text: String
+    value: f64
+    user: u64
+}
+
+fn record(s: mut AudioState, seen: Seen) {
+    let k = usize.wrap(seen.kind)
+    if k < s.calls.len() {
+        s.calls[k] += 1
+    }
+    if seen.kind == K_INPUT_DEVICE or seen.kind == K_OUTPUT_DEVICE {
+        s.devices[usize.wrap(seen.kind - 1)] = seen.text.copy()
+    } else if seen.kind == K_INPUT_VOLUME or seen.kind == K_OUTPUT_VOLUME {
+        s.volumes[usize.wrap(seen.kind - 3)] = seen.value
+    }
+}
+
+@export_c("cinder_audio_pre", on_panic: 0)
+fn audio_pre(id: u64, ctx: *u64, block: *u8) -> i32 {
+    _ = id
+    let kind = peek(unsafe { u64(block.addr()) })
+    if kind == K_INPUT_DEVICE or kind == K_OUTPUT_DEVICE {
+        // rdi = &{table, instance}, rsi and rdx = the device id.
+        let text = text_at(unsafe { ctx_get(ctx, 1) }, unsafe { ctx_get(ctx, 2) })
+        with_seen(Seen { kind: kind, text: text.copy(), value: 0.0, user: 0 })
+        if bus.wants("audio.device") {
+            let direction = if kind == K_INPUT_DEVICE { "input" } else { "output" }
+            bus.emit("audio.device", "\{\"direction\":\"{direction}\",\"id\":{Json.Str(text)}\}")
+        }
+    } else if kind == K_INPUT_VOLUME or kind == K_OUTPUT_VOLUME {
+        let volume = f64(f32_of(unsafe { ctx_get(ctx, 6) }))
+        with_seen(Seen { kind: kind, text: String(), value: volume, user: 0 })
+        if bus.wants("audio.volume") {
+            let direction = if kind == K_INPUT_VOLUME { "input" } else { "output" }
+            bus.emit("audio.volume", "\{\"direction\":\"{direction}\",\"volume\":{volume}\}")
+        }
+    } else if kind == K_USER_VOLUME {
+        // rdx = the user's id, xmm0 = the volume the slider set.
+        let user = unsafe { ctx_get(ctx, 2) }
+        let word = unsafe { ctx_get(ctx, 6) }
+        let volume = f32_of(word)
+        var applied = volume
+        if let s = snapshot() {
+            applied = boosted(s.boosts, user, volume)
+        }
+        if applied != volume {
+            unsafe { ctx_set(ctx, 6, (word & 0xFFFFFFFF00000000) | u64(applied.to_bits())) }
+        }
+        with_seen(Seen { kind: kind, text: String(), value: f64(applied), user: user })
+        if bus.wants("audio.user_volume") {
+            bus.emit("audio.user_volume", "\{\"user_id\":\"{user}\",\"volume\":{f64(volume)},\"applied\":{f64(applied)}\}")
+        }
+    }
+    return 0
+}
+
+@export_c("cinder_audio_post", on_panic: 0)
+fn audio_post(_id: u64, _ctx: *u64, _block: *u8) -> i32 {
+    return 0
+}
+
+fn with_seen(seen: Seen) {
+    unsafe {
+        let at = cinder_audio_cell_take(CELL_AUDIO)
+        if at == 0 {
+            cinder_audio_cell_put(CELL_AUDIO, 0)
+            return
+        }
+        var s = cinder_audio_ptr(at).cast<AudioState>().to_box()
+        record(mut s.value, seen)
+        cinder_audio_cell_put(CELL_AUDIO, u64(s.into_ptr().addr()))
+    }
+}
+
+// --- Capabilities -------------------------------------------------------------
+
+fn direction_of(args: Json) -> i32 ! String {
+    let d = (args.get("direction") ?? Json.Null).as_str() ?? String()
+    if d == "input" {
+        return INPUT
+    }
+    if d == "output" {
+        return OUTPUT
+    }
+    fail "direction must be \"input\" or \"output\""
+}
+
+fn object(text: String) -> Json ! String {
+    let j = match parse(text) {
+        ok(v) => v,
+        err(_) => fail "the argument isn't JSON",
+    }
+    if j.kind() != "an object" {
+        fail "the argument must be an object"
+    }
+    return j
+}
+
+fn factor_of(args: Json) -> f64 ! String {
+    let f = (args.get("factor") ?? Json.Null).as_f64() else fail "factor is missing"
+    if not (f >= 0.0 and f <= MAX_FACTOR) {
+        fail "factor must be from 0 to 4"
+    }
+    return f
+}
+
+/// `audio.gain.set {"direction": "input"|"output", "factor": 0..4}`: scales
+/// what the microphone records, before Discord's own processing, or what
+/// Discord plays, after it mixed everything. 1 is unchanged.
+fn gain_capability(c: Call) -> Reply {
+    return match set_gain(c.json) {
+        ok(out) => Reply.Done(out),
+        err(e) => Reply.Failed(e),
+    }
+}
+
+fn set_gain(text: String) -> String ! String {
+    let args = try object(text)
+    let d = try direction_of(args)
+    let f = try factor_of(args)
+    unsafe { cinder_audio_set_gain(d, f32.nearest(f)) }
+    return state_json()
+}
+
+/// `audio.user_volume.boost {"user_id": "...", "factor": 0..4}`: multiplies
+/// the volume Discord sets for that user, so 200% on the slider with a
+/// factor of 2 asks for 400%. 1 removes the boost. Takes effect the next
+/// time Discord sets the user's volume.
+fn boost_capability(c: Call) -> Reply {
+    return match set_boost(c.json) {
+        ok(out) => Reply.Done(out),
+        err(e) => Reply.Failed(e),
+    }
+}
+
+fn set_boost(text: String) -> String ! String {
+    let args = try object(text)
+    let id = (args.get("user_id") ?? Json.Null).as_str() ?? String()
+    let user = u64.parse(id) else fail "user_id isn't an id"
+    let f = try factor_of(args)
+    unsafe {
+        let at = cinder_audio_cell_take(CELL_AUDIO)
+        if at == 0 {
+            cinder_audio_cell_put(CELL_AUDIO, 0)
+            fail "audio isn't running"
+        }
+        var s = cinder_audio_ptr(at).cast<AudioState>().to_box()
+        s.value.boosts = s.value.boosts.filter(|b| b.0 != user)
+        if f != 1.0 {
+            s.value.boosts.push((user, f))
+        }
+        cinder_audio_cell_put(CELL_AUDIO, u64(s.into_ptr().addr()))
+    }
+    return state_json()
+}
+
+fn state_capability(_c: Call) -> Reply {
+    return Reply.Done(state_json())
+}
+
+/// Everything audio knows: the devices and volumes Discord set, the gains,
+/// the loudness, the boosts and the streams the tap sees.
+pub fn state_json() -> String {
+    let s = snapshot() ?? AudioState { devices: [String(), String()], volumes: [-1.0, -1.0], boosts: [], calls: [] }
+    var boosts = String()
+    for b in s.boosts {
+        if not boosts.is_empty() {
+            boosts.push_str(",")
+        }
+        boosts.push_str("\{\"user_id\":\"{b.0}\",\"factor\":{b.1}\}")
+    }
+    var streams = String()
+    var buf: List<u8> = []
+    for _i in 0..4096 {
+        buf.push(0)
+    }
+    let n = unsafe { cinder_audio_streams(buf.as_mut_ptr(), 4096) }
+    let text = String.from_utf8(buf[0..usize.wrap(n.max(0))]) ?? String()
+    for line in text.split("\n") {
+        let f = line.split(" ")
+        if f.len() < 6 {
+            continue
+        }
+        if not streams.is_empty() {
+            streams.push_str(",")
+        }
+        streams.push_str("\{\"backend\":\"{f[0]}\",\"direction\":\"{f[1]}\",\"format\":\"{f[2]}\",\"channels\":{f[3]},\"rate\":{f[4]},\"buffers\":{f[5]}\}")
+    }
+    let tap = unsafe { cinder_audio_tap_state() }
+    let gin = unsafe { f64(cinder_audio_gain(INPUT)) }
+    let gout = unsafe { f64(cinder_audio_gain(OUTPUT)) }
+    return "\{\"input\":\{\"device\":{Json.Str(s.devices[0].copy())},\"volume\":{volume_json(s.volumes[0])},\"gain\":{gin},\"level\":{level(INPUT)}\},\"output\":\{\"device\":{Json.Str(s.devices[1].copy())},\"volume\":{volume_json(s.volumes[1])},\"gain\":{gout},\"level\":{level(OUTPUT)}\},\"boosts\":[{boosts}],\"streams\":[{streams}],\"tap\":{tap >= 0}\}"
+}
+
+fn volume_json(v: f64) -> String {
+    return if v < 0.0 { String("null") } else { "{v}" }
+}
+
+fn level(direction: i32) -> f64 {
+    return unsafe { f64(cinder_audio_level(direction)) }
+}
+
+// --- Levels ---------------------------------------------------------------------
+
+/// Tells `audio.levels` the loudness ten times a second while a plugin is
+/// subscribed, and only when sound is moving, so a quiet Discord costs one
+/// atomic load per tick.
+struct Levels {
+    log: String
+    told: bool
+}
+
+impl Task for Levels {
+    fn run(own self) {
+        var me = self
+        var last_in: u64 = 0
+        var last_out: u64 = 0
+        loop {
+            unsafe { sleep(LEVELS_NS) }
+            if not me.told and unsafe { cinder_audio_tap_state() } > 0 {
+                note(me.log.copy(), "audio: the engine is patched ({unsafe { cinder_audio_tap_state() }} imports)")
+                me.told = true
+            }
+            if not bus.wants("audio.levels") {
+                continue
+            }
+            let b_in = unsafe { cinder_audio_buffers(INPUT) }
+            let b_out = unsafe { cinder_audio_buffers(OUTPUT) }
+            if b_in == last_in and b_out == last_out {
+                continue
+            }
+            last_in = b_in
+            last_out = b_out
+            bus.emit("audio.levels", "\{\"input\":{level(INPUT)},\"output\":{level(OUTPUT)}\}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+@test
+fn boosts_only_their_user() {
+    let boosts: List<(u64, f64)> = [(42, 2.0), (7, 0.5)]
+    assert(boosted(boosts.copy(), 42, 100.0) == 200.0)
+    assert(boosted(boosts.copy(), 7, 100.0) == 50.0)
+    assert(boosted(boosts, 8, 100.0) == 100.0)
+}
+
+@test
+fn roles_have_kinds() {
+    assert(kind_of("audio_input_device") == K_INPUT_DEVICE)
+    assert(kind_of("user_volume") == K_USER_VOLUME)
+    assert(kind_of("video_engine") == 0)
+}
+
+@test
+fn reads_engine_arguments() {
+    let id = String("alsa_input.usb-mic").to_bytes()
+    assert(text_at(unsafe { u64(id.as_ptr().addr()) }, u64(id.len())) == "alsa_input.usb-mic")
+    assert(text_at(0, 4) == "")
+    assert(f32_of(u64(2.5f32.to_bits()) | 0xABCD000000000000) == 2.5)
+}
+
+fn gain_error(text: String) -> String {
+    return match set_gain(text) {
+        ok(_o) => String(),
+        err(e) => e,
+    }
+}
+
+fn boost_error(text: String) -> String {
+    return match set_boost(text) {
+        ok(_o) => String(),
+        err(e) => e,
+    }
+}
+
+@test
+fn capabilities_check_their_arguments() {
+    unsafe {
+        let b = Box(AudioState { devices: [String(), String()], volumes: [-1.0, -1.0], boosts: [], calls: [0, 0, 0, 0, 0, 0] })
+        cinder_audio_cell_put(CELL_AUDIO, u64(b.into_ptr().addr()))
+    }
+    assert(gain_error("\{\"direction\":\"up\",\"factor\":1\}") == "direction must be \"input\" or \"output\"")
+    assert(gain_error("\{\"direction\":\"input\",\"factor\":5\}") == "factor must be from 0 to 4")
+    let st = parse(set_gain("\{\"direction\":\"output\",\"factor\":2\}")!)!
+    assert(st.get("output")!.get("gain")!.as_f64()! == 2.0)
+    _ = set_gain("\{\"direction\":\"output\",\"factor\":1\}")!
+    assert(boost_error("\{\"user_id\":\"x\",\"factor\":2\}") == "user_id isn't an id")
+    let b = parse(set_boost("\{\"user_id\":\"42\",\"factor\":3\}")!)!
+    assert(b.get("boosts")!.at(0)!.get("user_id")!.as_str()! == "42")
+    let cleared = parse(set_boost("\{\"user_id\":\"42\",\"factor\":1\}")!)!
+    assert(cleared.get("boosts")!.len() == 0)
+    with_seen(Seen { kind: K_OUTPUT_VOLUME, text: String(), value: 87.5, user: 0 })
+    with_seen(Seen { kind: K_INPUT_DEVICE, text: "mic", value: 0.0, user: 0 })
+    let seen = parse(state_json())!
+    assert(seen.get("output")!.get("volume")!.as_f64()! == 87.5)
+    assert(seen.get("input")!.get("device")!.as_str()! == "mic")
+    assert(seen.get("input")!.get("volume")! == Json.Null)
+    unsafe {
+        let at = cinder_audio_cell_take(CELL_AUDIO)
+        _ = cinder_audio_ptr(at).cast<AudioState>().to_box()
+        cinder_audio_cell_put(CELL_AUDIO, 0)
+    }
+}

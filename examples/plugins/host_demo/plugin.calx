@@ -1,0 +1,142 @@
+module examples.plugins.host_demo.plugin
+
+// The plugin host's test plugin (tests/host_e2e.calx and
+// tests/host_async_e2e.calx), and an example of an ABI 3 plugin written
+// with sdk.calx. Build it with
+// `calx build --target wasm32 -o host_demo.wasm examples/plugins/host_demo/plugin.calx`.
+
+import std.json.{Json}
+import sdk.{DROP, KEEP, Event, after, call, call_json, cancel_call, contribute_all, done, event, info, menu_item, now_ms, object, parse, provide, refuse, render, replace, request, setting, storage_set, subscribe, text, text_of, ui_event, warn}
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    for point in ["test.text", "test.drop", "test.ping", "test.slow", "test.crash", "test.menu", "menu.image"] {
+        // A point nobody offers (menu.image outside Discord) is skipped.
+        if let err(why) = subscribe(point) {
+            warn("not subscribed to {point}: {why}")
+        }
+    }
+    for name in ["host_demo.echo", "host_demo.start", "host_demo.cancel"] {
+        if let err(why) = provide(name) {
+            warn(why)
+            return 1
+        }
+    }
+    _ = after(20)
+    keep("started", "{now_ms()}")
+    info("started")
+    return 0
+}
+
+/// Filters and mount points.
+@export_c("cinder_filter")
+fn on_filter(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if e.name == "test.text" {
+        return shout(e)
+    }
+    if e.name == "test.drop" {
+        return DROP
+    }
+    if e.name == "test.slow" {
+        return replace("{spin()}")
+    }
+    if e.name == "test.crash" {
+        // Over the manifest's 16 MiB, so growing memory fails and the
+        // plugin traps.
+        var big = List<u8>()
+        big.reserve(64 * 1024 * 1024)
+        big.push(1)
+        return replace("{big.len()}")
+    }
+    if e.name == "test.menu" or e.name == "menu.image" {
+        return contribute_all([menu_item("Save image", "save")])
+    }
+    return KEEP
+}
+
+/// `{"text": t}` becomes the greeting setting, t and the suffix the test's
+/// capability gives, in capitals when the `loud` setting is on.
+fn shout(e: Event) -> i32 {
+    let suffix = match call_json("test.suffix", object([])) {
+        ok(j) => text_of(j, "suffix"),
+        err(why) => {
+            warn(why)
+            return KEEP
+        },
+    }
+    let greeting = match setting("greeting") {
+        ok(j) => j.as_str() ?? "",
+        err(_) => String(),
+    }
+    var out = "{greeting} {text_of(e.data(), "text")}{suffix}"
+    if let ok(Json.Bool(true)) = setting("loud") {
+        out = out.to_upper_root()
+    }
+    return replace("{object([("text", Json.Str(out))])}")
+}
+
+/// Runs until the host stops it.
+fn spin() -> i64 {
+    var n: i64 = 1
+    loop {
+        n = n * 31 + 7
+        if n == 42 {
+            break
+        }
+    }
+    return n
+}
+
+fn keep(key: String, value: String) {
+    if let err(why) = storage_set(key, value) {
+        warn(why)
+    }
+}
+
+@export_c("cinder_event")
+fn on_event(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if let id = e.timer() {
+        keep("ticked", "{id}")
+    } else if e.name == "test.ping" {
+        keep("pinged", e.json)
+    } else if e.name == "settings.changed" {
+        let d = e.data()
+        keep("changed", "{text_of(d, "key")}={d.get("value") ?? Json.Null}")
+    } else if let f = e.finished() {
+        // The answer to a call host_demo.start started.
+        keep("done.{f.id}", e.json)
+    }
+    return 0
+}
+
+@export_c("cinder_ui")
+fn on_ui(handler_len: i32, json_len: i32) -> i32 {
+    let e = ui_event(handler_len, json_len)
+    if e.handler == "save" {
+        return render(text("Saved {text_of(e.context, "url")}"))
+    }
+    return 0
+}
+
+@export_c("cinder_capability")
+fn on_call(name_len: i32, json_len: i32, caller_len: i32) -> i32 {
+    let r = request(name_len, json_len, caller_len)
+    if r.name == "host_demo.echo" {
+        return done(r.json)
+    }
+    // host.start `{ name, args }` and host.cancel `{ id }`, as the test
+    // asks them: the answer comes later, as the event host.done.
+    if r.name == "host_demo.start" {
+        return match call("host.start", r.json) {
+            ok(answer) => done(answer),
+            err(why) => refuse(why),
+        }
+    }
+    if r.name == "host_demo.cancel" {
+        let id = (parse(r.json).get("id") ?? Json.Null).as_i64() ?? 0
+        return done("{object([("cancelled", Json.Bool(cancel_call(id)))])}")
+    }
+    return refuse("no capability {r.name}")
+}

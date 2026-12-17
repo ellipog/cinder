@@ -1,0 +1,154 @@
+module native.keys
+
+// Keyboard shortcuts as plugins write them and the `keybind` setting keeps
+// them ("Ctrl+Shift+K"), and the key names GPUI gives Discord's key events
+// ("k", "f13", "enter", ",").
+
+import std.json.{Json}
+
+/// A key with the modifiers held for it.
+pub struct Combo {
+    /// GPUI's name for the key: lowercase, such as "k", "f5", "enter".
+    pub key: String
+    pub ctrl: bool
+    pub alt: bool
+    pub shift: bool
+    /// Super, the Windows key, or Command on macOS.
+    pub meta: bool
+}
+
+impl Combo {
+    /// The shortcut as one lowercase text, modifiers first in a fixed
+    /// order, such as `ctrl+shift+k`.
+    pub fn text(self) -> String {
+        var out = String()
+        if self.ctrl {
+            out.push_str("ctrl+")
+        }
+        if self.alt {
+            out.push_str("alt+")
+        }
+        if self.shift {
+            out.push_str("shift+")
+        }
+        if self.meta {
+            out.push_str("meta+")
+        }
+        out.push_str(self.key)
+        return out
+    }
+
+    /// `{"keys":"ctrl+k","key":"k","ctrl":true,"alt":false,"shift":false,"meta":false}`.
+    pub fn json(self) -> String {
+        return "\{\"keys\":{Json.Str(self.text())},\"key\":{Json.Str(self.key.copy())},\"ctrl\":{self.ctrl},\"alt\":{self.alt},\"shift\":{self.shift},\"meta\":{self.meta}\}"
+    }
+
+    pub fn same(self, other: Combo) -> bool {
+        return self.key == other.key and self.ctrl == other.ctrl and self.alt == other.alt and self.shift == other.shift and self.meta == other.meta
+    }
+}
+
+/// Reads a shortcut such as `Ctrl+Shift+K`, `Alt+F4` or `Mod+,`. `Mod` is
+/// Command on macOS and Ctrl elsewhere, as Discord's own shortcuts use it.
+pub fn parse_combo(text: String, mac: bool) -> Combo ! String {
+    var c = Combo { key: String(), ctrl: false, alt: false, shift: false, meta: false }
+    let t = text.trim()
+    if t.is_empty() or t.len() > 64 {
+        fail "a shortcut such as Ctrl+Shift+K"
+    }
+    // "+" alone, or a shortcut that ends in "++", names the plus key.
+    var parts = t.split("+")
+    if t.ends_with("++") or t == "+" {
+        parts.truncate(parts.len() - 2)
+        parts.push("+")
+    }
+    for i in 0..parts.len() {
+        let word = parts[i].trim().to_lower_root()
+        if word.is_empty() {
+            fail "\"{t}\" has an empty part"
+        }
+        if i + 1 < parts.len() {
+            if word == "ctrl" or word == "control" {
+                c.ctrl = true
+            } else if word == "alt" or word == "option" or word == "opt" {
+                c.alt = true
+            } else if word == "shift" {
+                c.shift = true
+            } else if word == "super" or word == "meta" or word == "cmd" or word == "command" or word == "win" or word == "platform" {
+                c.meta = true
+            } else if word == "mod" or word == "cmdorctrl" {
+                if mac {
+                    c.meta = true
+                } else {
+                    c.ctrl = true
+                }
+            } else {
+                fail "\"{parts[i].trim()}\" isn't Ctrl, Alt, Shift, Super or Mod"
+            }
+            continue
+        }
+        let key = key_name(word) else fail "\"{parts[i].trim()}\" isn't a key"
+        c.key = key
+    }
+    if c.key.is_empty() {
+        fail "a shortcut such as Ctrl+Shift+K"
+    }
+    return c
+}
+
+/// GPUI's name for a key, from the names people write.
+fn key_name(word: String) -> String? {
+    if word.len() == 1 {
+        return some(word.copy())
+    }
+    if word.starts_with("f") and word.len() <= 3 {
+        let n = word[1..].copy()
+        if n.split("").all(|d| d >= "0" and d <= "9") {
+            return some(word.copy())
+        }
+    }
+    let names: List<(str, str)> = [
+        ("enter", "enter"), ("return", "enter"), ("esc", "escape"), ("escape", "escape"),
+        ("space", "space"), ("spacebar", "space"), ("tab", "tab"), ("backspace", "backspace"),
+        ("delete", "delete"), ("del", "delete"), ("insert", "insert"), ("ins", "insert"),
+        ("home", "home"), ("end", "end"), ("pageup", "pageup"), ("pgup", "pageup"),
+        ("pagedown", "pagedown"), ("pgdn", "pagedown"), ("up", "up"), ("down", "down"),
+        ("left", "left"), ("right", "right"), ("arrowup", "up"), ("arrowdown", "down"),
+        ("arrowleft", "left"), ("arrowright", "right"), ("plus", "+"), ("minus", "-"),
+        ("comma", ","), ("period", "."), ("slash", "/"), ("backslash", "\\"),
+        ("semicolon", ";"), ("quote", "'"), ("backquote", "`"), ("equal", "="),
+        ("bracketleft", "["), ("bracketright", "]"),
+    ]
+    for n in names {
+        if word == n.0 {
+            return some(String(n.1))
+        }
+    }
+    return none
+}
+
+@test
+fn reads_shortcuts() {
+    let a = parse_combo("Ctrl+Shift+K", false)!
+    assert(a.text() == "ctrl+shift+k")
+    assert(parse_combo(" mod + , ", true)!.text() == "meta+,")
+    assert(parse_combo("Mod+K", false)!.text() == "ctrl+k")
+    let d = parse_combo("Alt+F13", false)!
+    assert(d.key == "f13" and d.alt)
+    assert(parse_combo("Ctrl++", false)!.text() == "ctrl++")
+    let f = parse_combo("Super+Escape", false)!
+    assert(f.text() == "meta+escape")
+    assert(f.same(parse_combo("Win+Esc", false)!))
+    assert(refused("Ctrl+"))
+    assert(refused("Hyper+K"))
+    assert(refused("Ctrl+Nope"))
+    assert(refused(""))
+    assert(a.json() == "\{\"keys\":\"ctrl+shift+k\",\"key\":\"k\",\"ctrl\":true,\"alt\":false,\"shift\":true,\"meta\":false\}")
+}
+
+fn refused(text: str) -> bool {
+    return match parse_combo(String(text), false) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}

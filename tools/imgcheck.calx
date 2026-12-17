@@ -1,0 +1,251 @@
+module tools.imgcheck
+
+// Loads Phoenix executables (ELF, PE32+ or Mach-O) through `native.elf.Image`
+// and prints what the locators would see: format, arch, build id, sections,
+// function ranges, and for a few anchors the panic `Location` records and
+// the functions that load them.
+//
+//   calx build --release -o build/imgcheck tools/imgcheck.calx
+//   build/imgcheck BINARY...
+
+import native.elf.{Image, Range}
+import native.locate.{function_loading, functions_at, functions_at_line, is_location}
+import std.env.{args}
+import std.time.{Instant}
+
+fn hexu(x: u64) -> String {
+    return "0x{x:x}"
+}
+
+fn ms(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+fn main() ! String {
+    let argv = args()
+    if argv.is_empty() {
+        fail "usage: imgcheck BINARY..."
+    }
+    for path in argv {
+        try check(path.copy())
+    }
+}
+
+fn check(path: String) ! String {
+    let t0 = unsafe { Instant.now() }
+    let image = try Image.open(path.copy())
+    let load_ms = ms(t0)
+    println("== {path}")
+    println("loaded in {load_ms} ms")
+    println("format {image.format}, arch {image.arch}, abi {image.abi}, base {hexu(image.base)}")
+    println("build id {image.build_id}")
+    println("{image.starts.len()} functions, {image.pointers.len()} pointers")
+    for n in image.notes {
+        println("  {n}")
+    }
+    println("sections:")
+    for s in image.sections {
+        println("  {s.name:<28} {hexu(s.addr):>12} size {hexu(s.size):>11} file {hexu(s.offset)}")
+    }
+    for name in [".text", ".rodata", ".data.rel.ro", ".got", ".data"] {
+        if let s = image.section(name) {
+            println("  {name} = {hexu(s.addr)}..{hexu(s.addr + s.size)}")
+        } else {
+            println("  {name} = none")
+        }
+    }
+    coverage(image)
+    let t1 = unsafe { Instant.now() }
+    let lines: List<(str, u32, u32)> = [
+        ("discord-desktop-app-api/src/nav/settings/user/system.rs", 225, 5),
+        ("discord-desktop-app-api/src/nav/settings/user/system.rs", 235, 5),
+        ("discord-desktop-kit/src/forms.rs", 77, 5),
+        ("discord-desktop-app-api/src/nav/forms.rs", 14, 5),
+    ]
+    for a in lines {
+        for p in spellings(a.0) {
+            anchor_line(image, p, a.1, a.2)
+        }
+    }
+    let files: List<str> = [
+        "discord-desktop-apps/src/chat/composer_apps_button.rs",
+        "discord-desktop-chat/src/chat/author_mention.rs",
+        "discord-desktop-chat/src/chat/pane_attach_menu.rs",
+        "discord-desktop-app-api/src/nav/menus.rs",
+    ]
+    for f in files {
+        for p in spellings(f) {
+            anchor_file(image, p)
+        }
+    }
+    for text in ["phoenix-upload-logs", "StyleRefinement", "message_context_menu", "GuildUserContextMenu"] {
+        let hits = image.find_bytes(".rodata", text.to_bytes())
+        let f = function_loading(image, String(text))
+        let fs = if let r = f { range_text(r) } else { "none" }
+        println("text \"{text}\": {hits.len()} hits, function_loading {fs}")
+    }
+    println("anchors checked in {ms(t1)} ms")
+    println("")
+}
+
+/// The path as written, and with `\` after `src` as the Windows build
+/// spells it, when that differs.
+fn spellings(path: str) -> List<String> {
+    var out: List<String> = [String(path)]
+    if let cut = path.find("/src/") {
+        out.push("{path[0..cut + 4]}{path[cut + 4..].replace("/", "\\")}")
+    }
+    return out
+}
+
+fn range_text(r: Range) -> String {
+    return "{hexu(r.start)}..{hexu(r.end)}"
+}
+
+/// Slots of the `Location`s whose path ends with `path`, as `(slot, line, col)`.
+fn locations(image: Image, path: String) -> List<(u64, u32, u32)> {
+    var out: List<(u64, u32, u32)> = []
+    let n = u64(path.to_bytes().len())
+    for h in image.find_bytes(".rodata", path.to_bytes()) {
+        let lo = if h > 512 { h - 512 } else { 0 }
+        for pair in image.pointers_into(lo, h + 1) {
+            let s = pair.1
+            if image.u64_at(s) + image.u64_at(s + 8) == h + n and is_location(image, s) {
+                out.push((s, image.u32_at(s + 16), image.u32_at(s + 20)))
+            }
+        }
+    }
+    out.sort()
+    return out
+}
+
+fn anchor_line(image: Image, path: String, line: u32, col: u32) {
+    let hits = image.find_bytes(".rodata", path.to_bytes())
+    let all = locations(image, path.copy())
+    var mine: List<u64> = []
+    for l in all {
+        if l.1 == line and l.2 == col {
+            mine.push(l.0)
+        }
+    }
+    println("line {path}:{line}:{col}")
+    println("  {hits.len()} path hits, {all.len()} Locations, {mine.len()} at {line}:{col}: {mine.map(|s| hexu(s))}")
+    if hits.is_empty() {
+        return
+    }
+    let fs = functions_at_line(image, path.copy(), line, col)
+    println("  functions_at_line: {fs.len()} {fs.map(|r| range_text(r))}")
+    if image.arch == "arm64" {
+        arm64_loaders(image, mine)
+    }
+}
+
+fn anchor_file(image: Image, path: String) {
+    let hits = image.find_bytes(".rodata", path.to_bytes())
+    let all = locations(image, path.copy())
+    println("file {path}")
+    println("  {hits.len()} path hits, {all.len()} Locations")
+    if hits.is_empty() {
+        return
+    }
+    let fs = functions_at(image, path.copy())
+    let shown = if fs.len() > 6 { fs[0..6].copy() } else { fs.copy() }
+    println("  functions_at: {fs.len()} {shown.map(|r| range_text(r))}")
+    if image.arch == "arm64" {
+        var slots: List<u64> = []
+        for l in all {
+            slots.push(l.0)
+        }
+        arm64_loaders(image, slots)
+    }
+}
+
+/// A check only, not a locator: finds `adrp xN, page` followed within eight
+/// instructions by `add xM, xN, #lo` or `ldr xM, [xN, #lo]` that reaches one
+/// of `slots`, and prints the function range around each.
+fn arm64_loaders(image: Image, slots: List<u64>) {
+    if slots.is_empty() {
+        return
+    }
+    let text = image.section(".text") else return
+    var sorted = slots.copy()
+    sorted.sort()
+    let low = sorted[0] & ~0xFFFu64
+    let high = sorted[sorted.len() - 1]
+    let start = usize.wrap(text.offset)
+    let end = start + usize.wrap(text.size) - 4
+    var found: List<String> = []
+    var i = start
+    while i < end {
+        let a = read32(image.bytes, i)
+        if (a & 0x9F000000) == 0x90000000 {
+            let pc = text.addr + u64(i - start)
+            let immlo = u64((a >> 29) & 3)
+            let immhi = u64((a >> 5) & 0x7FFFF)
+            var imm = (immhi << 2) | immlo
+            if (imm & 0x100000) != 0 {
+                imm = imm | 0xFFFFFFFFFFE00000
+            }
+            let page = (pc & ~0xFFFu64) + (imm << 12)
+            if page >= low and page <= high {
+                let rd = a & 31
+                var k: usize = 1
+                while k <= 8 and i + k * 4 < end + 4 {
+                    let b = read32(image.bytes, i + k * 4)
+                    let rn = (b >> 5) & 31
+                    var lo12: u64 = 0
+                    var hit = false
+                    if (b & 0xFFC00000) == 0x91000000 and rn == rd {
+                        lo12 = u64((b >> 10) & 0xFFF)
+                        hit = true
+                    } else if (b & 0xFFC00000) == 0xF9400000 and rn == rd {
+                        lo12 = u64((b >> 10) & 0xFFF) * 8
+                        hit = true
+                    }
+                    if hit and sorted.contains(page + lo12) {
+                        let at = text.addr + u64(i - start + k * 4)
+                        let fs = if let r = image.function(at) { range_text(r) } else { "no function" }
+                        found.push("{hexu(at)} -> {hexu(page + lo12)} in {fs}")
+                    }
+                    if hit {
+                        break
+                    }
+                    k += 1
+                }
+            }
+        }
+        i += 4
+    }
+    let shown = if found.len() > 6 { found[0..6].copy() } else { found.copy() }
+    println("  arm64 ADRP check: {found.len()} loads {shown}")
+}
+
+fn read32(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+}
+
+/// How much of `.text` the function ranges cover, and the largest ranges.
+fn coverage(image: Image) {
+    let text = image.section(".text") else return
+    var covered: u64 = 0
+    var empty: usize = 0
+    var widest: u64 = 0
+    var missing: usize = 0
+    for s in image.starts {
+        if let r = image.function(s) {
+            if r.start >= text.addr and r.end <= text.addr + text.size {
+                covered += r.end - r.start
+            }
+            if r.end - r.start > widest {
+                widest = r.end - r.start
+            }
+        } else {
+            missing += 1
+        }
+        if s < text.addr or s >= text.addr + text.size {
+            empty += 1
+        }
+    }
+    let pct = covered * 1000 / (if text.size == 0 { 1 } else { text.size })
+    println("function ranges cover {pct / 10}.{pct % 10}% of .text, widest {widest} bytes, {empty} starts outside .text, {missing} starts without a range")
+}

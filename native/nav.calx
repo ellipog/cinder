@@ -1,0 +1,132 @@
+module native.nav
+
+// Where Discord is, and where nav.open takes it: the `discord://-/...` links
+// Discord's own router reads. Phoenix opens a link through the same code
+// whether it came from the system, a second launch or Cinder.
+
+import std.json.{Json, parse}
+
+/// A Discord id: digits only, at most 20 of them.
+pub fn is_id(text: String) -> bool {
+    if text.is_empty() or text.len() > 20 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte_at(i)
+        if b < 0x30 or b > 0x39 {
+            return false
+        }
+    }
+    return true
+}
+
+/// An id from JSON, which may be a string or a number.
+fn id_of(args: Json, key: str) -> String? {
+    let v = args.get(String(key)) else return none
+    if let s = v.as_str() {
+        return if is_id(s.copy()) { some(s.copy()) } else { none }
+    }
+    if let n = v.as_u64() {
+        return some("{n}")
+    }
+    return none
+}
+
+/// The `discord://-/...` link nav.open opens for its arguments:
+/// - `{"url": "..."}`: a `discord://` link, or a discord.com link (also the
+///   ptb and canary hosts), which becomes the same `discord://-` link;
+/// - `{"channel": id, "guild": id?, "message": id?}`: a channel, a DM when
+///   there's no guild, or a message in it;
+/// - `{"guild": id}`: a server;
+/// - `{"page": "friends"}` or `{"page": "message-requests"}`.
+pub fn route_url(args: Json) -> String ! String {
+    if let u = args.get("url") {
+        let text = u.as_str() else fail "url isn't text"
+        return try link_url(text.copy())
+    }
+    let guild = id_of(args, "guild")
+    if args.get("guild") != none and guild == none {
+        fail "guild isn't an id"
+    }
+    if let c = args.get("channel") {
+        _ = c
+        let channel = id_of(args, "channel") else fail "channel isn't an id"
+        let g = guild ?? String("@me")
+        if args.get("message") != none {
+            let m = id_of(args, "message") else fail "message isn't an id"
+            return "discord://-/channels/{g}/{channel}/{m}"
+        }
+        return "discord://-/channels/{g}/{channel}"
+    }
+    if let g = guild {
+        return "discord://-/channels/{g}"
+    }
+    if let p = args.get("page") {
+        let page = p.as_str() else fail "page isn't text"
+        if page == "friends" {
+            return String("discord://-/channels/@me")
+        }
+        if page == "message-requests" {
+            return String("discord://-/message-requests")
+        }
+        fail "no page \"{page}\""
+    }
+    fail "nav.open needs a url, channel, guild or page"
+}
+
+/// A link Discord can open, as the `discord://-/` form.
+pub fn link_url(text: String) -> String ! String {
+    let t = text.trim()
+    if t.len() > 2000 {
+        fail "the link is too long"
+    }
+    if t.contains("\n") or t.contains("\r") or t.contains(" ") {
+        fail "the link has spaces in it"
+    }
+    if t.starts_with("discord://") {
+        return t.copy()
+    }
+    let hosts: List<str> = ["https://discord.com/", "https://ptb.discord.com/", "https://canary.discord.com/", "https://discordapp.com/"]
+    for h in hosts {
+        if t.starts_with(h) {
+            return "discord://-/{t[h.len()..]}"
+        }
+    }
+    fail "not a discord:// or discord.com link"
+}
+
+/// The JSON for `nav.changed` and nav.location: the channel Discord last
+/// opened, or null before any, and the window's title, which names the
+/// page or channel shown now.
+pub fn location_json(channel: u64, title: String) -> String {
+    let c = if channel == 0 { String("null") } else { "\"{channel}\"" }
+    return "\{\"channel\":{c},\"title\":{Json.Str(title.copy())}\}"
+}
+
+@test
+fn builds_links() {
+    assert(route_url(json_of("\{\"channel\":\"1100000000000000030\"\}"))! == "discord://-/channels/@me/1100000000000000030")
+    assert(route_url(json_of("\{\"channel\":5,\"guild\":\"7\",\"message\":\"9\"\}"))! == "discord://-/channels/7/5/9")
+    assert(route_url(json_of("\{\"guild\":\"7\"\}"))! == "discord://-/channels/7")
+    assert(route_url(json_of("\{\"page\":\"friends\"\}"))! == "discord://-/channels/@me")
+    assert(route_url(json_of("\{\"url\":\"https://discord.com/channels/1/2/3\"\}"))! == "discord://-/channels/1/2/3")
+    assert(route_url(json_of("\{\"url\":\" discord://-/channels/@me \"\}"))! == "discord://-/channels/@me")
+    assert(refused("\{\"url\":\"https://example.com/\"\}"))
+    assert(refused("\{\"channel\":\"12a\"\}"))
+    assert(refused("\{\"channel\":\"1\",\"guild\":\"x\"\}"))
+    assert(refused("\{\"page\":\"nope\"\}"))
+    assert(refused("\{\}"))
+    assert(location_json(5, "Friends - Discord") == "\{\"channel\":\"5\",\"title\":\"Friends - Discord\"\}")
+    assert(is_id("1100000000000000030") and not is_id("") and not is_id("12345678901234567890123"))
+}
+
+fn json_of(text: str) -> Json {
+    return parse(String(text))!
+}
+
+fn refused(text: str) -> bool {
+    return match route_url(json_of(text)) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}

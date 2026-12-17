@@ -1,0 +1,1101 @@
+module native.experiments_page
+
+// Cinder's Experiments page in Discord's settings, and what its buttons and
+// switches do (docs/internals/experiments.md). The page takes the place of
+// Discord's own staff Experiments page, which is never drawn.
+//
+// `draw` builds it from Cinder's settings pieces (native/settings_kit.calx),
+// as the Cinder and Plugins pages are: tabs, a card of rows for each month,
+// and an open row's treatments. `page_rows` gives the same page as rows for
+// native/settings.calx's renderer, for builds without those pieces; there
+// Cinder can't build tabs, chips or radios, so buttons and notes stand in.
+
+import native.app.{FIELD_EXPERIMENTS, field_blur, field_drawn, field_focus, field_set, field_text}
+import native.discord.{Element, Menu, Scratch, Text}
+import native.experiments.{Change, Experiment, Kinds, Show, Treatment, Unit, applies_live, counts, groups, month_title, pending, pick, strip_text, switch_to}
+import native.experiments_live.{Live, PAGE_ROWS, View, Words, apply, hold, hold_main, put_back, refresh_list, restart, tell_changed}
+import native.hook.{poke, read_mem}
+import native.settings
+import native.settings.{Control, Row}
+import native.settings_art.{CHECK, CHEVRON_DOWN, CHEVRON_UP, CLOSE, SEARCH}
+import native.settings_kit.{BODY_SM, BODY_SM_MEDIUM, BODY_SM_SEMIBOLD, BODY_XS, BODY_XS_SEMIBOLD, Handler, Hsla, Kit, MONO, TONE_DEFAULT, TONE_MUTED, TONE_STRONG, rgb}
+import native.settings_pages.{Search, card_bg, cardline, chip_blurple, chip_blurple_bg, field, line, search_box, tab_on}
+import std.fs.{append_text}
+import std.thread.{Task}
+
+/// Indices from here up are the page's: bit 40 marks them, bits 41 to 43
+/// say what the control does, bits 44 to 51 carry a treatment's place in
+/// the list or a choice, and the low 32 bits the experiment's hash.
+pub const EXPERIMENTS_INDEX: u64 = 1 << 40
+
+const OPEN: u64 = 0
+const RESET: u64 = 1
+const PICK: u64 = 2
+const SWITCH: u64 = 3
+const SHOW: u64 = 4
+const KINDS: u64 = 5
+const STRIP: u64 = 6
+const COPY: u64 = 7
+
+/// STRIP's choices.
+const RESTART: u64 = 0
+const CLEAR_ALL: u64 = 1
+const CLEAR_SEARCH: u64 = 2
+const MORE: u64 = 3
+/// The search field, which a click gives the keyboard.
+const SEARCH_FOCUS: u64 = 4
+
+/// Mana's button looks.
+const PRIMARY: u8 = 0
+const SECONDARY: u8 = 1
+
+/// A control's index on the page.
+pub fn page_index(what: u64, arg: u64, hash: u32) -> u64 {
+    return EXPERIMENTS_INDEX | ((what & 7) << 41) | ((arg & 0xFF) << 44) | u64(hash)
+}
+
+/// Whether a button's or switch's index is the page's.
+pub fn is_page_index(i: u64) -> bool {
+    return (i >> 40) & 1 == 1 and (i >> 52) == 0
+}
+
+struct Target {
+    what: u64
+    arg: u64
+    hash: u32
+}
+
+fn target(i: u64) -> Target {
+    return Target { what: (i >> 41) & 7, arg: (i >> 44) & 0xFF, hash: u32.wrap(i & 0xFFFFFFFF) }
+}
+
+fn show_of(n: u8) -> Show {
+    if n == 1 {
+        return Show.On
+    }
+    if n == 2 {
+        return Show.Overridden
+    }
+    return Show.All
+}
+
+fn kinds_of(n: u8) -> Kinds {
+    if n == 1 {
+        return Kinds.Users
+    }
+    if n == 2 {
+        return Kinds.Servers
+    }
+    return Kinds.Both
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+
+/// What the page shows besides the list.
+pub struct Page {
+    pub view: View
+    /// Experiments whose override changed since Discord started.
+    pub changed: List<String>
+    /// Why overrides are off, or "".
+    pub off: String
+    /// Why the last change failed, or "".
+    pub error: String
+    pub loading: bool
+    pub restarting: bool
+}
+
+fn id_text(w: mut Words, what: String) -> Text {
+    return w.text("cinder-exp-{what}")
+}
+
+/// A choice of several, as Discord's segmented control would show it: a
+/// row of buttons, the chosen one primary.
+fn choices(w: mut Words, label: str, key: str, what: u64, chosen: u8, names: List<String>) -> Row {
+    var more: List<Control> = []
+    for (i, n) in names.enumerate() {
+        if i == 0 {
+            continue
+        }
+        more.push(Control.button(w.text(n.copy()), id_text(mut w, "{key}-{i}"), page_index(what, u64(i), 0), if u8.wrap(i) == chosen { PRIMARY } else { SECONDARY }))
+    }
+    return Row.controls(w.text(String(label)), Text { ptr: 0, len: 0 }, id_text(mut w, "{key}-0"), page_index(what, 0, 0), w.text(names[0].copy()), if chosen == 0 { PRIMARY } else { SECONDARY }, more)
+}
+
+/// Whether the page may change `e`: overrides are on, and Phoenix knows
+/// the experiment by name.
+fn changeable(e: Experiment, off: String) -> bool {
+    return off.is_empty() and e.known and not e.id.is_empty()
+}
+
+/// The line under an experiment's title: its description's first line,
+/// then the Override chip's stand-in.
+fn description(e: Experiment, can: bool) -> String {
+    var lines: List<String> = []
+    if not e.description.is_empty() {
+        let first = if let (a, _) = e.description.split_once("\n") { a.copy() } else { e.description.copy() }
+        lines.push(first)
+    }
+    if e.overridden() {
+        lines.push(String("Override"))
+    }
+    if not e.id.is_empty() and not e.known {
+        lines.push(String("Not used by this version of Discord"))
+    } else if e.id.is_empty() and not can {
+        lines.push(String("Discord gave no name, so it can't be overridden"))
+    }
+    return lines.join("\n")
+}
+
+/// The row for `e`, then its treatments and facts when it is open.
+fn experiment_rows(w: mut Words, e: Experiment, p: Page, out: mut List<Row>) {
+    let can = changeable(e, p.off.copy())
+    let open = p.view.open.contains(e.hash)
+    let key = "{e.hash}"
+    // The chevron's stand-in: a button that opens the row. Experiments
+    // with more than one treatment name the one in effect on it.
+    let label = if e.treatments.len() > 2 { e.treatment_name(e.effective()) } else if open { String("Hide") } else { String("Details") }
+    var more: List<Control> = []
+    if can and e.overridden() {
+        more.push(Control.button(w.text(String("Reset")), id_text(mut w, "{key}-reset"), page_index(RESET, 0, e.hash), SECONDARY))
+    }
+    if can {
+        more.push(Control.switch(id_text(mut w, "{key}-switch"), page_index(SWITCH, 0, e.hash), e.is_on()))
+    }
+    let desc = description(e, can)
+    out.push(Row.controls(w.text(e.shown_title()), w.text(desc), id_text(mut w, "{key}-open"), page_index(OPEN, 0, e.hash), w.text(label), SECONDARY, more))
+    if not open {
+        return
+    }
+    // The radio list's stand-in: a row for each treatment, the one in
+    // effect with a primary button.
+    for (i, t) in e.treatments.enumerate() {
+        var words: List<String> = []
+        if not t.label.is_empty() {
+            words.push(t.label.copy())
+        }
+        if t.id == e.assigned {
+            words.push(String("Assigned"))
+        }
+        let what = words.join("\n")
+        if can and i < 256 {
+            let chosen = t.id == e.effective()
+            out.push(Row.action(w.text(t.name.copy()), w.text(what), id_text(mut w, "{key}-t{i}"), page_index(PICK, u64(i), e.hash), w.text(if chosen { String("In use") } else { String("Use") }), if chosen { PRIMARY } else { SECONDARY }))
+        } else {
+            out.push(Row.note(w.text(if what.is_empty() { t.name.copy() } else { "{t.name}: {what.replace("\n", ", ")}" })))
+        }
+    }
+    for f in facts(e) {
+        out.push(Row.note(w.text(f)))
+    }
+    let (name, value) = if e.id.is_empty() { (String("Hash"), "{e.hash}") } else { (String("ID"), e.id.copy()) }
+    out.push(Row.action(w.text(name), w.text(value), id_text(mut w, "{key}-copy"), page_index(COPY, 0, e.hash), w.text(String("Copy")), SECONDARY))
+}
+
+/// The facts an open experiment lists, as "Name: value" lines.
+pub fn facts(e: Experiment) -> List<String> {
+    var out: List<String> = []
+    out.push(if e.unit == Unit.Server { String("Type: Server") } else { String("Type: User") })
+    if e.unit == Unit.Server {
+        out.push(if e.servers.is_empty() { String("On in: None of your servers") } else { "On in: {e.servers.join(", ")}" })
+        if not e.rollout.is_empty() {
+            out.push("Rollout: {e.rollout}")
+        }
+    }
+    out.push(if applies_live(e) { String("Applies: Right away") } else { String("Applies: After a restart") })
+    return out
+}
+
+/// The summary the Cinder page shows: "12 on, 2 overridden".
+pub fn summary_text(list: List<Experiment>) -> String {
+    var on: usize = 0
+    var over: usize = 0
+    for e in list {
+        if e.is_on() {
+            on += 1
+        }
+        if e.overridden() {
+            over += 1
+        }
+    }
+    if over == 0 {
+        return "{on} on"
+    }
+    return "{on} on, {over} overridden"
+}
+
+/// Every row of the page.
+pub fn page_rows(w: mut Words, list: List<Experiment>, p: Page) -> List<Row> {
+    var out: List<Row> = []
+    let q = p.view.query.copy()
+    let show = show_of(p.view.show)
+    let kinds = kinds_of(p.view.kinds)
+    if not p.off.is_empty() {
+        out.push(Row.note(w.text("Overrides are off: {p.off}")))
+    }
+    if not p.error.is_empty() {
+        out.push(Row.note(w.text(p.error.copy())))
+    }
+    // The search field's stand-in: the search in use, with a way out of it.
+    if not q.is_empty() {
+        out.push(Row.action(w.text(String("Search")), w.text("\"{q}\""), id_text(mut w, String("search-clear")), page_index(STRIP, CLEAR_SEARCH, 0), w.text(String("Clear search")), SECONDARY))
+    }
+    let (all, on, over) = counts(list, q.copy(), kinds)
+    out.push(choices(mut w, "Show", "show", SHOW, p.view.show, ["All {all}", "On {on}", "Overridden {over}"]))
+    out.push(choices(mut w, "Type", "kinds", KINDS, p.view.kinds, [String("User and server"), String("User"), String("Server")]))
+    // The strip: only while there are overrides or changes to restart for.
+    let (n, later) = pending(list, p.changed.copy())
+    let strip = strip_text(n, later)
+    if p.restarting {
+        out.push(Row.note(w.text(String("Restarting Discord"))))
+    } else if not strip.is_empty() {
+        let clear = Control.button(w.text(String("Clear all")), id_text(mut w, String("clear-all")), page_index(STRIP, CLEAR_ALL, 0), SECONDARY)
+        if later > 0 {
+            out.push(Row.controls(w.text(strip), Text { ptr: 0, len: 0 }, id_text(mut w, String("restart")), page_index(STRIP, RESTART, 0), w.text(String("Restart Discord")), PRIMARY, if n > 0 and p.off.is_empty() { [clear] } else { [] }))
+        } else if p.off.is_empty() {
+            out.push(Row.controls(w.text(strip), Text { ptr: 0, len: 0 }, clear.id, clear.index, clear.label, clear.variant, []))
+        } else {
+            out.push(Row.note(w.text(strip)))
+        }
+    }
+    let gs = groups(list, q.copy(), show, kinds)
+    if gs.is_empty() {
+        if p.loading and list.is_empty() {
+            out.push(Row.note(w.text(String("Loading experiments"))))
+        } else if not q.is_empty() {
+            out.push(Row.section(w.text(String("Experiments"))))
+            out.push(Row.action(w.text("No experiments match \"{q}\""), Text { ptr: 0, len: 0 }, id_text(mut w, String("empty-clear")), page_index(STRIP, CLEAR_SEARCH, 0), w.text(String("Clear search")), SECONDARY))
+        } else if show == Show.Overridden {
+            out.push(Row.section(w.text(String("Experiments"))))
+            out.push(Row.note(w.text(String("No overrides"))))
+        } else if show == Show.On {
+            out.push(Row.section(w.text(String("Experiments"))))
+            out.push(Row.note(w.text(String("No experiments are on"))))
+        } else {
+            out.push(Row.section(w.text(String("Experiments"))))
+            out.push(Row.note(w.text(String("Discord hasn't loaded its experiments yet"))))
+        }
+        return out
+    }
+    var listed: usize = 0
+    var total: usize = 0
+    for (_, idx) in gs {
+        total += idx.len()
+    }
+    for (month, idx) in gs {
+        if listed >= p.view.limit {
+            break
+        }
+        out.push(Row.section(w.text(month_title(month.copy()))))
+        for i in idx {
+            if listed >= p.view.limit {
+                break
+            }
+            experiment_rows(mut w, list[i], p, mut out)
+            listed += 1
+        }
+    }
+    if listed < total {
+        out.push(Row.action(w.text("{listed} of {total} shown"), Text { ptr: 0, len: 0 }, id_text(mut w, String("more")), page_index(STRIP, MORE, 0), w.text(String("Show more")), SECONDARY))
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The page from Cinder's settings pieces
+
+/// What the page's controls call: Cinder's state, and the vtables Discord
+/// calls a button's and a switch's handler through.
+pub struct Calls {
+    pub state: u64
+    pub button: u64
+    pub switch: u64
+}
+
+/// What the page shows around the list.
+pub struct Layout {
+    /// Why overrides are off, and why the last change failed.
+    pub notes: List<String>
+    /// All, on and overridden, for the tabs.
+    pub counts: (usize, usize, usize)
+    /// The restart strip's text, or "" for no strip.
+    pub strip: String
+    pub restart: bool
+    pub clear: bool
+    /// The months listed, newest first, each with the experiments it lists,
+    /// up to the page's limit.
+    pub months: List<(String, List<usize>)>
+    /// "100 of 654 shown" while more are left, or "".
+    pub more: String
+    /// What the page says when it lists nothing, or "".
+    pub empty: String
+    /// Whether that line comes with Clear search.
+    pub clear_search: bool
+}
+
+/// What the page shows for `list` and the page's state.
+pub fn layout(list: List<Experiment>, p: Page) -> Layout {
+    let q = p.view.query.copy()
+    let show = show_of(p.view.show)
+    let kinds = kinds_of(p.view.kinds)
+    var notes: List<String> = []
+    if not p.off.is_empty() {
+        notes.push("Overrides are off: {p.off}")
+    }
+    if not p.error.is_empty() {
+        notes.push(p.error.copy())
+    }
+    let (n, later) = pending(list, p.changed.copy())
+    var out = Layout {
+        notes: notes,
+        counts: counts(list, q.copy(), kinds),
+        strip: if p.restarting { String("Restarting Discord") } else { strip_text(n, later) },
+        restart: not p.restarting and later > 0,
+        clear: not p.restarting and n > 0 and p.off.is_empty(),
+        months: [],
+        more: String(),
+        empty: String(),
+        clear_search: false,
+    }
+    let gs = groups(list, q.copy(), show, kinds)
+    if gs.is_empty() {
+        let loading = p.loading and list.is_empty()
+        out.empty = if loading {
+            String("Loading experiments")
+        } else if not q.is_empty() {
+            "No experiments match \"{q}\""
+        } else if show == Show.Overridden {
+            String("No overrides")
+        } else if show == Show.On {
+            String("No experiments are on")
+        } else {
+            String("Discord hasn't loaded its experiments yet")
+        }
+        out.clear_search = not loading and not q.is_empty()
+        return out
+    }
+    var listed: usize = 0
+    var total: usize = 0
+    for (_, idx) in gs {
+        total += idx.len()
+    }
+    for (month, idx) in gs {
+        if listed >= p.view.limit {
+            break
+        }
+        var kept: List<usize> = []
+        for i in idx {
+            if listed >= p.view.limit {
+                break
+            }
+            kept.push(i)
+            listed += 1
+        }
+        out.months.push((month_title(month.copy()), kept))
+    }
+    if listed < total {
+        out.more = "{listed} of {total} shown"
+    }
+    return out
+}
+
+/// The line under an experiment's name: why it can't change, or its
+/// description's first line, or "".
+pub fn about(e: Experiment, can: bool) -> String {
+    if not e.id.is_empty() and not e.known {
+        return String("Not used by this version of Discord")
+    }
+    if e.id.is_empty() and not can {
+        return String("Discord gave no name, so it can't be overridden")
+    }
+    if let (first, _) = e.description.split_once("\n") {
+        return first.copy()
+    }
+    return e.description.copy()
+}
+
+/// What a treatment does: Discord's label for it, or what Control and the
+/// numbered treatments mean when Discord gives none.
+pub fn treatment_about(e: Experiment, t: Treatment) -> String {
+    if not t.label.is_empty() {
+        return t.label.copy()
+    }
+    if t.id == 0 {
+        return String("Without the change")
+    }
+    if e.treatments.len() <= 2 {
+        return String("With the change")
+    }
+    return "Version {t.id} of the change"
+}
+
+/// Whether Discord left two or more versions of a change unexplained.
+pub fn versions_unexplained(e: Experiment) -> bool {
+    var n = 0
+    for t in e.treatments {
+        if t.id != 0 and t.label.is_empty() {
+            n += 1
+        }
+    }
+    return n >= 2
+}
+
+/// The treatment a row names beside its switch: the one in effect, when
+/// there's more to it than on and off; "" otherwise.
+pub fn treatment_chip(e: Experiment) -> String {
+    return if e.treatments.len() > 2 { e.treatment_name(e.effective()) } else { String() }
+}
+
+/// What a switch would take up, for rows without one.
+const SWITCH_W: f32 = 40.0
+
+fn say(k: Kit, w: mut Words, s: String, variant: u16, tone: u32) -> Element {
+    return k.text(w.text(s), variant, tone)
+}
+
+fn calls(c: Calls, what: u64, arg: u64, hash: u32) -> Handler {
+    return Handler { state: c.state, index: page_index(what, arg, hash), vtable: c.button }
+}
+
+fn small(k: Kit, w: mut Words, id: String, text: String, variant: u8, h: Handler) -> Element {
+    return k.button(id_text(mut w, id), w.text(text), variant, true, h)
+}
+
+fn chip(k: Kit, w: mut Words, s: String, fg: Hsla, bg: Hsla) -> Element {
+    return k.row().pad2(2.0, 7.0).radius(6.0).bg(bg).fixed().child(k.text_in(w.text(s), BODY_XS_SEMIBOLD, fg)).done()
+}
+
+fn grey_text() -> Hsla {
+    return rgb(0x80848e, 1.0)
+}
+
+/// Tabs in a grey track, as on the Plugins page: the chosen one raised.
+/// Each name comes with a count, or "".
+fn tabs(k: Kit, w: mut Words, c: Calls, dark: bool, key: str, what: u64, chosen: u8, names: List<(String, String)>) -> Element {
+    var track = k.row().gap(2.0).pad(3.0).radius(10.0).bg(field()).fixed()
+    for (i, n) in names.enumerate() {
+        let selected = u8.wrap(i) == chosen
+        var tab = k.row().gap(5.0).pad2(6.0, 11.0).radius(8.0).items(5)
+        if selected {
+            tab = tab.bg(tab_on(dark))
+        }
+        tab = tab.click(id_text(mut w, "{key}-{i}"), calls(c, what, u64(i), 0))
+        tab = tab.child(say(k, mut w, n.0.copy(), BODY_SM_MEDIUM, if selected { TONE_STRONG } else { TONE_MUTED }))
+        if not n.1.is_empty() {
+            tab = tab.child(say(k, mut w, n.1.copy(), BODY_SM, TONE_MUTED))
+        }
+        track = track.child(tab.done())
+    }
+    return track.done()
+}
+
+/// "Name" and its value, as an open experiment lists its facts.
+fn fact(k: Kit, w: mut Words, name: String, value: Element) -> Element {
+    let left = k.row().w(88.0).fixed().child(say(k, mut w, name, BODY_XS, TONE_MUTED)).done()
+    return k.row().gap(12.0).items(2).child(left).child(k.col().grow().child(value).done()).done()
+}
+
+/// An open experiment: its treatments to pick from, its facts, and its id.
+fn details(k: Kit, w: mut Words, c: Calls, e: Experiment, can: bool) -> Element {
+    let key = "{e.hash}"
+    var body = k.col().gap(14.0).pad4(2.0, 16.0, 16.0, 16.0)
+    if not e.treatments.is_empty() {
+        var list = k.col().radius(10.0).border(1.0, cardline()).clip()
+        for (i, t) in e.treatments.enumerate() {
+            let chosen = t.id == e.effective()
+            var r = k.row().gap(10.0).pad2(8.0, 12.0)
+            if i > 0 {
+                r = r.border_top(1.0, line())
+            }
+            if can and i < 256 {
+                r = r.click(id_text(mut w, "{key}-t{i}"), calls(c, PICK, u64(i), e.hash))
+            }
+            r = r.child(if chosen { k.img(w.text(String(CHECK)), 14.0, 14.0) } else { k.row().size(14.0).fixed().done() })
+            let names = k.col().gap(1.0).grow().child(say(k, mut w, t.name.copy(), BODY_SM_MEDIUM, if chosen { TONE_STRONG } else { TONE_DEFAULT })).child(say(k, mut w, treatment_about(e, t), BODY_XS, TONE_MUTED))
+            r = r.child(names.done())
+            if t.id == e.assigned {
+                r = r.child(say(k, mut w, String("Your default"), BODY_XS, TONE_MUTED))
+            }
+            list = list.child(r.done())
+        }
+        body = body.child(list.done())
+        if versions_unexplained(e) {
+            body = body.child(say(k, mut w, String("Discord doesn't say how the versions differ."), BODY_XS, TONE_MUTED))
+        }
+    }
+    var known = k.col().gap(6.0)
+    for f in facts(e) {
+        if let (name, value) = f.split_once(": ") {
+            let v = say(k, mut w, value.copy(), BODY_XS, TONE_DEFAULT)
+            known = known.child(fact(k, mut w, name.copy(), v))
+        }
+    }
+    let (name, value) = if e.id.is_empty() { (String("Hash"), "{e.hash}") } else { (String("ID"), e.id.copy()) }
+    let id = say(k, mut w, value, MONO, TONE_DEFAULT)
+    known = known.child(fact(k, mut w, name.copy(), id))
+    body = body.child(known.done())
+    var actions = k.row().gap(8.0).child(small(k, mut w, "{key}-copy", "Copy {name}", SECONDARY, calls(c, COPY, 0, e.hash)))
+    if can and e.overridden() {
+        actions = actions.child(small(k, mut w, "{key}-reset", String("Reset"), SECONDARY, calls(c, RESET, 0, e.hash)))
+    }
+    return body.child(actions.done()).done()
+}
+
+/// One experiment's row: its name and what it says, its treatment and
+/// override, and its switch; open, its details under it.
+fn experiment(k: Kit, w: mut Words, c: Calls, dark: bool, e: Experiment, p: Page, first: bool) -> Element {
+    let can = changeable(e, p.off.copy())
+    let open = p.view.open.contains(e.hash)
+    let key = "{e.hash}"
+    var names = k.col().gap(2.0).grow().child(say(k, mut w, e.shown_title(), BODY_SM_MEDIUM, if can { TONE_STRONG } else { TONE_MUTED }))
+    let sub = about(e, can)
+    if not sub.is_empty() {
+        names = names.child(k.text_clamped(w.text(sub), BODY_XS, TONE_MUTED, 1))
+    }
+    var head = k.row().gap(10.0).grow().click(id_text(mut w, "{key}-open"), calls(c, OPEN, 0, e.hash)).child(names.done())
+    let t = treatment_chip(e)
+    if not t.is_empty() {
+        head = head.child(chip(k, mut w, t, grey_text(), field()))
+    }
+    if e.overridden() {
+        head = head.child(chip(k, mut w, String("Override"), chip_blurple(dark), chip_blurple_bg(dark)))
+    }
+    head = head.child(k.img(w.text(String(if open { CHEVRON_UP } else { CHEVRON_DOWN })), 16.0, 16.0))
+    var top = k.row().gap(16.0).pad2(12.0, 16.0).child(head.done())
+    if can {
+        top = top.child(k.switch(id_text(mut w, "{key}-switch"), e.is_on(), Handler { state: c.state, index: page_index(SWITCH, 0, e.hash), vtable: c.switch }))
+    } else {
+        top = top.child(k.row().w(SWITCH_W).fixed().done())
+    }
+    var b = k.col()
+    if not first {
+        b = b.border_top(1.0, line())
+    }
+    b = b.child(top.done())
+    if open {
+        b = b.child(details(k, mut w, c, e, can))
+    }
+    return b.done()
+}
+
+/// The whole page. `typing` is the search field: what's typed in it, whether
+/// it has the keyboard, and whether its caret shows.
+pub fn draw(k: Kit, w: mut Words, c: Calls, dark: bool, list: List<Experiment>, p: Page, typing: (String, bool, bool)) -> Element {
+    let l = layout(list, p)
+    var out = k.col().w_full()
+    for n in l.notes {
+        out = out.child(k.col().mb(12.0).pad2(10.0, 14.0).radius(10.0).border(1.0, cardline()).child(say(k, mut w, n.copy(), BODY_SM_MEDIUM, TONE_STRONG)).done())
+    }
+    let (typed, focused, caret) = typing
+    let shown = not typed.is_empty()
+    let search = Search {
+        shown: w.text(if shown { typed.copy() } else { String("Search experiments") }),
+        typed: shown,
+        focused: focused,
+        caret: caret,
+        id: id_text(mut w, String("search")),
+        focus: calls(c, STRIP, SEARCH_FOCUS, 0),
+        clear_id: id_text(mut w, String("search-clear")),
+        clear: calls(c, STRIP, CLEAR_SEARCH, 0),
+        icon: w.text(String(SEARCH)),
+        cross: w.text(String(CLOSE)),
+    }
+    out = out.child(k.row().mt(4.0).mb(12.0).child(search_box(k, search)).done())
+    let (all, on, over) = l.counts
+    let show = tabs(k, mut w, c, dark, "show", SHOW, p.view.show, [(String("All"), "{all}"), (String("On"), "{on}"), (String("Overridden"), "{over}")])
+    let types = tabs(k, mut w, c, dark, "kinds", KINDS, p.view.kinds, [(String("All types"), String()), (String("User"), String()), (String("Server"), String())])
+    out = out.child(k.row().justify(6).gap(10.0).mt(4.0).mb(16.0).child(show).child(types).done())
+    if not l.strip.is_empty() {
+        var strip = k.row().gap(8.0).pad4(10.0, 12.0, 10.0, 14.0).radius(10.0).mb(16.0).bg(field()).min_h(48.0)
+        strip = strip.child(k.col().grow().child(say(k, mut w, l.strip.copy(), BODY_SM_MEDIUM, TONE_STRONG)).done())
+        if l.clear {
+            strip = strip.child(small(k, mut w, String("clear-all"), String("Clear all"), SECONDARY, calls(c, STRIP, CLEAR_ALL, 0)))
+        }
+        if l.restart {
+            strip = strip.child(small(k, mut w, String("restart"), String("Restart Discord"), PRIMARY, calls(c, STRIP, RESTART, 0)))
+        }
+        out = out.child(strip.done())
+    }
+    if not l.empty.is_empty() {
+        var empty = k.row().gap(12.0).pad2(10.0, 0.0).child(say(k, mut w, l.empty.copy(), BODY_SM, TONE_MUTED))
+        if l.clear_search {
+            empty = empty.child(small(k, mut w, String("empty-clear"), String("Clear search"), SECONDARY, calls(c, STRIP, CLEAR_SEARCH, 0)))
+        }
+        return out.child(empty.done()).done()
+    }
+    for (i, m) in l.months.enumerate() {
+        out = out.child(k.row().mt(if i == 0 { 4.0 } else { 24.0 }).mb(8.0).child(say(k, mut w, m.0.copy(), BODY_SM_SEMIBOLD, TONE_STRONG)).done())
+        var card = k.col().border(1.0, cardline()).radius(12.0).bg(card_bg()).clip()
+        for (j, at) in m.1.enumerate() {
+            card = card.child(experiment(k, mut w, c, dark, list[at], p, j == 0))
+        }
+        out = out.child(card.done())
+    }
+    if not l.more.is_empty() {
+        let more = k.row().justify(4).gap(12.0).mt(16.0).child(say(k, mut w, l.more.copy(), BODY_SM, TONE_MUTED)).child(small(k, mut w, String("more"), String("Show more"), SECONDARY, calls(c, STRIP, MORE, 0)))
+        out = out.child(more.done())
+    }
+    return out.done()
+}
+
+// ---------------------------------------------------------------------------
+// Discord's side: drawing and clicks, on the main thread
+
+fn note(log: String, text: String) {
+    if let err(_) = append_text(log, "{text}\n") {
+        return
+    }
+}
+
+/// Reads the list on a thread of its own, then has the page drawn again.
+struct Loader {
+    log: String
+}
+
+impl Task for Loader {
+    fn run(own self) {
+        var failed = String()
+        if let err(e) = refresh_list(true) {
+            failed = e
+        }
+        let b = hold(true) else return
+        var s = b
+        s.value.loading = false
+        if not failed.is_empty() {
+            note(self.log.copy(), "experiments: {failed}")
+            if s.value.list.is_empty() {
+                s.value.error = failed
+            }
+        }
+        let poster = s.value.poster.copy()
+        let entity = s.value.entity
+        put_back(s)
+        if let p = poster {
+            if entity != 0 {
+                var pp = p
+                _ = pp.refresh(entity)
+            }
+        }
+    }
+}
+
+/// Starts reading the list when it is old and no read is running.
+fn read_if_old(s: mut Live) {
+    if s.loading or not s.stale() {
+        return
+    }
+    s.loading = true
+    _ = unsafe { Thread.spawn(Loader { log: s.log.copy() }) }
+}
+
+/// The page's rows, for the settings host to draw. Empty when the state is
+/// busy for longer than a frame should wait; the page is drawn again soon.
+pub fn experiments_rows() -> List<Row> {
+    let b = hold_main() else return []
+    var s = b
+    read_if_old(mut s.value)
+    let p = Page {
+        view: s.value.view.copy(),
+        changed: s.value.changed.copy(),
+        off: s.value.off_reason.copy(),
+        error: s.value.error.copy(),
+        loading: s.value.loading,
+        restarting: s.value.restarting,
+    }
+    let list = s.value.list.copy()
+    let rows = page_rows(mut s.value.words, list, p)
+    put_back(s)
+    return rows
+}
+
+/// The page from Cinder's settings pieces, for the settings host to show.
+/// None when the state is busy for longer than a frame should wait; the
+/// page is drawn again soon.
+pub fn experiments_draw(k: Kit, c: Calls, dark: bool) -> Element? {
+    let b = hold_main() else return none
+    var s = b
+    read_if_old(mut s.value)
+    let typed = field_text(FIELD_EXPERIMENTS)
+    let q = typed.trim().copy()
+    if q != s.value.view.query {
+        s.value.view.query = q
+        s.value.view.limit = PAGE_ROWS
+    }
+    let (focused, caret) = field_drawn(FIELD_EXPERIMENTS)
+    let p = Page {
+        view: s.value.view.copy(),
+        changed: s.value.changed.copy(),
+        off: s.value.off_reason.copy(),
+        error: s.value.error.copy(),
+        loading: s.value.loading,
+        restarting: s.value.restarting,
+    }
+    let list = s.value.list.copy()
+    let e = draw(k, mut s.value.words, c, dark, list, p, (typed, focused, caret))
+    put_back(s)
+    return some(e)
+}
+
+/// The Cinder page's line for the Experiments row, "12 on, 2 overridden",
+/// or "" before the list is read.
+pub fn experiments_summary() -> String {
+    let b = hold_main() else return String()
+    var s = b
+    read_if_old(mut s.value)
+    let out = if s.value.list.is_empty() { String() } else { summary_text(s.value.list) }
+    put_back(s)
+    return out
+}
+
+/// The page's own text for `s`, for rows the settings host adds.
+pub fn experiments_text(s: String) -> Text? {
+    let b = hold_main() else return none
+    var st = b
+    let t = st.value.words.text(s)
+    put_back(st)
+    return some(t)
+}
+
+/// What a click did: whether to draw the page again, and text to copy.
+struct Clicked {
+    redraw: bool
+    copy: String
+}
+
+/// A button or switch of the page was used, from Discord's click handler:
+/// `index` is its index, `on` a switch's new state, `window` and `app` what
+/// Discord gave the handler. Copies an id with Discord's own toast. Gives
+/// whether to draw the page again. Main thread only.
+pub fn experiments_click(index: u64, on: bool, menu: Menu?, window: u64, app: u64) -> bool {
+    let c = click(index, on)
+    if not c.copy.is_empty() {
+        if let m = menu {
+            // The copy takes where the App is, as a menu click's context.
+            var cx = Scratch.new(8)
+            poke(cx.at(), app)
+            m.copy_to_clipboard(c.copy.copy(), window, cx.at())
+        }
+    }
+    return c.redraw
+}
+
+fn find(list: List<Experiment>, hash: u32) -> Experiment? {
+    for e in list {
+        if e.hash == hash {
+            return some(e.copy())
+        }
+    }
+    return none
+}
+
+fn change(s: mut Live, e: Experiment, c: Change, told: mut List<(String, i64?)>) {
+    match apply(mut s, e.id.copy(), c) {
+        ok(now) => {
+            s.error = String()
+            told.push((e.id.copy(), now))
+        },
+        err(why) => s.error = "Couldn't change {e.shown_title()}: {why}",
+    }
+}
+
+/// What a control of the page does.
+fn click(index: u64, on: bool) -> Clicked {
+    let t = target(index)
+    let b = hold_main() else return Clicked { redraw: false, copy: String() }
+    var s = b
+    var told: List<(String, i64?)> = []
+    var copy = String()
+    let found = find(s.value.list, t.hash)
+    // The search field has the keyboard until another control is used.
+    if t.what == STRIP and t.arg == SEARCH_FOCUS {
+        field_focus(FIELD_EXPERIMENTS, s.value.entity, s.value.poster.copy())
+    } else if not (t.what == STRIP and t.arg == CLEAR_SEARCH) {
+        _ = field_blur(FIELD_EXPERIMENTS)
+    }
+    if t.what == SHOW and t.arg < 3 {
+        s.value.view.show = u8.wrap(t.arg)
+        s.value.view.limit = PAGE_ROWS
+    } else if t.what == KINDS and t.arg < 3 {
+        s.value.view.kinds = u8.wrap(t.arg)
+        s.value.view.limit = PAGE_ROWS
+    } else if t.what == STRIP {
+        if t.arg == RESTART {
+            if let err(why) = restart(mut s.value) {
+                s.value.error = why
+            }
+        } else if t.arg == CLEAR_ALL {
+            for e in s.value.list.copy() {
+                if e.overridden() and changeable(e, s.value.off_reason.copy()) {
+                    change(mut s.value, e, Change.Clear, mut told)
+                }
+            }
+        } else if t.arg == CLEAR_SEARCH {
+            field_set(FIELD_EXPERIMENTS, String())
+            s.value.view.query = String()
+            s.value.view.limit = PAGE_ROWS
+        } else if t.arg == MORE {
+            s.value.view.limit += PAGE_ROWS
+        }
+    } else if let e = found {
+        if t.what == OPEN {
+            if s.value.view.open.contains(e.hash) {
+                s.value.view.open = s.value.view.open.filter(|h| h != e.hash)
+            } else {
+                s.value.view.open.push(e.hash)
+            }
+        } else if t.what == COPY {
+            copy = if e.id.is_empty() { "{e.hash}" } else { e.id.copy() }
+        } else if changeable(e, s.value.off_reason.copy()) {
+            if t.what == RESET {
+                change(mut s.value, e, Change.Clear, mut told)
+            } else if t.what == SWITCH {
+                change(mut s.value, e, switch_to(e, on), mut told)
+            } else if t.what == PICK and usize.wrap(t.arg) < e.treatments.len() {
+                change(mut s.value, e, pick(e, e.treatments[usize.wrap(t.arg)].id), mut told)
+            }
+        }
+    }
+    put_back(s)
+    for (name, now) in told {
+        tell_changed(name.copy(), now)
+    }
+    return Clicked { redraw: true, copy: copy }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+fn sample() -> List<Experiment> {
+    let user = Experiment {
+        id: String("2026-06-quiet-mode"),
+        hash: 11,
+        title: String("Quiet mode"),
+        description: String("Mutes typing sounds\nmore"),
+        unit: Unit.User,
+        known: true,
+        legacy: true,
+        treatments: [
+            Treatment { id: 0, name: String("Control"), label: String() },
+            Treatment { id: 1, name: String("Treatment 1"), label: String("Quiet") },
+            Treatment { id: 2, name: String("Treatment 2"), label: String("Silent") },
+        ],
+        assigned: 0,
+        override: some(2),
+        servers: [],
+        rollout: String(),
+    }
+    let server = Experiment {
+        id: String("2026-05-big-rooms"),
+        hash: 22,
+        title: String("Big rooms"),
+        description: String(),
+        unit: Unit.Server,
+        known: true,
+        legacy: true,
+        treatments: [
+            Treatment { id: 0, name: String("Control"), label: String() },
+            Treatment { id: 1, name: String("Treatment 1"), label: String() },
+        ],
+        assigned: 1,
+        override: none,
+        servers: [String("Home")],
+        rollout: String("25% of servers"),
+    }
+    let unnamed = Experiment {
+        id: String(),
+        hash: 33,
+        title: String(),
+        description: String(),
+        unit: Unit.User,
+        known: false,
+        legacy: false,
+        treatments: [],
+        assigned: 1,
+        override: none,
+        servers: [],
+        rollout: String(),
+    }
+    return [user, server, unnamed]
+}
+
+fn page(show: u8, q: str) -> Page {
+    return Page {
+        view: View { query: String(q), show: show, kinds: 0, open: [11], limit: PAGE_ROWS },
+        changed: [String("2026-06-quiet-mode")],
+        off: String(),
+        error: String(),
+        loading: false,
+        restarting: false,
+    }
+}
+
+fn text_of(t: Text) -> String {
+    if t.len == 0 {
+        return String()
+    }
+    return String.from_utf8(read_mem(t.ptr, usize.wrap(t.len))) ?? String()
+}
+
+fn labels(rows: List<Row>) -> List<String> {
+    var out: List<String> = []
+    for r in rows {
+        out.push(text_of(r.label))
+    }
+    return out
+}
+
+@test
+fn indexes_round_trip() {
+    let i = page_index(PICK, 7, 0xDEADBEEF)
+    assert(is_page_index(i))
+    let t = target(i)
+    assert(t.what == PICK and t.arg == 7 and t.hash == 0xDEADBEEF)
+    // The store's and the plugins' indices aren't the page's.
+    assert(not is_page_index(1 << 32))
+    assert(not is_page_index(5))
+}
+
+@test
+fn lays_out_the_page() ! String {
+    var w = try Words.new(1 << 20)
+    let rows = page_rows(mut w, sample(), page(0, ""))
+    let names = labels(rows)
+    // Toolbar, strip, then months newest first and the unnamed group last.
+    assert(names[0] == "Show" and names[1] == "Type")
+    assert(names[2] == "1 override, 1 apply after a restart")
+    assert(text_of(rows[2].button) == "Restart Discord" and rows[2].variant == PRIMARY)
+    assert(text_of(rows[2].more[0].label) == "Clear all")
+    assert(names[3] == "June 2026" and names[4] == "Quiet mode")
+    // The open experiment: its treatments, then its facts and its id.
+    assert(text_of(rows[4].button) == "Treatment 2")
+    assert(text_of(rows[4].desc) == "Mutes typing sounds\nOverride")
+    assert(text_of(rows[4].more[0].label) == "Reset")
+    assert(rows[4].more[1].on)
+    assert(names[5] == "Control" and text_of(rows[5].desc) == "Assigned" and text_of(rows[5].button) == "Use")
+    assert(names[7] == "Treatment 2" and text_of(rows[7].button) == "In use" and rows[7].variant == PRIMARY)
+    assert(names[8] == "Type: User" and names[9] == "Applies: After a restart")
+    assert(names[10] == "ID" and text_of(rows[10].desc) == "2026-06-quiet-mode")
+    assert(names[11] == "May 2026" and names[12] == "Big rooms")
+    assert(names[13] == "No name from Discord" and names[14] == "33")
+    // A hash-only experiment can't be changed: no switch.
+    assert(rows[14].more.is_empty())
+    assert(rows.len() == 15)
+}
+
+@test
+fn filters_and_empty_states() ! String {
+    var w = try Words.new(1 << 20)
+    var off = sample()
+    off[1].servers = []
+    off[1].assigned = 0
+    let on_rows = page_rows(mut w, off, page(1, ""))
+    let on = labels(on_rows)
+    assert(on.contains(String("Quiet mode")) and on.contains(String("33")) and not on.contains(String("Big rooms")))
+    // The counts follow the search and the type, not the tab.
+    assert(text_of(on_rows[0].button) == "All 3" and text_of(on_rows[0].more[0].label) == "On 2" and text_of(on_rows[0].more[1].label) == "Overridden 1")
+    assert(on_rows[0].more[0].variant == PRIMARY and on_rows[0].variant == SECONDARY)
+    let none_match = page_rows(mut w, sample(), page(0, "nothing like it"))
+    let names = labels(none_match)
+    assert(names[0] == "Search")
+    assert(names.contains(String("No experiments match \"nothing like it\"")))
+    var quiet = page(2, "")
+    quiet.changed = []
+    var unchanged = sample()
+    unchanged[0].override = none
+    let empty = labels(page_rows(mut w, unchanged, quiet))
+    assert(empty.contains(String("No overrides")))
+    // No strip without overrides or changes.
+    assert(empty[2] == "Experiments")
+}
+
+@test
+fn says_why_it_cannot_change() ! String {
+    var w = try Words.new(1 << 20)
+    var p = page(0, "")
+    p.off = String("the override op wasn't located")
+    let rows = page_rows(mut w, sample(), p)
+    assert(text_of(rows[0].label) == "Overrides are off: the override op wasn't located")
+    for r in rows {
+        // Without overrides, nothing switches or picks.
+        for c in r.more {
+            assert(c.kind != settings.SWITCH)
+        }
+        assert(text_of(r.button) != "Use")
+    }
+}
+
+@test
+fn summarises_for_the_cinder_page() {
+    assert(summary_text(sample()) == "3 on, 1 overridden")
+    var list = sample()
+    list[0].override = none
+    assert(summary_text(list) == "2 on")
+    let f = facts(sample()[1])
+    assert(f == [String("Type: Server"), String("On in: Home"), String("Rollout: 25% of servers"), String("Applies: After a restart")])
+}
+
+@test
+fn lays_out_the_drawn_page() {
+    let l = layout(sample(), page(0, ""))
+    assert(l.notes.is_empty())
+    assert(l.counts == (3, 3, 1))
+    assert(l.strip == "1 override, 1 apply after a restart" and l.restart and l.clear)
+    // Months newest first, the unnamed group last, each in title order.
+    assert(l.months.len() == 3)
+    assert(l.months[0].0 == "June 2026" and l.months[0].1 == [0])
+    assert(l.months[1].0 == "May 2026" and l.months[1].1 == [1])
+    assert(l.months[2].0 == "No name from Discord" and l.months[2].1 == [2])
+    assert(l.more.is_empty() and l.empty.is_empty())
+    // The limit cuts the list and says how much is left.
+    var short = page(0, "")
+    short.view.limit = 2
+    let cut = layout(sample(), short)
+    assert(cut.months.len() == 2 and cut.more == "2 of 3 shown")
+    // Restarting hides the buttons.
+    var going = page(0, "")
+    going.restarting = true
+    let r = layout(sample(), going)
+    assert(r.strip == "Restarting Discord" and not r.restart and not r.clear)
+}
+
+@test
+fn says_what_the_drawn_page_lacks() {
+    let none_match = layout(sample(), page(0, "nothing like it"))
+    assert(none_match.months.is_empty() and none_match.empty == "No experiments match \"nothing like it\"" and none_match.clear_search)
+    var loading = page(0, "")
+    loading.loading = true
+    let l = layout([], loading)
+    assert(l.empty == "Loading experiments" and not l.clear_search)
+    var off = page(0, "")
+    off.off = String("the override op wasn't located")
+    off.error = String("Couldn't change Quiet mode: busy")
+    let o = layout(sample(), off)
+    assert(o.notes == [String("Overrides are off: the override op wasn't located"), String("Couldn't change Quiet mode: busy")])
+    // Overrides off: nothing to clear, but a restart still applies changes.
+    assert(not o.clear and o.restart)
+}
+
+@test
+fn rows_say_what_they_are() {
+    let list = sample()
+    assert(about(list[0], true) == "Mutes typing sounds")
+    assert(about(list[1], true).is_empty())
+    assert(about(list[2], false) == "Discord gave no name, so it can't be overridden")
+    var gone = list[1].copy()
+    gone.known = false
+    assert(about(gone, false) == "Not used by this version of Discord")
+    // Three treatments name the one in effect; on and off don't.
+    assert(treatment_chip(list[0]) == "Treatment 2")
+    assert(treatment_chip(list[1]).is_empty())
+    // Treatments say what they are, with Discord's label when it has one.
+    let three = list[0].copy()
+    assert(treatment_about(three, three.treatments[0]) == "Without the change")
+    assert(treatment_about(three, three.treatments[1]) == "Quiet")
+    let two = list[1].copy()
+    assert(treatment_about(two, two.treatments[1]) == "With the change")
+    var bare = three.copy()
+    bare.treatments[1].label = String()
+    bare.treatments[2].label = String()
+    assert(treatment_about(bare, bare.treatments[2]) == "Version 2 of the change")
+    assert(versions_unexplained(bare) and not versions_unexplained(three) and not versions_unexplained(two))
+}

@@ -1,0 +1,558 @@
+module native.composer_locate
+
+import native.elf.{Image, Range}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, MOV_IMM, RCX, RDI, RDX, RSI, RSP, Step, functions_at, hexs, loads_text, next_call, steps_in}
+import native.x86.{decode}
+
+const R8: u8 = 8
+const R9: u8 = 9
+
+/// A function's steps, or none when `addr` isn't a function start or the
+/// function is bigger than `limit` bytes.
+fn small(image: Image, addr: u64, limit: u64) -> List<Step>? {
+    let f = image.function(addr) else return none
+    if f.start != addr or f.end - f.start > limit {
+        return none
+    }
+    return some(steps_in(image, f))
+}
+
+/// The immediate the last `mov $imm, reg` before step `k` loaded, if any
+/// came after the previous call.
+fn imm_before(ss: List<Step>, k: usize, reg: u8) -> u64? {
+    var j = k
+    while j > 0 {
+        j -= 1
+        if ss[j].kind == CALL {
+            return none
+        }
+        if ss[j].kind == MOV_IMM and ss[j].reg == reg {
+            return some(ss[j].disp)
+        }
+    }
+    return none
+}
+
+/// The address the last `lea reg, [rip+x]` since the previous call loaded, or 0.
+fn rip_before(ss: List<Step>, k: usize, reg: u8) -> u64 {
+    var j = k
+    while j > 0 {
+        j -= 1
+        if ss[j].kind == CALL {
+            return 0
+        }
+        if ss[j].kind == LEA_RIP and ss[j].reg == reg {
+            return ss[j].target
+        }
+    }
+    return 0
+}
+
+/// Whether step `k` loads the address of `text`, in register `reg`.
+fn loads_at(image: Image, ss: List<Step>, k: usize, reg: u8, text: str) -> bool {
+    let want = text.to_bytes()
+    return ss[k].kind == LEA_RIP and ss[k].reg == reg and image.slice_at(ss[k].target, want.len()) == want
+}
+
+/// Every function that loads the address of `text` in .rodata.
+fn functions_loading(image: Image, text: str) -> List<Range> {
+    var hits = image.find_bytes(".rodata", text.to_bytes())
+    hits.sort()
+    var out: List<Range> = []
+    for r in image.rip_refs(hits) {
+        if let f = image.function(r.1) {
+            if not out.any(|g| g.start == f.start) {
+                out.push(f)
+            }
+        }
+    }
+    return out
+}
+
+fn size_of(image: Image, addr: u64) -> u64 {
+    let f = image.function(addr) else return 0
+    if f.start != addr {
+        return 0
+    }
+    return f.end - f.start
+}
+
+/// A `cmp $imm8, disp(base)` instruction: opcode 80 or 83 with /7.
+struct Cmp {
+    at: u64
+    base: u8
+    disp: u64
+    imm: u64
+}
+
+fn cmps(image: Image, range: Range) -> List<Cmp> {
+    let code = image.slice_at(range.start, usize.wrap(range.end - range.start))
+    var out: List<Cmp> = []
+    var i: usize = 0
+    while i < code.len() {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            break
+        }
+        let mode = u32(insn.modrm) >> 6
+        let ext = (u32(insn.modrm) >> 3) & 7
+        if insn.map == 0 and insn.has_modrm and insn.rip_disp_at == 0 and (insn.opcode == 0x80 or insn.opcode == 0x83) and ext == 7 and mode != 3 {
+            let rex: u8 = if insn.opcode_at > 0 and (code[i + insn.opcode_at - 1] & 0xF0) == 0x40 { code[i + insn.opcode_at - 1] } else { 0 }
+            let m = i + insn.opcode_at + 1
+            var rm = code[m] & 7
+            var p = m + 1
+            if rm == 4 {
+                rm = code[p] & 7
+                p += 1
+            }
+            let base = rm | (if (rex & 1) != 0 { 8 } else { 0 })
+            var disp: u64 = 0
+            if mode == 1 {
+                disp = u64.wrap(i64(i8.wrap(code[p])))
+            } else if mode == 2 {
+                disp = u64(code[p]) | (u64(code[p + 1]) << 8) | (u64(code[p + 2]) << 16) | (u64(code[p + 3]) << 24)
+            }
+            out.push(Cmp { at: range.start + u64(i), base: base, disp: disp, imm: u64(code[i + insn.len - 1]) })
+        }
+        i += insn.len
+    }
+    return out
+}
+
+fn has_cmp(cs: List<Cmp>, disp: u64, imm: u64) -> bool {
+    return cs.any(|c| c.disp == disp and c.imm == imm)
+}
+
+/// Addresses of the `call *slot(%rip)` and `jmp *slot(%rip)` instructions
+/// that go through one of `slots`.
+fn slot_branches(image: Image, slots: List<u64>) -> List<u64> {
+    var out: List<u64> = []
+    let text = image.section(".text") else return out
+    if slots.is_empty() {
+        return out
+    }
+    let start = usize.wrap(text.offset)
+    let end = start + usize.wrap(text.size) - 6
+    let base = text.addr - u64(start)
+    unsafe {
+        let p = image.bytes.as_ptr()
+        var i = start
+        while i < end {
+            if p.add(i).read() == 0xFF {
+                let b = p.add(i + 1).read()
+                if b == 0x15 or b == 0x25 {
+                    let disp = u64.wrap(i64(p.add(i + 2).cast<i32>().read()))
+                    if slots.contains(u64(i) + base + 6 + disp) {
+                        out.push(u64(i) + base)
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    return out
+}
+
+/// What the chat pane's composer menu needs from the Apps button's click
+/// handler: the GPUI entity calls and the pane's type name.
+struct Entities {
+    update: u64
+    upgrade: u64
+    drop: u64
+    pane_name: u64
+    pane_name_len: u64
+}
+
+/// The Apps button's click handler, through the closure vtable its
+/// `on_click` stores: `call(weak, event, window, app)` upgrades its
+/// `WeakEntity<ChatPaneView>`, which fails with "entity released", and
+/// updates the pane.
+fn locate_entities(image: Image) -> Entities ! String {
+    for f in functions_at(image, "discord-desktop-apps/src/chat/composer_apps_button.rs") {
+        let ss = steps_in(image, f)
+        if loads_text(image, ss, "apps-button") == none {
+            continue
+        }
+        for s in ss {
+            if s.kind != CALL {
+                continue
+            }
+            let os = small(image, s.target, 0x400) else continue
+            for o in os {
+                if o.kind != LEA_RIP or image.u64_at(o.target + 8) != 0x20 or image.u64_at(o.target + 16) != 8 {
+                    continue
+                }
+                let handler = image.u64_at(o.target + 0x28)
+                let hs = small(image, handler, 0x1000) else continue
+                if let e = entities_in(image, hs) {
+                    return e
+                }
+            }
+        }
+    }
+    fail "Apps button click handler not found"
+}
+
+fn entities_in(image: Image, hs: List<Step>) -> Entities? {
+    var upgrade: u64 = 0
+    for k in 0..hs.len() {
+        if loads_at(image, hs, k, RDX, "entity released") {
+            var j = k
+            while j > 0 {
+                j -= 1
+                if hs[j].kind == CALL {
+                    upgrade = hs[j].target
+                    break
+                }
+            }
+            break
+        }
+    }
+    if upgrade == 0 {
+        return none
+    }
+    for k in 0..hs.len() {
+        if hs[k].kind != CALL or imm_before(hs, k, RCX) != some(0x2eu64) {
+            continue
+        }
+        let name = rip_before(hs, k, RDX)
+        if name == 0 or image.text_at(name, 0x2e) != "discord_desktop_chat::chat::pane::ChatPaneView" {
+            continue
+        }
+        let d = next_call(hs, k) else return none
+        return some(Entities { update: hs[k].target, upgrade: upgrade, drop: hs[d].target, pane_name: name, pane_name_len: 0x2e })
+    }
+    return none
+}
+
+/// The composer editor: Discord's "mention the author" action updates the
+/// pane's `Entity<RichTextState>` with a closure that inserts text at the
+/// caret and focuses the editor.
+struct Editor {
+    offset: u64
+    name: u64
+    clone: u64
+    insert: u64
+    focus: u64
+    weak_drop: u64
+}
+
+fn locate_editor(image: Image, update: u64) -> Editor ! String {
+    for f in functions_at(image, "discord-desktop-chat/src/chat/author_mention.rs") {
+        let ss = steps_in(image, f)
+        for k in 0..ss.len() {
+            if ss[k].kind != CALL or ss[k].target != update or imm_before(ss, k, RCX) != some(0x36u64) {
+                continue
+            }
+            let name = rip_before(ss, k, RDX)
+            let vtable = rip_before(ss, k, R9)
+            if name == 0 or vtable == 0 or not image.text_at(name, 0x36).ends_with("::RichTextState") {
+                continue
+            }
+            var offset: u64 = 0
+            var j = k
+            while j > 0 and offset == 0 {
+                j -= 1
+                if ss[j].kind == CALL {
+                    break
+                }
+                if ss[j].kind == LEA and ss[j].reg == RSI and ss[j].base != RSP and ss[j].disp >= 0x100 {
+                    offset = ss[j].disp
+                }
+            }
+            let cs = small(image, image.u64_at(vtable + 0x20), 0x400) else continue
+            // Calls through the GOT, in order: the weak clone first; then
+            // insert_text, focus and the weak drop, which the unwind path
+            // calls again.
+            var got: List<u64> = []
+            for s in cs {
+                if s.kind == CALL and s.disp != 0 {
+                    got.push(s.target)
+                }
+            }
+            var n: usize = 3
+            while n < got.len() {
+                if got[n + 1..].any(|g| g == got[n]) {
+                    break
+                }
+                n += 1
+            }
+            if offset == 0 or n >= got.len() {
+                continue
+            }
+            let e = Editor { offset: offset, name: name, clone: got[0], insert: got[n - 2], focus: got[n - 1], weak_drop: got[n] }
+            if size_of(image, e.clone) > 0 and size_of(image, e.weak_drop) > 0 and size_of(image, e.focus) > 0 and size_of(image, e.insert) > 0 {
+                return e
+            }
+        }
+    }
+    fail "author mention editor update not found"
+}
+
+/// The chat pane's menu: who closes it, the fields that say it is open and
+/// which menu it is, and the popover that anchors it at the "+" button.
+struct PaneMenu {
+    close: u64
+    state: u64
+    kind: u64
+    popover: Range
+    anchor: u64
+}
+
+/// The handlers that close the pane menu when focus leaves `chat-menu-wrap`
+/// check the menu's state (2 is closed) and kind (0 is the attach menu)
+/// right before calling close. The popover loads `chat-menu-wrap` as an
+/// element id and copies the "+" button's bounds out of an `Rc` cell for
+/// the attach menu.
+fn locate_pane_menu(image: Image) -> PaneMenu ! String {
+    var close: u64 = 0
+    var state: u64 = 0
+    var kind: u64 = 0
+    var popover: Range? = none
+    var anchor: u64 = 0
+    for f in functions_loading(image, "chat-menu-wrap") {
+        let ss = steps_in(image, f)
+        for k in 0..ss.len() {
+            if loads_at(image, ss, k, RDI, "chat-menu-wrap") {
+                let c1 = next_call(ss, k) else continue
+                let c2 = next_call(ss, c1) else continue
+                let between = cmps(image, f).filter(|c| c.at > ss[c1].at and c.at < ss[c2].at)
+                let st = between.filter(|c| c.imm == 2)
+                let kd = between.filter(|c| c.imm == 0)
+                if st.len() == 1 and kd.len() == 1 {
+                    close = ss[c2].target
+                    state = st[0].disp
+                    kind = kd[0].disp
+                }
+            }
+            if loads_at(image, ss, k, RSI, "chat-menu-wrap") and popover == none and loads_text(image, ss, "chat-text-menu-wrap") != none {
+                popover = some(f)
+                var j = k
+                while j > 0 {
+                    j -= 1
+                    if ss[j].kind == LOAD and ss[j].base != RSP and ss[j].disp >= 0x100 and ss[j].disp < 0x4000 {
+                        anchor = ss[j].disp
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if close == 0 {
+        fail "pane menu close not found"
+    }
+    let p = popover else fail "pane menu popover not found"
+    let first = cmps(image, p)
+    if anchor == 0 or anchor == kind or first.is_empty() or first[0].disp != state or first[0].imm != 2 {
+        fail "pane menu popover layout not found"
+    }
+    return PaneMenu { close: close, state: state, kind: kind, popover: p, anchor: anchor }
+}
+
+/// What the "+" button runs: `toggle(pane, mode, window, cx)` opens the
+/// attach menu, or closes it when it is open, with a tail call to close.
+/// It starts by checking that the pane has a channel and loads the
+/// channel's id for the permission check.
+fn locate_toggle(image: Image, menu: PaneMenu) -> (u64, u64) ! String {
+    var slots = image.pointers_to(menu.close)
+    slots.sort()
+    var sites = slot_branches(image, slots)
+    for r in image.branches_to([menu.close]) {
+        sites.push(r.1)
+    }
+    var found: List<(u64, u64)> = []
+    for site in sites {
+        let f = image.function(site) else continue
+        if found.any(|x| x.0 == f.start) or f.end - f.start > 0x400 {
+            continue
+        }
+        let ss = steps_in(image, f)
+        if not ss.any(|s| s.kind == JUMP and s.target == menu.close) {
+            continue
+        }
+        let cs = cmps(image, f)
+        if cs.is_empty() or cs[0].base != RDI or cs[0].disp != 0 or cs[0].imm != 1 {
+            continue
+        }
+        if not has_cmp(cs, menu.state, 2) or not has_cmp(cs, menu.kind, 0) {
+            continue
+        }
+        var channel: u64 = 0
+        for s in ss {
+            if s.kind == LOAD and s.base == RDI and s.disp > 0 and s.disp < 0x100 {
+                channel = s.disp
+                break
+            }
+        }
+        if channel != 0 {
+            found.push((f.start, channel))
+        }
+    }
+    if found.len() != 1 {
+        fail "pane menu toggle not found ({found.len()} candidates)"
+    }
+    return found[0]
+}
+
+/// The attach menu builder, the only function with a `Location` in
+/// pane_attach_menu.rs that loads `channel-attach` as the menu id. It wraps
+/// its items with `Rc::new(Vec<MenuItem>)` right before loading the id
+/// again, and frees that `Rc` at the end.
+struct Attach {
+    builder: u64
+    site: u64
+    rc_drop: u64
+}
+
+fn locate_attach(image: Image) -> Attach ! String {
+    for f in functions_at(image, "discord-desktop-chat/src/chat/pane_attach_menu.rs") {
+        let ss = steps_in(image, f)
+        for k in 0..ss.len() {
+            if not loads_at(image, ss, k, RDX, "channel-attach") or imm_after(ss, k, RCX) != some(0xeu64) {
+                continue
+            }
+            var site: usize? = none
+            var j = k
+            while j > 0 {
+                j -= 1
+                if ss[j].kind == CALL {
+                    site = some(j)
+                    break
+                }
+            }
+            let s = site else continue
+            if ss[s].disp == 0 or image.u8_at(ss[s].at) != 0xFF or image.u8_at(ss[s].at + 1) != 0x15 {
+                continue
+            }
+            var slot: u64? = none
+            var q = s + 1
+            while q < ss.len() and q < s + 4 {
+                if ss[q].kind == LEA and ss[q].reg == R8 and ss[q].base == RSP {
+                    slot = some(ss[q].disp)
+                }
+                q += 1
+            }
+            let rc = slot else continue
+            // `if rc.strong - 1 == 0 { drop_slow(&rc) }`
+            var r = s + 2
+            while r + 1 < ss.len() {
+                let loaded = ss[r - 1].kind == LOAD and ss[r - 1].base == RSP and ss[r - 1].disp == rc
+                if loaded and ss[r].kind == LEA and ss[r].reg == RDI and ss[r].base == RSP and ss[r].disp == rc and ss[r + 1].kind == CALL {
+                    return Attach { builder: f.start, site: ss[s].at, rc_drop: ss[r + 1].target }
+                }
+                r += 1
+            }
+        }
+    }
+    fail "attach menu builder not found"
+}
+
+fn imm_after(ss: List<Step>, k: usize, reg: u8) -> u64? {
+    var j = k + 1
+    while j < ss.len() {
+        if ss[j].kind == CALL {
+            return none
+        }
+        if ss[j].kind == MOV_IMM and ss[j].reg == reg {
+            return some(ss[j].disp)
+        }
+        j += 1
+    }
+    return none
+}
+
+/// Discord's toast, `show_toast(toasts, app, &message, kind)`: the call
+/// after the "Copied to clipboard" text in its copy helper.
+fn locate_toast(image: Image) -> u64? {
+    for f in functions_at(image, "discord-desktop-app-api/src/nav/menus.rs") {
+        let ss = steps_in(image, f)
+        for k in 0..ss.len() {
+            if loads_at(image, ss, k, RSI, "COPIED_TEXT") {
+                let c1 = next_call(ss, k) else continue
+                let c2 = next_call(ss, c1) else continue
+                if size_of(image, ss[c2].target) > 0 and size_of(image, ss[c2].target) < 0x200 {
+                    return some(ss[c2].target)
+                }
+            }
+        }
+    }
+    return none
+}
+
+/// The plan's `[composer]` table and the hooks that put Cinder's menu in
+/// the chat pane's attach menu slot.
+pub fn locate_composer_menu(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    let e = match locate_entities(image) {
+        ok(x) => x,
+        err(why) => {
+            found.problems.push("composer menu: {why}")
+            return false
+        },
+    }
+    let ed = match locate_editor(image, e.update) {
+        ok(x) => x,
+        err(why) => {
+            found.problems.push("composer menu: {why}")
+            return false
+        },
+    }
+    // The entity drop helper releases the entity and then its weak count.
+    let ds = small(image, e.drop, 100) else {
+        found.problems.push("composer menu: entity drop not found")
+        return false
+    }
+    if not ds.any(|s| s.kind == JUMP and s.target == ed.weak_drop) {
+        found.problems.push("composer menu: entity drop doesn't release the weak count")
+        return false
+    }
+    let pm = match locate_pane_menu(image) {
+        ok(x) => x,
+        err(why) => {
+            found.problems.push("composer menu: {why}")
+            return false
+        },
+    }
+    let toggle = match locate_toggle(image, pm) {
+        ok(x) => x,
+        err(why) => {
+            found.problems.push("composer menu: {why}")
+            return false
+        },
+    }
+    let at = match locate_attach(image) {
+        ok(x) => x,
+        err(why) => {
+            found.problems.push("composer menu: {why}")
+            return false
+        },
+    }
+    found.lines.push("update_entity = {hexs(e.update)}")
+    found.lines.push("upgrade = {hexs(e.upgrade)}")
+    found.lines.push("entity_drop = {hexs(e.drop)}")
+    found.lines.push("weak_clone = {hexs(ed.clone)}")
+    found.lines.push("weak_drop = {hexs(ed.weak_drop)}")
+    found.lines.push("pane_name = {hexs(e.pane_name)}")
+    found.lines.push("pane_name_len = {hexs(e.pane_name_len)}")
+    found.lines.push("editor_name = {hexs(ed.name)}")
+    found.lines.push("editor_name_len = 0x36")
+    found.lines.push("editor = {hexs(ed.offset)}")
+    found.lines.push("insert_text = {hexs(ed.insert)}")
+    found.lines.push("focus = {hexs(ed.focus)}")
+    found.lines.push("toggle = {hexs(toggle.0)}")
+    found.lines.push("close = {hexs(pm.close)}")
+    found.lines.push("state = {hexs(pm.state)}")
+    found.lines.push("kind = {hexs(pm.kind)}")
+    found.lines.push("anchor = {hexs(pm.anchor)}")
+    found.lines.push("channel = {hexs(toggle.1)}")
+    found.lines.push("rc_drop = {hexs(at.rc_drop)}")
+    if let t = locate_toast(image) {
+        found.lines.push("toast = {hexs(t)}")
+    } else {
+        found.problems.push("composer menu: toast not found, failures stay in the log")
+    }
+    hooks.push("[[hook]]\nname = \"pane_menu_builder\"\nrole = \"pane_menu_builder\"\noffset = {hexs(at.builder)}\nstack_args = 0\n")
+    hooks.push("[[hook]]\nname = \"pane_menu_items\"\nrole = \"pane_menu_items\"\noffset = {hexs(at.site)}\ncall_site = 1\nstack_args = 0\n")
+    hooks.push("[[hook]]\nname = \"pane_menu_popover\"\nrole = \"pane_menu_popover\"\noffset = {hexs(pm.popover.start)}\nstack_args = 0\n")
+    hooks.push("[[hook]]\nname = \"pane_menu_toggle\"\nrole = \"pane_menu_toggle\"\noffset = {hexs(toggle.0)}\nstack_args = 0\n")
+    return true
+}

@@ -1,0 +1,477 @@
+module native.assets_locate
+
+import native.elf.{Image, Range}
+import native.locate.{CALL, Found, LEA_RIP, LOAD, RDX, hexs, steps_in}
+import native.x86.{Branch, decode}
+
+const RAX: u8 = 0
+
+/// `IconData` (mana-gpui-tokens), 0x50 bytes: name `&str` at 0, layers
+/// `&[Layer]` at 0x10, draw order `&[u8]` at 0x20, bounding box (four f32:
+/// min x, min y, max x, max y) at 0x30, viewBox width and height (f32) at
+/// 0x40, and a flag byte at 0x48 that is 1 for icons drawn in their own
+/// colors. `locate_icons` checks every record against this.
+const STRIDE: u64 = 0x50
+const LAYERS: u64 = 0x10
+const BBOX: u64 = 0x30
+const VIEWBOX: u64 = 0x40
+const FLAG: u64 = 0x48
+
+/// A layer, 0x30 bytes: color tag (u32, 0 is the text color) at 0, the
+/// SVG path `&str` at 0x18 and the layer's index at 0x28.
+const LAYER_SIZE: u64 = 0x30
+const LAYER_PATH: u64 = 0x18
+
+fn rd32(code: List<u8>, at: usize) -> u32 {
+    return u32(code[at]) | (u32(code[at + 1]) << 8) | (u32(code[at + 2]) << 16) | (u32(code[at + 3]) << 24)
+}
+
+fn in_section(image: Image, name: str, addr: u64) -> bool {
+    let s = image.section(name) else return false
+    return addr >= s.addr and addr < s.addr + s.size
+}
+
+/// The text of the `&str` at `at` when it points into .rodata.
+fn str_at(image: Image, at: u64, limit: u64) -> String? {
+    let p = image.u64_at(at)
+    let n = image.u64_at(at + 8)
+    if n == 0 or n > limit or not in_section(image, ".rodata", p) {
+        return none
+    }
+    return some(image.text_at(p, usize.wrap(n)))
+}
+
+/// Byte order, which is the order of Discord's icon ids.
+fn before(a: String, b: String) -> bool {
+    let x = a.to_bytes()
+    let y = b.to_bytes()
+    var i: usize = 0
+    while i < x.len() and i < y.len() {
+        if x[i] != y[i] {
+            return x[i] < y[i]
+        }
+        i += 1
+    }
+    return x.len() < y.len()
+}
+
+/// The name of the icon record at `at`, if it is one: one to sixteen
+/// layers, the first drawing `icons/<name>.svg` and the others
+/// `icons/<name>.<part>.svg`, and a bounding box about the viewBox.
+fn record_name(image: Image, at: u64) -> String? {
+    let name = str_at(image, at, 64) else return none
+    let layers = image.u64_at(at + LAYERS)
+    let count = image.u64_at(at + LAYERS + 8)
+    if layers == 0 or count == 0 or count > 16 {
+        return none
+    }
+    let path = str_at(image, layers + LAYER_PATH, 128) else return none
+    if path != "icons/{name}.svg" {
+        return none
+    }
+    if count > 1 {
+        let second = str_at(image, layers + LAYER_SIZE + LAYER_PATH, 128) else return none
+        if not second.starts_with("icons/{name}.") {
+            return none
+        }
+    }
+    let w = f32.from_bits(image.u32_at(at + VIEWBOX))
+    let h = f32.from_bits(image.u32_at(at + VIEWBOX + 4))
+    if not (w > 0.0 and w <= 256.0 and h > 0.0 and h <= 256.0) {
+        return none
+    }
+    // Paths may spill a little past the viewBox (CloudUpload reaches 24.1).
+    let x0 = f32.from_bits(image.u32_at(at + BBOX))
+    let y0 = f32.from_bits(image.u32_at(at + BBOX + 4))
+    let x1 = f32.from_bits(image.u32_at(at + BBOX + 8))
+    let y1 = f32.from_bits(image.u32_at(at + BBOX + 12))
+    if not (x0 < x1 and y0 < y1 and x0 > -w and y0 > -h and x1 < w * 2.0 and y1 < h * 2.0) {
+        return none
+    }
+    return some(name)
+}
+
+/// The icon table: the `IconData` records, in id order, and the static
+/// `&[IconData]` that Discord reads them through.
+struct Icons {
+    records: u64
+    count: u64
+    table: u64
+}
+
+/// The icon table, from the record whose first layer draws one of a few
+/// long-lived icons, walked back to the first name and checked whole
+/// against the slice that holds it.
+fn locate_icons(image: Image) -> Icons ! String {
+    for anchor in ["Copy", "Settings", "Trash"] {
+        for p in image.find_bytes(".rodata", "icons/{anchor}.svg".to_bytes()) {
+            for s in image.pointers_to(p) {
+                for r in image.pointers_to(s - LAYER_PATH) {
+                    let name = record_name(image, r - LAYERS) else continue
+                    if name == anchor {
+                        return try icons_around(image, r - LAYERS)
+                    }
+                }
+            }
+        }
+    }
+    fail "icon table not found"
+}
+
+fn icons_around(image: Image, rec: u64) -> Icons ! String {
+    var first = rec
+    var low = record_name(image, rec) ?? ""
+    var going = true
+    while going {
+        going = false
+        if let prev = record_name(image, first - STRIDE) {
+            if before(prev, low) {
+                first -= STRIDE
+                low = prev
+                going = true
+            }
+        }
+    }
+    var best: Icons? = none
+    for slot in image.pointers_to(first) {
+        let n = image.u64_at(slot + 8)
+        if n == 0 or n > 0xFFFF {
+            continue
+        }
+        var last = String("")
+        var whole = true
+        for k in 0..n {
+            let name = record_name(image, first + k * STRIDE) ?? ""
+            if name == "" or (k > 0 and not before(last, name)) {
+                whole = false
+                break
+            }
+            last = name
+        }
+        let more = if let b = best { n > b.count } else { true }
+        if whole and more {
+            best = some(Icons { records: first, count: n, table: slot })
+        }
+    }
+    let icons = best else fail "no slice holds the icon records at {hexs(first)}"
+    return icons
+}
+
+/// `IconName::path`, `fn(id: u16) -> &'static str`: it loads the records
+/// with `lea`, then reads the layers pointer, and the first layer's path
+/// into rax and its length into rdx.
+fn locate_path_fn(image: Image, refs: List<(u64, u64)>, records: u64) -> u64? {
+    for r in refs {
+        if r.0 != records {
+            continue
+        }
+        let f = image.function(r.1) else continue
+        if f.end - f.start > 64 {
+            continue
+        }
+        let ss = steps_in(image, f)
+        let loads = ss.filter(|s| s.kind == LOAD)
+        if not ss.any(|s| s.kind == LEA_RIP and s.target == records) or loads.len() != 3 {
+            continue
+        }
+        if loads[0].disp == LAYERS and loads[1].reg == RAX and loads[1].disp == LAYER_PATH and loads[2].reg == RDX and loads[2].disp == LAYER_PATH + 8 {
+            return some(f.start)
+        }
+    }
+    return none
+}
+
+/// Compressed asset bundles: a descriptor starts with a pointer to its
+/// names (`{ptr, len, entry}`, laid out right before it) and their count,
+/// and has the blob, which opens with a zstd frame or dictionary, at 0x30.
+fn bundles(image: Image) -> List<u64> {
+    var out: List<u64> = []
+    for pair in image.pointers {
+        let target = pair.0
+        let slot = pair.1
+        if target >= slot or slot - target > 24 * 100000 or (slot - target) % 24 != 0 {
+            continue
+        }
+        if image.u64_at(slot + 8) * 24 != slot - target {
+            continue
+        }
+        let blob = image.u64_at(slot + 0x30)
+        if not in_section(image, ".rodata", blob) {
+            continue
+        }
+        let magic = image.u32_at(blob)
+        if magic == 0xFD2FB528 or magic == 0xEC30A437 {
+            out.push(slot)
+        }
+    }
+    return out
+}
+
+fn bundle_has(image: Image, desc: u64, prefix: str) -> bool {
+    let names = image.u64_at(desc)
+    for k in 0..image.u64_at(desc + 8) {
+        if let name = str_at(image, names + k * 24, 256) {
+            if name.starts_with(prefix) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Whether `f` reads both bundles, stores -2 (`Ok(None)`) through a
+/// pointer and calls a vtable's `load` (`call *0x18(%reg)`), as
+/// `<AppAssets as AssetSource>::load` does.
+fn loader_shape(image: Image, f: Range, lottie: List<u64>, svg: List<u64>) -> bool {
+    let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+    var sees_lottie = false
+    var sees_svg = false
+    var none_store = false
+    var inner_call = false
+    var i: usize = 0
+    while i < code.len() {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            break
+        }
+        if insn.rip_disp_at > 0 {
+            let to = f.start + u64(i + insn.len) + u64.wrap(i64(i32.wrap(rd32(code, i + insn.rip_disp_at))))
+            sees_lottie = sees_lottie or lottie.contains(to)
+            sees_svg = sees_svg or svg.contains(to)
+        }
+        let ext = (u32(insn.modrm) >> 3) & 7
+        let mode = u32(insn.modrm) >> 6
+        if insn.map == 0 and insn.opcode == 0xC7 and insn.rex_w and ext == 0 and mode != 3 and rd32(code, i + insn.len - 4) == 0xFFFFFFFE {
+            none_store = true
+        }
+        if insn.map == 0 and insn.opcode == 0xFF and insn.has_modrm and ext == 2 and mode == 1 and (insn.modrm & 7) != 4 and code[i + insn.opcode_at + 2] == 0x18 {
+            inner_call = true
+        }
+        i += insn.len
+    }
+    return sees_lottie and sees_svg and none_store and inner_call
+}
+
+/// `<AppAssets as AssetSource>::load`, which every asset Discord reads
+/// goes through: the function that loads the lottie bundle, a vtable
+/// entry with the shape `loader_shape` checks.
+fn locate_loader(image: Image, refs: List<(u64, u64)>, lottie: List<u64>, svg: List<u64>) -> Range ! String {
+    var seen: List<u64> = []
+    var found: List<Range> = []
+    for r in refs {
+        if not lottie.contains(r.0) {
+            continue
+        }
+        let f = image.function(r.1) else continue
+        if seen.contains(f.start) {
+            continue
+        }
+        seen.push(f.start)
+        if not image.pointers_to(f.start).is_empty() and loader_shape(image, f, lottie, svg) {
+            found.push(f)
+        }
+    }
+    if found.len() != 1 {
+        fail "{found.len()} asset loader candidates"
+    }
+    return found[0]
+}
+
+/// The text the settings sidebar loads, which `locate_page_icons` starts from.
+const SIDEBAR_TEXT: str = "us-logout"
+
+/// The table a leaf `fn(page: u8) -> IconName` at `f` reads, when it is
+/// `movzx eax, dil; lea rcx, [rip + table]; movzx eax, word [rcx + rax*2]; ret`.
+fn lookup_table(image: Image, f: u64) -> u64? {
+    let code = image.slice_at(f, 16)
+    let shape: List<u8> = [0x40, 0x0F, 0xB6, 0xC7, 0x48, 0x8D, 0x0D]
+    if code.len() != 16 or code[0..7] != shape or code[11..16] != [0x0F, 0xB7, 0x04, 0x41, 0xC3] {
+        return none
+    }
+    return some(f + 11 + u64.wrap(i64(i32.wrap(rd32(code, 7)))))
+}
+
+fn u16_at(image: Image, at: u64) -> u64 {
+    return u64(image.u8_at(at)) | (u64(image.u8_at(at + 1)) << 8)
+}
+
+/// The settings sidebar's page icons: a `[u16]` of icon ids by page, which
+/// the sidebar (the function that loads "us-logout") reads through a leaf
+/// `lookup_table` checks, called with the page it also names.
+fn locate_page_icons(image: Image, refs: List<(u64, u64)>, sidebar_text: List<u64>, icons: Icons) -> u64 ! String {
+    var seen: List<u64> = []
+    var tables: List<u64> = []
+    for r in refs {
+        if not sidebar_text.contains(r.0) {
+            continue
+        }
+        let f = image.function(r.1) else continue
+        if seen.contains(f.start) {
+            continue
+        }
+        seen.push(f.start)
+        for s in steps_in(image, f) {
+            if s.kind != CALL {
+                continue
+            }
+            let t = lookup_table(image, s.target) else continue
+            if not tables.contains(t) {
+                tables.push(t)
+            }
+        }
+    }
+    if tables.len() != 1 {
+        fail "{tables.len()} settings page icon tables"
+    }
+    // The first pages' icons are icon ids too.
+    for k in 0u64..8 {
+        let id = u16_at(image, tables[0] + k * 2)
+        if id >= icons.count {
+            fail "settings page {k} has icon {id}, past the {icons.count} icons"
+        }
+    }
+    return tables[0]
+}
+
+/// How many bytes the hook engine's 5-byte jump at `f.start` takes, or
+/// why it can't: an undecodable or short branch in them, or a branch in
+/// `f` that lands inside them.
+fn hook_site(image: Image, f: Range) -> usize ! String {
+    let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+    var taken: usize = 0
+    while taken < 5 {
+        let insn = decode(code, taken)
+        if insn.len == 0 {
+            fail "undecodable prologue"
+        }
+        if insn.branch == Branch.Short {
+            fail "short branch in the prologue"
+        }
+        taken += insn.len
+    }
+    var i: usize = 0
+    while i < code.len() {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            break
+        }
+        if insn.branch == Branch.Short or insn.branch == Branch.Jump or insn.branch == Branch.Cond {
+            let d: i64 = if insn.branch == Branch.Short { i64(i8.wrap(code[i + insn.branch_at])) } else { i64(i32.wrap(rd32(code, i + insn.branch_at))) }
+            let to = i64.wrap(i + insn.len) + d
+            if to > 0 and to < i64.wrap(taken) {
+                fail "a branch at {hexs(f.start + u64(i))} lands inside the first {taken} bytes"
+            }
+        }
+        i += insn.len
+    }
+    return taken
+}
+
+/// The asset loader (`AssetSource::load`) and its hook, and the icon table
+/// with a spare icon id Cinder points at its own SVG.
+///
+/// The loader is `fn(out: *mut [u64; 3], self: *const AppAssets,
+/// path_ptr: *const u8, path_len: usize) -> *mut [u64; 3]`. `out[0]` is a
+/// Vec capacity for owned bytes (`{cap, ptr, len}`), -1 for borrowed
+/// `&'static [u8]` (`{-1, ptr, len}`), -2 for not found and -3 for an error.
+///
+/// Icon ids index the records, so `icon_path(id)` is the first layer path
+/// of record `id`. Ids from `icon_count` up are other variants in enums
+/// that hold an icon, so Cinder takes over an existing record
+/// (`cinder_icon`, a rarely used one) by pointing its layers at a layer
+/// that draws a `cinder/` path, which the loader hook serves.
+///
+/// `page_icons` is the settings sidebar's icon id for each page, so
+/// Cinder's page can show that icon too.
+pub fn locate_assets(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    var targets: List<u64> = []
+    var lottie: List<u64> = []
+    var svg: List<u64> = []
+    for desc in bundles(image) {
+        if bundle_has(image, desc, "lottie/icons/") {
+            lottie.push(desc)
+            lottie.extend(image.pointers_to(desc))
+        } else if bundle_has(image, desc, "icons/") {
+            svg.push(desc)
+            svg.extend(image.pointers_to(desc))
+        }
+    }
+    targets.extend(lottie)
+    targets.extend(svg)
+    let sidebar_text = image.find_bytes(".rodata", SIDEBAR_TEXT.to_bytes())
+    targets.extend(sidebar_text)
+    let icons = match locate_icons(image) {
+        ok(i) => some(i),
+        err(e) => {
+            found.problems.push("assets: {e}")
+            none
+        },
+    }
+    if let i = icons {
+        targets.push(i.records)
+    }
+    targets.sort()
+    let refs = image.rip_refs(targets)
+
+    var ok_all = true
+    if lottie.is_empty() or svg.is_empty() {
+        found.problems.push("assets: asset bundles not found")
+        ok_all = false
+    } else {
+        match locate_loader(image, refs, lottie, svg) {
+            ok(loader) => match hook_site(image, loader) {
+                ok(_n) => {
+                    found.lines.push("asset_loader = {hexs(loader.start)}")
+                    hooks.push("[[hook]]\nname = \"asset_loader\"\nrole = \"asset_loader\"\noffset = {hexs(loader.start)}\nstack_args = 0\n")
+                },
+                err(e) => {
+                    found.problems.push("assets: asset loader can't be hooked: {e}")
+                    ok_all = false
+                },
+            },
+            err(e) => {
+                found.problems.push("assets: {e}")
+                ok_all = false
+            },
+        }
+    }
+
+    let i = icons else return false
+    if let p = locate_path_fn(image, refs, i.records) {
+        found.lines.push("icon_path = {hexs(p)}")
+    } else {
+        found.problems.push("assets: IconName::path not found")
+    }
+    var spare: u64? = none
+    for want in ["XXsmallBold", "XXsmall", "XSmallBold", "XLargeBold"] {
+        for k in 0..i.count {
+            let at = i.records + k * STRIDE
+            // One tinted layer in a 24-unit box, as Cinder's logo is drawn.
+            let single = image.u64_at(at + LAYERS + 8) == 1 and image.u8_at(at + FLAG) == 0
+            let side = f32.from_bits(image.u32_at(at + VIEWBOX)) == 24.0 and f32.from_bits(image.u32_at(at + VIEWBOX + 4)) == 24.0
+            if spare == none and single and side and (record_name(image, at) ?? "") == want {
+                spare = some(k)
+            }
+        }
+    }
+    found.lines.push("icon_table = {hexs(i.table)}")
+    found.lines.push("icon_records = {hexs(i.records)}")
+    found.lines.push("icon_count = {i.count}")
+    found.lines.push("icon_stride = {hexs(STRIDE)}")
+    found.lines.push("icon_layers = {hexs(LAYERS)}")
+    found.lines.push("icon_bbox = {hexs(BBOX)}")
+    found.lines.push("icon_viewbox = {hexs(VIEWBOX)}")
+    found.lines.push("layer_size = {hexs(LAYER_SIZE)}")
+    found.lines.push("layer_path = {hexs(LAYER_PATH)}")
+    match locate_page_icons(image, refs, sidebar_text, i) {
+        ok(t) => found.lines.push("page_icons = {hexs(t)}"),
+        err(e) => found.problems.push("assets: {e}, so Cinder's settings row keeps Discord's icon"),
+    }
+    let id = spare else {
+        found.problems.push("assets: no spare icon id")
+        return false
+    }
+    found.lines.push("cinder_icon = {id}")
+    found.lines.push("cinder_icon_record = {hexs(i.records + id * STRIDE)}")
+    return ok_all
+}

@@ -1,0 +1,1490 @@
+module registry.server
+
+// Cinder's plugin registry. Takes signed plugin sources, builds them in a
+// sandbox, shows the queue to the admin, and serves the index the admin
+// signs with the wasm and native library files it names.
+import manifest.{MODULE_LIMIT, MODULE_LIMIT_V3, plugin_manifest}
+import native.tile_art.{tile_path}
+import registry.page.{Shown, missing_page, page_target, plugin_page, tile_png}
+import registry.protocol.{
+    BUILD_SECONDS, Build, Chain, Entry, Hosted, ImportRequest, Index, Menu, Pending, RejectRequest, ReviewRequest,
+    RotateRequest, Rotation, SOURCE_LIMIT, SourceFile, Submitted, WASM, WINDOW, admin_statement, build_command, build_ext,
+    chain_key, check_files, check_index, compare_versions, compressed, hosted_manifest, import_statement, native_command,
+    native_platform, native_script, pack, read_archive, same_build, same_hosted, sha256_hex, source_file, strip_wasm,
+    submit_statement, valid_nonce, valid_path, valid_public, valid_sha256, verifies, write_source,
+}
+import std.env.{arch, args, os}
+import std.fs
+import std.http
+import std.http.{Header}
+import std.http.server.{Request, Response, Server}
+import std.json.{Json, json}
+import std.text.utf8.{decode_lossy_unicode}
+import std.process.{Child, Command, Stdio, exit}
+import std.signal.{handle, take}
+import std.sqlite.{Database, Value}
+import std.tar.{Kind, Tar}
+import std.time.{Instant, Timestamp}
+import std.uuid.{Uuid}
+import std.zlib.{Format, decompress}
+
+/// The most submissions one client address may make in an hour.
+const IP_LIMIT: i64 = 20
+/// The most submissions one author key may make in an hour.
+const AUTHOR_LIMIT: i64 = 10
+/// The most submissions waiting for review from one author key.
+const AUTHOR_PENDING: i64 = 5
+/// The most submissions waiting for review in all.
+const TOTAL_PENDING: i64 = 200
+/// The most submit and import attempts, failed ones too, from one address in an hour.
+const ATTEMPT_LIMIT: usize = 60
+/// How many addresses the attempt table holds before addresses with no attempt in the last hour are dropped.
+const ATTEMPT_ADDRESSES: usize = 4096
+/// The most GitHub imports fetched at once.
+const MAX_IMPORTS: usize = 4
+/// The largest GitHub archive, compressed and inflated.
+const GITHUB_LIMIT: usize = 8 * 1048576
+const GITHUB_INFLATED: usize = 32 * 1048576
+/// The most build log kept, in bytes.
+const LOG_LIMIT: usize = 65536
+/// The most bytes kept under `--data` (sources, builds and served files).
+const DATA_LIMIT: u64 = 50 * 1073741824
+const CODELOAD: str = "https://codeload.github.com"
+/// How long one address's install of one plugin counts only once, in seconds.
+const COUNT_AGAIN: i64 = 86400
+/// The most address and plugin pairs kept for that; past it, installs from
+/// new pairs aren't counted until old ones expire.
+const COUNTED_LIMIT: usize = 65536
+
+struct Options {
+    host: String
+    port: u16
+    db: String
+    data: String
+    calx: String
+    sdk: String
+    root: String
+    trust_proxy: bool
+    codeload: String
+    work: String
+    /// A folder with `sdk_native.calx` and `native/`, for native builds.
+    native_sdk: String
+}
+
+/// A build that's running.
+struct Running {
+    id: i64
+    child: Child
+    started: Instant
+    dir: String
+    /// What it builds: `wasm32` or this server's native platform.
+    platform: String
+    abi: i64
+}
+
+/// A GitHub import waiting for its archive.
+struct Import {
+    req: Request
+    fetch: http.Request
+    author: String
+    ip: String
+    origin: String
+    path: String
+    started: Instant
+}
+
+struct State {
+    opts: Options
+    db: Database
+    chain: Chain
+    admin: String
+    index: Index?
+    queue: List<i64>
+    running: Running?
+    imports: List<Import>
+    attempts: Map<String, List<i64>>
+    /// Share pages' preview images, by tile (registry/page.calx).
+    tiles: Map<String, List<u8>>
+    /// When each address last counted as installing each plugin, kept only
+    /// in memory and only as a hash salted with `salt`, which is new each run.
+    counted: Map<String, i64>
+    salt: String
+}
+
+@json
+struct Meta {
+    description: String
+    authors: List<String>
+    permissions: List<String>
+    menus: List<Menu>
+    abi: i64 = 2
+    trust: String = "wasm"
+    /// An ABI 3 plugin's plugin.toml.
+    manifest: String = ""
+    hosts: List<String> = []
+}
+
+/// The platform this server builds native plugins for.
+fn native_here() -> String {
+    return "{os()}-{arch()}"
+}
+
+/// What a submission with `meta` is built for.
+fn platform_of(meta: Meta) -> String {
+    return if meta.trust == "native" { native_here() } else { String(WASM) }
+}
+
+/// The admin keys there have been: the root and each rotation's new key.
+fn admin_keys(chain: Chain) -> List<String> {
+    var keys: List<String> = [chain.root.copy()]
+    for r in chain.rotations {
+        keys.push(r.new.copy())
+    }
+    return keys
+}
+
+fn now() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}
+
+fn usage() -> never {
+    eprintln("usage: cinder-registry --listen ADDR:PORT --db PATH --data DIR --calx PATH --sdk PATH --root PUBKEY [--native-sdk DIR] [--trust-proxy] [--work DIR] [--codeload URL]")
+    exit(2)
+}
+
+fn options() -> Options ! String {
+    let argv = args()
+    var o = Options { host: "127.0.0.1", port: 8080, db: "", data: "", calx: "", sdk: "", root: "", trust_proxy: false, codeload: String(CODELOAD), work: "", native_sdk: "" }
+    var i: usize = 0
+    while i < argv.len() {
+        let flag = argv[i].copy()
+        if flag == "--trust-proxy" {
+            o.trust_proxy = true
+            i += 1
+            continue
+        }
+        if i + 1 >= argv.len() {
+            usage()
+        }
+        let value = argv[i + 1].copy()
+        if flag == "--listen" {
+            let (host, port) = value.split_once(":") else fail "--listen takes ADDR:PORT"
+            o.host = host
+            let p = u16.parse(port) else fail "--listen takes ADDR:PORT"
+            o.port = p
+        } else if flag == "--db" {
+            o.db = value
+        } else if flag == "--data" {
+            o.data = value
+        } else if flag == "--calx" {
+            o.calx = value
+        } else if flag == "--sdk" {
+            o.sdk = value
+        } else if flag == "--root" {
+            o.root = value
+        } else if flag == "--work" {
+            o.work = value
+        } else if flag == "--codeload" {
+            o.codeload = value
+        } else if flag == "--native-sdk" {
+            o.native_sdk = value
+        } else {
+            usage()
+        }
+        i += 2
+    }
+    if o.db.is_empty() or o.data.is_empty() or o.calx.is_empty() or o.sdk.is_empty() or o.root.is_empty() {
+        usage()
+    }
+    for path in [o.db.copy(), o.data.copy(), o.calx.copy(), o.sdk.copy()] {
+        if not path.starts_with("/") {
+            fail "{path}: paths must be absolute"
+        }
+    }
+    if not valid_public(o.root.copy()) {
+        fail "--root must be an Ed25519 public key in base64"
+    }
+    if not fs.is_file(o.calx.copy()) or not fs.is_file(o.sdk.copy()) {
+        fail "--calx and --sdk must name files"
+    }
+    if not o.native_sdk.is_empty() {
+        if not o.native_sdk.starts_with("/") or not fs.is_file("{o.native_sdk}/sdk_native.calx") or not fs.is_dir("{o.native_sdk}/native") {
+            fail "--native-sdk must be an absolute path to a folder with sdk_native.calx and native/"
+        }
+        if not native_platform(native_here()) {
+            fail "this server can't build native plugins: {native_here()} isn't a platform the store has"
+        }
+    }
+    return o
+}
+
+/// Writes `bytes` to `path` through a file beside it, so readers see the old
+/// file or the new one, whole.
+fn write_atomic(path: String, bytes: List<u8>) ! String {
+    let tmp = "{path}.{Uuid.random()}.tmp"
+    if let err(e) = fs.write_parts(tmp.copy(), [(0u64, bytes.copy())], true) {
+        fail "cannot write {tmp}: {e}"
+    }
+    if let err(e) = fs.rename_synced(tmp.copy(), path.copy()) {
+        if let err(e2) = fs.remove_file(tmp) {
+            eprintln("warning: {e2}")
+        }
+        fail "cannot replace {path}: {e}"
+    }
+}
+
+/// The bytes stored under `--data`. A file that can't be read counts as
+/// nothing, so this never fails.
+fn data_used(s: State) -> u64 {
+    var total: u64 = 0
+    for dir in ["sources", "builds", "files"] {
+        let names = match fs.list("{s.opts.data}/{dir}") {
+            ok(n) => n,
+            err(_) => continue,
+        }
+        for name in names {
+            if let ok(m) = fs.metadata("{s.opts.data}/{dir}/{name}") {
+                total += m.size
+            }
+        }
+    }
+    return total
+}
+
+fn read_small(path: String, limit: usize) -> List<u8>? {
+    return match fs.read_part(path, 0, limit + 1) {
+        ok(d) => if d.len() > limit { none } else { some(d) },
+        err(_) => none,
+    }
+}
+
+fn open(o: Options) -> State ! Error {
+    for dir in ["sources", "builds", "files"] {
+        try fs.make_dir_all("{o.data}/{dir}").context("making {o.data}/{dir}")
+    }
+    let db = try Database.open(o.db.copy()).context("opening {o.db}")
+    try db.execute_script(##"
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS submissions (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            version TEXT NOT NULL,
+            author_key TEXT NOT NULL,
+            meta TEXT NOT NULL,
+            source_sha256 TEXT NOT NULL,
+            source_size INTEGER NOT NULL,
+            origin TEXT NOT NULL,
+            client_ip TEXT NOT NULL,
+            created INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            log TEXT NOT NULL DEFAULT '',
+            wasm_sha256 TEXT NOT NULL DEFAULT '',
+            wasm_size INTEGER NOT NULL DEFAULT 0,
+            reason TEXT NOT NULL DEFAULT '',
+            decided INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS submissions_name ON submissions (name, status);
+        CREATE TABLE IF NOT EXISTS owners (name TEXT PRIMARY KEY, author_key TEXT NOT NULL, created INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS nonces (nonce TEXT PRIMARY KEY, seen INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS downloads (name TEXT PRIMARY KEY, count INTEGER NOT NULL);
+        "##).context("setting up {o.db}")
+    let keys = "{o.data}/keys.json"
+    var chain = Chain { root: o.root.copy(), rotations: [] }
+    if fs.exists(keys.copy()) {
+        let text = String.from_utf8(read_small(keys.copy(), 1048576) ?? []) ?? String()
+        chain = try Chain.from_json_text(text).context("reading {keys}")
+    } else {
+        try write_atomic(keys.copy(), "{chain.to_json_text()}\n".to_bytes())
+    }
+    let admin = try chain_key(chain, o.root.copy()).context("checking {keys}")
+    var index: Index? = none
+    let index_path = "{o.data}/index.json"
+    if fs.exists(index_path.copy()) {
+        let text = String.from_utf8(read_small(index_path.copy(), 4 * 1048576) ?? []) ?? String()
+        let sig = String.from_utf8(read_small("{o.data}/index.sig", 4096) ?? []) ?? String()
+        if not verifies(admin.copy(), text.copy(), sig) {
+            eprintln("warning: {index_path} isn't signed by the current admin key")
+        }
+        index = some(try Index.from_json_text(text).context("reading {index_path}"))
+    }
+    var queue: List<i64> = []
+    _ = try db.execute("UPDATE submissions SET status = 'queued' WHERE status = 'building'")
+    for row in try db.query("SELECT id FROM submissions WHERE status = 'queued' ORDER BY id") {
+        queue.push(row[0].as_int() ?? 0)
+    }
+    var work = o.work.copy()
+    if work.is_empty() {
+        work = try fs.temp_dir()
+    }
+    try fs.make_dir_all(work.copy())
+    var opts = o.copy()
+    opts.work = work
+    return State { opts: opts, db: db, chain: chain, admin: admin, index: index, queue: queue, running: none, imports: [], attempts: Map(), tiles: Map(), counted: Map(), salt: "{Uuid.random()}" }
+}
+
+// Responses.
+
+fn json_error(status: u16, message: String) -> Response {
+    return Response.json("\{\"error\":{quoted(message)}\}\n", status)
+}
+
+fn quoted(text: String) -> String {
+    return "{Json.Str(text.copy())}"
+}
+
+/// The client's address: the connection's, or with --trust-proxy the last
+/// address the proxy added to X-Forwarded-For.
+fn client_ip(s: State, req: Request) -> String {
+    if s.opts.trust_proxy {
+        if let forwarded = req.header("X-Forwarded-For") {
+            let parts = forwarded.split(",")
+            let last = parts[parts.len() - 1].trim().copy()
+            if not last.is_empty() {
+                return last
+            }
+        }
+    }
+    let c = req.client.copy()
+    if c.starts_with("[") {
+        if let at = c.find("]") {
+            return c[1..at].copy()
+        }
+    }
+    if let at = c.find_last(":") {
+        if c.find(":") == some(at) {
+            return c[..at].copy()
+        }
+    }
+    return c
+}
+
+fn reply(server: mut Server, req: Request, ip: String, res: Response) {
+    let stamp = unsafe { Timestamp.now() }.iso(0)
+    eprintln("{stamp} {ip} {req.method} {req.target} {res.status} {res.body.len()}")
+    server.respond(req, res)
+}
+
+fn reply_file(server: mut Server, req: Request, ip: String, path: String, cache: String) {
+    let stamp = unsafe { Timestamp.now() }.iso(0)
+    let headers: List<Header> = [Header { name: "Cache-Control", value: cache.copy() }]
+    match server.respond_file(req, path, headers) {
+        ok => eprintln("{stamp} {ip} {req.method} {req.target} 200 file"),
+        err(_) => reply(mut server, req, ip, json_error(404, "not found")),
+    }
+}
+
+// Requests.
+
+fn handle_request(s: mut State, server: mut Server, req: Request) {
+    let ip = client_ip(s, req)
+    let path = req.path.copy()
+    let get = req.method == "GET" or req.method == "HEAD"
+    let post = req.method == "POST"
+    if get and path == "/v1/keys" {
+        reply_file(mut server, req, ip, "{s.opts.data}/keys.json", "no-cache")
+    } else if get and (path == "/v1/index.json" or path == "/v1/index.sig") {
+        reply_file(mut server, req, ip, "{s.opts.data}{path[3..]}", "no-cache")
+    } else if get and path.starts_with("/v1/files/") and (path.ends_with(".wasm") or path.ends_with(".so")) {
+        let (sha, ext) = path[10..].split_once(".") ?? (String(), String())
+        if not valid_sha256(sha.copy()) {
+            reply(mut server, req, ip, json_error(404, "not found"))
+        } else {
+            let file = "{s.opts.data}/files/{sha}.{ext}"
+            if req.method == "GET" and first_install(req.query.copy()) and fs.is_file(file.copy()) {
+                if let name = build_owner(s, sha.copy()) {
+                    count_download(mut s, ip.copy(), name)
+                }
+            }
+            reply_file(mut server, req, ip, file, "public, max-age=31536000, immutable")
+        }
+    } else if get and path == "/v1/stats" {
+        reply(mut server, req, ip, stats(s))
+    } else if get and path.starts_with("/p/") {
+        let res = share_page(mut s, path)
+        reply(mut server, req, ip, res)
+    } else if post and path == "/v1/submit" {
+        let res = submit(mut s, req, ip.copy())
+        reply(mut server, req, ip, res)
+    } else if post and path == "/v1/import" {
+        match start_import(mut s, req, ip.copy()) {
+            ok(imp) => s.imports.push(imp),
+            err(res) => reply(mut server, req, ip, res),
+        }
+    } else if post and path == "/v1/review" {
+        let res = review(mut s, req)
+        reply(mut server, req, ip, res)
+    } else if post and path == "/v1/keys" {
+        let res = rotate(mut s, req)
+        reply(mut server, req, ip, res)
+    } else if path == "/v1/pending" or path.starts_with("/v1/submissions/") {
+        if let err(why) = admin_request(s, req) {
+            reply(mut server, req, ip, json_error(401, why))
+            return
+        }
+        if path == "/v1/pending" {
+            let res = if get { pending(s) } else { json_error(405, "GET only") }
+            reply(mut server, req, ip, res)
+            return
+        }
+        let rest = path["/v1/submissions/".len()..].copy()
+        let (id_text, what) = rest.split_once("/") else {
+            reply(mut server, req, ip, json_error(404, "not found"))
+            return
+        }
+        let id = i64.parse(id_text) else {
+            reply(mut server, req, ip, json_error(404, "not found"))
+            return
+        }
+        if get and what == "source" {
+            let sha = submission_text(s, id, "source_sha256")
+            if sha.is_empty() {
+                reply(mut server, req, ip, json_error(404, "no such submission"))
+            } else {
+                reply_file(mut server, req, ip, "{s.opts.data}/sources/{sha}.tar", "no-store")
+            }
+        } else if get and what == "log" {
+            if submission_text(s, id, "status").is_empty() {
+                reply(mut server, req, ip, json_error(404, "no such submission"))
+            } else {
+                let log = submission_text(s, id, "log")
+                reply(mut server, req, ip, Response.text(log))
+            }
+        } else if post and what == "reject" {
+            let res = reject(mut s, req, id)
+            reply(mut server, req, ip, res)
+        } else {
+            reply(mut server, req, ip, json_error(404, "not found"))
+        }
+    } else {
+        reply(mut server, req, ip, json_error(404, "not found"))
+    }
+}
+
+fn submission_text(s: State, id: i64, column: str) -> String {
+    let sql = "SELECT {column} FROM submissions WHERE id = ?"
+    return match s.db.query_one(sql, [Value.Int(id)]) {
+        ok(row) => match row {
+            some(r) => r[0].as_text() ?? String(),
+            none => String(),
+        },
+        err(_) => String(),
+    }
+}
+
+/// Checks the admin signature headers of `req`: the time within five minutes
+/// of now, a nonce not seen before, and the current admin key's signature.
+fn admin_request(s: State, req: Request) ! String {
+    let time_text = req.header("X-Cinder-Time") else fail "unsigned request"
+    let nonce = req.header("X-Cinder-Nonce") else fail "unsigned request"
+    let sig = req.header("X-Cinder-Signature") else fail "unsigned request"
+    let time = i64.parse(time_text) else fail "bad time"
+    let t = now()
+    if time < t - WINDOW or time > t + WINDOW {
+        fail "stale request"
+    }
+    if not valid_nonce(nonce.copy()) {
+        fail "bad nonce"
+    }
+    if not verifies(s.admin.copy(), admin_statement(req.method.copy(), req.path.copy(), time, nonce.copy()), sig) {
+        fail "bad signature"
+    }
+    exec(s, "DELETE FROM nonces WHERE seen < ?", [Value.Int(t - 2 * WINDOW)])
+    match s.db.execute("INSERT INTO nonces (nonce, seen) VALUES (?, ?)", [Value.Text(nonce), Value.Int(t)]) {
+        ok(_) => {},
+        err(_) => fail "nonce already used",
+    }
+}
+
+fn count(s: State, sql: String, params: List<Value>) -> i64 {
+    return match s.db.query_one(sql, params) {
+        ok(row) => match row {
+            some(r) => r[0].as_int() ?? 0,
+            none => 0,
+        },
+        err(_) => 0,
+    }
+}
+
+/// Runs a statement whose failure is logged and otherwise ignored.
+fn exec(s: State, sql: String, params: List<Value>) {
+    if let err(e) = s.db.execute(sql, params) {
+        eprintln("error: {e}")
+    }
+}
+
+fn read_meta(text: String) -> Meta {
+    return match Meta.from_json_text(text) {
+        ok(m) => m,
+        err(_) => Meta { description: "", authors: [], permissions: [], menus: [] },
+    }
+}
+
+/// Counts an attempt from `ip`, failing once there have been too many in an hour.
+fn attempt(s: mut State, ip: String) ! Response {
+    let t = now()
+    var times: List<i64> = []
+    if let old = s.attempts.find(ip) {
+        for x in old {
+            if x > t - 3600 {
+                times.push(x)
+            }
+        }
+    }
+    let full = times.len() >= ATTEMPT_LIMIT
+    if not full {
+        times.push(t)
+    }
+    s.attempts.insert(ip.copy(), times)
+    if s.attempts.len() > ATTEMPT_ADDRESSES {
+        var stale: List<String> = []
+        for (k, v) in s.attempts {
+            if v.all(|x| x <= t - 3600) {
+                stale.push(k.copy())
+            }
+        }
+        for k in stale {
+            _ = s.attempts.remove(k)
+        }
+    }
+    if full {
+        fail json_error(429, "too many requests from this address")
+    }
+}
+
+fn limits(s: State, ip: String, author: String) ! Response {
+    let hour = now() - 3600
+    if count(s, "SELECT COUNT(*) FROM submissions WHERE client_ip = ? AND created > ?", [Value.Text(ip.copy()), Value.Int(hour)]) >= IP_LIMIT {
+        fail json_error(429, "too many submissions from this address in the last hour")
+    }
+    if count(s, "SELECT COUNT(*) FROM submissions WHERE author_key = ? AND created > ?", [Value.Text(author.copy()), Value.Int(hour)]) >= AUTHOR_LIMIT {
+        fail json_error(429, "too many submissions from this key in the last hour")
+    }
+    let waiting = "status IN ('queued', 'building', 'built', 'failed')"
+    if count(s, "SELECT COUNT(*) FROM submissions WHERE author_key = ? AND {waiting}", [Value.Text(author.copy())]) >= AUTHOR_PENDING {
+        fail json_error(429, "this key has {AUTHOR_PENDING} submissions waiting for review")
+    }
+    if count(s, "SELECT COUNT(*) FROM submissions WHERE {waiting}", []) >= TOTAL_PENDING {
+        fail json_error(503, "the review queue is full")
+    }
+}
+
+fn current_entry(s: State, name: String) -> Entry? {
+    let index = s.index else return none
+    for e in index.plugins {
+        if e.name == name {
+            return some(e.copy())
+        }
+    }
+    return none
+}
+
+fn current_hosted(s: State, name: String) -> Hosted? {
+    let index = s.index else return none
+    for h in index.hosted {
+        if h.name == name {
+            return some(h.copy())
+        }
+    }
+    return none
+}
+
+/// What the share page for `name` shows, from the index.
+fn shown(s: State, name: String) -> Shown? {
+    if let h = current_hosted(s, name.copy()) {
+        let m = match hosted_manifest(h.copy()) {
+            ok(m) => m,
+            err(_) => return none,
+        }
+        var platforms: List<String> = []
+        if m.trust == "native" {
+            for b in h.builds {
+                platforms.push(b.platform.copy())
+            }
+        }
+        return some(Shown { name: name.copy(), title: m.title.copy(), version: h.version.copy(), description: m.description.copy(), authors: m.authors.copy(), platforms })
+    }
+    if let e = current_entry(s, name.copy()) {
+        return some(Shown { name: name.copy(), title: String(), version: e.version.copy(), description: e.description.copy(), authors: e.authors.copy(), platforms: [] })
+    }
+    return none
+}
+
+/// The page behind a share link, /p/NAME, or its preview image, /p/NAME.png.
+/// Images are kept by tile, so there are at most as many as there are tiles.
+fn share_page(s: mut State, path: String) -> Response {
+    let (name, image) = page_target(path) ?? (String(), false)
+    let found = shown(s, name.copy()) else return Response.html(missing_page(), 404).with_header("Cache-Control", "public, max-age=60")
+    if not image {
+        return Response.html(plugin_page(found)).with_header("Cache-Control", "public, max-age=300")
+    }
+    let key = tile_path(name.copy())
+    if let kept = s.tiles.find(key) {
+        return Response.new(200, "image/png", kept.copy()).with_header("Cache-Control", "public, max-age=86400")
+    }
+    let png = tile_png(name)
+    s.tiles.insert(key, png.copy())
+    return Response.new(200, "image/png", png).with_header("Cache-Control", "public, max-age=86400")
+}
+
+// Download counts.
+
+/// Whether a file request is a first install: the client adds `install=1`
+/// only when it installs a plugin it didn't have, so updates don't count.
+fn first_install(query: String) -> bool {
+    return query.split("&").any(|part| part == "install=1")
+}
+
+/// The plugin the index lists build `sha` for, if any.
+fn build_owner(s: State, sha: String) -> String? {
+    let index = s.index else return none
+    for e in index.plugins {
+        if e.wasm_sha256 == sha {
+            return some(e.name.copy())
+        }
+    }
+    for h in index.hosted {
+        if h.builds.any(|b| b.sha256 == sha) {
+            return some(h.name.copy())
+        }
+    }
+    return none
+}
+
+/// Counts an install of `name`. Only the count is stored. One address
+/// counts once a day for each plugin, which is checked in memory against a
+/// salted hash of the address.
+fn count_download(s: mut State, ip: String, name: String) {
+    let t = now()
+    let key = sha256_hex("{s.salt}\n{ip}\n{name}".to_bytes())
+    if let last = s.counted.find(key.copy()) {
+        if t - last < COUNT_AGAIN {
+            return
+        }
+    }
+    if s.counted.len() >= COUNTED_LIMIT {
+        var stale: List<String> = []
+        for (k, v) in s.counted {
+            if t - v >= COUNT_AGAIN {
+                stale.push(k.copy())
+            }
+        }
+        for k in stale {
+            _ = s.counted.remove(k)
+        }
+        if s.counted.len() >= COUNTED_LIMIT {
+            return
+        }
+    }
+    s.counted.insert(key, t)
+    exec(s, "INSERT INTO downloads (name, count) VALUES (?, 1) ON CONFLICT (name) DO UPDATE SET count = count + 1", [Value.Text(name.copy())])
+}
+
+/// GET /v1/stats: how many times each plugin in the index was installed,
+/// and when it was first approved. Unsigned, since it changes with every
+/// install; clients only show it and sort by it.
+fn stats(s: State) -> Response {
+    var downloads = LinkedMap<String, Json>()
+    var published = LinkedMap<String, Json>()
+    var names: List<String> = []
+    if let index = s.index {
+        for e in index.plugins {
+            names.push(e.name.copy())
+        }
+        for h in index.hosted {
+            names.push(h.name.copy())
+        }
+    }
+    for name in names {
+        downloads.insert(name.copy(), Json.Int(count(s, "SELECT count FROM downloads WHERE name = ?", [Value.Text(name.copy())])))
+        let first = count(s, "SELECT MIN(decided) FROM submissions WHERE name = ? AND status = 'approved' AND decided > 0", [Value.Text(name.copy())])
+        if first > 0 {
+            published.insert(name.copy(), Json.Int(first))
+        }
+    }
+    var out = LinkedMap<String, Json>()
+    out.insert("downloads", Json.Object(downloads))
+    out.insert("published", Json.Object(published))
+    return Response.json("{Json.Object(out)}\n").with_header("Cache-Control", "no-cache")
+}
+
+/// The version of `name` the index lists, menu plugin or ABI 3.
+fn published_version(s: State, name: String) -> String? {
+    if let e = current_entry(s, name.copy()) {
+        return some(e.version)
+    }
+    if let h = current_hosted(s, name) {
+        return some(h.version)
+    }
+    return none
+}
+
+/// POST /v1/submit: a source archive signed by its author.
+fn submit(s: mut State, req: Request, ip: String) -> Response {
+    if let err(res) = attempt(mut s, ip.copy()) {
+        return res
+    }
+    if req.body.len() > SOURCE_LIMIT {
+        return json_error(413, "a source archive is at most {SOURCE_LIMIT} bytes")
+    }
+    let author = req.header("X-Cinder-Author") ?? String()
+    let sig = req.header("X-Cinder-Signature") ?? String()
+    let time = i64.parse(req.header("X-Cinder-Time") ?? String()) ?? 0
+    let t = now()
+    if time < t - WINDOW or time > t + WINDOW {
+        return json_error(401, "stale or missing X-Cinder-Time")
+    }
+    if not valid_public(author.copy()) {
+        return json_error(401, "missing or invalid X-Cinder-Author")
+    }
+    let files = match read_archive(req.body.copy()) {
+        ok(f) => f,
+        err(e) => return json_error(400, e),
+    }
+    let src = match check_files(files) {
+        ok(x) => x,
+        err(e) => return json_error(400, e),
+    }
+    let sha = sha256_hex(req.body.copy())
+    if not verifies(author.copy(), submit_statement(src.name.copy(), src.version.copy(), sha.copy(), time), sig) {
+        return json_error(401, "the signature doesn't match the archive and key")
+    }
+    return accept(mut s, req.body.copy(), author, ip, "upload")
+}
+
+/// Records a checked source archive as a new submission and queues its build.
+fn accept(s: mut State, archive: List<u8>, author: String, ip: String, origin: String) -> Response {
+    let files = match read_archive(archive.copy()) {
+        ok(f) => f,
+        err(e) => return json_error(400, e),
+    }
+    let src = match check_files(files) {
+        ok(x) => x,
+        err(e) => return json_error(400, e),
+    }
+    // Native code runs with Discord's full access and can't be reviewed as
+    // a sandboxed module can, so only the store's admin publishes it.
+    let native = src.trust == "native"
+    if native and author != s.admin {
+        return json_error(403, "native plugins are taken only when the store's admin key signs them")
+    }
+    if native and s.opts.native_sdk.is_empty() {
+        return json_error(501, "this registry doesn't build native plugins")
+    }
+    if let err(res) = limits(s, ip.copy(), author.copy()) {
+        return res
+    }
+    let owner = submission_owner(s, src.name.copy())
+    // A native plugin stays the admin's after the admin key rotates.
+    let moved = native and admin_keys(s.chain).contains(owner)
+    if not owner.is_empty() and owner != author and not moved {
+        return json_error(403, "{src.name} belongs to another author key")
+    }
+    if let cur = published_version(s, src.name.copy()) {
+        if compare_versions(src.version.copy(), cur.copy()) <= 0 {
+            return json_error(409, "{src.name} {cur} is published; submit a higher version")
+        }
+    }
+    let waiting = "status IN ('queued', 'building', 'built', 'failed')"
+    if count(s, "SELECT COUNT(*) FROM submissions WHERE name = ? AND version = ? AND {waiting}", [Value.Text(src.name.copy()), Value.Text(src.version.copy())]) > 0 {
+        return json_error(409, "{src.name} {src.version} is already waiting for review")
+    }
+    if data_used(s) + u64(archive.len()) + u64(MODULE_LIMIT) > DATA_LIMIT {
+        return json_error(507, "the store is full")
+    }
+    let sha = sha256_hex(archive.copy())
+    if let err(e) = write_atomic("{s.opts.data}/sources/{sha}.tar", archive.copy()) {
+        eprintln("error: {e}")
+        return json_error(500, "cannot store the source")
+    }
+    let t = now()
+    if owner.is_empty() {
+        if let err(e) = s.db.execute("INSERT INTO owners (name, author_key, created) VALUES (?, ?, ?)", [Value.Text(src.name.copy()), Value.Text(author.copy()), Value.Int(t)]) {
+            eprintln("error: {e}")
+            return json_error(500, "cannot record the owner")
+        }
+    } else if owner != author {
+        if let err(e) = s.db.execute("UPDATE owners SET author_key = ? WHERE name = ?", [Value.Text(author.copy()), Value.Text(src.name.copy())]) {
+            eprintln("error: {e}")
+            return json_error(500, "cannot record the owner")
+        }
+    }
+    let meta = Meta { description: src.description.copy(), authors: src.authors.copy(), permissions: src.permissions.copy(), menus: src.menus.copy(), abi: src.abi, trust: src.trust.copy(), manifest: if src.abi == 3 { src.manifest.copy() } else { String() }, hosts: src.hosts.copy() }
+    let params: List<Value> = [
+        Value.Text(src.name.copy()),
+        Value.Text(src.version.copy()),
+        Value.Text(author.copy()),
+        Value.Text(meta.to_json_text()),
+        Value.Text(sha),
+        Value.Int(i64.wrap(archive.len())),
+        Value.Text(origin.copy()),
+        Value.Text(ip.copy()),
+        Value.Int(t),
+    ]
+    if let err(e) = s.db.execute("INSERT INTO submissions (name, version, author_key, meta, source_sha256, source_size, origin, client_ip, created, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')", params) {
+        eprintln("error: {e}")
+        return json_error(500, "cannot record the submission")
+    }
+    let id = s.db.last_insert_id()
+    s.queue.push(id)
+    let out = Submitted { id: id, name: src.name, version: src.version, status: "queued" }
+    return Response.json("{out.to_json_text()}\n", 202)
+}
+
+fn submission_owner(s: State, name: String) -> String {
+    return match s.db.query_one("SELECT author_key FROM owners WHERE name = ?", [Value.Text(name.copy())]) {
+        ok(row) => match row {
+            some(r) => r[0].as_text() ?? String(),
+            none => String(),
+        },
+        err(_) => String(),
+    }
+}
+
+fn valid_repo(repo: String) -> bool {
+    let (owner, name) = repo.split_once("/") else return false
+    if owner.is_empty() or owner.len() > 39 or name.is_empty() or name.len() > 100 or name == "." or name == ".." {
+        return false
+    }
+    for r in owner.runes() {
+        if not (ascii_alnum(r) or r == '-') {
+            return false
+        }
+    }
+    for r in name.runes() {
+        if not (ascii_alnum(r) or r == '-' or r == '_' or r == '.') {
+            return false
+        }
+    }
+    return true
+}
+
+fn valid_ref(text: String) -> bool {
+    if text.is_empty() or text.len() > 128 or text.contains("..") or text.starts_with("/") or text.starts_with("-") or text.ends_with("/") {
+        return false
+    }
+    for r in text.runes() {
+        if not (ascii_alnum(r) or r == '-' or r == '_' or r == '.' or r == '/') {
+            return false
+        }
+    }
+    return true
+}
+
+fn ascii_alnum(r: rune) -> bool {
+    return (r >= '0' and r <= '9') or (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z')
+}
+
+/// POST /v1/import: starts fetching a folder of a GitHub repository.
+fn start_import(s: mut State, req: Request, ip: String) -> Import ! Response {
+    try attempt(mut s, ip.copy())
+    if req.body.len() > 4096 {
+        fail json_error(413, "an import request is at most 4096 bytes")
+    }
+    let body = req.text() ?? String()
+    let r = match ImportRequest.from_json_text(body) {
+        ok(x) => x,
+        err(e) => fail json_error(400, "{e}"),
+    }
+    if not valid_repo(r.repo.copy()) or not valid_ref(r.git_ref.copy()) or (not r.path.is_empty() and not valid_path(r.path.copy())) {
+        fail json_error(400, "expected OWNER/REPO, a ref and an optional relative path")
+    }
+    let t = now()
+    if r.time < t - WINDOW or r.time > t + WINDOW {
+        fail json_error(401, "stale request")
+    }
+    if not valid_public(r.author.copy()) or not verifies(r.author.copy(), import_statement(r.repo.copy(), r.git_ref.copy(), r.path.copy(), r.time), r.sig.copy()) {
+        fail json_error(401, "the signature doesn't match the request and key")
+    }
+    try limits(s, ip.copy(), r.author.copy())
+    if s.imports.len() >= MAX_IMPORTS {
+        fail json_error(503, "too many imports at once; try again soon")
+    }
+    let url = "{s.opts.codeload}/{r.repo}/tar.gz/{r.git_ref}"
+    let public = s.opts.codeload == CODELOAD
+    let fetch = http.get(url, [], 30000, GITHUB_LIMIT, redirects: 0, connect_timeout_ms: 10000, public_only: public)
+    return Import {
+        req: req.copy(),
+        fetch: fetch,
+        author: r.author.copy(),
+        ip: ip.copy(),
+        origin: "github:{r.repo}@{r.git_ref}{if r.path.is_empty() { String() } else { ":{r.path}" }}",
+        path: r.path.copy(),
+        started: unsafe { Instant.now() },
+    }
+}
+
+/// The source files under `path` of a GitHub archive's single top folder.
+fn github_files(body: List<u8>, path: String) -> List<SourceFile> ! String {
+    let plain = match decompress(body, Format.Gzip, GITHUB_INFLATED) {
+        ok(p) => p,
+        err(e) => fail "the archive isn't a gzipped tar within {GITHUB_INFLATED} bytes: {e}",
+    }
+    if compressed(plain.copy()) {
+        fail "the archive is compressed twice"
+    }
+    let t = match Tar.open(plain) {
+        ok(t) => t,
+        err(e) => fail "unreadable archive: {e}",
+    }
+    var files: List<SourceFile> = []
+    var total: usize = 0
+    for (i, e) in t.entries().enumerate() {
+        if e.kind == Kind.Other {
+            continue
+        }
+        let (_, inner) = e.name.split_once("/") else continue
+        var rel = inner.copy()
+        if not path.is_empty() {
+            let prefix = "{path}/"
+            if not rel.starts_with(prefix) {
+                continue
+            }
+            rel = rel[prefix.len()..].copy()
+        }
+        if rel.is_empty() or e.kind == Kind.Dir or not source_file(rel.copy()) {
+            continue
+        }
+        if e.kind != Kind.File {
+            fail "{rel} is a link; a source holds only regular files"
+        }
+        total += e.size
+        if total > SOURCE_LIMIT or files.len() >= 64 {
+            fail "the folder is over {SOURCE_LIMIT} bytes or 64 files"
+        }
+        files.push(SourceFile { name: rel, bytes: t.read(i) })
+    }
+    if files.is_empty() {
+        fail "no plugin source in {if path.is_empty() { String("the repository") } else { path.copy() }}"
+    }
+    return files
+}
+
+fn finish_import(s: mut State, imp: Import) -> Response {
+    var fetch = imp.fetch
+    let resp = match fetch.wait() {
+        ok(r) => r,
+        err(e) => return json_error(502, "cannot fetch from GitHub: {e}"),
+    }
+    if resp.status != 200 {
+        return json_error(502, "GitHub answered {resp.status}")
+    }
+    let files = match github_files(resp.body, imp.path.copy()) {
+        ok(f) => f,
+        err(e) => return json_error(400, e),
+    }
+    if let err(e) = check_files(files) {
+        return json_error(400, e)
+    }
+    let archive = pack(files)
+    return accept(mut s, archive, imp.author.copy(), imp.ip.copy(), imp.origin.copy())
+}
+
+fn poll_imports(s: mut State, server: mut Server) {
+    var i: usize = 0
+    while i < s.imports.len() {
+        if s.imports[i].fetch.done() {
+            let imp = s.imports.remove(i)
+            let res = finish_import(mut s, imp.copy())
+            reply(mut server, imp.req, imp.ip.copy(), res)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// GET /v1/pending: the submissions waiting for review, as JSON.
+fn pending(s: State) -> Response {
+    let rows = match s.db.query("SELECT id, name, version, author_key, meta, source_sha256, source_size, wasm_sha256, wasm_size, status, origin, created FROM submissions WHERE status IN ('queued', 'building', 'built', 'failed') ORDER BY id") {
+        ok(r) => r,
+        err(e) => return json_error(500, "{e}"),
+    }
+    var out = String("[")
+    for (i, row) in rows.enumerate() {
+        let meta = read_meta(row[4].as_text() ?? String())
+        let name = row[1].as_text() ?? String()
+        let from = published_version(s, name.copy()) ?? String()
+        let p = Pending {
+            id: row[0].as_int() ?? 0,
+            name: name,
+            version: row[2].as_text() ?? String(),
+            description: meta.description.copy(),
+            authors: meta.authors.copy(),
+            author_key: row[3].as_text() ?? String(),
+            permissions: meta.permissions.copy(),
+            menus: meta.menus.copy(),
+            source_sha256: row[5].as_text() ?? String(),
+            source_size: row[6].as_int() ?? 0,
+            wasm_sha256: row[7].as_text() ?? String(),
+            wasm_size: row[8].as_int() ?? 0,
+            status: row[9].as_text() ?? String(),
+            update_from: from,
+            origin: row[10].as_text() ?? String(),
+            created: row[11].as_int() ?? 0,
+            abi: meta.abi,
+            trust: meta.trust.copy(),
+            platform: platform_of(meta.copy()),
+            manifest: meta.manifest.copy(),
+            hosts: meta.hosts.copy(),
+        }
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str(p.to_json_text())
+    }
+    out.push_str("]\n")
+    return Response.json(out)
+}
+
+/// POST /v1/submissions/ID/reject.
+fn reject(s: mut State, req: Request, id: i64) -> Response {
+    let reason = match RejectRequest.from_json_text(req.text() ?? String()) {
+        ok(r) => r.reason,
+        err(_) => String(),
+    }
+    let status = submission_text(s, id, "status")
+    if status != "queued" and status != "built" and status != "failed" {
+        return json_error(409, if status.is_empty() { String("no such submission") } else { "submission {id} is {status}" })
+    }
+    let name = submission_text(s, id, "name")
+    let author = submission_text(s, id, "author_key")
+    if let err(e) = s.db.execute("UPDATE submissions SET status = 'rejected', reason = ?, decided = ? WHERE id = ?", [Value.Text(reason.copy()), Value.Int(now()), Value.Int(id)]) {
+        return json_error(500, "{e}")
+    }
+    s.queue.retain(|q| q != id)
+    // A name that never got approved goes back to anyone once nothing of its
+    // owner's waits for review.
+    if published_version(s, name.copy()) == none {
+        let left = count(s, "SELECT COUNT(*) FROM submissions WHERE name = ? AND author_key = ? AND status IN ('queued', 'building', 'built', 'failed', 'approved')", [Value.Text(name.copy()), Value.Text(author)])
+        if left == 0 {
+            exec(s, "DELETE FROM owners WHERE name = ?", [Value.Text(name)])
+        }
+    }
+    return Response.json("\{\"id\":{id},\"status\":\"rejected\"\}\n")
+}
+
+/// The entry a built submission becomes in the index.
+fn built_entry(s: State, e: Entry) -> (i64, Entry)? {
+    let rows = match s.db.query("SELECT id, meta, wasm_size FROM submissions WHERE name = ? AND version = ? AND author_key = ? AND source_sha256 = ? AND wasm_sha256 = ? AND status = 'built'", [Value.Text(e.name.copy()), Value.Text(e.version.copy()), Value.Text(e.author_key.copy()), Value.Text(e.source_sha256.copy()), Value.Text(e.wasm_sha256.copy())]) {
+        ok(r) => r,
+        err(_) => return none,
+    }
+    if rows.is_empty() {
+        return none
+    }
+    let row = rows[0].copy()
+    let meta = match Meta.from_json_text(row[1].as_text() ?? String()) {
+        ok(m) => m,
+        err(_) => return none,
+    }
+    let built = Entry {
+        name: e.name.copy(),
+        version: e.version.copy(),
+        description: meta.description,
+        authors: meta.authors,
+        author_key: e.author_key.copy(),
+        permissions: meta.permissions,
+        menus: meta.menus,
+        wasm_sha256: e.wasm_sha256.copy(),
+        wasm_size: u64.wrap(row[2].as_int() ?? 0),
+        source_sha256: e.source_sha256.copy(),
+        approved_at: e.approved_at,
+    }
+    return some((row[0].as_int() ?? 0, built))
+}
+
+/// The ABI 3 entry a built submission becomes in the index.
+fn built_hosted(s: State, h: Hosted) -> (i64, Hosted)? {
+    if h.builds.len() != 1 {
+        return none
+    }
+    let rows = match s.db.query("SELECT id, meta, wasm_size FROM submissions WHERE name = ? AND version = ? AND author_key = ? AND source_sha256 = ? AND wasm_sha256 = ? AND status = 'built'", [Value.Text(h.name.copy()), Value.Text(h.version.copy()), Value.Text(h.author_key.copy()), Value.Text(h.source_sha256.copy()), Value.Text(h.builds[0].sha256.copy())]) {
+        ok(r) => r,
+        err(_) => return none,
+    }
+    if rows.is_empty() {
+        return none
+    }
+    let row = rows[0].copy()
+    let meta = match Meta.from_json_text(row[1].as_text() ?? String()) {
+        ok(m) => m,
+        err(_) => return none,
+    }
+    if meta.abi != 3 {
+        return none
+    }
+    let build = Build { platform: platform_of(meta.copy()), sha256: h.builds[0].sha256.copy(), size: u64.wrap(row[2].as_int() ?? 0) }
+    let built = Hosted { name: h.name.copy(), version: h.version.copy(), author_key: h.author_key.copy(), manifest: meta.manifest.copy(), builds: [build], source_sha256: h.source_sha256.copy(), approved_at: h.approved_at }
+    return some((row[0].as_int() ?? 0, built))
+}
+
+/// Checks that `version` of `name` is above what the index lists.
+fn above_published(s: State, name: String, version: String) ! Response {
+    if let cur = published_version(s, name.copy()) {
+        if compare_versions(version.copy(), cur.copy()) <= 0 {
+            fail json_error(409, "{name} {version} isn't above the published {cur}")
+        }
+    }
+}
+
+/// Checks a newly signed index against the current one and the builds, and
+/// gives the submissions it approves.
+fn check_new_index(s: State, text: String, sig: String, key: String) -> (Index, List<i64>) ! Response {
+    if not verifies(key, text.copy(), sig) {
+        fail json_error(401, "the index isn't signed by the current admin key")
+    }
+    let index = match Index.from_json_text(text.copy()) {
+        ok(i) => i,
+        err(e) => fail json_error(400, "{e}"),
+    }
+    if let err(e) = check_index(index) {
+        fail json_error(400, e)
+    }
+    let current_seq = s.index?.seq ?? 0
+    if index.seq <= current_seq {
+        fail json_error(409, "the index seq must be above {current_seq}")
+    }
+    var approved: List<i64> = []
+    for e in index.plugins {
+        if let cur = current_entry(s, e.name.copy()) {
+            if same_build(cur, e) {
+                continue
+            }
+        }
+        try above_published(s, e.name.copy(), e.version.copy())
+        let (id, built) = built_entry(s, e) else fail json_error(409, "{e.name} {e.version} doesn't match a built submission")
+        if not same_build(built, e) {
+            fail json_error(409, "{e.name} {e.version} doesn't match its submission")
+        }
+        let owner = submission_owner(s, e.name.copy())
+        if owner != e.author_key {
+            fail json_error(409, "{e.name} belongs to another author key")
+        }
+        approved.push(id)
+    }
+    for h in index.hosted {
+        if let cur = current_hosted(s, h.name.copy()) {
+            if same_hosted(cur, h) {
+                continue
+            }
+        }
+        try above_published(s, h.name.copy(), h.version.copy())
+        let (id, built) = built_hosted(s, h) else fail json_error(409, "{h.name} {h.version} doesn't match a built submission")
+        if not same_hosted(built, h) {
+            fail json_error(409, "{h.name} {h.version} doesn't match its submission")
+        }
+        let owner = submission_owner(s, h.name.copy())
+        if owner != h.author_key {
+            fail json_error(409, "{h.name} belongs to another author key")
+        }
+        let m = match hosted_manifest(h) {
+            ok(m) => m,
+            err(e) => fail json_error(400, e),
+        }
+        if m.trust == "native" and h.author_key != s.admin {
+            fail json_error(409, "{h.name} is native, and native plugins come only from the admin key")
+        }
+        approved.push(id)
+    }
+    return (index, approved)
+}
+
+/// Copies the build `sha`.`ext` of `name` to the files the server serves.
+fn serve_build(s: State, name: String, sha: String, ext: String) ! String {
+    let dest = "{s.opts.data}/files/{sha}.{ext}"
+    if fs.exists(dest.copy()) {
+        return
+    }
+    let data = read_small("{s.opts.data}/builds/{sha}.{ext}", MODULE_LIMIT_V3) else fail "the build of {name} is missing"
+    if sha256_hex(data.copy()) != sha {
+        fail "the build of {name} doesn't match its hash"
+    }
+    try write_atomic(dest, data)
+}
+
+fn publish(s: mut State, index: Index, text: String, sig: String, approved: List<i64>) ! String {
+    for e in index.plugins {
+        try serve_build(s, e.name.copy(), e.wasm_sha256.copy(), "wasm")
+    }
+    for h in index.hosted {
+        for b in h.builds {
+            try serve_build(s, h.name.copy(), b.sha256.copy(), build_ext(b.platform.copy()))
+        }
+    }
+    try write_atomic("{s.opts.data}/index.sig", "{sig.trim()}\n".to_bytes())
+    try write_atomic("{s.opts.data}/index.json", text.to_bytes())
+    for id in approved {
+        exec(s, "UPDATE submissions SET status = 'approved', decided = ? WHERE id = ?", [Value.Int(now()), Value.Int(id)])
+    }
+    s.index = some(index.copy())
+}
+
+/// POST /v1/review: an index the admin signed.
+fn review(s: mut State, req: Request) -> Response {
+    let body = match ReviewRequest.from_json_text(req.text() ?? String()) {
+        ok(b) => b,
+        err(e) => return json_error(400, "{e}"),
+    }
+    let (index, approved) = match check_new_index(s, body.index.copy(), body.sig.copy(), s.admin.copy()) {
+        ok(x) => x,
+        err(res) => return res,
+    }
+    let seq = index.seq
+    if let err(e) = publish(mut s, index, body.index, body.sig, approved) {
+        eprintln("error: {e}")
+        return json_error(500, "cannot publish the index")
+    }
+    return Response.json("\{\"seq\":{seq}\}\n")
+}
+
+/// POST /v1/keys: a key rotation, with the index signed again by the new key.
+fn rotate(s: mut State, req: Request) -> Response {
+    let body = match RotateRequest.from_json_text(req.text() ?? String()) {
+        ok(b) => b,
+        err(e) => return json_error(400, "{e}"),
+    }
+    var chain = s.chain.copy()
+    chain.rotations.push(Rotation { old: body.old.copy(), new: body.new.copy(), seq: body.seq, sig: body.sig.copy() })
+    let key = match chain_key(chain, s.opts.root.copy()) {
+        ok(k) => k,
+        err(e) => return json_error(401, e),
+    }
+    var index_parts: (Index, List<i64>)? = none
+    if body.index.is_empty() {
+        if s.index != none {
+            return json_error(400, "a rotation must sign the current index again")
+        }
+    } else {
+        match check_new_index(s, body.index.copy(), body.index_sig.copy(), key.copy()) {
+            ok(x) => index_parts = some(x),
+            err(res) => return res,
+        }
+    }
+    if let parts = index_parts {
+        var cur = (0usize, 0usize)
+        if let idx = s.index {
+            cur = (idx.plugins.len(), idx.hosted.len())
+        }
+        if parts.0.plugins.len() != cur.0 or parts.0.hosted.len() != cur.1 or not parts.1.is_empty() {
+            return json_error(409, "a rotation can't change the plugins in the index")
+        }
+    }
+    if let err(e) = write_atomic("{s.opts.data}/keys.json", "{chain.to_json_text()}\n".to_bytes()) {
+        eprintln("error: {e}")
+        return json_error(500, "cannot store the key chain")
+    }
+    s.chain = chain
+    s.admin = key
+    if let parts = index_parts {
+        if let err(e) = publish(mut s, parts.0, body.index, body.index_sig, []) {
+            eprintln("error: {e}")
+            return json_error(500, "cannot publish the index")
+        }
+    }
+    return Response.json("\{\"seq\":{body.seq}\}\n")
+}
+
+// Builds.
+
+fn fail_build(s: State, id: i64, log: String) {
+    exec(s, "UPDATE submissions SET status = 'failed', log = ? WHERE id = ?", [Value.Text(log.copy()), Value.Int(id)])
+}
+
+fn start_build(s: mut State) {
+    if s.running != none or s.queue.is_empty() {
+        return
+    }
+    let id = s.queue.remove(0)
+    if submission_text(s, id, "status") != "queued" {
+        return
+    }
+    let sha = submission_text(s, id, "source_sha256")
+    let dir = "{s.opts.work}/build-{id}"
+    let files = match read_archive(read_small("{s.opts.data}/sources/{sha}.tar", SOURCE_LIMIT) ?? []) {
+        ok(f) => f,
+        err(e) => {
+            fail_build(s, id, "cannot read the source: {e}\n")
+            return
+        },
+    }
+    if fs.exists(dir.copy()) {
+        if let err(e) = fs.remove_dir_all(dir.copy()) {
+            fail_build(s, id, "cannot clear the build folder: {e}\n")
+            return
+        }
+    }
+    if let err(e) = fs.make_dir_all("{dir}/src") {
+        fail_build(s, id, "cannot make the build folder: {e}\n")
+        return
+    }
+    if let err(e) = fs.make_dir_all("{dir}/out") {
+        fail_build(s, id, "cannot make the build folder: {e}\n")
+        return
+    }
+    let meta = read_meta(submission_text(s, id, "meta"))
+    let native = meta.trust == "native"
+    let entry = match write_source("{dir}/src", files, native) {
+        ok(e) => e,
+        err(e) => {
+            fail_build(s, id, "{e}\n")
+            return
+        },
+    }
+    let cmd = match command_for(s, dir.copy(), entry, meta.copy()) {
+        ok(c) => c,
+        err(e) => {
+            fail_build(s, id, "{e}\n")
+            return
+        },
+    }
+    let child = match cmd.stdin(Stdio.Null).stdout(Stdio.File("{dir}/log")).stderr(Stdio.Stdout).own_group().ends_with_this().spawn() {
+        ok(c) => c,
+        err(e) => {
+            fail_build(s, id, "cannot start the build: {e}\n")
+            return
+        },
+    }
+    exec(s, "UPDATE submissions SET status = 'building' WHERE id = ?", [Value.Int(id)])
+    eprintln("building submission {id}")
+    s.running = some(Running { id: id, child: child, started: unsafe { Instant.now() }, dir: dir, platform: platform_of(meta.copy()), abi: meta.abi })
+}
+
+/// The sandboxed build of the source in `dir/src`. A native plugin's build
+/// script is written to `dir/build.sh`.
+fn command_for(s: State, dir: String, entry: String, meta: Meta) -> Command ! String {
+    if meta.trust != "native" {
+        return try build_command(s.opts.calx.copy(), s.opts.sdk.copy(), "{dir}/src", "{dir}/out", entry)
+    }
+    if s.opts.native_sdk.is_empty() {
+        fail "this registry doesn't build native plugins"
+    }
+    let m = match plugin_manifest(meta.manifest.copy()) {
+        ok(m) => m,
+        err(e) => fail "plugin.toml: {e}",
+    }
+    let script = native_script(s.opts.calx.copy(), entry, m.build)
+    if let err(e) = fs.write_text("{dir}/build.sh", script) {
+        fail "cannot write the build script: {e}"
+    }
+    return try native_command(s.opts.calx.copy(), s.opts.native_sdk.copy(), "{dir}/src", "{dir}/out", "{dir}/build.sh")
+}
+
+fn build_log(dir: String) -> String {
+    let data = match fs.read_part("{dir}/log", 0, LOG_LIMIT + 1) {
+        ok(d) => d,
+        err(_) => [],
+    }
+    let end = data.len().min(LOG_LIMIT)
+    var text = decode_lossy_unicode(data, 0, end)
+    if data.len() > LOG_LIMIT {
+        text.push_str("\n[log cut at {LOG_LIMIT} bytes]\n")
+    }
+    return text
+}
+
+fn poll_build(s: mut State) {
+    var r = s.running.take() else return
+    var status = r.child.try_wait()
+    var note = String()
+    if status == none and unsafe { Instant.now() }.nanos_since(r.started) > BUILD_SECONDS * 1000000000 {
+        r.child.kill_tree()
+        status = some(r.child.wait().status)
+        note = "\nbuild stopped after {BUILD_SECONDS} seconds\n"
+    }
+    let done = status else {
+        s.running = some(r)
+        return
+    }
+    var log = build_log(r.dir.copy())
+    log.push_str(note)
+    var result: (String, u64)? = none
+    if done.success() and note.is_empty() {
+        match finish_build(s, r) {
+            ok(x) => result = some(x),
+            err(e) => log.push_str("\n{e}\n"),
+        }
+    } else {
+        log.push_str("\nbuild failed: {done.code ?? -1} {done.signal ?? 0}\n")
+    }
+    match result {
+        some(x) => {
+            exec(s, "UPDATE submissions SET status = 'built', log = ?, wasm_sha256 = ?, wasm_size = ? WHERE id = ?", [Value.Text(log), Value.Text(x.0.copy()), Value.Int(i64.wrap(x.1)), Value.Int(r.id)])
+            eprintln("built submission {r.id}: {x.0}")
+        },
+        none => {
+            fail_build(s, r.id, log)
+            eprintln("build of submission {r.id} failed")
+        },
+    }
+    if let err(e) = fs.remove_dir_all(r.dir.copy()) {
+        eprintln("warning: cannot remove {r.dir}: {e}")
+    }
+}
+
+fn finish_build(s: State, r: Running) -> (String, u64) ! String {
+    if r.platform == WASM {
+        return try finish_wasm(s, "{r.dir}/out/plugin.wasm", if r.abi == 3 { MODULE_LIMIT_V3 } else { MODULE_LIMIT })
+    }
+    return try finish_native(s, "{r.dir}/out/plugin.so", build_ext(r.platform.copy()))
+}
+
+/// Checks a built module, strips its custom sections, and keeps it by hash.
+fn finish_wasm(s: State, path: String, limit: usize) -> (String, u64) ! String {
+    let info = match fs.metadata(path.copy()) {
+        ok(i) => i,
+        err(_) => fail "the build made no module",
+    }
+    if info.kind != fs.Kind.File or info.size == 0 or info.size > u64(limit * 4) {
+        fail "the module isn't a file of 1 to {limit * 4} bytes"
+    }
+    let raw = read_small(path, limit * 4) else fail "cannot read the module"
+    let wasm = try strip_wasm(raw)
+    if wasm.len() > limit {
+        fail "the module is over {limit} bytes"
+    }
+    let sha = sha256_hex(wasm.copy())
+    let size = u64(wasm.len())
+    try write_atomic("{s.opts.data}/builds/{sha}.wasm", wasm)
+    return (sha, size)
+}
+
+/// Checks a built native library and keeps it by hash.
+fn finish_native(s: State, path: String, ext: String) -> (String, u64) ! String {
+    let lib = read_small(path, MODULE_LIMIT_V3) else fail "the build made no library of at most {MODULE_LIMIT_V3} bytes"
+    if lib.len() < 4 or lib[..4] != [0x7fu8, 0x45, 0x4c, 0x46][..] {
+        fail "the library isn't an ELF file"
+    }
+    let sha = sha256_hex(lib.copy())
+    let size = u64(lib.len())
+    try write_atomic("{s.opts.data}/builds/{sha}.{ext}", lib)
+    return (sha, size)
+}
+
+fn main() ! Error {
+    let o = try options()
+    var s = try open(o)
+    handle()
+    var server = try Server.listen(s.opts.port, s.opts.host.copy())
+    server.max_body = 2 * SOURCE_LIMIT
+    server.log = false
+    try server.wake_on_signal()
+    eprintln("cinder-registry listening on {server.url()}, admin key {s.admin}")
+    loop {
+        if let req = server.next(100) {
+            handle_request(mut s, mut server, req)
+        }
+        if let sig = take() {
+            eprintln("stopping on {sig}")
+            break
+        }
+        poll_imports(mut s, mut server)
+        poll_build(mut s)
+        start_build(mut s)
+    }
+    if let running = s.running.take() {
+        var r = running
+        r.child.kill_tree()
+        _ = r.child.wait()
+    }
+    server.shutdown()
+    try s.db.close()
+}

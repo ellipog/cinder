@@ -1,0 +1,259 @@
+module native.video_locate
+
+// Finds the media engine's methods in Phoenix.
+//
+// The engine (libdiscord_media_core) runs inside Phoenix and Phoenix reaches
+// every engine method through one small wrapper of its own per method. Each
+// wrapper reports a panic in the library with the text "the engine
+// library's NAME panicked: ", a length-prefixed string only that wrapper
+// loads, so the string names the wrapper. The wrapper calls the engine's
+// function table with `call *DISP(reg)`; DISP is the method's slot.
+//
+// Hooking the wrappers sees every call Phoenix makes into the engine, from
+// the main image, without waiting for the library to load.
+
+import native.elf.{Image}
+import native.locate.{Found, hexs}
+import native.video_send_locate.{locate_voice_send}
+import native.x86.{decode}
+
+const PREFIX: str = "the engine library's "
+const SUFFIX: str = " panicked: "
+
+/// Wrappers are short. A longer function holding the text is a caller the
+/// wrapper was inlined into, which isn't safe to treat as the method.
+pub const WRAPPER_MAX: u64 = 1024
+
+/// One engine method Phoenix calls.
+pub struct EngineMethod {
+    pub name: String
+    /// Phoenix's wrapper for it: the function that holds its panic text.
+    pub wrapper: u64
+    /// That function's size in bytes.
+    pub size: u64
+    /// Its byte offset in the engine's function table, or 0 when the
+    /// wrapper's call wasn't recognised.
+    pub slot: u64
+    /// Words the wrapper copies into the result its caller passed (in rdi),
+    /// or 0 when it returns in registers.
+    pub out_words: u64
+}
+
+impl EngineMethod {
+    /// Whether `wrapper` is the method's own wrapper, so hooking it sees
+    /// exactly the calls to this method.
+    pub fn hookable(self) -> bool {
+        return self.slot != 0 and self.size <= WRAPPER_MAX
+    }
+}
+
+/// The engine methods video uses: codecs and hardware, capture and the
+/// picker, the camera, streams and their stats, and video filters.
+pub fn video_methods() -> List<String> {
+    return [
+        "codec_capabilities", "codecs", "hardware_caps", "hardware_survey", "hw_caps_host",
+        "encoder_verdicts", "video_encoder_survey", "wait_video_encoders", "wait_video_encoders_then",
+        "wait_video_decoders", "video_decoder_fallback", "set_decode_on_other_adapter",
+        "set_video_codec_error_sink", "nvdec_vp9_gpus", "system_vp9", "system_vp9_decoder",
+        "system_vp9_known", "system_vp9_sessions", "dxva_hevc", "mf_vp9_hardware",
+        "recent_gpu_class_changes", "set_vmaf_on_gpu", "supports_video",
+        "capture_sources", "capture_source_list", "capture_preview", "capture_previews", "screens",
+        "screens_then", "pick_capture_source", "pick_display_media", "present_capture_picker",
+        "set_capture_picker_event_sink", "set_capture_picker_active", "capture_picker_only",
+        "has_display_media_picker", "release_capture_picked_stream", "release_display_media",
+        "prepare_stream_source", "cancel_stream_source_prepare", "screen_picker_source_audio",
+        "screen_restore_token", "set_screen_restore_token", "set_screen_restore_persist",
+        "window_for_pid", "window_for_pid_then", "show_system_capture_ui", "supports_desktop_capture",
+        "gamescope_capture", "sound_share_supported", "sound_share_unavailable",
+        "set_sound_share_unavailable_sink", "stream_rear_channels", "set_graphics_capture_previews",
+        "video_hook_supported", "supports_broadcast_thumbnail",
+        "set_video_input_device", "prepare_camera_switch", "cancel_camera_switch_prepare",
+        "set_camera_overrides", "set_camera_zoom", "camera_zoom_stops", "set_camera_gpu_realtime",
+        "local_previews", "set_preview_demand", "set_self_preview_drawn_box", "defers_own_preview",
+        "set_camera_shutter_changed", "set_camera_zoom_sink",
+        "open_local_video_encoder", "end_video_stream", "add_encoded_video_sink",
+        "remove_encoded_video_sink", "request_remote_keyframe", "set_video_sink",
+        "set_video_surface_sink", "set_video_presence", "set_video_drawn_size",
+        "set_video_background_stall_sink", "pipeline_stats", "gpu_stats", "live_counts",
+        "apply_video_filter", "clear_video_filter", "hold_video_filter", "promote_video_filter_preview",
+        "set_video_filter_error_sink", "supports_video_background_filter",
+        "supports_animated_video_background",
+    ]
+}
+
+/// The engine methods among `names` this build has, in the order of `names`.
+/// One search of .rodata and one pass over .text for all of them.
+pub fn engine_methods(image: Image, names: List<String>) -> List<EngineMethod> {
+    var out: List<EngineMethod> = []
+    let ro = image.section(".rodata") else return out
+    // Each text's address and its method.
+    var texts: List<(u64, String)> = []
+    let prefix = String(PREFIX).to_bytes()
+    let suffix = String(SUFFIX).to_bytes()
+    for h in image.find_bytes(".rodata", prefix.copy()) {
+        if h == ro.addr {
+            continue
+        }
+        // The rest is the name, up to the suffix; the byte before holds the
+        // whole text's length.
+        let total = u64(image.u8_at(h - 1))
+        let fixed = u64(prefix.len() + suffix.len())
+        if total <= fixed {
+            continue
+        }
+        let name_len = usize.wrap(total - fixed)
+        let tail = image.slice_at(h + u64(prefix.len() + name_len), suffix.len())
+        if tail != suffix {
+            continue
+        }
+        let name = image.text_at(h + u64(prefix.len()), name_len)
+        if names.any(|n| n == name) {
+            texts.push((h - 1, name))
+        }
+    }
+    if texts.is_empty() {
+        return out
+    }
+    var targets: List<u64> = []
+    for t in texts {
+        targets.push(t.0)
+    }
+    targets.sort()
+    let refs = image.rip_refs(targets)
+    for n in names {
+        for t in texts {
+            if t.1 != n {
+                continue
+            }
+            for r in refs {
+                if r.0 != t.0 {
+                    continue
+                }
+                let f = image.function(r.1) else continue
+                let shape = wrapper_shape(image.slice_at(f.start, usize.wrap(f.end - f.start)))
+                out.push(EngineMethod { name: n.copy(), wrapper: f.start, size: f.end - f.start, slot: shape.0, out_words: shape.1 })
+                break
+            }
+        }
+    }
+    return out
+}
+
+/// The table slot a wrapper calls (`call *DISP(reg)`, the first indirect
+/// call through a register), and the words it copies to its caller's result
+/// (`mov %rdi,%rbx` first, then `mov $N,%ecx; rep movsq`).
+pub fn wrapper_shape(code: List<u8>) -> (u64, u64) {
+    var slot: u64 = 0
+    var words: u64 = 0
+    var keeps_rdi = false
+    var last_ecx: u64 = 0
+    var i: usize = 0
+    var n = 0
+    while i < code.len() and n < 200 {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            break
+        }
+        let op = insn.opcode
+        // `mov %rdi,%rbx` (48 89 fb) in the first few instructions.
+        if n < 4 and i + 3 <= code.len() and code[i] == 0x48 and code[i + 1] == 0x89 and code[i + 2] == 0xFB {
+            keeps_rdi = true
+        }
+        if insn.map == 0 and op == 0xB9 and not insn.rex_w and insn.len == 5 {
+            last_ecx = u64(code[i + 1]) | (u64(code[i + 2]) << 8) | (u64(code[i + 3]) << 16) | (u64(code[i + 4]) << 24)
+        }
+        // rep movsq: f3 48 a5.
+        if words == 0 and keeps_rdi and i + 3 <= code.len() and code[i] == 0xF3 and code[i + 1] == 0x48 and code[i + 2] == 0xA5 {
+            words = last_ecx
+        }
+        if slot == 0 and insn.map == 0 and op == 0xFF and insn.has_modrm and insn.rip_disp_at == 0 {
+            let m = u32(insn.modrm)
+            let ext = (m >> 3) & 7
+            let mode = m >> 6
+            let rm = m & 7
+            if ext == 2 and (mode == 1 or mode == 2) and rm != 4 {
+                let at = i + insn.opcode_at + 2
+                slot = if mode == 1 {
+                    u64(code[at])
+                } else {
+                    u64(code[at]) | (u64(code[at + 1]) << 8) | (u64(code[at + 2]) << 16) | (u64(code[at + 3]) << 24)
+                }
+            }
+        }
+        i += insn.len
+        n += 1
+    }
+    return (slot, words)
+}
+
+/// The plan's `[video]` lines (`engine_NAME`, `slot_NAME` and `out_NAME`)
+/// and a counting hook on each video engine method. A hook on a wrapper
+/// that fills a result passed in rdi also logs that result for its first
+/// calls (`probe`).
+pub fn locate_video(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    // The op 1 hook is installed by video itself, only while a plugin
+    // wants it, so it adds plan lines and no `[[hook]]`.
+    _ = locate_voice_send(image, mut found)
+    let methods = engine_methods(image, video_methods())
+    if methods.is_empty() {
+        found.problems.push("video: no engine methods found")
+        return false
+    }
+    var hooked = 0
+    for m in methods {
+        if not m.hookable() {
+            found.problems.push("video: {m.name} is inlined into its caller; not hooked")
+            continue
+        }
+        found.lines.push("engine_{m.name} = {hexs(m.wrapper)}")
+        found.lines.push("slot_{m.name} = {hexs(m.slot)}")
+        if m.out_words != 0 {
+            found.lines.push("out_{m.name} = {m.out_words}")
+        }
+        let probe = if m.out_words > 0 and m.out_words <= 32 { m.out_words * 8 } else { 0 }
+        hooks.push("[[hook]]\nname = \"video.{m.name}\"\nrole = \"video_engine\"\noffset = {hexs(m.wrapper)}\nstack_args = 0\nprobe = {probe}\n")
+        hooked += 1
+    }
+    let missing = video_methods().len() - methods.len()
+    if missing > 0 {
+        found.problems.push("video: {missing} engine methods not found")
+    }
+    return hooked > 0
+}
+
+@test
+fn reads_wrapper_slot_and_result_size() {
+    // codec_capabilities in Phoenix 2.0.101652: push %rbx; sub $0xc0,%rsp;
+    // mov %rdi,%rbx; mov (%rsi),%rax; mov 0x8(%rsi),%rdi; lea 0xf(%rsp),%rsi;
+    // lea 0x78(%rsp),%rdx; lea 0x30(%rsp),%rcx; call *0x30(%rax); test %al,%al;
+    // je; lea 0x78(%rsp),%rsi; mov $0x9,%ecx; mov %rbx,%rdi; rep movsq.
+    let code: List<u8> = [
+        0x53, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00, 0x48, 0x89, 0xFB, 0x48, 0x8B, 0x06,
+        0x48, 0x8B, 0x7E, 0x08, 0x48, 0x8D, 0x74, 0x24, 0x0F, 0x48, 0x8D, 0x54, 0x24, 0x78,
+        0x48, 0x8D, 0x4C, 0x24, 0x30, 0xFF, 0x50, 0x30, 0x84, 0xC0, 0x74, 0x1C, 0x48, 0x8D,
+        0x74, 0x24, 0x78, 0xB9, 0x09, 0x00, 0x00, 0x00, 0x48, 0x89, 0xDF, 0xF3, 0x48, 0xA5,
+        0x48, 0x89, 0xD8, 0x48, 0x81, 0xC4, 0xC0, 0x00, 0x00, 0x00, 0x5B, 0xC3,
+    ]
+    let shape = wrapper_shape(code)
+    assert(shape.0 == 0x30)
+    assert(shape.1 == 9)
+}
+
+@test
+fn register_return_has_no_result_size() {
+    // push %rbx; mov (%rsi),%rax; mov 0x8(%rsi),%rdi; call *0x1a8(%rax); pop %rbx; ret
+    let code: List<u8> = [0x53, 0x48, 0x8B, 0x06, 0x48, 0x8B, 0x7E, 0x08, 0xFF, 0x90, 0xA8, 0x01, 0x00, 0x00, 0x5B, 0xC3]
+    let shape = wrapper_shape(code)
+    assert(shape.0 == 0x1A8)
+    assert(shape.1 == 0)
+}
+
+@test
+fn video_methods_have_no_repeats() {
+    let all = video_methods()
+    for i in 0..all.len() {
+        for j in (i + 1)..all.len() {
+            assert(all[i] != all[j])
+        }
+    }
+}

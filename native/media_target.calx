@@ -1,0 +1,485 @@
+module native.media_target
+
+// What a context menu was opened on: the image, attachment or embed, and the
+// link. Phoenix's message menu gets an input struct with an optional pointer
+// to the media under the pointer and an optional link (offsets from the plan's
+// [media] table, found by native/media_locate.calx). The media struct's own
+// layout changes between builds, so its fields are found by what they hold:
+// strings by their text, sizes by their shape. Every read goes through
+// `safe_read`, so a wrong offset gives nothing instead of a crash.
+
+import std.json.{Json}
+import std.toml.{Toml}
+
+extern "C" {
+    fn getpid() -> i32
+    fn process_vm_readv(pid: i32, local: u64, liovcnt: u64, remote: u64, riovcnt: u64, flags: u64) -> i64
+}
+
+/// Where the message menu's input keeps the media pointer and the link.
+pub struct MediaOffsets {
+    pub media: u64
+    pub link: u64
+}
+
+/// One menu point the click reaches, with its context JSON.
+pub struct MenuTarget {
+    /// `menu.image`, `menu.attachment` or `menu.link`.
+    pub point: String
+    pub context: String
+}
+
+/// An image, attachment or embed image as Phoenix has it.
+pub struct Media {
+    /// `attachment` or `embed`.
+    pub kind: String
+    /// Phoenix's id for it: `attachment:<id>` or `embed:<n>:<m>`.
+    pub id: String
+    /// The attachment's id, or 0 for embeds.
+    pub attachment_id: u64
+    /// The file itself: the CDN URL of an attachment, the source of an embed image.
+    pub url: String
+    /// Discord's media proxy URL for it.
+    pub proxy_url: String
+    /// Every URL Phoenix keeps for it, thumbnails and sized versions too.
+    pub urls: List<String>
+    pub filename: String
+    pub description: String
+    pub content_type: String
+    pub width: u32
+    pub height: u32
+    /// Bytes, or 0 when Phoenix doesn't know.
+    pub size: u64
+}
+
+/// The media struct is read this far. Its strings end before 0x180 and its
+/// sizes before 0x300 in builds seen so far.
+const MEDIA_BYTES: usize = 0x300
+const STRING_END: usize = 0x2c0
+const TEXT_MAX: u64 = 8192
+
+/// The plan's `[media]` offsets, or none when the section or a key is missing.
+pub fn read_media_offsets(plan: Toml) -> MediaOffsets? {
+    let t = plan.get("media") else return none
+    let media = t.get("menu_media") else return none
+    let link = t.get("menu_link") else return none
+    let m = u64.wrap(media.as_i64() ?? 0)
+    let l = u64.wrap(link.as_i64() ?? 0)
+    if m == 0 or l == 0 {
+        return none
+    }
+    return some(MediaOffsets { media: m, link: l })
+}
+
+/// `n` bytes at `addr`, or none when any of them can't be read.
+pub fn safe_read(addr: u64, n: usize) -> List<u8>? {
+    if addr < 0x10000 or addr >= 0x800000000000 or n == 0 {
+        return none
+    }
+    var out: List<u8> = [0u8; n]
+    var local: List<u64> = [0, u64(n)]
+    let remote: List<u64> = [addr, u64(n)]
+    unsafe {
+        local[0] = u64(out.as_mut_ptr().addr())
+        let got = process_vm_readv(getpid(), u64(local.as_ptr().addr()), 1, u64(remote.as_ptr().addr()), 1, 0)
+        if got != i64.wrap(n) {
+            return none
+        }
+    }
+    return some(out)
+}
+
+fn word(b: List<u8>, at: usize) -> u64 {
+    var v: u64 = 0
+    for k in 0usize..8 {
+        v |= u64(b[at + k]) << (u64(k) * 8)
+    }
+    return v
+}
+
+/// The text of `len` bytes at `ptr` when it's UTF-8 without control characters.
+fn text_at(ptr: u64, len: u64) -> String? {
+    if len == 0 or len > TEXT_MAX {
+        return none
+    }
+    let b = safe_read(ptr, usize.wrap(len)) else return none
+    for c in b {
+        if c < 0x20 or c == 0x7f {
+            return none
+        }
+    }
+    return String.from_utf8(b)
+}
+
+/// The text of a Rust `String` (capacity, pointer, length) at word `at` of `b`.
+fn string_in(b: List<u8>, at: usize) -> String? {
+    if at + 24 > b.len() {
+        return none
+    }
+    let cap = word(b, at)
+    let ptr = word(b, at + 8)
+    let len = word(b, at + 16)
+    if len == 0 or len > cap or cap > (1u64 << 40) {
+        return none
+    }
+    return text_at(ptr, len)
+}
+
+fn is_url(t: String) -> bool {
+    return t.starts_with("https://") or t.starts_with("http://")
+}
+
+fn host_of(url: String) -> String {
+    let start = (url.find("://") ?? 0) + 3
+    let rest = url[start..].copy()
+    let end = rest.find("/") ?? rest.len()
+    return rest[..end].copy()
+}
+
+fn is_proxy(url: String) -> bool {
+    return host_of(url).ends_with(".discordapp.net")
+}
+
+fn is_cdn(url: String) -> bool {
+    let host = host_of(url)
+    return host == "cdn.discordapp.com" or host == "cdn.discord.com"
+}
+
+/// A sized or reformatted copy, which Discord's proxy makes from query arguments.
+fn is_variant(url: String) -> bool {
+    return url.contains("width=") or url.contains("format=")
+}
+
+/// `type/subtype`, as a content type is written.
+fn is_content_type(t: String) -> bool {
+    let slash = t.find("/") else return false
+    if slash == 0 or slash + 1 >= t.len() or t.contains(" ") or t.len() > 128 {
+        return false
+    }
+    let top = t[..slash].copy()
+    return ["image", "video", "audio", "application", "text", "font", "model", "multipart"].any(|k| top == k)
+}
+
+/// Phoenix's own id: `attachment:<n>`, `embed:<n>:<m>` and the like.
+fn is_media_id(t: String) -> bool {
+    let colon = t.find(":") else return false
+    if colon == 0 or t.contains("/") or t.contains(" ") {
+        return false
+    }
+    for k in 0..colon {
+        let c = t.byte_at(k)
+        if c < 0x61 or c > 0x7a {
+            return false
+        }
+    }
+    return true
+}
+
+/// The description Phoenix writes under media: `2160x2880 (2 MB)`.
+fn is_dimensions(t: String) -> bool {
+    let x = t.find("x") else return false
+    if x == 0 {
+        return false
+    }
+    for k in 0..x {
+        let c = t.byte_at(k)
+        if c < 0x30 or c > 0x39 {
+            return false
+        }
+    }
+    return true
+}
+
+fn last_segment(url: String) -> String {
+    let end = url.find("?") ?? url.len()
+    let path = url[..end].copy()
+    let slash = path.find_last("/") else return String("")
+    return path[slash + 1..].copy()
+}
+
+/// The media at `addr`, or none when it doesn't look like Phoenix's media.
+pub fn read_media(addr: u64) -> Media? {
+    let b = safe_read(addr, MEDIA_BYTES) else return none
+    var id = String("")
+    var urls: List<String> = []
+    var others: List<String> = []
+    var description = String("")
+    var content_type = String("")
+    var at: usize = 0
+    while at + 24 <= STRING_END {
+        let t = string_in(b, at) else {
+            at += 8
+            continue
+        }
+        if id.is_empty() and is_media_id(t) {
+            id = t
+        } else if is_url(t) {
+            if not urls.contains(t) {
+                urls.push(t)
+            }
+        } else if content_type.is_empty() and is_content_type(t) {
+            content_type = t
+        } else if description.is_empty() and is_dimensions(t) {
+            description = t
+        } else if not t.contains("\"") {
+            others.push(t)
+        }
+        at += 24
+    }
+    if id.is_empty() or urls.is_empty() {
+        return none
+    }
+    let colon = id.find(":") ?? 0
+    let kind = id[..colon].copy()
+    let attachment_id = if kind == "attachment" { u64.parse(id[colon + 1..]) ?? 0 } else { 0 }
+    var proxy = String("")
+    for u in urls {
+        if is_proxy(u) and not is_variant(u) {
+            proxy = u.copy()
+            break
+        }
+    }
+    if proxy.is_empty() {
+        for u in urls {
+            if is_proxy(u) {
+                proxy = u.copy()
+                break
+            }
+        }
+    }
+    var url = String("")
+    for u in urls {
+        let wanted = if kind == "attachment" { is_cdn(u) } else { not is_proxy(u) and not is_cdn(u) }
+        if wanted and not is_variant(u) {
+            url = u.copy()
+            break
+        }
+    }
+    if url.is_empty() {
+        for u in urls {
+            if is_cdn(u) and not is_variant(u) {
+                url = u.copy()
+                break
+            }
+        }
+    }
+    if url.is_empty() {
+        url = if proxy.is_empty() { urls[0].copy() } else { proxy.copy() }
+    }
+    if proxy.is_empty() {
+        proxy = url.copy()
+    }
+    // The URL ends with the file's name, as Discord stores it; prefer the
+    // string that matches it over whatever else the struct holds.
+    var filename = String("")
+    if kind == "attachment" {
+        let tail = last_segment(url)
+        for o in others {
+            if o == tail {
+                filename = o.copy()
+            }
+        }
+        if filename.is_empty() and not others.is_empty() {
+            filename = others[0].copy()
+        }
+    }
+    let dims = dimensions(b)
+    // An Option<u64> at the start holds the size of an attachment.
+    let size = if word(b, 0) == 1 and word(b, 8) < (1u64 << 40) { word(b, 8) } else { 0 }
+    return some(Media {
+        kind: kind,
+        id: id,
+        attachment_id: attachment_id,
+        url: url,
+        proxy_url: proxy,
+        urls: urls,
+        filename: filename,
+        description: description,
+        content_type: content_type,
+        width: dims.0,
+        height: dims.1,
+        size: size,
+    })
+}
+
+/// Width and height: the first two Option<u32> in a row that are both some.
+fn dimensions(b: List<u8>) -> (u32, u32) {
+    var at: usize = 0
+    while at + 16 <= b.len() {
+        let w = word(b, at)
+        let h = word(b, at + 8)
+        if (w & 0xffffffff) == 1 and (h & 0xffffffff) == 1 {
+            let wv = w >> 32
+            let hv = h >> 32
+            if wv > 0 and wv <= 65535 and hv > 0 and hv <= 65535 {
+                return (u32.wrap(wv), u32.wrap(hv))
+            }
+        }
+        at += 8
+    }
+    return (0, 0)
+}
+
+/// Whether Discord treats it as an image: by content type, or by the file
+/// name for embeds that have none.
+pub fn is_image(m: Media) -> bool {
+    if not m.content_type.is_empty() {
+        return m.content_type.starts_with("image/")
+    }
+    if m.kind == "attachment" {
+        let name = m.filename.to_lower_root()
+        return [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"].any(|e| name.ends_with(e))
+    }
+    return true
+}
+
+/// The link at `at`: a word that's all ones when there's none, then the
+/// text's pointer and length.
+pub fn read_link(at: u64) -> String? {
+    let b = safe_read(at, 24) else return none
+    if word(b, 0) == 0xffffffffffffffff {
+        return none
+    }
+    let t = text_at(word(b, 8), word(b, 16)) else return none
+    if not t.contains("://") {
+        return none
+    }
+    return some(t)
+}
+
+/// The media as a JSON object, with the ids of the message it's in.
+pub fn media_json(m: Media, message_id: u64, channel_id: u64) -> Json {
+    var o = LinkedMap<String, Json>()
+    o.insert("url", Json.Str(m.url.copy()))
+    o.insert("proxy_url", Json.Str(m.proxy_url.copy()))
+    o.insert("message_id", Json.Str("{message_id}"))
+    o.insert("channel_id", Json.Str("{channel_id}"))
+    o.insert("kind", Json.Str(m.kind.copy()))
+    o.insert("id", Json.Str(m.id.copy()))
+    if m.attachment_id != 0 {
+        o.insert("attachment_id", Json.Str("{m.attachment_id}"))
+    }
+    if not m.filename.is_empty() {
+        o.insert("filename", Json.Str(m.filename.copy()))
+    }
+    if not m.content_type.is_empty() {
+        o.insert("content_type", Json.Str(m.content_type.copy()))
+    }
+    if not m.description.is_empty() {
+        o.insert("description", Json.Str(m.description.copy()))
+    }
+    if m.width != 0 {
+        o.insert("width", Json.Int(i64(m.width)))
+        o.insert("height", Json.Int(i64(m.height)))
+    }
+    if m.size != 0 {
+        o.insert("size", Json.Int(i64.wrap(m.size)))
+    }
+    var list: List<Json> = []
+    for u in m.urls {
+        list.push(Json.Str(u.copy()))
+    }
+    o.insert("urls", Json.Array(list))
+    return Json.Object(o)
+}
+
+/// The menu points a message menu reaches, from its input struct at
+/// `input`: `menu.image` for images, `menu.attachment` for attachments (an
+/// image attachment reaches both) and `menu.link` for links. Plain reads
+/// only; an input that doesn't look right gives an empty list.
+pub fn menu_targets(input: u64, offsets: MediaOffsets, message_id: u64, channel_id: u64) -> List<MenuTarget> {
+    var out: List<MenuTarget> = []
+    if input == 0 {
+        return out
+    }
+    if let p = safe_read(input + offsets.media, 8) {
+        let addr = word(p, 0)
+        if addr != 0 {
+            if let m = read_media(addr) {
+                let context = "{media_json(m, message_id, channel_id)}"
+                if is_image(m) {
+                    out.push(MenuTarget { point: String("menu.image"), context: context.copy() })
+                }
+                if m.kind == "attachment" {
+                    out.push(MenuTarget { point: String("menu.attachment"), context: context })
+                }
+            }
+        }
+    }
+    if let link = read_link(input + offsets.link) {
+        var o = LinkedMap<String, Json>()
+        o.insert("url", Json.Str(link))
+        o.insert("message_id", Json.Str("{message_id}"))
+        o.insert("channel_id", Json.Str("{channel_id}"))
+        out.push(MenuTarget { point: String("menu.link"), context: "{Json.Object(o)}" })
+    }
+    return out
+}
+
+@test
+fn classifies_strings() {
+    assert(is_media_id("attachment:1100000000000000050"))
+    assert(is_media_id("embed:0:0"))
+    assert(not is_media_id("https://cdn.discordapp.com/a"))
+    assert(not is_media_id("IMG_6962.jpg"))
+    assert(is_content_type("image/jpeg"))
+    assert(not is_content_type("2160x2880 (2 MB)"))
+    assert(is_dimensions("2160x2880 (2 MB)"))
+    assert(not is_dimensions("x.png"))
+    assert(last_segment("https://cdn.discordapp.com/attachments/1/2/IMG_6962.jpg?ex=1&") == "IMG_6962.jpg")
+    assert(is_proxy("https://media.discordapp.net/attachments/1/2/a.jpg"))
+    assert(is_proxy("https://images-ext-1.discordapp.net/external/x"))
+    assert(is_cdn("https://cdn.discordapp.com/attachments/1/2/a.jpg"))
+    assert(is_variant("https://media.discordapp.net/a.jpg?format=webp&width=40"))
+}
+
+@test
+fn reads_phoenix_media() {
+    // Strings live in this test's memory; the struct holds their addresses.
+    let id = String("attachment:1100000000000000050")
+    let cdn = String("https://cdn.discordapp.com/attachments/1/1100000000000000050/IMG_6962.jpg?ex=1&is=2&hm=3&")
+    let proxy = String("https://media.discordapp.net/attachments/1/1100000000000000050/IMG_6962.jpg?ex=1&is=2&hm=3&")
+    let thumb = String("https://media.discordapp.net/attachments/1/1100000000000000050/IMG_6962.jpg?ex=1&format=webp&width=40&height=53")
+    let name = String("IMG_6962.jpg")
+    let desc = String("2160x2880 (2 MB)")
+    let ctype = String("image/jpeg")
+    var words: List<u64> = [0u64; MEDIA_BYTES / 8]
+    words[0] = 1
+    words[1] = 1090363
+    words[2] = 0
+    words[4] = 1100000000000000050
+    put_string(mut words, 0x28, id)
+    put_string(mut words, 0x40, thumb)
+    put_string(mut words, 0x58, cdn)
+    put_string(mut words, 0xd0, proxy)
+    put_string(mut words, 0x118, name)
+    put_string(mut words, 0x130, desc)
+    put_string(mut words, 0x148, ctype)
+    words[0xe8 / 8] = 0xffffffffffffffff
+    words[0x2d0 / 8] = (2160u64 << 32) | 1
+    words[0x2d8 / 8] = (2880u64 << 32) | 1
+    words[0x2e0 / 8] = (728u64 << 32) | 546
+    let addr = unsafe { u64(words.as_ptr().addr()) }
+    let m = read_media(addr) else panic("not read")
+    assert(m.kind == "attachment")
+    assert(m.attachment_id == 1100000000000000050)
+    assert(m.url == cdn)
+    assert(m.proxy_url == proxy)
+    assert(m.filename == "IMG_6962.jpg")
+    assert(m.content_type == "image/jpeg")
+    assert(m.description == "2160x2880 (2 MB)")
+    assert(m.width == 2160 and m.height == 2880)
+    assert(m.size == 1090363)
+    assert(is_image(m))
+    assert(m.urls.len() == 3)
+    if let _ = read_media(0) {
+        panic("read address 0")
+    }
+}
+
+/// Lays a Rust `String` for `s` into `words` at byte `at`, for the tests.
+fn put_string(words: mut List<u64>, at: usize, s: String) {
+    words[at / 8] = u64(s.len())
+    words[at / 8 + 1] = unsafe { u64(s.as_ptr().addr()) }
+    words[at / 8 + 2] = u64(s.len())
+}

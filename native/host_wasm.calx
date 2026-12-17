@@ -1,0 +1,117 @@
+module native.host_wasm
+
+// Calx's side of the in-process section of wasmtime_bridge.c (built with
+// CINDER_WASMTIME_DLOPEN into build/libcinder_wasm.a): one engine for every
+// plugin, and a module and a long-lived instance for each. Host imports
+// reach native/host.calx's `cinder_wasm_import`.
+
+@link("cinder_wasm")
+extern "C" {
+    fn cinder_wasm_version() -> i32
+    fn cinder_wasm_open(path: *const u8, len: usize) -> i32
+    fn cinder_wasm_engine() -> u64
+    fn cinder_wasm_tick(engine: u64)
+    fn cinder_wasm_compile(engine: u64, bytes: *const u8, len: usize, compiled: i32, status: *i32) -> u64
+    fn cinder_wasm_module_drop(code: u64)
+    fn cinder_wasm_instantiate(engine: u64, code: u64, memory_bytes: i64, ticks: u64, ctx: u64, status: *i32) -> u64
+    fn cinder_wasm_has(instance: u64, name: *const u8, len: usize) -> i32
+    fn cinder_wasm_call(instance: u64, name: *const u8, len: usize, params: *const u8, args: *const i64, nargs: usize, result: u8, ticks: u64, out: *i64) -> i32
+    fn cinder_wasm_drop(instance: u64)
+}
+
+/// How often the epoch ticks, so deadlines are counted in these.
+pub const TICK_MS: u64 = 5
+
+/// What `call` and `instantiate` give back, as the bridge counts them.
+pub const OK: i32 = 0
+pub const INVALID: i32 = 1
+pub const CANT_INSTANTIATE: i32 = 2
+/// No such export, or not the signature asked for.
+pub const MISSING: i32 = 3
+pub const TRAPPED: i32 = 5
+pub const CANT_CONFIGURE: i32 = 6
+pub const TIMED_OUT: i32 = 10
+pub const REFUSED: i32 = 11
+pub const NO_WASMTIME: i32 = 12
+
+/// A call's status and, when it's `OK`, its result.
+pub struct Outcome {
+    pub status: i32
+    pub value: i64
+}
+
+/// The bridge's interface version, raised with each change to its functions.
+pub const BRIDGE_VERSION: i32 = 3
+
+/// Opens libwasmtime at `path`, or with an empty `path` the one an installed
+/// Cinder keeps beside libcinder. Only the first call's path counts.
+pub fn open(path: String) -> bool {
+    // A bridge built from an older wasmtime_bridge.c has other signatures,
+    // and calling it would crash Discord.
+    if unsafe { cinder_wasm_version() } != BRIDGE_VERSION {
+        return false
+    }
+    return unsafe { cinder_wasm_open(path.as_ptr(), path.len()) } == 0
+}
+
+/// The engine every plugin shares, or 0 if Wasmtime isn't open.
+pub fn new_engine() -> u64 {
+    return unsafe { cinder_wasm_engine() }
+}
+
+/// Moves the engine's epoch on by one tick.
+pub fn tick(engine: u64) {
+    unsafe { cinder_wasm_tick(engine) }
+}
+
+/// The ticks that cover `ms`, rounded up, and at least one.
+pub fn ticks(ms: u64) -> u64 {
+    return (ms + TICK_MS - 1) / TICK_MS + 1
+}
+
+/// Compiles a module. Gives it, or why not.
+pub fn compile(engine: u64, bytes: List<u8>) -> u64 ! String {
+    var status: List<i32> = [0]
+    let code = unsafe { cinder_wasm_compile(engine, bytes.as_ptr(), bytes.len(), 0, status.as_mut_ptr()) }
+    if code == 0 {
+        fail if status[0] == NO_WASMTIME { "Wasmtime isn't loaded" } else { "not a valid WebAssembly module" }
+    }
+    return code
+}
+
+pub fn drop_module(code: u64) {
+    unsafe { cinder_wasm_module_drop(code) }
+}
+
+/// Instantiates `module` with at most `memory_mb` MiB of linear memory and
+/// its start function given `ms`. `ctx` goes to every host import. Gives
+/// the instance, or the bridge's status.
+pub fn instantiate(engine: u64, code: u64, memory_mb: i64, ms: u64, ctx: u64) -> u64 ! i32 {
+    var status: List<i32> = [0]
+    let instance = unsafe { cinder_wasm_instantiate(engine, code, memory_mb * 1024 * 1024, ticks(ms), ctx, status.as_mut_ptr()) }
+    if instance == 0 {
+        fail status[0]
+    }
+    return instance
+}
+
+/// Whether the instance exports a function `name`.
+pub fn has(instance: u64, name: String) -> bool {
+    return unsafe { cinder_wasm_has(instance, name.as_ptr(), name.len()) } != 0
+}
+
+/// Calls export `name` with `args`, whose kinds `params` gives (`i` for
+/// i32, `I` for i64), expecting an i32 result, within `ms` of the plugin's
+/// own time. Time spent inside host imports doesn't count.
+pub fn call(instance: u64, name: String, params: String, args: List<i64>, ms: u64) -> Outcome {
+    if params.len() != args.len() or args.len() > 8 {
+        return Outcome { status: MISSING, value: 0 }
+    }
+    var out: List<i64> = [0]
+    let status = unsafe { cinder_wasm_call(instance, name.as_ptr(), name.len(), params.as_ptr(), args.as_ptr(), args.len(), 105, ticks(ms), out.as_mut_ptr()) }
+    return Outcome { status: status, value: out[0] }
+}
+
+pub fn drop_instance(instance: u64) {
+    unsafe { cinder_wasm_drop(instance) }
+}

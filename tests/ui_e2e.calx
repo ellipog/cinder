@@ -1,0 +1,127 @@
+module tests.ui_e2e
+
+// The plugin UI's test plugin (examples/plugins/ui_mounts) end to end
+// outside Discord: the host runs it, and every mount point's contribution
+// and every handler's answer must read as docs/plugins/ui.md says. Run it
+// with `make test-ui`, which builds build/ui_mounts.wasm and gives it an
+// empty CINDER_CONFIG folder and CINDER_WASMTIME.
+
+import std.env.{variable}
+import std.fs
+import std.thread
+import native.bus
+import native.config.{config_dir}
+import native.host
+import native.ui_settings.{setting_change, settings_page_text}
+import native.ui_tree.{Kind, read_contribution, read_reply, read_value}
+import std.json.{Json}
+
+const PLUGIN: str = "ui_mounts"
+
+fn sleep_ms(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+/// Waits up to `ms` for the plugin's init to subscribe to `point`.
+fn subscribed(point: String, ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if bus.wants(point.copy()) {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+fn install() ! String {
+    let plugins = "{config_dir()}/plugins"
+    if let err(e) = fs.make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("examples/plugins/ui_mounts/manifest.toml", "{plugins}/{PLUGIN}.toml") {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("build/ui_mounts.wasm", "{plugins}/{PLUGIN}.wasm") {
+        fail "build/ui_mounts.wasm: {e}"
+    }
+}
+
+/// The one contribution at `point`, read.
+fn contribution(point: String, context: String) -> List<Kind> ! String {
+    let got = bus.contributions(point.copy(), context)
+    if got.len() != 1 or got[0].plugin != PLUGIN {
+        fail "{point}: {got.len()} contributions"
+    }
+    var kinds: List<Kind> = []
+    for n in try read_contribution(point.copy(), got[0].tree.copy()) {
+        kinds.push(n.kind)
+    }
+    return kinds
+}
+
+@test
+fn mounts_in_the_host() ! String {
+    if variable("CINDER_CONFIG") == none {
+        fail "run it with make test-ui, which sets CINDER_CONFIG"
+    }
+    try install()
+    // What start_ui offers inside Discord (native/ui_mount.calx).
+    assert(bus.offer("menu.*", "ui.mount") and bus.offer("ui.*", "ui.mount"))
+    let started = host.start(host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{config_dir()}/logs", persist: false, only: [String(PLUGIN)], dev: false })
+    if started.started != [String(PLUGIN)] {
+        fail "not started: {started.problems}"
+    }
+    assert(subscribed("ui.settings", 10000))
+
+    // One thing at every point.
+    let message = #"{"instance": "1", "message_id": "1", "channel_id": "2"}"#
+    assert((try contribution("menu.message", message)) == [Kind.MenuItem, Kind.MenuItem])
+    for point in ["menu.user", "menu.channel", "menu.server", "menu.image", "menu.link", "menu.attachment"] {
+        assert((try contribution(String(point), #"{"instance": "1"}"#)) == [Kind.MenuItem])
+    }
+    assert((try contribution("ui.composer_button", #"{"instance": "2", "channel_id": "2"}"#)) == [Kind.IconButton])
+    assert((try contribution("ui.message_accessory", message)) == [Kind.Row])
+    assert((try contribution("ui.message_toolbar", message)) == [Kind.IconButton])
+    assert((try contribution("ui.channel_header", #"{"instance": "2", "channel_id": "2"}"#)) == [Kind.IconButton])
+    assert((try contribution("ui.user_popout", #"{"instance": "3", "user_id": "3"}"#)) == [Kind.Column])
+    assert((try contribution("ui.member_list", #"{"instance": "2", "channel_id": "2"}"#)) == [Kind.Button])
+    assert((try contribution("ui.settings", #"{"instance": "ui_mounts", "plugin": "ui_mounts"}"#)) == [Kind.Button])
+
+    // A click answers with a toast; the image's names its file.
+    let image = bus.ui_event(PLUGIN, "image", #"{"point": "menu.image", "instance": "1", "context": {"filename": "a.png"}, "key": "0", "event": "click", "value": null}"#) ?? ""
+    let r = try read_reply("menu.image", image)
+    assert(not r.has_render and r.toast.contains("UI test: image a.png"))
+
+    // The record button and the accessory answer with a new tree.
+    let record = try read_reply("ui.composer_button", bus.ui_event(PLUGIN, "record", #"{"point": "ui.composer_button", "instance": "2", "context": {}, "key": "0", "event": "click", "value": null}"#) ?? "")
+    assert(record.has_render and record.render.len() == 1 and record.render[0].icon == "EndCall")
+    let count = try read_reply("ui.message_accessory", bus.ui_event(PLUGIN, "count", #"{"point": "ui.message_accessory", "instance": "1", "context": {}, "key": "0/1", "event": "click", "value": null}"#) ?? "")
+    assert(count.has_render and count.render[0].children[1].label == "Clicked 1")
+
+    // The checked item flips.
+    _ = bus.ui_event(PLUGIN, "checked", #"{"point": "menu.message", "instance": "1", "context": {}, "key": "1", "event": "click", "value": "true"}"#)
+    let again = bus.contributions("menu.message", message)
+    assert(again.len() == 1)
+    let items = try read_contribution("menu.message", again[0].tree.copy())
+    // 2 is checked, 1 unchecked (native/ui_tree.calx).
+    assert(items.len() == 2 and items[1].checked == 2)
+
+    // Its settings page: a part for each setting the manifest declares.
+    let args = String(#"{"plugin": "ui_mounts"}"#)
+    let page = settings_page_text(try bus.call("settings.schema", args.copy()), try bus.call("settings.get", args.copy()))
+    let nodes = try read_value("ui.settings", page)
+    assert(nodes.len() == 1 and nodes[0].children.len() == 8)
+    assert(nodes[0].children[1].path == "page/greet" and nodes[0].children[1].checked == 2)
+    // The volume stepper's + saves 55, and the page shows it after.
+    let plus = setting_change("set", "page/volume/value", Json.Float(55.0)) ?? (String(), Json.Null)
+    _ = try bus.call("settings.set", #"{"plugin": "ui_mounts", "key": "#{plus.0}", "value": #{plus.1}}"#)
+    let after = try read_value("ui.settings", settings_page_text(try bus.call("settings.schema", args.copy()), try bus.call("settings.get", args.copy())))
+    assert(after[0].children[4].children[1].number == 55.0)
+    // A list saves one item a line.
+    let words = setting_change("lines", "page/words/value", Json.Str("a\nb")) ?? (String(), Json.Null)
+    _ = try bus.call("settings.set", #"{"plugin": "ui_mounts", "key": "#{words.0}", "value": #{words.1}}"#)
+    assert((try bus.call("settings.get", #"{"plugin": "ui_mounts", "key": "words"}"#)) == #"["a","b"]"#)
+
+    host.stop(started)
+    bus.reset()
+}

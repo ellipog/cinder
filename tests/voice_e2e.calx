@@ -1,0 +1,343 @@
+module tests.voice_e2e
+
+// The Voice messages example end to end: examples/plugins/voice_messages,
+// built to build/voice_messages.wasm, runs in the plugin host as it does
+// inside Discord. The recorder hears a tone in real time and plays back
+// into a speaker that keeps what it's given, so no device opens. Sending
+// goes through media's real files.upload to a fake Discord on 127.0.0.1,
+// so nothing leaves the machine. The file Discord would get is checked
+// with ffprobe and ffmpeg. Run it with `make test-voice`, which gives it an
+// empty CINDER_CONFIG folder, CINDER_WASMTIME and a CINDER_DISCORD_API on
+// 127.0.0.1.
+
+import std.env.{variable}
+import std.fs
+import std.http.{Header, request}
+import std.http.server.{Response, Server}
+import std.json.{Json, parse}
+import std.process.{Command}
+import std.thread
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir}
+import native.host
+import native.media.{start_media}
+import native.voice.{start_voice_with}
+import native.voice_encode.{RATE, decode}
+import native.voice_record.{Devices, STATUS, request as recorder, stop_service}
+
+const PLUGIN: str = "voice_messages"
+const CHANNEL: str = "1100000000000000001"
+const OTHER: str = "1100000000000000009"
+
+extern "C" {
+    fn getpid() -> i32
+}
+
+/// The fake Discord's port, fixed per test process so `fake_api`, which
+/// can't be handed it, finds it too.
+fn port() -> u16 {
+    return u16.wrap(40000 + unsafe { getpid() } % 20000)
+}
+
+fn text_of(j: Json, key: String) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? ""
+}
+
+fn json_of(text: String) -> Json {
+    return match parse(text) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn record_line(file: String, line: String) -> Reply {
+    if let err(e) = fs.append_text("{config_dir()}/{file}", "{line}\n") {
+        return Reply.Failed("{e}")
+    }
+    return Reply.Done("\{\}")
+}
+
+/// ui.update and ui.toast as the test sees them: each call's JSON, a line
+/// each.
+fn ui_update(c: Call) -> Reply {
+    return record_line("updates", c.json.copy())
+}
+
+fn ui_toast(c: Call) -> Reply {
+    return record_line("toasts", c.json.copy())
+}
+
+/// `discord.request` as the network area gives it, but to the fake Discord.
+fn fake_api(c: Call) -> Reply {
+    let req = json_of(c.json.copy())
+    let method = text_of(req, "method")
+    let url = "http://127.0.0.1:{port()}/api/v9{text_of(req, "path")}"
+    let body = "{req.get("json") ?? Json.Null}"
+    var r = request(method, url, [Header { name: "Content-Type", value: "application/json" }], body.to_bytes(), 10000, 1048576)
+    return match r.wait() {
+        ok(resp) => Reply.Done("\{\"status\":{resp.status},\"headers\":\{\},\"json\":{String.from_utf8(resp.body) ?? String("null")}\}"),
+        err(e) => Reply.Failed("{e}"),
+    }
+}
+
+/// A Discord that can't be reached.
+fn offline_api(_c: Call) -> Reply {
+    return Reply.Failed("offline")
+}
+
+fn options() -> host.Options {
+    return host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{config_dir()}/logs", persist: false, only: [PLUGIN], dev: false }
+}
+
+fn sleep_ms(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+/// Waits up to `ms` for the plugin's init to subscribe.
+fn subscribed(ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if bus.wants("ui.composer_button") and bus.wants("voice.recording") {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+/// Buttons as `icon|label|handler`, from a list of nodes.
+fn buttons(tree: Json) -> List<String> {
+    var out: List<String> = []
+    if let Json.Array(items) = tree {
+        for n in items {
+            out.push("{text_of(n, "icon")}|{text_of(n, "label")}|{text_of(n, "on_click")}")
+        }
+    }
+    return out
+}
+
+/// The buttons the plugin gives `channel`'s message box.
+fn composer(channel: String) -> List<String> {
+    let all = bus.contributions("ui.composer_button", "\{\"instance\":\"{channel}\",\"channel_id\":\"{channel}\"\}")
+    if all.len() != 1 or all[0].plugin != PLUGIN {
+        return []
+    }
+    return buttons(json_of(all[0].tree.copy()))
+}
+
+/// Clicks a button in `channel`'s message box, and gives the plugin's answer.
+fn click(channel: String, handler: String) -> Json {
+    let event = "\{\"point\":\"ui.composer_button\",\"instance\":\"{channel}\",\"context\":\{\"instance\":\"{channel}\",\"channel_id\":\"{channel}\"\},\"key\":\"0\",\"event\":\"click\",\"value\":null\}"
+    return json_of(bus.ui_event(PLUGIN, handler, event) ?? String())
+}
+
+fn lines(file: String) -> List<String> {
+    return match fs.read_text("{config_dir()}/{file}") {
+        ok(some(t)) => t.lines(),
+        _ => [],
+    }
+}
+
+/// Waits up to `ms` for a `ui.update` of `channel` with exactly `want`.
+fn updated_to(channel: String, want: List<String>, ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        for l in lines("updates") {
+            let j = json_of(l)
+            if text_of(j, "instance") == channel and text_of(j, "point") == "ui.composer_button" and buttons(j.get("tree") ?? Json.Null) == want {
+                return true
+            }
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+/// Waits up to `ms` for the `n`th toast, and gives its text.
+fn nth_toast(n: usize, ms: u64) -> String {
+    for _ in 0..ms / 10 {
+        let all = lines("toasts")
+        if all.len() >= n {
+            return text_of(json_of(all[n - 1].copy()), "text")
+        }
+        sleep_ms(10)
+    }
+    return String()
+}
+
+/// Answers like Discord and its file store until the message is posted,
+/// or `ms` passes. Gives each request, and keeps the uploaded file.
+fn serve(server: mut Server, ms: u64) -> List<String> {
+    var log: List<String> = []
+    for _ in 0..ms / 10 {
+        let req = server.next(10) else continue
+        log.push("{req.method} {req.path} {req.body.len()} {if req.path == "/upload/0" { String() } else { req.text() ?? String() }}")
+        var posted = false
+        let res = if req.path.ends_with("/attachments") {
+            Response.json(#"{"attachments":[{"id":0,"upload_url":"http://127.0.0.1:#{port()}/upload/0","upload_filename":"up/0/voice-message.ogg"}]}"#)
+        } else if req.path == "/upload/0" {
+            if let err(e) = fs.write("{config_dir()}/sent.ogg", req.body.copy()) {
+                log.push("couldn't keep the upload: {e}")
+            }
+            Response.text(String())
+        } else if req.path.ends_with("/messages") {
+            posted = true
+            Response.json("\{\"id\":\"999\",\"channel_id\":\"{CHANNEL}\",\"attachments\":[\{\"id\":\"555\",\"url\":\"https://cdn.discordapp.com/attachments/{CHANNEL}/555/voice-message.ogg\",\"filename\":\"voice-message.ogg\"\}]\}")
+        } else {
+            Response.error(404)
+        }
+        server.respond(req, res)
+        if posted {
+            return log
+        }
+    }
+    return log
+}
+
+fn install() ! String {
+    let plugins = "{config_dir()}/plugins"
+    if let err(e) = fs.make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("examples/plugins/voice_messages/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("build/voice_messages.wasm", "{plugins}/{PLUGIN}.wasm") {
+        fail "build/voice_messages.wasm: {e}"
+    }
+}
+
+/// Checks the file Discord got with ffprobe and ffmpeg, and decodes it.
+/// Gives its length in seconds.
+fn check_ogg(path: String) -> f64 ! String {
+    let probe = match Command.new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name,sample_rate,channels:format=format_name,duration", "-of", "default=noprint_wrappers=1", path.copy()]).output() {
+        ok(o) => o,
+        err(e) => fail "ffprobe: {e}",
+    }
+    let text = probe.text()
+    if not text.contains("codec_name=opus") or not text.contains("sample_rate=48000") or not text.contains("channels=1") or not text.contains("format_name=ogg") {
+        fail "ffprobe doesn't see a mono 48 kHz Ogg Opus file: {text}"
+    }
+    let decoded = match Command.new("ffmpeg").args(["-v", "error", "-i", path.copy(), "-f", "null", "-"]).output() {
+        ok(o) => o,
+        err(e) => fail "ffmpeg: {e}",
+    }
+    if not decoded.status.success() or decoded.stderr.len() > 0 {
+        fail "ffmpeg can't decode it: {decoded.error_text()}"
+    }
+    let bytes = match fs.read(path) {
+        ok(b) => b,
+        err(e) => fail "{e}",
+    }
+    let (pcm, secs) = try decode(bytes)
+    if pcm.len() != usize.wrap(i64.round(secs * f64(RATE))) {
+        fail "it decodes to {pcm.len()} samples for {secs} s"
+    }
+    return secs
+}
+
+const RECORD: str = "Microphone|Record a voice message|record"
+
+@test
+fn records_plays_back_and_sends() ! String {
+    // CINDER_DISCORD_API on 127.0.0.1 lets media's put_file reach the fake.
+    if variable("CINDER_CONFIG") == none or variable("CINDER_DISCORD_API") == none {
+        fail "run it with make test-voice, which sets CINDER_CONFIG and CINDER_DISCORD_API"
+    }
+    try install()
+    var server = match Server.listen(port()) {
+        ok(s) => s,
+        err(e) => fail "{e}",
+    }
+    // What ui's start offers and provides, network's discord.request to the
+    // fake Discord, then media's and voice's own starts.
+    assert(bus.offer("ui.composer_button", "ui.mount"))
+    assert(bus.provide("ui.update", "ui.mount", ui_update))
+    assert(bus.provide("ui.toast", "ui.toast", ui_toast))
+    assert(bus.provide("discord.request", "", fake_api))
+    start_media()
+    start_voice_with(Devices.FakeLive)
+
+    let h = host.start(options())
+    assert(h.started == [PLUGIN] and h.problems.is_empty())
+    assert(subscribed(10000))
+
+    // Every message box has the record button.
+    assert(composer(CHANNEL) == [RECORD])
+    assert(composer(OTHER) == [RECORD])
+
+    // Recording: cancel, and stop with the time so far, which counts up.
+    let started = click(CHANNEL, "record")
+    assert(buttons(started.get("render") ?? Json.Null) == ["EndCall|Cancel recording|cancel", "Microphone|Stop recording (0:00)|stop"])
+    assert(updated_to(CHANNEL, ["EndCall|Cancel recording|cancel", "Microphone|Stop recording (0:01)|stop"], 3000))
+    assert(composer(CHANNEL)[1] == "Microphone|Stop recording (0:01)|stop")
+    // Only that channel shows it, and another can't start a second one.
+    assert(composer(OTHER) == [RECORD])
+    let refused = click(OTHER, "record")
+    assert(text_of(refused.get("toast") ?? Json.Null, "text") == "Finish the voice message in the other channel first")
+    assert(updated_to(CHANNEL, ["EndCall|Cancel recording|cancel", "Microphone|Stop recording (0:02)|stop"], 3000))
+
+    // Stopped: delete, play back and send, with the clip's length.
+    let stopped = click(CHANNEL, "stop")
+    let recorded = buttons(stopped.get("render") ?? Json.Null)
+    assert(recorded.len() == 3)
+    assert(recorded[0] == "EndCall|Delete voice message|discard")
+    assert(recorded[1] == "Headphones|Play it back (0:02)|play")
+    assert(recorded[2] == "Waveform|Send voice message (0:02)|send")
+
+    // Playing it back, then the buttons come back when it's played.
+    let playing = click(CHANNEL, "play")
+    assert(buttons(playing.get("render") ?? Json.Null)[1] == "Headphones|Stop playing|play_stop")
+    assert(updated_to(CHANNEL, recorded.copy(), 5000))
+
+    // Sending: the fake Discord gets the voice message.
+    let sending = click(CHANNEL, "send")
+    assert(buttons(sending.get("render") ?? Json.Null) == ["Waveform|Sending voice message|wait"])
+    let log = serve(mut server, 20000)
+    assert(log.len() == 3)
+    assert(log[0].starts_with("POST /api/v9/channels/{CHANNEL}/attachments "))
+    assert(log[0].contains(#""filename":"voice-message.ogg""#))
+    assert(log[1].starts_with("PUT /upload/0 "))
+    assert(log[2].starts_with("POST /api/v9/channels/{CHANNEL}/messages "))
+    let message = json_of(log[2][log[2].find("\{") ?? 0..].copy())
+    assert((message.get("flags") ?? Json.Null).as_u64() == some(8192))
+    assert(text_of(message, "content") == "")
+    let sent = message.get("attachments") ?? Json.Null
+    let file = sent.at(0) ?? Json.Null
+    assert(text_of(file, "filename") == "voice-message.ogg")
+    assert(text_of(file, "uploaded_filename") == "up/0/voice-message.ogg")
+    assert(not text_of(file, "waveform").is_empty())
+    let duration = (file.get("duration_secs") ?? Json.Null).as_f64() ?? 0.0
+    assert(duration >= 2.0 and duration < 3.0)
+    let secs = try check_ogg("{config_dir()}/sent.ogg")
+    assert(secs == duration)
+    // Then the record button is back, and the clip is gone.
+    assert(updated_to(CHANNEL, [RECORD], 5000))
+    assert(lines("toasts").is_empty())
+
+    // A send that fails keeps the clip and says why.
+    _ = click(CHANNEL, "record")
+    sleep_ms(1100)
+    _ = click(CHANNEL, "stop")
+    assert(bus.provide("discord.request", "", offline_api))
+    _ = click(CHANNEL, "send")
+    assert(nth_toast(1, 10000).starts_with("Couldn't send the voice message: upload failed: "))
+    assert(updated_to(CHANNEL, ["EndCall|Delete voice message|discard", "Headphones|Play it back (0:01)|play", "Waveform|Send voice message (0:01)|send"], 5000))
+    let deleted = click(CHANNEL, "discard")
+    assert(buttons(deleted.get("render") ?? Json.Null) == [RECORD])
+
+    // Cancelling drops the recording.
+    _ = click(CHANNEL, "record")
+    let cancelled = click(CHANNEL, "cancel")
+    assert(buttons(cancelled.get("render") ?? Json.Null) == [RECORD])
+
+    // A plugin turned off while recording doesn't leave the microphone on.
+    _ = click(CHANNEL, "record")
+    host.stop(h)
+    sleep_ms(1500)
+    let left = json_of(recorder(STATUS, String(), String()).json)
+    assert(text_of(left, "state") == "idle" and text_of(left, "plugin") == "")
+    assert((left.get("has_clip") ?? Json.Null).as_bool() == some(false))
+
+    stop_service()
+    bus.reset()
+}

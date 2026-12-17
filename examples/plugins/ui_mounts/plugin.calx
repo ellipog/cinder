@@ -1,0 +1,135 @@
+module examples.plugins.ui_mounts.plugin
+
+// The plugin UI's test plugin (docs/plugins/ui.md, tests/ui_e2e.calx): one
+// thing at every mount point. Each click shows a toast saying what was
+// clicked. The record button, the checked menu item and the accessory's
+// counter keep state, so they also show a reply's `render` redrawing one
+// instance. Build it from the repository root with
+// `calx build --target wasm32 -o ui_mounts.wasm examples/plugins/ui_mounts/plugin.calx`.
+
+import std.json.{Json}
+import sdk.{KEEP, Node, answer_ui, button, column, contribute, contribute_all, event, icon_button, info, menu_item, object, render, row, set_state, state, subscribe, text, text_of, ui_event, warn}
+
+const POINTS: [str; 14] = [
+    "menu.message",
+    "menu.user",
+    "menu.channel",
+    "menu.server",
+    "menu.image",
+    "menu.link",
+    "menu.attachment",
+    "ui.composer_button",
+    "ui.message_accessory",
+    "ui.message_toolbar",
+    "ui.channel_header",
+    "ui.user_popout",
+    "ui.member_list",
+    "ui.settings",
+]
+
+// State slots the host keeps for us.
+const CHECKED: i32 = 0
+const RECORDING: i32 = 1
+const CLICKS: i32 = 2
+
+fn record_button() -> Node {
+    if state(RECORDING) != 0 {
+        return icon_button("EndCall", "UI test: stop recording", "record")
+    }
+    return icon_button("Microphone", "UI test: record", "record")
+}
+
+fn accessory() -> Node {
+    return row([
+        text("UI test: accessory").size("sm").color("text-muted"),
+        button("Clicked {state(CLICKS)}", "count").variant("secondary").size("sm"),
+    ]).gap(8).align("center")
+}
+
+/// What a click on `handler` says, with the file name when the item was on
+/// an image or attachment.
+fn toast(handler: String, context: Json) -> Json {
+    let file = text_of(context, "filename")
+    let line = if file.is_empty() { "UI test: {handler}" } else { "UI test: {handler} {file}" }
+    return object([("text", Json.Str(line)), ("kind", Json.Str("success"))])
+}
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    for p in POINTS {
+        if let err(why) = subscribe(String(p)) {
+            warn("not subscribed to {p}: {why}")
+        }
+    }
+    info("subscribed to every UI point")
+    return 0
+}
+
+/// Contribution requests: the event's name is the point.
+@export_c("cinder_filter")
+fn on_filter(point_len: i32, context_len: i32) -> i32 {
+    let point = event(point_len, context_len).name
+    if point == "menu.message" {
+        return contribute_all([
+            menu_item("UI test: message", "message").icon("Copy"),
+            menu_item("UI test: checked", "checked").with("checked", Json.Bool(state(CHECKED) != 0)),
+        ])
+    }
+    if point == "menu.user" {
+        return contribute(menu_item("UI test: user", "user"))
+    }
+    if point == "menu.channel" {
+        return contribute(menu_item("UI test: channel", "channel"))
+    }
+    if point == "menu.server" {
+        return contribute(menu_item("UI test: server", "server"))
+    }
+    if point == "menu.image" {
+        return contribute(menu_item("UI test: image", "image").icon("Image"))
+    }
+    if point == "menu.link" {
+        return contribute(menu_item("UI test: link", "link").icon("Link"))
+    }
+    if point == "menu.attachment" {
+        return contribute(menu_item("UI test: attachment", "attachment").icon("Download"))
+    }
+    if point == "ui.composer_button" {
+        return contribute(record_button())
+    }
+    if point == "ui.message_accessory" {
+        return contribute(accessory())
+    }
+    if point == "ui.message_toolbar" {
+        return contribute(icon_button("Star", "UI test: toolbar", "toolbar"))
+    }
+    if point == "ui.channel_header" {
+        return contribute(icon_button("Star", "UI test: header", "header"))
+    }
+    if point == "ui.user_popout" {
+        return contribute(column([text("UI test: popout").weight("semibold"), button("Say hi", "popout").size("sm")]).gap(4))
+    }
+    if point == "ui.member_list" {
+        return contribute(button("UI test: member list", "members").variant("secondary").size("sm"))
+    }
+    if point == "ui.settings" {
+        return contribute(button("UI test: settings button", "settings").variant("secondary"))
+    }
+    return KEEP
+}
+
+@export_c("cinder_ui")
+fn on_ui(handler_len: i32, event_len: i32) -> i32 {
+    let e = ui_event(handler_len, event_len)
+    if e.handler == "checked" {
+        set_state(CHECKED, if state(CHECKED) != 0 { 0 } else { 1 })
+    }
+    if e.handler == "record" {
+        set_state(RECORDING, if state(RECORDING) != 0 { 0 } else { 1 })
+        return answer_ui([("render", record_button().json()), ("toast", toast(e.handler, e.context))])
+    }
+    if e.handler == "count" {
+        set_state(CLICKS, state(CLICKS) + 1)
+        return render(accessory())
+    }
+    return answer_ui([("toast", toast(e.handler, e.context))])
+}

@@ -1,0 +1,1072 @@
+module native.ui_tree
+
+import std.json.{Json, parse}
+
+/// What a node draws. The names in `KIND_NAMES` are the JSON `type`s.
+pub enum Kind: u8 {
+    Row
+    Column
+    Spacer
+    Text
+    Heading
+    Button
+    IconButton
+    Switch
+    Checkbox
+    RadioGroup
+    TextInput
+    TextArea
+    Select
+    Slider
+    Tabs
+    Image
+    Avatar
+    Icon
+    Divider
+    Tooltip
+    Popover
+    Progress
+    Spinner
+    MenuItem
+    MenuSeparator
+}
+
+const KIND_NAMES: [str; 25] = ["row", "column", "spacer", "text", "heading", "button", "icon_button", "switch", "checkbox", "radio_group", "text_input", "text_area", "select", "slider", "tabs", "image", "avatar", "icon", "divider", "tooltip", "popover", "progress", "spinner", "menu_item", "menu_separator"]
+
+pub fn kind_name(k: Kind) -> str {
+    return KIND_NAMES[usize(u8(k))]
+}
+
+fn kind_of(name: String) -> Kind? {
+    for (i, n) in KIND_NAMES.enumerate() {
+        if n == name {
+            return Kind.try_from(u8.wrap(i))
+        }
+    }
+    return none
+}
+
+/// A length: `auto`, pixels at 100% zoom, or a share of the parent.
+pub const AUTO: u8 = 0
+pub const PX: u8 = 1
+pub const PERCENT: u8 = 2
+
+pub struct Len {
+    pub kind: u8
+    pub v: f32
+}
+
+pub const LEN_AUTO: Len = Len { kind: AUTO, v: 0.0 }
+
+pub struct Edges {
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+    pub left: f32
+}
+
+pub const NO_EDGES: Edges = Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+
+/// A color: none, one of Discord's tokens, or RGBA.
+pub const NO_COLOR: u8 = 0
+pub const TOKEN: u8 = 1
+pub const RGBA: u8 = 2
+
+pub struct Paint {
+    pub kind: u8
+    pub token: String
+    pub rgba: u32
+}
+
+pub fn no_paint() -> Paint {
+    return Paint { kind: NO_COLOR, token: String(), rgba: 0 }
+}
+
+/// Alignment and placement values, in the order the docs list them.
+pub const START: u8 = 0
+pub const CENTER: u8 = 1
+pub const END: u8 = 2
+pub const STRETCH: u8 = 3
+pub const BASELINE: u8 = 4
+pub const BETWEEN: u8 = 5
+pub const AROUND: u8 = 6
+pub const EVENLY: u8 = 7
+
+/// Scroll axes.
+pub const SCROLL_NONE: u8 = 0
+pub const SCROLL_X: u8 = 1
+pub const SCROLL_Y: u8 = 2
+pub const SCROLL_BOTH: u8 = 3
+
+/// Discord's button variants, in the order of its enum.
+pub const VARIANT_NAMES: [str; 8] = ["primary", "secondary", "critical", "critical-secondary", "active", "overlay", "overlay-secondary", "expressive"]
+/// Button sizes, in the order of Discord's enum.
+pub const SIZE_NAMES: [str; 3] = ["xs", "sm", "md"]
+
+/// A choice in a radio group, a select or tabs.
+pub struct Choice {
+    pub value: String
+    pub label: String
+    pub description: String
+    pub icon: String
+    pub disabled: bool
+}
+
+/// One checked node. Every kind uses the fields its docs list; the rest
+/// keep their defaults.
+pub struct Node {
+    pub kind: Kind
+    pub key: String
+    /// Keys from the contribution's root to this node, joined with `/`.
+    pub path: String
+    pub width: Len
+    pub height: Len
+    pub min_width: Len
+    pub min_height: Len
+    pub max_width: Len
+    pub max_height: Len
+    pub grow: f32
+    pub shrink: f32
+    pub padding: Edges
+    pub margin: Edges
+    pub background: Paint
+    pub border_width: f32
+    pub border_color: Paint
+    pub radius: f32
+    pub opacity: f32
+    pub tooltip: String
+    pub hidden: bool
+    pub disabled: bool
+    pub on_hover: String
+    pub children: List<Node>
+    pub gap: f32
+    pub align: u8
+    pub justify: u8
+    pub wrap: bool
+    pub scroll: u8
+    pub text: String
+    /// Text size in pixels, 0 for the kind's default.
+    pub size: f32
+    /// 400 normal, 500 medium, 600 semibold, 700 bold.
+    pub weight: u16
+    pub color: Paint
+    /// 0 no limit, otherwise the most lines.
+    pub truncate: u32
+    pub markdown: bool
+    pub text_align: u8
+    pub selectable: bool
+    pub level: u8
+    pub label: String
+    pub description: String
+    pub variant: u8
+    /// A button's size class, an index into `SIZE_NAMES`.
+    pub size_class: u8
+    pub icon: String
+    pub loading: bool
+    /// 0 when not given, else 1 false or 2 true.
+    pub checked: u8
+    pub on_click: String
+    pub on_change: String
+    pub on_submit: String
+    pub on_close: String
+    pub value: String
+    pub values: List<String>
+    pub placeholder: String
+    pub max_length: u32
+    pub password: bool
+    pub rows: u32
+    pub options: List<Choice>
+    pub multiple: bool
+    pub min: f64
+    pub max: f64
+    pub step: f64
+    pub number: f64
+    pub has_number: bool
+    pub markers: List<f64>
+    pub src: String
+    pub fit: u8
+    pub alt: String
+    pub user: String
+    pub status: u8
+    pub open: bool
+    pub placement: u8
+    pub vertical: bool
+    pub hint: String
+    pub danger: bool
+    /// A popover's content: none or one node.
+    pub content: List<Node>
+}
+
+impl Node {
+    pub fn new(kind: Kind) -> Node {
+        return Node {
+            kind: kind,
+            key: String(),
+            path: String(),
+            width: LEN_AUTO,
+            height: LEN_AUTO,
+            min_width: LEN_AUTO,
+            min_height: LEN_AUTO,
+            max_width: LEN_AUTO,
+            max_height: LEN_AUTO,
+            grow: 0.0,
+            shrink: 1.0,
+            padding: NO_EDGES,
+            margin: NO_EDGES,
+            background: no_paint(),
+            border_width: 0.0,
+            border_color: no_paint(),
+            radius: 0.0,
+            opacity: 1.0,
+            tooltip: String(),
+            hidden: false,
+            disabled: false,
+            on_hover: String(),
+            children: [],
+            gap: 0.0,
+            align: if kind == Kind.Row { CENTER } else { STRETCH },
+            justify: START,
+            wrap: false,
+            scroll: SCROLL_NONE,
+            text: String(),
+            size: 0.0,
+            weight: 400,
+            color: no_paint(),
+            truncate: 0,
+            markdown: false,
+            text_align: START,
+            selectable: false,
+            level: 2,
+            label: String(),
+            description: String(),
+            variant: if kind == Kind.IconButton { 1 } else { 0 },
+            size_class: 2,
+            icon: String(),
+            loading: false,
+            checked: 0,
+            on_click: String(),
+            on_change: String(),
+            on_submit: String(),
+            on_close: String(),
+            value: String(),
+            values: [],
+            placeholder: String(),
+            max_length: 0,
+            password: false,
+            rows: 3,
+            options: [],
+            multiple: false,
+            min: 0.0,
+            max: 100.0,
+            step: 1.0,
+            number: 0.0,
+            has_number: false,
+            markers: [],
+            src: String(),
+            fit: 0,
+            alt: String(),
+            user: String(),
+            status: 0,
+            open: false,
+            placement: 1,
+            vertical: false,
+            hint: String(),
+            danger: false,
+            content: [],
+        }
+    }
+
+    /// Whether the node fires `handler` for any of its events.
+    pub fn handles(self, handler: String) -> bool {
+        return self.on_click == handler or self.on_change == handler or self.on_submit == handler or self.on_hover == handler or self.on_close == handler
+    }
+}
+
+/// What a contribution may hold, and how much.
+pub const MAX_JSON: usize = 256 * 1024
+pub const MAX_NODES: usize = 2000
+pub const MAX_DEPTH: usize = 32
+pub const MAX_TEXT: usize = 4000
+pub const MAX_LABEL: usize = 200
+pub const MAX_KEY: usize = 64
+pub const MAX_HANDLER: usize = 64
+pub const MAX_DATA_IMAGE: usize = 4 * 1024 * 1024
+
+/// What a point's root nodes may be.
+pub const ROOT_ANY: u8 = 0
+pub const ROOT_MENU: u8 = 1
+pub const ROOT_BUTTONS: u8 = 2
+
+/// The roots `point` takes.
+pub fn root_rule(point: String) -> u8 {
+    if point.starts_with("menu.") {
+        return ROOT_MENU
+    }
+    if point == "ui.message_toolbar" or point == "ui.composer_button" or point == "ui.channel_header" {
+        return ROOT_BUTTONS
+    }
+    return ROOT_ANY
+}
+
+/// The most root nodes one plugin may add at `point`.
+pub fn root_limit(point: String) -> usize {
+    if point == "ui.composer_button" {
+        return 8
+    }
+    if point == "ui.message_toolbar" or point == "ui.channel_header" {
+        return 4
+    }
+    if point.starts_with("menu.") {
+        return 32
+    }
+    return 16
+}
+
+struct Reader {
+    nodes: usize
+    images: usize
+}
+
+/// The checked nodes of a contribution to `point`, from the plugin's JSON:
+/// a node, a list of nodes, or `null` for none.
+pub fn read_contribution(point: String, text: String) -> List<Node> ! String {
+    if text.to_bytes().len() > MAX_JSON {
+        fail "the contribution is over {MAX_JSON} bytes"
+    }
+    let j = match parse(text) {
+        ok(v) => v,
+        err(e) => fail "the contribution isn't JSON: {e}",
+    }
+    return try read_value(point, j)
+}
+
+/// `read_contribution` for an already parsed value.
+pub fn read_value(point: String, j: Json) -> List<Node> ! String {
+    var r = Reader { nodes: 0, images: 0 }
+    var out: List<Node> = []
+    let rule = root_rule(point)
+    match j {
+        Json.Null => {},
+        Json.Array(items) => {
+            for (i, item) in items.enumerate() {
+                out.push(try read_node(mut r, item, "{i}", "", 1, rule))
+            }
+        },
+        _ => out.push(try read_node(mut r, j, "0", "", 1, rule)),
+    }
+    if out.len() > root_limit(point) {
+        fail "{point} takes at most {root_limit(point)} items from a plugin, not {out.len()}"
+    }
+    // Keys name siblings, so two roots with one key would share state.
+    try unique_keys(out, "the root")
+    return out
+}
+
+fn unique_keys(nodes: List<Node>, where_: String) ! String {
+    for i in 0..nodes.len() {
+        for j in 0..i {
+            if nodes[i].key == nodes[j].key {
+                fail "two children of {where_} have the key \"{nodes[i].key}\""
+            }
+        }
+    }
+}
+
+fn read_node(r: mut Reader, j: Json, index: String, parent: String, depth: usize, rule: u8) -> Node ! String {
+    if depth > MAX_DEPTH {
+        fail "the tree is more than {MAX_DEPTH} levels deep"
+    }
+    r.nodes += 1
+    if r.nodes > MAX_NODES {
+        fail "the tree has more than {MAX_NODES} nodes"
+    }
+    // A string is a text node.
+    if let s = j.as_str() {
+        var t = Node.new(Kind.Text)
+        t.text = try limited(s, MAX_TEXT, "text")
+        t.key = index.copy()
+        t.path = join_path(parent, t.key)
+        if rule != ROOT_ANY {
+            fail "{t.path}: this point doesn't take text"
+        }
+        return t
+    }
+    if j.kind() != "an object" {
+        fail "{join_path(parent, index)}: a node is an object or a string, not {j.kind()}"
+    }
+    let tname = match j.get("type") {
+        some(v) => v.as_str() ?? "",
+        none => fail "{join_path(parent, index)}: the node has no type",
+    }
+    let kind = kind_of(tname) else fail "{join_path(parent, index)}: unknown type \"{tname}\""
+    var n = Node.new(kind)
+    n.key = match j.get("key") {
+        some(v) => try limited(try want_str(v, "key"), MAX_KEY, "key"),
+        none => index.copy(),
+    }
+    if n.key.is_empty() or n.key.contains("/") {
+        fail "{join_path(parent, index)}: a key is 1 to {MAX_KEY} characters without `/`"
+    }
+    n.path = join_path(parent, n.key)
+    let path = n.path.copy()
+    if rule == ROOT_MENU and kind != Kind.MenuItem and kind != Kind.MenuSeparator {
+        fail "{path}: menus take menu_item and menu_separator, not {tname}"
+    }
+    if rule == ROOT_BUTTONS and kind != Kind.IconButton {
+        fail "{path}: this point takes icon_button, not {tname}"
+    }
+    if rule == ROOT_ANY and (kind == Kind.MenuItem or kind == Kind.MenuSeparator) {
+        fail "{path}: {tname} goes only in menus"
+    }
+    for k in j.keys() {
+        let v = j.get(k) ?? Json.Null
+        try read_prop(mut r, mut n, k, v, depth)
+    }
+    // What each kind needs.
+    if kind == Kind.IconButton and (n.icon.is_empty() or n.label.is_empty()) {
+        fail "{path}: an icon_button needs an icon and a label"
+    }
+    if kind == Kind.MenuItem and n.label.is_empty() {
+        fail "{path}: a menu_item needs a label"
+    }
+    if kind == Kind.Image and n.src.is_empty() {
+        fail "{path}: an image needs a src"
+    }
+    if kind == Kind.Avatar and n.src.is_empty() and n.user.is_empty() {
+        fail "{path}: an avatar needs a user or a src"
+    }
+    if kind == Kind.Icon and n.icon.is_empty() {
+        fail "{path}: an icon needs a name"
+    }
+    if (kind == Kind.Tooltip or kind == Kind.Popover) and n.children.len() != 1 {
+        fail "{path}: a {tname} needs one child"
+    }
+    if kind == Kind.Popover and n.content.len() != 1 {
+        fail "{path}: a popover needs its content"
+    }
+    if kind == Kind.Slider and not (n.min < n.max and n.step > 0.0) {
+        fail "{path}: a slider needs min below max and a step above 0"
+    }
+    if kind == Kind.Image {
+        r.images += 1
+    }
+    try unique_keys(n.children, path)
+    return n
+}
+
+fn join_path(parent: String, key: String) -> String {
+    if parent.is_empty() {
+        return key.copy()
+    }
+    return "{parent}/{key}"
+}
+
+fn want_str(v: Json, what: String) -> String ! String {
+    let s = v.as_str() else fail "{what} is a string, not {v.kind()}"
+    return s
+}
+
+fn limited(s: own String, most: usize, what: String) -> String ! String {
+    var count: usize = 0
+    for _ in s.runes() {
+        count += 1
+    }
+    if count > most {
+        fail "{what} is over {most} characters"
+    }
+    return s
+}
+
+fn want_bool(v: Json, what: String) -> bool ! String {
+    let b = v.as_bool() else fail "{what} is true or false, not {v.kind()}"
+    return b
+}
+
+fn want_num(v: Json, what: String) -> f64 ! String {
+    let x = v.as_f64() else fail "{what} is a number, not {v.kind()}"
+    if x != x {
+        fail "{what} isn't a number"
+    }
+    return x
+}
+
+fn want_f32(v: Json, what: String, lo: f64, hi: f64) -> f32 ! String {
+    let x = try want_num(v, what)
+    if x < lo or x > hi {
+        fail "{what} is {lo} to {hi}"
+    }
+    return f32.nearest(x)
+}
+
+fn want_handler(v: Json, what: String) -> String ! String {
+    let s = try want_str(v, what)
+    if s.is_empty() or s.to_bytes().len() > MAX_HANDLER {
+        fail "{what} is 1 to {MAX_HANDLER} characters"
+    }
+    for c in s.to_bytes() {
+        let ok_ = (c >= 0x30 and c <= 0x39) or (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A) or c == 0x5F or c == 0x2E or c == 0x3A or c == 0x2D
+        if not ok_ {
+            fail "{what} has a character other than A-Z a-z 0-9 _ . : -"
+        }
+    }
+    return s
+}
+
+fn pick(v: Json, what: String, names: List<str>) -> u8 ! String {
+    let s = try want_str(v, what)
+    for (i, n) in names.enumerate() {
+        if s == n {
+            return u8.wrap(i)
+        }
+    }
+    fail "{what} is one of {names.join(", ")}, not \"{s}\""
+}
+
+fn read_len(v: Json, what: String) -> Len ! String {
+    if let s = v.as_str() {
+        if s == "auto" {
+            return LEN_AUTO
+        }
+        if s == "fill" {
+            return Len { kind: PERCENT, v: 100.0 }
+        }
+        if s.ends_with("%") {
+            let p = f32.parse(s[0..s.len() - 1].copy()) else fail "{what} \"{s}\" isn't a share"
+            if p < 0.0 or p > 100.0 {
+                fail "{what} is 0% to 100%"
+            }
+            return Len { kind: PERCENT, v: p }
+        }
+        fail "{what} is a number, a share like \"50%\", \"fill\" or \"auto\""
+    }
+    return Len { kind: PX, v: try want_f32(v, what, 0.0, 10000.0) }
+}
+
+fn read_edges(v: Json, what: String) -> Edges ! String {
+    if let Json.Array(xs) = v {
+        var e: List<f32> = []
+        for x in xs {
+            e.push(try want_f32(x, what, -1000.0, 1000.0))
+        }
+        if e.len() == 2 {
+            return Edges { top: e[0], right: e[1], bottom: e[0], left: e[1] }
+        }
+        if e.len() == 4 {
+            return Edges { top: e[0], right: e[1], bottom: e[2], left: e[3] }
+        }
+        fail "{what} is a number, [vertical, horizontal] or [top, right, bottom, left]"
+    }
+    let a = try want_f32(v, what, -1000.0, 1000.0)
+    return Edges { top: a, right: a, bottom: a, left: a }
+}
+
+fn hex_digit(c: u8) -> u32? {
+    if c >= 0x30 and c <= 0x39 {
+        return some(u32(c - 0x30))
+    }
+    if c >= 0x61 and c <= 0x66 {
+        return some(u32(c - 0x61 + 10))
+    }
+    if c >= 0x41 and c <= 0x46 {
+        return some(u32(c - 0x41 + 10))
+    }
+    return none
+}
+
+/// A color token or `#RRGGBB` / `#RRGGBBAA`, as RGBA with alpha last.
+pub fn read_paint(v: Json, what: String) -> Paint ! String {
+    let s = try want_str(v, what)
+    let b = s.to_bytes()
+    if b.len() > 0 and b[0] == 0x23 {
+        if b.len() != 7 and b.len() != 9 {
+            fail "{what} \"{s}\" is #RRGGBB or #RRGGBBAA"
+        }
+        var x: u32 = 0
+        for c in b[1..b.len()] {
+            let d = hex_digit(c) else fail "{what} \"{s}\" has a character that isn't hex"
+            x = (x << 4) | d
+        }
+        if b.len() == 7 {
+            x = (x << 8) | 0xFF
+        }
+        return Paint { kind: RGBA, token: String(), rgba: x }
+    }
+    if b.is_empty() or b.len() > 64 {
+        fail "{what} is a color token or #RRGGBB"
+    }
+    for c in b {
+        let ok_ = (c >= 0x61 and c <= 0x7A) or (c >= 0x30 and c <= 0x39) or c == 0x2D
+        if not ok_ {
+            fail "{what} \"{s}\" isn't a color token"
+        }
+    }
+    return Paint { kind: TOKEN, token: s, rgba: 0 }
+}
+
+fn text_size(v: Json) -> f32 ! String {
+    if let s = v.as_str() {
+        let names = ["xs", "sm", "md", "lg", "xl"]
+        let px = [12.0f32, 14.0, 16.0, 20.0, 24.0]
+        for (i, n) in names.enumerate() {
+            if s == n {
+                return px[i]
+            }
+        }
+        fail "size is xs, sm, md, lg, xl or pixels, not \"{s}\""
+    }
+    return try want_f32(v, "size", 6.0, 96.0)
+}
+
+fn read_choices(v: Json, what: String) -> List<Choice> ! String {
+    let Json.Array(xs) = v else fail "{what} is a list"
+    if xs.len() > 200 {
+        fail "{what} has more than 200 choices"
+    }
+    var out: List<Choice> = []
+    for x in xs {
+        if x.kind() != "an object" {
+            fail "each of {what} is an object with value and label"
+        }
+        let value = match x.get("value") {
+            some(s) => try limited(try want_str(s, "value"), MAX_LABEL, "value"),
+            none => fail "each of {what} needs a value",
+        }
+        let label = match x.get("label") {
+            some(s) => try limited(try want_str(s, "label"), MAX_LABEL, "label"),
+            none => value.copy(),
+        }
+        var c = Choice { value: value, label: label, description: String(), icon: String(), disabled: false }
+        if let d = x.get("description") {
+            c.description = try limited(try want_str(d, "description"), MAX_TEXT, "description")
+        }
+        if let i = x.get("icon") {
+            c.icon = try limited(try want_str(i, "icon"), 64, "icon")
+        }
+        if let d = x.get("disabled") {
+            c.disabled = try want_bool(d, "disabled")
+        }
+        if out.any(|o| o.value == c.value) {
+            fail "two of {what} have the value \"{c.value}\""
+        }
+        out.push(c)
+    }
+    return out
+}
+
+/// Checks an image `src` and gives it back.
+fn read_src(v: Json) -> String ! String {
+    let s = try want_str(v, "src")
+    if s.starts_with("https://") {
+        if s.to_bytes().len() > 4096 {
+            fail "src is over 4096 characters"
+        }
+        return s
+    }
+    if s.starts_with("plugin:") {
+        let p = s[7..s.len()].copy()
+        if p.is_empty() or p.starts_with("/") or p.contains("..") or p.contains("\\") or p.to_bytes().len() > 255 {
+            fail "src plugin:PATH names a file inside the plugin"
+        }
+        return s
+    }
+    if s.starts_with("files:") {
+        if not files_path(s[6..s.len()].copy()) {
+            fail "src files:PATH names a file in the plugin's files folder, such as a/b.png"
+        }
+        return s
+    }
+    if s.starts_with("data:image/") {
+        // Base64 text runs 4 characters for every 3 bytes.
+        if s.to_bytes().len() > MAX_DATA_IMAGE / 3 * 4 + 64 {
+            fail "a data: image is at most {MAX_DATA_IMAGE / 1024 / 1024} MiB"
+        }
+        if not s.contains(";base64,") {
+            fail "a data: image is base64"
+        }
+        return s
+    }
+    fail "src starts with https://, plugin:, files: or data:image/"
+}
+
+/// Whether `p` is a path in a plugin's files folder, as files.read takes
+/// it: names of letters, digits, `.`, `_` and `-` joined by `/`, none of
+/// them `.` or `..`, at most 200 bytes.
+pub fn files_path(p: String) -> bool {
+    if p.is_empty() or p.to_bytes().len() > 200 {
+        return false
+    }
+    for part in p.split("/") {
+        if part.is_empty() or part == "." or part == ".." {
+            return false
+        }
+        for b in part.to_bytes() {
+            let allowed = (b >= 0x61 and b <= 0x7a) or (b >= 0x41 and b <= 0x5a) or (b >= 0x30 and b <= 0x39) or b == 0x2e or b == 0x5f or b == 0x2d
+            if not allowed {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn read_prop(r: mut Reader, n: mut Node, k: String, v: Json, depth: usize) ! String {
+    let kind = n.kind
+    if k == "type" or k == "key" {
+        return
+    }
+    if k == "width" {
+        n.width = try read_len(v, k)
+    } else if k == "height" {
+        n.height = try read_len(v, k)
+    } else if k == "min_width" {
+        n.min_width = try read_len(v, k)
+    } else if k == "min_height" {
+        n.min_height = try read_len(v, k)
+    } else if k == "max_width" {
+        n.max_width = try read_len(v, k)
+    } else if k == "max_height" {
+        n.max_height = try read_len(v, k)
+    } else if k == "grow" {
+        n.grow = try want_f32(v, k, 0.0, 1000.0)
+    } else if k == "shrink" {
+        n.shrink = try want_f32(v, k, 0.0, 1000.0)
+    } else if k == "padding" {
+        n.padding = try read_edges(v, k)
+    } else if k == "margin" {
+        n.margin = try read_edges(v, k)
+    } else if k == "background" {
+        n.background = try read_paint(v, k)
+    } else if k == "border" {
+        if v.kind() != "an object" {
+            fail "border is an object with width and color"
+        }
+        if let w = v.get("width") {
+            n.border_width = try want_f32(w, "border width", 0.0, 64.0)
+        }
+        if let c = v.get("color") {
+            n.border_color = try read_paint(c, "border color")
+        }
+    } else if k == "radius" {
+        n.radius = try want_f32(v, k, 0.0, 10000.0)
+    } else if k == "opacity" {
+        n.opacity = try want_f32(v, k, 0.0, 1.0)
+    } else if k == "tooltip" {
+        n.tooltip = try limited(try want_str(v, k), MAX_LABEL, k)
+    } else if k == "hidden" {
+        n.hidden = try want_bool(v, k)
+    } else if k == "disabled" {
+        n.disabled = try want_bool(v, k)
+    } else if k == "on_hover" {
+        n.on_hover = try want_handler(v, k)
+    } else if k == "children" and (kind == Kind.Row or kind == Kind.Column or kind == Kind.MenuItem) {
+        let Json.Array(xs) = v else fail "{n.path}: children is a list"
+        let rule = if kind == Kind.MenuItem { ROOT_MENU } else { ROOT_ANY }
+        for (i, x) in xs.enumerate() {
+            n.children.push(try read_node(mut r, x, "{i}", n.path, depth + 1, rule))
+        }
+    } else if k == "child" and (kind == Kind.Tooltip or kind == Kind.Popover) {
+        n.children.push(try read_node(mut r, v, "child", n.path, depth + 1, ROOT_ANY))
+    } else if k == "content" and kind == Kind.Popover {
+        n.content.push(try read_node(mut r, v, "content", n.path, depth + 1, ROOT_ANY))
+    } else if k == "gap" {
+        n.gap = try want_f32(v, k, 0.0, 1000.0)
+    } else if k == "align" and (kind == Kind.Row or kind == Kind.Column) {
+        n.align = try pick(v, k, ["start", "center", "end", "stretch", "baseline"])
+    } else if k == "align" and (kind == Kind.Text or kind == Kind.Heading) {
+        n.text_align = try pick(v, k, ["start", "center", "end"])
+    } else if k == "justify" {
+        let j = try pick(v, k, ["start", "center", "end", "between", "around", "evenly"])
+        n.justify = if j <= END { j } else { j + 2 }
+    } else if k == "wrap" {
+        n.wrap = try want_bool(v, k)
+    } else if k == "scroll" {
+        n.scroll = try pick(v, k, ["none", "x", "y", "both"])
+    } else if k == "text" {
+        n.text = try limited(try want_str(v, k), MAX_TEXT, k)
+    } else if k == "size" and (kind == Kind.Text) {
+        n.size = try text_size(v)
+    } else if k == "size" and (kind == Kind.Button or kind == Kind.IconButton) {
+        n.size_class = try pick(v, k, ["xs", "sm", "md"])
+    } else if k == "size" and (kind == Kind.Icon or kind == Kind.Avatar) {
+        n.size = try want_f32(v, k, 8.0, 256.0)
+    } else if k == "size" and kind == Kind.Spinner {
+        n.size_class = try pick(v, k, ["sm", "md", "lg"])
+    } else if k == "weight" {
+        let w = try pick(v, k, ["normal", "medium", "semibold", "bold"])
+        n.weight = 400 + u16(w) * 100
+    } else if k == "color" {
+        n.color = try read_paint(v, k)
+    } else if k == "truncate" {
+        if let b = v.as_bool() {
+            n.truncate = if b { 1 } else { 0 }
+        } else {
+            n.truncate = u32.wrap(i64.saturate(try want_f32(v, k, 1.0, 1000.0)))
+        }
+    } else if k == "markdown" {
+        n.markdown = try want_bool(v, k)
+    } else if k == "selectable" {
+        n.selectable = try want_bool(v, k)
+    } else if k == "level" {
+        n.level = u8.wrap(i64.saturate(try want_f32(v, k, 1.0, 3.0)))
+    } else if k == "label" {
+        n.label = try limited(try want_str(v, k), MAX_LABEL, k)
+    } else if k == "description" {
+        n.description = try limited(try want_str(v, k), MAX_TEXT, k)
+    } else if k == "variant" {
+        n.variant = try pick(v, k, VARIANT_NAMES.to_list())
+    } else if k == "icon" or (k == "name" and kind == Kind.Icon) {
+        n.icon = try limited(try want_str(v, k), 64, k)
+    } else if k == "loading" {
+        n.loading = try want_bool(v, k)
+    } else if k == "checked" {
+        n.checked = if try want_bool(v, k) { 2 } else { 1 }
+    } else if k == "on_click" {
+        n.on_click = try want_handler(v, k)
+    } else if k == "on_change" {
+        n.on_change = try want_handler(v, k)
+    } else if k == "on_submit" {
+        n.on_submit = try want_handler(v, k)
+    } else if k == "on_close" {
+        n.on_close = try want_handler(v, k)
+    } else if k == "value" and kind == Kind.Slider {
+        n.number = try want_num(v, k)
+        n.has_number = true
+    } else if k == "value" and kind == Kind.Progress {
+        if not v.is_null() {
+            n.number = try want_num(v, k)
+            n.has_number = true
+            if n.number < 0.0 or n.number > 1.0 {
+                fail "{n.path}: a progress value is 0 to 1"
+            }
+        }
+    } else if k == "value" and kind == Kind.Select {
+        if let Json.Array(xs) = v {
+            for x in xs {
+                n.values.push(try limited(try want_str(x, k), MAX_LABEL, k))
+            }
+        } else if not v.is_null() {
+            n.value = try limited(try want_str(v, k), MAX_LABEL, k)
+        }
+    } else if k == "value" {
+        n.value = try limited(try want_str(v, k), MAX_TEXT, k)
+    } else if k == "placeholder" {
+        n.placeholder = try limited(try want_str(v, k), MAX_LABEL, k)
+    } else if k == "max_length" {
+        n.max_length = u32.wrap(i64.saturate(try want_f32(v, k, 1.0, 100000.0)))
+    } else if k == "password" {
+        n.password = try want_bool(v, k)
+    } else if k == "rows" {
+        n.rows = u32.wrap(i64.saturate(try want_f32(v, k, 1.0, 40.0)))
+    } else if k == "options" or k == "tabs" {
+        n.options = try read_choices(v, k)
+    } else if k == "multiple" {
+        n.multiple = try want_bool(v, k)
+    } else if k == "min" {
+        n.min = try want_num(v, k)
+    } else if k == "max" {
+        n.max = try want_num(v, k)
+    } else if k == "step" {
+        n.step = try want_num(v, k)
+    } else if k == "markers" {
+        let Json.Array(xs) = v else fail "markers is a list of numbers"
+        for x in xs {
+            n.markers.push(try want_num(x, k))
+        }
+    } else if k == "src" {
+        n.src = try read_src(v)
+    } else if k == "fit" {
+        n.fit = try pick(v, k, ["cover", "contain", "fill"])
+    } else if k == "alt" {
+        n.alt = try limited(try want_str(v, k), MAX_LABEL, k)
+    } else if k == "user" {
+        let u = try want_str(v, k)
+        if u.is_empty() or u.to_bytes().len() > 20 or not u.to_bytes().all(|c| c >= 0x30 and c <= 0x39) {
+            fail "user is a user id, digits in a string"
+        }
+        n.user = u
+    } else if k == "status" {
+        n.status = try pick(v, k, ["none", "online", "idle", "dnd", "offline"])
+    } else if k == "open" {
+        n.open = try want_bool(v, k)
+    } else if k == "placement" {
+        n.placement = try pick(v, k, ["top", "bottom", "left", "right"])
+    } else if k == "vertical" {
+        n.vertical = try want_bool(v, k)
+    } else if k == "hint" {
+        n.hint = try limited(try want_str(v, k), MAX_LABEL, k)
+    } else if k == "danger" {
+        n.danger = try want_bool(v, k)
+    } else {
+        fail "{n.path}: a {kind_name(kind)} has no property \"{k}\""
+    }
+}
+
+/// The node at key path `path` among `nodes`, if there is one.
+pub fn find(nodes: List<Node>, path: String) -> Node? {
+    for n in nodes {
+        if n.path == path {
+            return some(n.copy())
+        }
+        if path.starts_with("{n.path}/") {
+            if let f = find(n.children, path) {
+                return some(f)
+            }
+            if let f = find(n.content, path) {
+                return some(f)
+            }
+        }
+    }
+    return none
+}
+
+/// Events a node fires.
+pub const EV_CLICK: u8 = 0
+pub const EV_CHANGE: u8 = 1
+pub const EV_SUBMIT: u8 = 2
+pub const EV_HOVER: u8 = 3
+pub const EV_CLOSE: u8 = 4
+
+const EVENT_NAMES: [str; 5] = ["click", "change", "submit", "hover", "close"]
+
+/// The handler `n` has for `event`, empty when it has none or is disabled.
+pub fn handler_for(n: Node, event: u8) -> String {
+    if n.disabled and event != EV_HOVER {
+        return String()
+    }
+    return match event {
+        0 => n.on_click.copy(),
+        1 => n.on_change.copy(),
+        2 => n.on_submit.copy(),
+        3 => n.on_hover.copy(),
+        _ => n.on_close.copy(),
+    }
+}
+
+/// The JSON a plugin's handler gets for an event.
+pub fn event_json(point: String, instance: String, context: Json, path: String, event: u8, value: Json) -> String {
+    var m = LinkedMap<String, Json>()
+    m.insert("point", Json.Str(point.copy()))
+    m.insert("instance", Json.Str(instance.copy()))
+    m.insert("context", context.copy())
+    m.insert("key", Json.Str(path.copy()))
+    m.insert("event", Json.Str(String(EVENT_NAMES[usize(event)])))
+    m.insert("value", value.copy())
+    return "{Json.Object(m)}"
+}
+
+/// What a plugin answered an event with.
+pub struct Reply {
+    /// A new tree for the instance, when `has_render`.
+    pub render: List<Node>
+    pub has_render: bool
+    pub close_menu: bool
+    pub close_modal: bool
+    /// A toast's JSON, or empty.
+    pub toast: String
+}
+
+/// Reads a plugin's answer to an event at `point`. Text that isn't an
+/// object, or is empty, is an answer that changes nothing.
+pub fn read_reply(point: String, text: String) -> Reply ! String {
+    var r = Reply { render: [], has_render: false, close_menu: false, close_modal: false, toast: String() }
+    if text.trim().is_empty() {
+        return r
+    }
+    let j = match parse(text) {
+        ok(v) => v,
+        err(e) => fail "the answer isn't JSON: {e}",
+    }
+    if j.kind() != "an object" {
+        return r
+    }
+    if let t = j.get("render") {
+        r.render = try read_value(point, t)
+        r.has_render = true
+    }
+    if let c = j.get("close_menu") {
+        r.close_menu = c.as_bool() ?? false
+    }
+    if let c = j.get("close_modal") {
+        r.close_modal = c.as_bool() ?? false
+    }
+    if let t = j.get("toast") {
+        r.toast = "{t}"
+    }
+    return r
+}
+
+fn rejects(point: String, text: String) -> bool {
+    return match read_contribution(point, text.copy()) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+@test
+fn reads_a_tree() ! String {
+    let text = #"{"type": "column", "gap": 4, "children": ["hi", {"type": "button", "key": "b", "label": "Go", "variant": "critical", "size": "sm", "on_click": "go"}, {"type": "row", "justify": "between", "padding": [2, 4], "children": [{"type": "text", "text": "x", "size": "xs", "color": "text-muted", "weight": "bold", "truncate": 2}]}]}"#
+    let nodes = try read_contribution("ui.message_accessory", String(text))
+    assert(nodes.len() == 1)
+    let c = nodes[0].copy()
+    assert(c.kind == Kind.Column and c.gap == 4.0 and c.children.len() == 3)
+    assert(c.children[0].kind == Kind.Text and c.children[0].text == "hi" and c.children[0].path == "0/0")
+    let b = c.children[1].copy()
+    assert(b.path == "0/b" and b.variant == 2 and b.size_class == 1 and b.on_click == "go")
+    let row = c.children[2].copy()
+    assert(row.justify == BETWEEN and row.padding.left == 4.0 and row.padding.top == 2.0)
+    let t = row.children[0].copy()
+    assert(t.size == 12.0 and t.weight == 700 and t.truncate == 2)
+    assert(t.color.kind == TOKEN and t.color.token == "text-muted" and t.path == "0/2/0")
+    let found = find(nodes, "0/b") ?? Node.new(Kind.Spacer)
+    assert(found.label == "Go")
+}
+
+@test
+fn checks_points_and_limits() ! String {
+    assert(rejects("menu.message", #"{"type": "button", "label": "x"}"#))
+    assert(not rejects("menu.message", #"[{"type": "menu_item", "label": "A", "on_click": "a"}, {"type": "menu_separator"}]"#))
+    assert(rejects("ui.message_accessory", #"{"type": "menu_item", "label": "A"}"#))
+    assert(not rejects("ui.composer_button", #"{"type": "icon_button", "icon": "Microphone", "label": "Record"}"#))
+    assert(rejects("ui.composer_button", #"{"type": "icon_button", "icon": "Microphone"}"#))
+    assert(rejects("ui.message_accessory", #"{"type": "button", "on_click": "bad handler"}"#))
+    assert(rejects("ui.message_accessory", #"{"type": "row", "children": [{"type": "text", "key": "a"}, {"type": "text", "key": "a"}]}"#))
+    assert(rejects("ui.message_accessory", #"{"type": "text", "colour": "red"}"#))
+    assert((try read_contribution("ui.message_accessory", String("null"))).is_empty())
+    var deep = String(#"{"type": "text"}"#)
+    for _ in 0..40 {
+        deep = #"{"type": "column", "children": [#{deep}]}"#
+    }
+    assert(rejects("ui.message_accessory", deep))
+}
+
+@test
+fn reads_values() ! String {
+    let nodes = try read_contribution("ui.user_popout", String(##"[{"type": "image", "src": "plugin:img/a.png", "width": "50%", "height": 40, "radius": 4}, {"type": "text", "text": "x", "color": "#ff8000"}, {"type": "slider", "min": 0, "max": 10, "value": 3}, {"type": "select", "options": [{"value": "a"}, {"value": "b", "label": "B"}], "value": ["a", "b"], "multiple": true}]"##))
+    assert(nodes[0].width.kind == PERCENT and nodes[0].width.v == 50.0)
+    assert(nodes[1].color.rgba == 0xFF8000FF)
+    assert(nodes[2].number == 3.0 and nodes[2].has_number)
+    assert(nodes[3].options[0].label == "a" and nodes[3].values.len() == 2)
+    assert(rejects("ui.user_popout", #"{"type": "image", "src": "file:///etc/passwd"}"#))
+    assert(rejects("ui.user_popout", #"{"type": "image", "src": "plugin:../x.png"}"#))
+    assert(rejects("ui.user_popout", #"{"type": "avatar", "user": "12ab"}"#))
+    let walls = try read_contribution("ui.chat_background", String(#"{"type": "image", "src": "files:walls/1-2.gif", "fit": "contain"}"#))
+    assert(walls[0].src == "files:walls/1-2.gif" and walls[0].fit == 1)
+    for bad in ["files:../x.png", "files:/etc/passwd", "files:a//b.png", "files:a/./b.png", "files:a b.png", "files:"] {
+        assert(rejects("ui.chat_background", #"{"type": "image", "src": #{Json.Str(String(bad))}}"#))
+    }
+}
+
+@test
+fn makes_events_and_reads_replies() ! String {
+    let ctx = match parse(String(#"{"message_id": "42"}"#)) {
+        ok(v) => v,
+        err(e) => fail "{e}",
+    }
+    let e = event_json("ui.message_accessory", "42", ctx, "0/b", EV_CLICK, Json.Null)
+    assert(e == #"{"point":"ui.message_accessory","instance":"42","context":{"message_id":"42"},"key":"0/b","event":"click","value":null}"#)
+    let r = try read_reply("ui.message_accessory", String(#"{"render": {"type": "text", "text": "done"}, "toast": {"text": "ok"}}"#))
+    assert(r.has_render and r.render[0].text == "done")
+    assert(r.toast == #"{"text":"ok"}"#)
+    let nothing = try read_reply("ui.message_accessory", String(""))
+    assert(not nothing.has_render)
+}

@@ -1,0 +1,26 @@
+name = "hide_blocked"
+title = "Hide Blocked Users"
+version = "1.0.0"
+authors = ["Cinder"]
+description = "Removes messages from people you've blocked, instead of showing Discord's \"Blocked message\" rows."
+abi = 3
+permissions = ["gateway.intercept", "http.intercept", "state.read"]
+points = ["gateway.receive.MESSAGE_CREATE", "gateway.receive.MESSAGE_UPDATE", "gateway.receive.TYPING_START", "gateway.receive.MESSAGE_REACTION_ADD", "gateway.receive.MESSAGE_REACTION_REMOVE", "http.request", "http.response", "state.ready", "state.relationship"]
+
+[[settings]]
+key = "replies"
+type = "switch"
+label = "Remove quotes of their messages from replies"
+default = true
+
+[[settings]]
+key = "reactions"
+type = "switch"
+label = "Hide their reactions"
+default = true
+
+[[settings]]
+key = "ignored"
+type = "switch"
+label = "Hide ignored users too"
+default = false

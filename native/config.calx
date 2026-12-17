@@ -1,0 +1,104 @@
+module native.config
+
+import std.env.{variable}
+import std.fs.{make_dir_all, read_text, rename, write_text}
+import std.toml.{Toml, parse}
+import std.toml.{write as toml_write}
+
+/// Where Cinder keeps its settings: CINDER_CONFIG, else the XDG config dir.
+pub fn config_dir() -> String {
+    if let d = variable("CINDER_CONFIG") {
+        return d
+    }
+    let base = variable("XDG_CONFIG_HOME") ?? String()
+    if base.starts_with("/") {
+        return "{base}/cinder"
+    }
+    let home = variable("HOME") ?? String()
+    return "{home}/.config/cinder"
+}
+
+fn path() -> String {
+    return "{config_dir()}/native.toml"
+}
+
+/// native.toml, or an empty table when it is missing or unreadable.
+fn document() -> Toml {
+    let text_ = match read_text(path()) {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    return match parse(text_) {
+        ok(d) => d,
+        err(_) => Toml.Table(LinkedMap()),
+    }
+}
+
+/// What `key` in table `table` of native.toml says, if it is a bool.
+pub fn switch_value(table: String, key: String) -> bool? {
+    let t = document().get(table) else return none
+    let v = t.get(key) else return none
+    return v.as_bool()
+}
+
+/// Whether plugin `name` is on. Plugins stay off until they are turned on.
+pub fn plugin_on(name: String) -> bool {
+    return switch_value("plugins", name) ?? false
+}
+
+/// Turns plugin `name` on or off in native.toml, keeping everything else.
+pub fn set_plugin(name: String, on: bool) ! String {
+    try set_switch("plugins", name, on)
+}
+
+/// Sets `key` in table `table` of native.toml to `on`, keeping everything
+/// else. The old `[features]` table of Cinder's removed built-in features is
+/// dropped.
+pub fn set_switch(table: String, key: String, on: bool) ! String {
+    let doc = document()
+    var top = LinkedMap<String, Toml>()
+    var found = false
+    for k in doc.keys() {
+        if k == "features" {
+            continue
+        }
+        let v = doc.get(k.copy()) ?? Toml.Bool(false)
+        if k == table {
+            found = true
+            top.insert(k.copy(), with_switch(v, key.copy(), on))
+        } else {
+            top.insert(k.copy(), v)
+        }
+    }
+    if not found {
+        top.insert(table.copy(), with_switch(Toml.Table(LinkedMap()), key.copy(), on))
+    }
+    let dir = config_dir()
+    if let err(_) = make_dir_all(dir.copy()) {
+        fail "cannot make {dir}"
+    }
+    let tmp = "{path()}.tmp"
+    if let err(_) = write_text(tmp.copy(), toml_write(Toml.Table(top))) {
+        fail "cannot write {tmp}"
+    }
+    if let err(_) = rename(tmp, path()) {
+        fail "cannot replace {path()}"
+    }
+}
+
+fn with_switch(table: Toml, key: String, on: bool) -> Toml {
+    var out = LinkedMap<String, Toml>()
+    var found = false
+    for k in table.keys() {
+        if k == key {
+            found = true
+            out.insert(k.copy(), Toml.Bool(on))
+        } else {
+            out.insert(k.copy(), table.get(k.copy()) ?? Toml.Bool(false))
+        }
+    }
+    if not found {
+        out.insert(key.copy(), Toml.Bool(on))
+    }
+    return Toml.Table(out)
+}

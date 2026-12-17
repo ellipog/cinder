@@ -1,0 +1,6 @@
+name = "Tide"
+version = "1.0.0"
+authors = ["Cinder"]
+description = "Teal accent, green-gray backgrounds and Roboto"
+abi = 3
+permissions = ["theme.change"]

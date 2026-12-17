@@ -1,0 +1,135 @@
+module tests.win.launch
+
+// Checks on Windows that `cinder launch` loads cinder.dll into a paused
+// Phoenix, and that cinder.dll follows Phoenix's restarts to the right
+// programs, with tests/win/fake_discord.calx as every Discord.exe. Then the
+// same from cmd.exe, which is built with Control Flow Guard as Phoenix is.
+// BIN holds cinder.exe, cinder.dll, fake_discord.exe and run_with_cinder.exe;
+// each run gets a new folder in WORK.
+//
+//   calx run tests\win\launch.calx -- BIN WORK
+
+import std.env.{args, variable}
+import std.fs
+import std.process.{Command, Output, Stdio}
+import std.thread.{sleep}
+import std.uuid.{Uuid}
+
+fn place(from: String, to: String) ! Error {
+    let at = to.find_last("\\") else fail "no folder in {to}"
+    try fs.make_dir_all(to[..at].copy())
+    try fs.copy(from, to)
+}
+
+fn text(path: String) -> String {
+    return match fs.read_text(path) {
+        ok(found) => found ?? String(),
+        err(_) => String(),
+    }
+}
+
+fn launch(cinder: String, local: String, work: String) -> Output ! Error {
+    let cmd = Command.new(cinder).arg("launch").env("LOCALAPPDATA", local).env("CINDER_CACHE", "{work}\\cache").env("CINDER_TEST_LOG", "{work}\\fake.log")
+    return try cmd.stdin(Stdio.Null).timeout(60000).output()
+}
+
+/// The one line of `lines` that starts with `start`, or none.
+fn line_of(lines: List<String>, start: String) -> String? {
+    var found: String? = none
+    for line in lines {
+        if line.starts_with(start) {
+            if found != none {
+                return none
+            }
+            found = some(line.copy())
+        }
+    }
+    return found
+}
+
+fn check(problems: mut List<String>, passed: bool, what: String) {
+    println("{if passed { "ok  " } else { "FAIL" }} {what}")
+    if not passed {
+        problems.push(what.copy())
+    }
+}
+
+fn main() ! Error {
+    let argv = args()
+    if argv.len() != 2 {
+        fail "usage: launch BIN WORK"
+    }
+    // Absolute, since the programs started here run in other folders.
+    let bin = try fs.absolute(argv[0])
+    let runs = try fs.absolute(argv[1])
+    let work = "{runs}\\run-{Uuid.random()}"
+    println("in {work}")
+    let fake = "{bin}\\fake_discord.exe"
+    let local = "{work}\\local"
+    let root = "{local}\\Discord"
+    try place(fake, "{root}\\phoenix-2.0.1\\Discord.exe")
+    try place(fake, "{root}\\Discord.exe")
+    try place(fake, "{root}\\app-1.0.9\\Discord.exe")
+    try fs.make_dir_all("{root}\\install-state")
+    try fs.write_text("{root}\\install-state\\phoenix.toml", "previous = \"2.0.0\"\nnext = \"2.0.1\"\n")
+    var problems = List<String>()
+
+    // Without a Phoenix install, launch says so.
+    try fs.make_dir_all("{work}\\empty")
+    let none_yet = try launch("{bin}\\cinder.exe", "{work}\\empty", work)
+    check(mut problems, not none_yet.status.success() and none_yet.error_text().contains("no Phoenix install"), "launch without Phoenix fails: {none_yet.error_text().trim()}")
+
+    // Without cinder.dll beside it or an install, launch says so.
+    try place("{bin}\\cinder.exe", "{work}\\alone\\cinder.exe")
+    let alone = try launch("{work}\\alone\\cinder.exe", local, work)
+    check(mut problems, not alone.status.success() and alone.error_text().contains("isn't installed"), "launch without cinder.dll fails: {alone.error_text().trim()}")
+
+    let out = try launch("{bin}\\cinder.exe", local, work)
+    check(mut problems, out.status.success(), "cinder launch exits 0: {out.error_text().trim()}")
+    var waited = 0
+    while waited < 120 and not text("{work}\\fake.log").contains("done main ") {
+        unsafe { sleep(500000000) }
+        waited += 1
+    }
+    let fake_log = text("{work}\\fake.log")
+    let cinder_log = text("{work}\\cache\\cinder.log")
+    println("--- fake.log\n{fake_log}--- cinder.log\n{cinder_log}---")
+    let lines = fake_log.lines()
+    let expect: List<(str, str)> = [
+        ("run main ", "cinder yes"),
+        ("run restart ", "cinder yes"),
+        ("run electron ", "cinder no"),
+        ("run launcher ", "cinder yes"),
+        ("run via-launcher ", "cinder yes"),
+        ("run paused ", "cinder yes"),
+        ("paused child stayed paused: ", "yes"),
+    ]
+    for (start, want) in expect {
+        let line = line_of(lines, start) ?? String()
+        check(mut problems, line.contains(want), "{start.trim().trim_suffix(":")}: {want}")
+    }
+    for mode in ["main", "restart", "electron", "launcher", "via-launcher", "paused"] {
+        check(mut problems, line_of(lines, "done {mode} ") != none, "{mode} ran to the end")
+    }
+    let starts = cinder_log.lines().filter(|l| l.starts_with("start: ")).len()
+    check(mut problems, starts == 5, "cinder_start ran 5 times, ran {starts}")
+    check(mut problems, cinder_log.contains(", Discord's launcher, "), "cinder.dll knew the launcher")
+    check(mut problems, cinder_log.lines().filter(|l| l.starts_with("follow: loaded Cinder into ")).len() == 4, "followed 4 starts")
+    check(mut problems, not cinder_log.contains("couldn't") and not cinder_log.contains("can't"), "no failures logged")
+
+    // cmd.exe, with Control Flow Guard, calls the hook through its imports.
+    let system = variable("SystemRoot") ?? String("C:\\Windows")
+    let cmd = "{system}\\System32\\cmd.exe"
+    let cfg_run = Command.new("{bin}\\run_with_cinder.exe").args(["{bin}\\cinder.dll", cmd.copy(), "/c", "{root}\\phoenix-2.0.1\\Discord.exe", "restart"])
+    let cfg = try cfg_run.env("CINDER_CACHE", "{work}\\cache-cfg").env("CINDER_TEST_LOG", "{work}\\fake-cfg.log").stdin(Stdio.Null).timeout(60000).output()
+    let cfg_fake = text("{work}\\fake-cfg.log")
+    let cfg_log = text("{work}\\cache-cfg\\cinder.log")
+    println("--- fake-cfg.log\n{cfg_fake}--- cinder.log from cmd.exe\n{cfg_log}---")
+    check(mut problems, cfg.status.success(), "cmd.exe with cinder.dll exits 0: {cfg.error_text().trim()}")
+    check(mut problems, cfg_log.to_lower_root().contains(", another program, {cmd.to_lower_root()}: hooked "), "cinder.dll hooked cmd.exe")
+    check(mut problems, (line_of(cfg_fake.lines(), "run restart ") ?? String()).contains("cinder yes"), "cmd.exe's Phoenix got Cinder")
+    if not problems.is_empty() {
+        fail "{problems.len()} checks failed"
+    }
+    println("all checks passed")
+}

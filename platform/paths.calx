@@ -1,0 +1,27 @@
+module platform.paths
+
+/// What adding the command or launcher entry did.
+pub enum Placed {
+    /// It was missing or out of date, and is in place now.
+    Added
+    /// It was in place already.
+    Kept
+    /// Something Cinder didn't make is at that path, so nothing changed.
+    Blocked
+}
+
+/// Where Cinder puts its files on one system.
+pub struct Paths {
+    /// The user's home folder.
+    pub home: String
+    /// Cinder's own folder: its releases, `current` and the install record.
+    pub data: String
+    /// The `cinder` command, in a folder that's usually on PATH.
+    pub command: String
+    /// The launcher entry that opens Cinder's window.
+    pub launcher: String
+    /// Cinder's config folder, with the user's settings and plugins.
+    pub config: String
+    /// Where Cinder keeps plans and its log.
+    pub cache: String
+}

@@ -1,0 +1,679 @@
+module native.theme_file
+
+// Themes as plugins describe them: a theme plugin's `theme.toml`, or the
+// JSON a WebAssembly plugin passes to `theme.set`. Both have the same shape:
+// `colors`, `dark`, `light` and per-theme tables of token = colour, and a
+// `fonts` table. Nothing here touches Discord, so all of it runs in tests.
+
+import manifest.{Plugin, bounded_read, valid_name}
+import std.fs
+import std.json
+import std.json.{Json}
+import std.toml
+import std.toml.{Toml}
+
+/// The most colours one theme may set.
+pub const MAX_COLORS: usize = 4096
+/// The most font files one theme may load, and the most bytes in each.
+pub const MAX_FONT_FILES: usize = 8
+pub const FONT_LIMIT: usize = 16 * 1024 * 1024
+const MANIFEST_LIMIT: usize = 256 * 1024
+/// The most theme plugins `theme_plugins` lists.
+pub const MAX_THEMES: usize = 32
+
+/// One colour a theme sets.
+pub struct Color {
+    /// Which of Discord's themes it's for: `colors` for every theme, `dark`
+    /// or `light` for every theme of that mode, or one theme's own name in
+    /// lowercase, such as `midnight`.
+    pub scope: String
+    pub token: String
+    /// 0xRRGGBBAA, when `from` is empty.
+    pub value: u32
+    /// Another token whose colour this one takes, or "".
+    pub from: String
+}
+
+/// The fonts a theme puts in place of Discord's. Empty means Discord's own.
+pub struct Fonts {
+    /// For gg sans, Discord's text font.
+    pub text: String
+    /// For gg sans mono, in code blocks.
+    pub mono: String
+    /// For ABC Ginto, in headings and display text.
+    pub display: String
+    /// Font files Discord loads before it looks for these families:
+    /// absolute paths, read when the theme is applied.
+    pub files: List<String>
+}
+
+/// One theme: a plugin's colours and fonts over Discord's.
+pub struct Layer {
+    /// The plugin it's from.
+    pub name: String
+    pub colors: List<Color>
+    pub fonts: Fonts
+    /// A theme of Discord's, such as `light`, whose colours every theme
+    /// shows on this computer whatever the account picked, or "".
+    pub show: String
+}
+
+pub fn empty_fonts() -> Fonts {
+    return Fonts { text: "", mono: "", display: "", files: [] }
+}
+
+/// The colour `text` names: `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, as
+/// 0xRRGGBBAA.
+pub fn parse_color(text: String) -> u32? {
+    if not text.starts_with("#") {
+        return none
+    }
+    let hex = text.trim_prefix("#")
+    let n = hex.len()
+    if n != 3 and n != 4 and n != 6 and n != 8 {
+        return none
+    }
+    let v = u32.parse_radix(hex, 16) else return none
+    if n == 8 {
+        return some(v)
+    }
+    if n == 6 {
+        return some((v << 8) | 0xFF)
+    }
+    // Short forms repeat each digit: #f80 is #ff8800.
+    var out: u32 = 0
+    var k = n
+    while k > 0 {
+        k -= 1
+        let d = (v >> (u32.wrap(k) * 4)) & 0xF
+        out = (out << 8) | (d << 4) | d
+    }
+    if n == 3 {
+        out = (out << 8) | 0xFF
+    }
+    return some(out)
+}
+
+/// The colour as `#rrggbbaa`.
+pub fn color_text(v: u32) -> String {
+    return "#{v:08x}"
+}
+
+/// Whether `name` can be a token or a theme scope: lowercase letters,
+/// digits and hyphens, up to 64.
+pub fn valid_token(name: String) -> bool {
+    if name.is_empty() or name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte_at(i)
+        if not ((b >= 0x61 and b <= 0x7A) or (b >= 0x30 and b <= 0x39) or b == 0x2D) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `name` can be a font family: 1 to 64 printable characters.
+pub fn valid_family(name: String) -> bool {
+    if name.is_empty() or name.len() > 64 or name.trim() != name {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte_at(i)
+        if b < 0x20 or b == 0x7F {
+            return false
+        }
+    }
+    return true
+}
+
+/// A colour entry from `value`, the text after `token =`.
+fn color_entry(scope: String, token: String, value: String) -> Color ! String {
+    if not valid_token(token) {
+        fail "{scope}: {token} isn't a token name"
+    }
+    if let v = parse_color(value) {
+        return Color { scope: scope.copy(), token: token.copy(), value: v, from: "" }
+    }
+    if valid_token(value) {
+        return Color { scope: scope.copy(), token: token.copy(), value: 0, from: value.copy() }
+    }
+    fail "{scope}.{token}: {value} isn't a colour (#rrggbb or #rrggbbaa) or a token"
+}
+
+/// The keys a theme table may have besides its scopes.
+fn is_fonts(key: String) -> bool {
+    return key == "fonts"
+}
+
+/// `show`'s value: a theme's id.
+fn show_field(value: String?) -> String ! String {
+    let id = value else fail "show must be a theme's id, such as \"light\""
+    if not valid_token(id) {
+        fail "show must be a theme's id, such as \"light\""
+    }
+    return id.copy()
+}
+
+/// The theme a plugin's `theme.toml` describes. `folder` is where its font
+/// files are: the plugin's own folder.
+pub fn theme_from_toml(name: String, table: Toml, folder: String) -> Layer ! String {
+    var colors: List<Color> = []
+    var fonts = empty_fonts()
+    var show = String()
+    for scope in table.keys() {
+        let value = table.get(scope.copy()) else continue
+        if is_fonts(scope) {
+            fonts = try fonts_from_toml(value, folder.copy())
+            continue
+        }
+        if scope == "show" {
+            show = try show_field(value.as_str())
+            continue
+        }
+        if not valid_token(scope) {
+            fail "{scope} isn't a theme name"
+        }
+        if value.kind() != "a table" {
+            fail "{scope} must be a table of token = colour"
+        }
+        for token in value.keys() {
+            let v = value.get(token.copy()) else continue
+            let text = v.as_str() else fail "{scope}.{token} must be a string"
+            colors.push(try color_entry(scope, token, text))
+            if colors.len() > MAX_COLORS {
+                fail "a theme sets at most {MAX_COLORS} colours"
+            }
+        }
+    }
+    return Layer { name: name.copy(), colors: colors, fonts: fonts, show: show }
+}
+
+fn family_field(t: Toml, key: String) -> String ! String {
+    let v = t.get(key.copy()) else return ""
+    let s = v.as_str() else fail "fonts.{key} must be a string"
+    if not valid_family(s) {
+        fail "fonts.{key} must be a font family name of 1 to 64 characters"
+    }
+    return s
+}
+
+fn fonts_from_toml(t: Toml, folder: String) -> Fonts ! String {
+    if t.kind() != "a table" {
+        fail "fonts must be a table"
+    }
+    for key in t.keys() {
+        if key != "text" and key != "mono" and key != "display" and key != "files" {
+            fail "unknown key fonts.{key}"
+        }
+    }
+    var files: List<String> = []
+    if let list = t.get("files") {
+        if list.kind() != "an array" {
+            fail "fonts.files must be an array of file names"
+        }
+        for i in 0..list.len() {
+            let f = list.at(i) else continue
+            let path = f.as_str() else fail "fonts.files must be an array of file names"
+            files.push(try font_path(folder.copy(), path))
+        }
+    }
+    if files.len() > MAX_FONT_FILES {
+        fail "a theme loads at most {MAX_FONT_FILES} font files"
+    }
+    return Fonts {
+        text: try family_field(t, "text"),
+        mono: try family_field(t, "mono"),
+        display: try family_field(t, "display"),
+        files: files,
+    }
+}
+
+/// `file` inside `folder`, refusing anything that could leave it.
+pub fn font_path(folder: String, file: String) -> String ! String {
+    let lower = file.to_lower_root()
+    let ok_ext = lower.ends_with(".ttf") or lower.ends_with(".otf") or lower.ends_with(".ttc")
+    if file.is_empty() or file.len() > 128 or not ok_ext {
+        fail "font file {file} must be a .ttf, .otf or .ttc name"
+    }
+    for part in file.split("/") {
+        if part.is_empty() or part == "." or part == ".." or part.contains("\\") {
+            fail "font file {file} must stay inside the plugin's folder"
+        }
+    }
+    return "{folder}/{file}"
+}
+
+/// The theme `theme.set` was given, as JSON: the same shape as a theme
+/// plugin's `theme.toml`, without font files.
+pub fn theme_from_json(name: String, doc: Json) -> Layer ! String {
+    if doc.kind() != "an object" {
+        fail "theme.set takes an object"
+    }
+    var colors: List<Color> = []
+    var fonts = empty_fonts()
+    var show = String()
+    for scope in doc.keys() {
+        let value = doc.get(scope.copy()) else continue
+        if scope == "show" {
+            show = try show_field(value.as_str())
+            continue
+        }
+        if is_fonts(scope) {
+            for key in value.keys() {
+                if key != "text" and key != "mono" and key != "display" {
+                    fail "unknown key fonts.{key}"
+                }
+                let v = value.get(key.copy()) else continue
+                let s = v.as_str() else fail "fonts.{key} must be a string"
+                if not valid_family(s) {
+                    fail "fonts.{key} must be a font family name of 1 to 64 characters"
+                }
+                if key == "text" {
+                    fonts.text = s
+                } else if key == "mono" {
+                    fonts.mono = s
+                } else {
+                    fonts.display = s
+                }
+            }
+            continue
+        }
+        if not valid_token(scope) {
+            fail "{scope} isn't a theme name"
+        }
+        if value.kind() != "an object" {
+            fail "{scope} must be an object of token: colour"
+        }
+        for token in value.keys() {
+            let v = value.get(token.copy()) else continue
+            let text = v.as_str() else fail "{scope}.{token} must be a string"
+            colors.push(try color_entry(scope, token, text))
+            if colors.len() > MAX_COLORS {
+                fail "a theme sets at most {MAX_COLORS} colours"
+            }
+        }
+    }
+    return Layer { name: name.copy(), colors: colors, fonts: fonts, show: show }
+}
+
+fn read_toml(path: String) -> Toml ! String {
+    let bytes = match bounded_read(path.copy(), MANIFEST_LIMIT) {
+        ok(b) => b,
+        err(e) => fail "{path}: {e}",
+    }
+    let text = String.from_utf8(bytes) else fail "{path} isn't UTF-8"
+    return match toml.parse(text) {
+        ok(d) => d,
+        err(e) => fail "{path}: {e}",
+    }
+}
+
+/// The theme of plugin `name` under `config`: its folder's `theme.toml`.
+/// None when the plugin has no theme. Fails when it has one but it's broken
+/// or the manifest doesn't ask for `theme.change`.
+pub fn plugin_theme(config: String, name: String) -> Layer? ! String {
+    if not valid_name(name) {
+        fail "invalid plugin name"
+    }
+    let folder = "{config}/plugins/{name}"
+    let path = "{folder}/theme.toml"
+    if not fs.exists(path.copy()) {
+        return none
+    }
+    let manifest = "{config}/plugins/{name}.toml"
+    let doc = try read_toml(manifest.copy())
+    if (doc.get("abi") ?? Toml.Int(0)).as_i64() != some(3) {
+        fail "{manifest}: a theme plugin needs abi = 3"
+    }
+    var allowed = false
+    if let perms = doc.get("permissions") {
+        for i in 0..perms.len() {
+            if let p = perms.at(i) {
+                if (p.as_str() ?? "") == "theme.change" {
+                    allowed = true
+                }
+            }
+        }
+    }
+    if not allowed {
+        fail "{manifest}: a theme needs the theme.change permission"
+    }
+    let table = try read_toml(path.copy())
+    let layer = match theme_from_toml(name.copy(), table, folder) {
+        ok(l) => l,
+        err(e) => fail "{path}: {e}",
+    }
+    return some(layer)
+}
+
+/// Whether plugin `name` is only a theme: a `theme.toml` in its folder and
+/// no module. The plugin host doesn't start such a plugin, and its switch
+/// and problems are the theme's (`plugin_theme`).
+pub fn theme_only(config: String, name: String) -> bool {
+    let base = "{config}/plugins/{name}"
+    for ext in ["wasm", "so", "dll", "dylib"] {
+        if fs.exists("{base}.{ext}") {
+            return false
+        }
+    }
+    return fs.exists("{base}/theme.toml")
+}
+
+/// The theme plugins in `{config}/plugins`, by name, sorted. Never fails:
+/// a broken one is left out.
+pub fn theme_plugins(config: String) -> List<String> {
+    var out: List<String> = []
+    let files = match fs.list("{config}/plugins") {
+        ok(names) => names,
+        err(_) => return out,
+    }
+    var sorted = files
+    sorted.sort()
+    for file in sorted {
+        if out.len() == MAX_THEMES {
+            break
+        }
+        if not file.ends_with(".toml") {
+            continue
+        }
+        let name = file[..file.len() - 5].copy()
+        if let ok(found) = plugin_theme(config.copy(), name.copy()) {
+            if found != none {
+                out.push(name)
+            }
+        }
+    }
+    return out
+}
+
+/// `plugins` with the theme plugins in `config` that aren't among them, so
+/// the Plugins page lists themes, which have no module, with a switch.
+pub fn with_themes(plugins: own List<Plugin>, config: String) -> List<Plugin> {
+    var out = plugins
+    for name in theme_plugins(config) {
+        if not out.any(|p| p.name == name) {
+            out.push(Plugin { name: name.copy(), menus: [] })
+        }
+    }
+    return out
+}
+
+/// Which scopes reach a theme, in the order they apply: every theme, its
+/// mode, then the theme itself.
+pub fn scopes_for(theme: String, dark: bool) -> List<String> {
+    let mode = String(if dark { "dark" } else { "light" })
+    var out: List<String> = ["colors", mode.copy()]
+    if theme != mode {
+        out.push(theme.copy())
+    }
+    return out
+}
+
+/// One theme's colours after `layers`, in token order. `base` is the
+/// theme's own colours and `names` the tokens they're for. Gives the
+/// colours and what in the layers didn't fit this build.
+pub fn mix(base: List<u32>, names: List<String>, theme: String, dark: bool, layers: List<Layer>) -> (List<u32>, List<String>) {
+    var index = Map<String, usize>()
+    for (i, n) in names.enumerate() {
+        index.insert(n.copy(), i)
+    }
+    var out = base.copy()
+    var problems: List<String> = []
+    let scopes = scopes_for(theme, dark)
+    // Literal colours first, then tokens that copy another's final colour.
+    for pass in 0..2 {
+        for layer in layers {
+            for scope in scopes {
+                for c in layer.colors {
+                    if c.scope != scope or (pass == 0) != c.from.is_empty() {
+                        continue
+                    }
+                    let at = index.get(c.token.copy()) else {
+                        if pass == 0 {
+                            problems.push("{layer.name}: no token {c.token} in this Discord")
+                        }
+                        continue
+                    }
+                    if c.from.is_empty() {
+                        out[at] = c.value
+                    } else if let src = index.get(c.from.copy()) {
+                        out[at] = out[src]
+                    } else {
+                        problems.push("{layer.name}: no token {c.from} in this Discord")
+                    }
+                }
+            }
+        }
+    }
+    return (out, problems)
+}
+
+/// The fonts after `layers`: the last layer that names one wins, and font
+/// files add up.
+pub fn mix_fonts(layers: List<Layer>) -> Fonts {
+    var out = empty_fonts()
+    for layer in layers {
+        if not layer.fonts.text.is_empty() {
+            out.text = layer.fonts.text.copy()
+        }
+        if not layer.fonts.mono.is_empty() {
+            out.mono = layer.fonts.mono.copy()
+        }
+        if not layer.fonts.display.is_empty() {
+            out.display = layer.fonts.display.copy()
+        }
+        for f in layer.fonts.files {
+            if not out.files.contains(f) {
+                out.files.push(f.copy())
+            }
+        }
+    }
+    return out
+}
+
+/// The theme every theme shows: the last layer's `show` that names one of
+/// `themes`, or "".
+pub fn shown(layers: List<Layer>, themes: List<String>) -> String {
+    var out = String()
+    for layer in layers {
+        if themes.contains(layer.show) {
+            out = layer.show.copy()
+        }
+    }
+    return out
+}
+
+/// The scopes a set of layers names that aren't `colors`, `dark`, `light`
+/// or one of `themes`, for the log.
+pub fn unknown_scopes(layers: List<Layer>, themes: List<String>) -> List<String> {
+    var out: List<String> = []
+    for layer in layers {
+        if not layer.show.is_empty() and not themes.contains(layer.show) {
+            out.push("{layer.name}: no theme {layer.show} in this Discord")
+        }
+        for c in layer.colors {
+            let known = c.scope == "colors" or c.scope == "dark" or c.scope == "light" or themes.contains(c.scope)
+            let line = "{layer.name}: no theme {c.scope} in this Discord"
+            if not known and not out.contains(line) {
+                out.push(line)
+            }
+        }
+    }
+    return out
+}
+
+/// A font file's bytes, checked for size.
+pub fn read_font(path: String) -> List<u8> ! String {
+    let data = match bounded_read(path.copy(), FONT_LIMIT) {
+        ok(d) => d,
+        err(e) => fail "{path}: {e}",
+    }
+    // TrueType, OpenType, or a collection.
+    let magic = if data.len() >= 4 { (u32(data[0]) << 24) | (u32(data[1]) << 16) | (u32(data[2]) << 8) | u32(data[3]) } else { 0 }
+    if magic != 0x00010000 and magic != 0x4F54544F and magic != 0x74746366 and magic != 0x74727565 {
+        fail "{path} isn't a TrueType or OpenType font"
+    }
+    return data
+}
+
+@test
+fn colors_parse() {
+    assert(parse_color("#5865f2") == some(0x5865F2FFu32))
+    assert(parse_color("#5865f280") == some(0x5865F280u32))
+    assert(parse_color("#f80") == some(0xFF8800FFu32))
+    assert(parse_color("#f808") == some(0xFF880088u32))
+    assert(parse_color("5865f2") == none)
+    assert(parse_color("#5865f") == none)
+    assert(parse_color("#zzzzzz") == none)
+    assert(color_text(0x5865F2FF) == "#5865f2ff")
+}
+
+@test
+fn toml_themes() ! String {
+    let doc = match toml.parse(##"
+        show = "light"
+        [colors]
+        background-brand = "#e8743b"
+        text-link = "background-brand"
+        [dark]
+        background-base-lowest = "#141416"
+        [light]
+        background-base-lowest = "#fdf6ee"
+        [fonts]
+        text = "Inter"
+        files = ["Inter.ttf", "fonts/Inter-Bold.otf"]
+        "##) {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    let layer = try theme_from_toml("ember", doc, "/p/ember")
+    assert(layer.colors.len() == 4)
+    assert(layer.colors[1].from == "background-brand")
+    assert(layer.fonts.text == "Inter" and layer.fonts.mono.is_empty())
+    assert(layer.fonts.files == ["/p/ember/Inter.ttf", "/p/ember/fonts/Inter-Bold.otf"])
+    assert(layer.show == "light")
+    let shows = match toml.parse("show = 3\n") {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    if let ok(_) = theme_from_toml("x", shows, "/p/x") {
+        fail "a number passed as show"
+    }
+    let bad = match toml.parse(##"
+        [fonts]
+        files = ["../../secret.ttf"]
+        "##) {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    if let ok(_) = theme_from_toml("x", bad, "/p/x") {
+        fail "a font path left the folder"
+    }
+}
+
+@test
+fn example_parses() ! String {
+    let doc = try read_toml("examples/plugins/theme/Tide/theme.toml")
+    let layer = try theme_from_toml("Tide", doc, "/p/Tide")
+    assert(layer.colors.len() > 20)
+    assert(layer.fonts.text == "Roboto" and layer.fonts.files.len() == 3)
+}
+
+@test
+fn plugin_folders() ! String {
+    let config = fs.temp_dir()!
+    let plugins = "{config}/plugins"
+    fs.make_dir_all("{plugins}/Ember")!
+    fs.make_dir_all("{plugins}/Sneaky")!
+    let manifest = "name = \"Ember\"\nversion = \"1.0.0\"\nauthors = [\"A\"]\nabi = 3\npermissions = [\"theme.change\"]\n"
+    fs.write_text("{plugins}/Ember.toml", manifest)!
+    fs.write_text("{plugins}/Ember/theme.toml", "[colors]\nbackground-brand = \"#e8743b\"\n")!
+    fs.write_text("{plugins}/Plain.toml", "name = \"Plain\"\nabi = 3\npermissions = []\n")!
+    fs.write_text("{plugins}/Sneaky.toml", "name = \"Sneaky\"\nabi = 3\npermissions = []\n")!
+    fs.write_text("{plugins}/Sneaky/theme.toml", "[colors]\ntext-default = \"#000\"\n")!
+    let found = theme_plugins(config.copy())
+    let ember_only = theme_only(config.copy(), "Ember")
+    let plain_only = theme_only(config.copy(), "Plain")
+    fs.write_text("{plugins}/Ember.wasm", "")!
+    let ember_module = theme_only(config.copy(), "Ember")
+    fs.remove_file("{plugins}/Ember.wasm")!
+    var ember_colors: usize = 0
+    var ember_value: u32 = 0
+    match plugin_theme(config.copy(), "Ember") {
+        ok(l) => if let layer = l {
+            ember_colors = layer.colors.len()
+            ember_value = layer.colors[0].value
+        },
+        err(_) => {},
+    }
+    let plain_none = match plugin_theme(config.copy(), "Plain") {
+        ok(l) => l == none,
+        err(_) => false,
+    }
+    let sneaky_failed = match plugin_theme(config.copy(), "Sneaky") {
+        ok(_) => false,
+        err(_) => true,
+    }
+    fs.remove_dir_all(config.copy())!
+    assert(found == ["Ember"])
+    assert(ember_colors == 1 and ember_value == 0xE8743BFFu32)
+    assert(plain_none and sneaky_failed)
+    assert(ember_only and not plain_only and not ember_module)
+}
+
+@test
+fn json_themes() ! String {
+    let doc = match json.parse(##"{"show": "dark", "colors": {"background-brand": "#e8743b"}, "midnight": {"text-default": "#ffffffcc"}, "fonts": {"mono": "JetBrains Mono"}}"##) {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    let layer = try theme_from_json("p", doc)
+    assert(layer.colors.len() == 2 and layer.colors[1].scope == "midnight")
+    assert(layer.fonts.mono == "JetBrains Mono")
+    assert(layer.show == "dark")
+    let wrong = match json.parse(##"{"colors": {"background-brand": "rgb(1, 2, 3)"}}"##) {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    if let ok(_) = theme_from_json("p", wrong) {
+        fail "a named colour passed"
+    }
+}
+
+@test
+fn mixing() {
+    let names: List<String> = ["background-brand", "background-base-lowest", "text-link"]
+    let base: List<u32> = [0x5865F2FF, 0x2C2D32FF, 0x00A8FCFF]
+    let one = Layer {
+        name: "a",
+        colors: [
+            Color { scope: "colors", token: "background-brand", value: 0xE8743BFF, from: "" },
+            Color { scope: "colors", token: "text-link", value: 0, from: "background-brand" },
+            Color { scope: "dark", token: "background-base-lowest", value: 0x141416FF, from: "" },
+            Color { scope: "midnight", token: "background-base-lowest", value: 0x000000FF, from: "" },
+            Color { scope: "colors", token: "no-such-token", value: 0, from: "" },
+        ],
+        fonts: empty_fonts(),
+        show: "",
+    }
+    let two = Layer {
+        name: "b",
+        colors: [Color { scope: "colors", token: "background-brand", value: 0x00FF00FF, from: "" }],
+        fonts: Fonts { text: "Inter", mono: "", display: "", files: ["/a.ttf"] },
+        show: "light",
+    }
+    let dark = mix(base, names, "dark", true, [one.copy(), two.copy()])
+    assert(dark.0 == [0x00FF00FFu32, 0x141416FF, 0x00FF00FF])
+    assert(dark.1.len() == 1)
+    let midnight = mix(base, names, "midnight", true, [one.copy()])
+    assert(midnight.0[1] == 0x000000FF)
+    let light = mix(base, names, "light", false, [one.copy()])
+    assert(light.0 == [0xE8743BFFu32, 0x2C2D32FF, 0xE8743BFF])
+    assert(shown([one.copy(), two.copy()], ["dark", "light"]) == "light")
+    assert(shown([one.copy(), two.copy()], ["dark"]) == "")
+    let fonts = mix_fonts([one, two])
+    assert(fonts.text == "Inter" and fonts.files == ["/a.ttf"])
+    assert(unknown_scopes([Layer { name: "c", colors: [Color { scope: "sepia", token: "x", value: 0, from: "" }], fonts: empty_fonts(), show: "sepia" }], ["dark", "light"]) == ["c: no theme sepia in this Discord"])
+}

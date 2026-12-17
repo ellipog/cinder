@@ -1,0 +1,2039 @@
+module native.net
+
+// The network area (docs/plugins/network.md): hooks on Discord's gateway
+// and HTTP client that run plugins' filters, feed the state cache and read
+// the session `discord.request` uses.
+//
+// The hooks run on Discord's network threads for every gateway message,
+// request and response. Each first loads one word of flags from
+// native/net_core.c and returns when nothing wants what it would see, so a
+// point nobody subscribed to costs one load. The hooks are installed at
+// start with the others, since the code arena is sealed after.
+//
+// The offsets of Discord's structs come from the plan (native/net_locate.calx).
+
+import manifest.{plugins_v3}
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir, plugin_on}
+import native.hook.{CTX_RAX, Statics, copy_mem, ctx_get, ctx_set, peek, poke, read_mem, write_bytes}
+import native.net_outgoing
+import native.net_request
+import native.net_state
+import native.net_state.{F_CACHE, F_EVENTS, F_MEASURE, F_MEDIA, F_OUTGOING, F_RECEIVE, F_REQUEST, F_RESPONSE, F_SEND, F_SESSION, FEED_GATEWAY, FEED_HISTORY, Feed, history_channel}
+import std.env.{variable}
+import std.fs.{append_text, write_text}
+import std.http.{Header}
+import std.http.server.{Request, Response, Server}
+import std.json.{Json, parse}
+import std.thread.{Task, sleep}
+import std.toml.{Toml}
+import std.url.{Url}
+
+@link("cinder_net")
+extern "C" {
+    fn cinder_net_flags() -> u32
+    fn cinder_net_flag(bit: u32, on: i32)
+    fn cinder_net_event(name: u64, len: usize, on: i32) -> i32
+    fn cinder_net_event_wanted(name: u64, len: usize) -> i32
+    fn cinder_net_note(key: u64, url: u64, len: usize, method: u32)
+    fn cinder_net_take(key: u64, out: u64) -> i64
+    fn cinder_net_set_method(url: u64, len: usize, method: u32)
+    fn cinder_net_method(url: u64, len: usize) -> u32
+    fn cinder_net_set_token(p: u64, n: usize)
+    fn cinder_net_find(hay: u64, n: usize, needle: u64, m: usize) -> i64
+    fn cinder_net_swap_new(text: u64, len: usize) -> u64
+    fn cinder_net_swap_keep(p: u64)
+    fn cinder_net_time(which: i32, ns: u64)
+    fn cinder_net_timer(which: i32, ns: i32) -> u64
+    fn cinder_net_call2(f: u64, a: u64, b: u64) -> u64
+    fn cinder_net_call3(f: u64, a: u64, b: u64, c: u64) -> u64
+    fn cinder_net_bytes_drop(bytes: u64)
+    fn cinder_net_fake_alloc() -> u64
+    fn cinder_net_fake_dealloc() -> u64
+    fn cinder_net_fake_vtable() -> u64
+    fn cinder_net_fake_live() -> i64
+    fn cinder_net_fake_context() -> u64
+    fn cinder_net_fake_wakes(which: i32) -> i64
+    fn cinder_net_holds() -> i32
+    fn cinder_net_reset()
+}
+
+@link("cinder_host")
+extern "C" {
+    fn cinder_host_now_ns() -> u64
+    fn cinder_host_ptr(addr: u64) -> *u8
+}
+
+// Each hook's role, the first word of its block.
+const R_RECEIVE: u64 = 1
+const R_SEND: u64 = 2
+const R_REQUEST: u64 = 3
+const R_RESPONSE: u64 = 4
+
+// A hook's block: its role, Discord's allocator and bytes vtable, then the
+// offsets in Discord's structs, as words.
+const B_ROLE: u64 = 0
+const B_ALLOC: u64 = 8
+const B_DEALLOC: u64 = 16
+const B_VTABLE: u64 = 24
+/// The request future's or body reader's state byte.
+const B_STATE: u64 = 32
+/// Whether the request future is reached through a box.
+const B_BOXED: u64 = 40
+const B_ENTRIES: u64 = 48
+const B_BODY_TAG: u64 = 56
+const B_BODY: u64 = 64
+const B_URL: u64 = 72
+const B_METHOD: u64 = 80
+const B_RESP_URL: u64 = 88
+const B_RESP_BODY: u64 = 96
+const B_RESP_STATUS: u64 = 104
+
+/// Gateway messages past this size aren't given to plugins.
+const RECEIVE_MAX: u64 = 64 * 1024 * 1024
+const SEND_MAX: u64 = 1024 * 1024
+const URL_MAX: u64 = 2048
+/// Request bodies past this size are offered as `null`, with their size.
+const BODY_TEXT_MAX: u64 = 1024 * 1024
+/// Response bodies past this size aren't offered.
+const RESPONSE_TEXT_MAX: u64 = 8 * 1024 * 1024
+/// A body reader's output word 0 when it isn't done yet.
+const PENDING: u64 = 0xfffffffffffffffe
+/// The request seam's Poll::Pending, the first word of what it gives.
+const POLL_PENDING: u64 = 0xffffffffffffffff
+/// Where a cancelled request goes instead: nothing listens there, so it
+/// fails at once and never leaves this computer.
+pub const CANCELLED_URL: str = "http://127.0.0.1:9/cinder-cancelled"
+/// What plugins see in place of the session's token.
+const TOKEN_MARK: str = "<token>"
+/// What a dropped dispatch becomes. Discord's client ignores event types it
+/// doesn't know, and the sequence number stays.
+const DROPPED: str = "CINDER_DROPPED"
+
+/// http::Method's variants in order. Past QUERY are extension methods.
+const METHODS: [str; 10] = ["OPTIONS", "GET", "POST", "PUT", "DELETE", "HEAD", "TRACE", "CONNECT", "PATCH", "QUERY"]
+const METHOD_GET: u32 = 1
+const METHOD_POST: u32 = 2
+
+/// The http crate's standard header names, by the index a HeaderName
+/// keeps for one.
+const STANDARD: [str; 81] = ["accept", "accept-charset", "accept-encoding", "accept-language", "accept-ranges", "access-control-allow-credentials", "access-control-allow-headers", "access-control-allow-methods", "access-control-allow-origin", "access-control-expose-headers", "access-control-max-age", "access-control-request-headers", "access-control-request-method", "age", "allow", "alt-svc", "authorization", "cache-control", "cache-status", "cdn-cache-control", "connection", "content-disposition", "content-encoding", "content-language", "content-length", "content-location", "content-range", "content-security-policy", "content-security-policy-report-only", "content-type", "cookie", "dnt", "date", "etag", "expect", "expires", "forwarded", "from", "host", "if-match", "if-modified-since", "if-none-match", "if-range", "if-unmodified-since", "last-modified", "link", "location", "max-forwards", "origin", "pragma", "proxy-authenticate", "proxy-authorization", "public-key-pins", "public-key-pins-report-only", "range", "referer", "referrer-policy", "refresh", "retry-after", "sec-websocket-accept", "sec-websocket-extensions", "sec-websocket-key", "sec-websocket-protocol", "sec-websocket-version", "server", "set-cookie", "strict-transport-security", "te", "trailer", "transfer-encoding", "user-agent", "upgrade", "upgrade-insecure-requests", "vary", "via", "warning", "www-authenticate", "x-content-type-options", "x-dns-prefetch-control", "x-frame-options", "x-xss-protection"]
+
+// A header entry: 0x68 bytes, the value's Bytes at +0x18 and whether it's
+// sensitive at +0x38, the name at +0x40.
+const ENTRY: u64 = 0x68
+const ENTRY_VALUE: u64 = 0x18
+const ENTRY_SENSITIVE: u64 = 0x38
+const ENTRY_NAME: u64 = 0x40
+const ENTRIES_MAX: u64 = 256
+
+/// The permissions the area's points and capabilities need.
+pub fn points() -> List<(String, String)> {
+    return [
+        (String("gateway.receive"), String("gateway.intercept")),
+        (String("gateway.receive.*"), String("gateway.intercept")),
+        (String("gateway.send"), String("gateway.intercept")),
+        (String("http.request"), String("http.intercept")),
+        (String("http.response"), String("http.intercept")),
+        (String("state.*"), String("state.read")),
+        (String("state.message"), String("messages.read")),
+        (String(net_outgoing.POINT), String(net_outgoing.PERMISSION)),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Starting.
+
+/// Offers the area's points and capabilities and starts the state cache's
+/// worker. Call it after the hooks are in, before the plugin host starts.
+/// `log` is Cinder's log file.
+pub fn start_network(log: String) {
+    if variable("CINDER_DISCORD_API") != none and net_request.api_override() == none {
+        if let err(_) = append_text(log, "CINDER_DISCORD_API ignored: discord.request only goes to http://127.0.0.1 or http://localhost in its place\n") {
+            // Nowhere to say it.
+        }
+    }
+    for p in points() {
+        _ = bus.offer(p.0, p.1)
+    }
+    _ = bus.provide("discord.request", "discord.request", net_request.discord_request)
+    _ = bus.provide("state.get", "state.read", net_state.state_get)
+    _ = bus.provide("state.list", "state.read", net_state.state_list)
+    _ = bus.provide("state.messages", "messages.read", net_state.state_messages)
+    net_request.set_feed(net_state.start_cache())
+    unsafe { cinder_net_flag(F_SESSION, 1) }
+    _ = bus.watch("gateway.", on_gateway)
+    _ = bus.watch("http.", on_http)
+    _ = bus.watch("state.", on_state)
+    _ = bus.watch("media.image", on_media)
+    _ = bus.watch(String(net_outgoing.POINT), on_outgoing)
+    // A plugin that only asks the cache would find it empty if it started
+    // after READY, so it starts now when an enabled plugin may ask it.
+    for found in plugins_v3(config_dir()) {
+        if let m = found.manifest {
+            if plugin_on(found.name) and (m.permissions.contains("state.read") or m.permissions.contains("messages.read")) {
+                _ = net_state.cache_on()
+            }
+        }
+    }
+    if let path = variable("CINDER_NET_MEASURE") {
+        unsafe { cinder_net_flag(F_MEASURE, 1) }
+        _ = unsafe { Thread.spawn(Measure { path: path }) }
+    }
+}
+
+fn on_gateway(point: String, on: bool) {
+    let bit: i32 = if on { 1 } else { 0 }
+    if point == "gateway.receive" {
+        unsafe { cinder_net_flag(F_RECEIVE, bit) }
+    } else if point == "gateway.send" {
+        unsafe { cinder_net_flag(F_SEND, bit) }
+    } else if point.starts_with("gateway.receive.") {
+        let t = point[16..]
+        let n = unsafe { cinder_net_event(u64(t.as_ptr().addr()), t.len(), bit) }
+        unsafe { cinder_net_flag(F_EVENTS, if n > 0 { 1 } else { 0 }) }
+    }
+}
+
+fn on_http(point: String, on: bool) {
+    let bit: i32 = if on { 1 } else { 0 }
+    if point == "http.request" {
+        unsafe { cinder_net_flag(F_REQUEST, bit) }
+    } else if point == "http.response" {
+        unsafe { cinder_net_flag(F_RESPONSE, bit) }
+    }
+}
+
+/// The cache stays on once something wanted it: turned off and on, it
+/// would lack what came between. Turned on after READY, it gets the
+/// account's relationships from Discord (`backfill`). Public for tests.
+pub fn on_state(point: String, on: bool) {
+    _ = point
+    if on and net_state.cache_on() {
+        _ = unsafe { Thread.spawn(Backfill {}) }
+    }
+}
+
+/// How often and how many times `backfill` asks, while Discord's session
+/// isn't known yet: every 2 s for 5 minutes.
+const BACKFILL_EVERY_NS: u64 = 2000000000
+const BACKFILL_TRIES: i32 = 150
+
+struct Backfill {}
+
+impl Task for Backfill {
+    fn run(own self) {
+        _ = backfill()
+    }
+}
+
+/// For a cache turned on after READY: asks Discord for the account's
+/// relationships through `discord.request`, once it can, and gives them to
+/// the cache. Stops when READY fills the cache first. Gives how many went
+/// in, or none if none were asked for.
+pub fn backfill() -> usize? {
+    for _ in 0..BACKFILL_TRIES {
+        if net_state.cache_complete() {
+            return none
+        }
+        if let ok(answer) = bus.call("discord.request", #"{"method":"GET","path":"/users/@me/relationships"}"#) {
+            let ok(j) = parse(answer) else return none
+            if (j.get("status") ?? Json.Null).as_i64() != some(200) {
+                return none
+            }
+            let Json.Array(items) = j.get("json") ?? Json.Null else return none
+            return some(net_state.backfill_relationships(items))
+        }
+        unsafe { sleep(BACKFILL_EVERY_NS) }
+    }
+    return none
+}
+
+fn on_media(point: String, on: bool) {
+    if point == "media.image" {
+        unsafe { cinder_net_flag(F_MEDIA, if on { 1 } else { 0 }) }
+    }
+}
+
+fn on_outgoing(point: String, on: bool) {
+    if point == net_outgoing.POINT {
+        unsafe { cinder_net_flag(F_OUTGOING, if on { 1 } else { 0 }) }
+    }
+}
+
+/// Writes each hook's calls and average time to a file every 30 seconds,
+/// when CINDER_NET_MEASURE names one.
+struct Measure {
+    path: String
+}
+
+impl Task for Measure {
+    fn run(own self) {
+        let names = ["", "gateway.receive", "gateway.send", "http.request", "http.response"]
+        loop {
+            unsafe { sleep(30000000000) }
+            var line = String()
+            for i in 1usize..5 {
+                let calls = unsafe { cinder_net_timer(i32.wrap(u64(i)), 0) }
+                let ns = unsafe { cinder_net_timer(i32.wrap(u64(i)), 1) }
+                let avg: u64 = if calls == 0 { 0 } else { ns / calls }
+                line.push_str("{names[i]} {calls} calls {avg} ns; ")
+            }
+            if let err(_) = append_text(self.path.copy(), "{line}\n") {
+                return
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The hooks.
+
+fn plan_word(t: Toml, key: String) -> u64 {
+    if let v = t.get(key) {
+        if let n = v.as_i64() {
+            return u64.wrap(n)
+        }
+    }
+    return 0
+}
+
+fn role_code(role: String) -> u64 {
+    if role == "net_gateway_receive" {
+        return R_RECEIVE
+    }
+    if role == "net_gateway_send" {
+        return R_SEND
+    }
+    if role == "net_http_request" {
+        return R_REQUEST
+    }
+    if role == "net_http_response" {
+        return R_RESPONSE
+    }
+    return 0
+}
+
+/// The words of a hook's block, from the plan's `[net]` table.
+pub fn block_words(net: Toml, base: u64, code: u64, offset: u64) -> List<u64>? {
+    let alloc = plan_word(net, "alloc")
+    let dealloc = plan_word(net, "dealloc")
+    let vtable = plan_word(net, "bytes_vtable")
+    if alloc == 0 or dealloc == 0 or vtable == 0 {
+        return none
+    }
+    var state: u64 = 0
+    var boxed: u64 = 0
+    if code == R_REQUEST {
+        state = plan_word(net, "seam_state_{offset:x}")
+        boxed = plan_word(net, "seam_boxed_{offset:x}")
+        if state == 0 {
+            return none
+        }
+    } else if code == R_RESPONSE {
+        state = plan_word(net, "reader_state")
+        if state == 0 {
+            return none
+        }
+    }
+    let words: List<u64> = [code, base + alloc, base + dealloc, base + vtable, state, boxed, plan_word(net, "request_entries"), plan_word(net, "request_body_tag"), plan_word(net, "request_body"), plan_word(net, "request_url"), plan_word(net, "request_method"), plan_word(net, "response_state_url"), plan_word(net, "response_body"), plan_word(net, "response_status")]
+    return some(words)
+}
+
+/// The state block, pre handler and post handler for a network hook, or
+/// none for other roles and when the plan lacks what the hook needs.
+pub fn net_handlers(plan: Toml, base: u64, role: String, offset: u64, statics: mut Statics) -> (u64, u64, u64)? {
+    let code = role_code(role)
+    if code == 0 {
+        return none
+    }
+    let net = plan.get("net") else return none
+    let words = block_words(net, base, code, offset) else return none
+    let block = match statics.words(words) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = net_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = net_post
+    unsafe {
+        return some((block, u64(pre_fn.addr()), u64(post_fn.addr())))
+    }
+}
+
+/// Before a network hook. Only the gateway receive hook changes an
+/// argument: the payload, when a plugin changed it. Skips Discord's
+/// function only to hold a message (`messages.outgoing`): the request
+/// seam's poll then gives Pending.
+@export_c("cinder_net_pre", on_panic: 0)
+fn net_pre(id: u64, ctx: *u64, block: *u8) -> i32 {
+    _ = id
+    let flags = unsafe { cinder_net_flags() }
+    if flags == 0 {
+        return 0
+    }
+    let b = unsafe { u64(block.addr()) }
+    let role = peek(b + B_ROLE)
+    let started = if (flags & F_MEASURE) != 0 { unsafe { cinder_host_now_ns() } } else { 0 }
+    if role == R_RECEIVE {
+        let swapped = receive(unsafe { ctx_get(ctx, 2) }, flags)
+        if swapped != 0 {
+            unsafe { ctx_set(ctx, 2, swapped) }
+        }
+    } else if role == R_SEND {
+        if (flags & F_SEND) != 0 {
+            send(b, unsafe { ctx_get(ctx, 2) })
+        }
+    } else if role == R_REQUEST {
+        if request(b, unsafe { ctx_get(ctx, 1) }, unsafe { ctx_get(ctx, 2) }, flags) {
+            // Poll::Pending, in the poll's sret, which it gives back.
+            let out = unsafe { ctx_get(ctx, 0) }
+            poke(out, POLL_PENDING)
+            unsafe { ctx_set(ctx, CTX_RAX, out) }
+            return 1
+        }
+    } else if role == R_RESPONSE {
+        response_seen(b, unsafe { ctx_get(ctx, 1) }, flags)
+    }
+    if started != 0 {
+        unsafe { cinder_net_time(i32.wrap(role), cinder_host_now_ns() - started) }
+    }
+    return 0
+}
+
+/// After a network hook: the body reader's answer.
+@export_c("cinder_net_post", on_panic: 0)
+fn net_post(id: u64, ctx: *u64, block: *u8) -> i32 {
+    _ = id
+    let flags = unsafe { cinder_net_flags() }
+    if (flags & (F_RESPONSE | F_CACHE)) == 0 {
+        return 0
+    }
+    let b = unsafe { u64(block.addr()) }
+    if peek(b + B_ROLE) == R_RESPONSE {
+        let started = if (flags & F_MEASURE) != 0 { unsafe { cinder_host_now_ns() } } else { 0 }
+        response_done(b, unsafe { ctx_get(ctx, 0) }, unsafe { ctx_get(ctx, 1) }, flags)
+        if started != 0 {
+            unsafe { cinder_net_time(i32.wrap(R_RESPONSE), cinder_host_now_ns() - started) }
+        }
+    }
+    unsafe {
+        _ = ctx_get(ctx, CTX_RAX)
+    }
+    return 0
+}
+
+fn read_u8(addr: u64) -> u8 {
+    return read_mem(addr, 1)[0]
+}
+
+fn read_u16(addr: u64) -> u16 {
+    let b = read_mem(addr, 2)
+    return u16.wrap(u32(b[0]) | (u32(b[1]) << 8))
+}
+
+/// The text of a Rust String or Vec<u8> at `addr`, (cap, ptr, len), if it
+/// isn't longer than `max` and is UTF-8.
+fn vec_text(addr: u64, max: u64) -> String? {
+    let ptr = peek(addr + 8)
+    let len = peek(addr + 16)
+    if len == 0 {
+        return some(String())
+    }
+    if ptr == 0 or len > max {
+        return none
+    }
+    return String.from_utf8(read_mem(ptr, usize.wrap(len)))
+}
+
+/// Replaces the String or Vec<u8> at `addr` with `bytes`, in memory from
+/// Discord's allocator, and frees the old one as Discord would.
+fn put_vec(b: u64, addr: u64, bytes: List<u8>) -> bool {
+    let n = u64(bytes.len())
+    let cap: u64 = if n == 0 { 1 } else { n }
+    let fresh = unsafe { cinder_net_call2(peek(b + B_ALLOC), cap, 1) }
+    if fresh == 0 {
+        return false
+    }
+    write_bytes(fresh, bytes)
+    let old_cap = peek(addr)
+    let old_ptr = peek(addr + 8)
+    poke(addr, cap)
+    poke(addr + 8, fresh)
+    poke(addr + 16, n)
+    if old_cap != 0 and old_ptr != 0 {
+        _ = unsafe { cinder_net_call3(peek(b + B_DEALLOC), old_ptr, old_cap, 1) }
+    }
+    return true
+}
+
+/// Replaces the `Bytes` at `addr` (vtable, ptr, len, data) with `bytes`,
+/// shared the way the bytes crate shares a Vec, and drops the old one
+/// through its own vtable.
+fn put_bytes(b: u64, addr: u64, bytes: List<u8>) -> bool {
+    let n = u64(bytes.len())
+    let cap: u64 = if n == 0 { 1 } else { n }
+    let alloc = peek(b + B_ALLOC)
+    let buf = unsafe { cinder_net_call2(alloc, cap, 1) }
+    if buf == 0 {
+        return false
+    }
+    let shared = unsafe { cinder_net_call2(alloc, 24, 8) }
+    if shared == 0 {
+        _ = unsafe { cinder_net_call3(peek(b + B_DEALLOC), buf, cap, 1) }
+        return false
+    }
+    write_bytes(buf, bytes)
+    poke(shared, buf)
+    poke(shared + 8, cap)
+    poke(shared + 16, 1)
+    var old = [peek(addr), peek(addr + 8), peek(addr + 16), peek(addr + 24)]
+    poke(addr, peek(b + B_VTABLE))
+    poke(addr + 8, buf)
+    poke(addr + 16, n)
+    poke(addr + 24, shared)
+    unsafe { cinder_net_bytes_drop(u64(old.as_mut_ptr().addr())) }
+    return true
+}
+
+/// Where `needle` first is in the `n` bytes at `at`, or none.
+fn find_in(at: u64, n: u64, needle: str) -> u64? {
+    let s = String(needle)
+    let i = unsafe { cinder_net_find(at, usize.wrap(n), u64(s.as_ptr().addr()), s.len()) }
+    if i < 0 {
+        return none
+    }
+    return some(u64.wrap(i))
+}
+
+// ---------------------------------------------------------------------------
+// Gateway: what Discord sends this client.
+
+/// Where the dispatch's type is in the gateway message at `ptr`: its
+/// offset and length. Discord puts `"t"` first, so only the start is
+/// looked at, then the end in case a message comes the other way round.
+pub fn event_at(ptr: u64, len: u64) -> (u64, u64)? {
+    let head = if len < 64 { len } else { 64 }
+    var start: u64 = 0
+    if let i = find_in(ptr, head, "\"t\":\"") {
+        start = i + 5
+    } else {
+        let tail = if len < 128 { len } else { 128 }
+        let from = ptr + len - tail
+        let i = find_in(from, tail, "\"t\":\"") else return none
+        start = len - tail + i + 5
+    }
+    let rest = if len - start < 64 { len - start } else { 64 }
+    let n = find_in(ptr + start, rest, "\"") else return none
+    if n == 0 {
+        return none
+    }
+    return some((start, n))
+}
+
+/// Before Discord reads a gateway message. `payload` is two words: a
+/// slice (ptr, len), or 0 and the address of a Vec. Gives a payload of
+/// Cinder's to read instead, or 0.
+fn receive(payload: u64, flags: u32) -> u64 {
+    if payload == 0 {
+        return 0
+    }
+    var ptr = peek(payload)
+    var len = peek(payload + 8)
+    if ptr == 0 {
+        if len == 0 {
+            return 0
+        }
+        let vec = len
+        ptr = peek(vec + 8)
+        len = peek(vec + 16)
+    }
+    if ptr == 0 or len < 2 or len > RECEIVE_MAX {
+        return 0
+    }
+    var event = String()
+    if (flags & F_EVENTS) != 0 {
+        if let at = event_at(ptr, len) {
+            if unsafe { cinder_net_event_wanted(ptr + at.0, usize.wrap(at.1)) } != 0 {
+                event = String.from_utf8(read_mem(ptr + at.0, usize.wrap(at.1))) ?? String()
+            }
+        }
+    }
+    let all = (flags & F_RECEIVE) != 0
+    let cache = (flags & F_CACHE) != 0
+    if not all and event.is_empty() and not cache {
+        return 0
+    }
+    let text = String.from_utf8(read_mem(ptr, usize.wrap(len))) else return 0
+    let (value, swapped) = filter_received(text, all, event)
+    if cache {
+        net_request.feed(Feed { kind: FEED_GATEWAY, text: value, url: String() })
+    }
+    return swapped
+}
+
+/// Runs a gateway message through plugins. Gives what Discord should read
+/// and, when that isn't `text`, Cinder's payload holding it. Plugins see
+/// every key ending in `token` masked (a voice server's, say); Discord
+/// reads the real ones.
+pub fn filter_received(text: String, all: bool, event: String) -> (String, u64) {
+    // With only the state cache on, no plugin reads it, so nothing to mask.
+    if not all and event.is_empty() {
+        return (text.copy(), 0)
+    }
+    let shown = net_request.for_plugins(text) else return (text.copy(), 0)
+    var value = shown.copy()
+    var dropped = false
+    if all {
+        match bus.filter("gateway.receive", value.copy()) {
+            some(v) => value = v,
+            none => dropped = true,
+        }
+    }
+    if not dropped and not event.is_empty() {
+        match bus.filter("gateway.receive.{event}", value.copy()) {
+            some(v) => value = v,
+            none => dropped = true,
+        }
+    }
+    if not dropped and value == shown {
+        return (text.copy(), 0)
+    }
+    if not dropped and shown != text {
+        let back = net_request.with_tokens(value, text.copy()) else return (text.copy(), 0)
+        value = back
+    }
+    let changed = received(text, value, dropped) else return (text.copy(), 0)
+    let swapped = unsafe { cinder_net_swap_new(u64(changed.as_ptr().addr()), changed.len()) }
+    if swapped == 0 {
+        return (text.copy(), 0)
+    }
+    unsafe { cinder_net_swap_keep(swapped) }
+    return (changed, swapped)
+}
+
+/// What Discord should read in place of gateway message `original` after
+/// plugins changed it to `value` or dropped it, or none to keep it. Only
+/// dispatches (op 0) change; their sequence number never does.
+pub fn received(original: String, value: String, dropped: bool) -> String? {
+    let o = match parse(original) {
+        ok(j) => j,
+        err(_) => return none,
+    }
+    if (o.get("op") ?? Json.Null).as_i64() != some(0) {
+        return none
+    }
+    let s = o.get("s") ?? Json.Null
+    if dropped {
+        return some("\{\"t\":\"{DROPPED}\",\"s\":{s},\"op\":0,\"d\":\{\}\}")
+    }
+    let n = match parse(value) {
+        ok(j) => j,
+        err(_) => return none,
+    }
+    let t = (n.get("t") ?? Json.Null).as_str() else return none
+    let d = n.get("d") else return none
+    var out = LinkedMap<String, Json>()
+    out.insert("t", Json.Str(t))
+    out.insert("s", s.copy())
+    out.insert("op", Json.Int(0))
+    out.insert("d", d.copy())
+    return some("{Json.Object(out)}")
+}
+
+// ---------------------------------------------------------------------------
+// Gateway: what this client sends Discord.
+
+/// Where the token's value is in the message at `ptr`: from and to.
+fn token_span(ptr: u64, len: u64) -> (u64, u64)? {
+    let key = find_in(ptr, len, "\"token\":\"") else return none
+    let start = key + 9
+    let rest = if len - start < 1024 { len - start } else { 1024 }
+    let n = find_in(ptr + start, rest, "\"") else return none
+    return some((start, start + n))
+}
+
+/// Before Discord sends a gateway message: `s` is the String it sends,
+/// which the function takes and frees.
+fn send(b: u64, s: u64) {
+    let cap = peek(s)
+    let ptr = peek(s + 8)
+    let len = peek(s + 16)
+    if ptr == 0 or len < 2 or len > SEND_MAX or cap < len {
+        return
+    }
+    // The token never leaves Discord's memory: plugins see a mark there,
+    // and the token is copied back from Discord's own string.
+    let span = token_span(ptr, len)
+    var shown: List<u8> = []
+    if let t = span {
+        shown = read_mem(ptr, usize.wrap(t.0))
+        shown.extend(String(TOKEN_MARK).to_bytes())
+        shown.extend(read_mem(ptr + t.1, usize.wrap(len - t.1)))
+    } else {
+        shown = read_mem(ptr, usize.wrap(len))
+    }
+    let text = String.from_utf8(shown) else return
+    let answer = bus.filter("gateway.send", text.copy())
+    let next = sent(text, answer, span != none) else return
+    var parts = [next.copy(), String()]
+    if let t = span {
+        let mark = "\"token\":\"{TOKEN_MARK}\""
+        let at = next.find(mark) else return
+        let cut = at + mark.len() - TOKEN_MARK.len() - 1
+        parts = [next[..cut].copy(), next[cut + TOKEN_MARK.len()..].copy()]
+        let token_len = t.1 - t.0
+        let n = u64(parts[0].len()) + token_len + u64(parts[1].len())
+        let fresh = unsafe { cinder_net_call2(peek(b + B_ALLOC), n, 1) }
+        if fresh == 0 {
+            return
+        }
+        write_bytes(fresh, parts[0].to_bytes())
+        copy_mem(fresh + u64(parts[0].len()), ptr + t.0, token_len)
+        write_bytes(fresh + u64(parts[0].len()) + token_len, parts[1].to_bytes())
+        poke(s, n)
+        poke(s + 8, fresh)
+        poke(s + 16, n)
+        _ = unsafe { cinder_net_call3(peek(b + B_DEALLOC), ptr, cap, 1) }
+        return
+    }
+    _ = put_vec(b, s, parts[0].to_bytes())
+}
+
+/// What this client should send in place of `shown` after plugins answered
+/// `answer`, or none to send it as it was. Heartbeats, identifying and
+/// resuming (ops 1, 2 and 6) can't be dropped or turned into another op,
+/// and the token stays where it was.
+pub fn sent(shown: String, answer: String?, has_token: bool) -> String? {
+    let o = match parse(shown) {
+        ok(j) => j,
+        err(_) => return none,
+    }
+    let op = (o.get("op") ?? Json.Null).as_i64() else return none
+    let fixed = op == 1 or op == 2 or op == 6
+    let v = answer else {
+        if fixed {
+            return none
+        }
+        // A dropped message becomes a heartbeat, which changes nothing.
+        return some(String(#"{"op":1,"d":null}"#))
+    }
+    if v == shown {
+        return none
+    }
+    let n = match parse(v) {
+        ok(j) => j,
+        err(_) => return none,
+    }
+    let new_op = (n.get("op") ?? Json.Null).as_i64() else return none
+    if fixed and new_op != op {
+        return none
+    }
+    if not has_token {
+        return some(v.copy())
+    }
+    // The token goes back only into the message's own `d.token`, so a
+    // plugin can't move it somewhere Discord shows other people.
+    let d = n.get("d") ?? Json.Null
+    if (d.get("token") ?? Json.Null).as_str() != some(String(TOKEN_MARK)) {
+        return none
+    }
+    let canonical = "{n}"
+    let mark = "\"token\":\"{TOKEN_MARK}\""
+    let first = canonical.find(mark) else return none
+    if canonical[first + mark.len()..].contains(mark) {
+        return none
+    }
+    return some(canonical)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP requests.
+
+/// The host of `url` in lower case, if it's http or https with no user.
+fn host_of(url: String) -> String? {
+    let u = match Url.parse(url) {
+        ok(x) => x,
+        err(_) => return none,
+    }
+    if (u.scheme != "https" and u.scheme != "http") or u.user != none {
+        return none
+    }
+    let h = u.host else return none
+    return some(h.to_lower_root())
+}
+
+/// Whether `url` is on Discord's media hosts, https on the default port,
+/// with no user: the media area's rule.
+pub fn media_url(url: String) -> bool {
+    let u = match Url.parse(url) {
+        ok(x) => x,
+        err(_) => return false,
+    }
+    if u.scheme != "https" or u.user != none or u.port != none {
+        return false
+    }
+    let h = (u.host ?? String()).to_lower_root()
+    return h == "cdn.discordapp.com" or h == "cdn.discord.com" or h.ends_with(".discordapp.net")
+}
+
+fn discord_host(h: String) -> bool {
+    return h == "discord.com" or h.ends_with(".discord.com") or h == "discordapp.com" or h.ends_with(".discordapp.com") or h.ends_with(".discordapp.net") or h == "discord.media" or h.ends_with(".discord.media")
+}
+
+/// The API base of a request to Discord's API, such as
+/// `https://discord.com/api/v9`, or none for other requests.
+pub fn api_base(url: String) -> String? {
+    for host in ["https://discord.com/api/", "https://ptb.discord.com/api/", "https://canary.discord.com/api/"] {
+        if url.starts_with(host) {
+            let rest = url[host.len()..]
+            let version = (rest.split_once("/") ?? (rest.copy(), String())).0
+            if version.starts_with("v") and version.len() <= 4 {
+                return some("{host}{version}")
+            }
+            return some(String(host[..host.len() - 1]))
+        }
+    }
+    return none
+}
+
+/// Requests and responses plugins never see: signing in, account security
+/// and the account's own data, the list `discord.request` refuses.
+pub fn secret_url(url: String) -> bool {
+    let path = (url.split_once("?") ?? (url.copy(), String())).0.to_lower_root()
+    return net_request.secret_path(path) != none
+}
+
+/// Bodies that carry a password or a token (any key ending in `token`).
+pub fn secret_body(text: String) -> bool {
+    return text.contains("\"password\"") or text.contains("\"new_password\"") or text.contains("token\":") or text.contains("Token\":") or (text.contains("\"code\":") and text.contains("\"ticket\""))
+}
+
+/// Headers plugins never see.
+pub fn secret_header(name: String) -> bool {
+    if name == "cookie" or name == "set-cookie" or name == "x-fingerprint" {
+        return true
+    }
+    for part in ["auth", "token", "secret", "password", "captcha", "session"] {
+        if name.contains(part) {
+            return true
+        }
+    }
+    return false
+}
+
+/// A header entry's name, in lower case as the http crate keeps it.
+fn header_name(e: u64) -> String? {
+    if peek(e + ENTRY_NAME) == 0 {
+        let i = usize(read_u8(e + ENTRY_NAME + 8))
+        if i >= STANDARD.len() {
+            return none
+        }
+        return some(String(STANDARD[i]))
+    }
+    let p = peek(e + ENTRY_NAME + 8)
+    let n = peek(e + ENTRY_NAME + 16)
+    if p == 0 or n == 0 or n > 256 {
+        return none
+    }
+    return String.from_utf8(read_mem(p, usize.wrap(n)))
+}
+
+/// The header entries of the request at `req`: their addresses.
+fn entries(b: u64, req: u64) -> List<u64> {
+    let at = req + peek(b + B_ENTRIES)
+    let ptr = peek(at + 8)
+    let len = peek(at + 16)
+    var out = List<u64>()
+    if ptr == 0 or len > ENTRIES_MAX {
+        return out
+    }
+    for i in 0..len {
+        out.push(ptr + i * ENTRY)
+    }
+    return out
+}
+
+fn value_of(e: u64) -> String? {
+    return String.from_utf8(read_mem(peek(e + ENTRY_VALUE + 8), usize.wrap(min(peek(e + ENTRY_VALUE + 16), 8192))))
+}
+
+fn min(a: u64, b: u64) -> u64 {
+    return if a < b { a } else { b }
+}
+
+/// The headers plugins may see: no secrets, nothing marked sensitive.
+fn visible_headers(b: u64, req: u64) -> LinkedMap<String, Json> {
+    var out = LinkedMap<String, Json>()
+    for e in entries(b, req) {
+        let name = header_name(e) else continue
+        if secret_header(name) or read_u8(e + ENTRY_SENSITIVE) != 0 {
+            continue
+        }
+        let value = value_of(e) else continue
+        if not out.contains(name) {
+            out.insert(name, Json.Str(value))
+        }
+    }
+    return out
+}
+
+/// Reads the session from a request to Discord's API: the token, which
+/// goes straight from Discord's memory to native/net_core.c, and the
+/// headers `discord.request` sends too.
+fn capture_session(b: u64, req: u64, api: String) {
+    var headers = List<Header>()
+    var token = false
+    for e in entries(b, req) {
+        let name = header_name(e) else continue
+        if name == "authorization" {
+            let n = peek(e + ENTRY_VALUE + 16)
+            if n > 0 and n <= 512 {
+                unsafe { cinder_net_set_token(peek(e + ENTRY_VALUE + 8), usize.wrap(n)) }
+                token = true
+            }
+        } else if net_request.SESSION_HEADERS.any(|h| h == name) {
+            if let v = value_of(e) {
+                headers.push(Header { name: name, value: v })
+            }
+        }
+    }
+    if token {
+        net_request.set_session(headers, api.copy())
+        unsafe { cinder_net_flag(F_SESSION, 0) }
+    }
+}
+
+/// Sends the request at `req` nowhere: it fails at once.
+fn cancel(b: u64, req: u64) {
+    _ = put_vec(b, req + peek(b + B_URL), String(CANCELLED_URL).to_bytes())
+}
+
+/// The extension of an image on Discord's media hosts, or none for what
+/// isn't an image.
+pub fn image_ext(url: String) -> String? {
+    let path = (url.split_once("?") ?? (url.copy(), String())).0
+    let name = path[(path.find_last("/") ?? 0) + 1..]
+    var ext = String()
+    if let dot = name.find_last(".") {
+        ext = name[dot + 1..].to_lower_root()
+    }
+    if ["png", "jpg", "jpeg", "gif", "webp", "avif"].any(|e| e == ext) {
+        return some(ext)
+    }
+    if ext.is_empty() {
+        for dir in ["/avatars/", "/icons/", "/emojis/", "/banners/", "/stickers/", "/splashes/", "/role-icons/", "/app-icons/", "/avatar-decoration-presets/", "/guild-tag-badges/", "/clan-badges/"] {
+            if path.contains(dir) {
+                return some(ext)
+            }
+        }
+    }
+    return none
+}
+
+/// Before Discord polls a request future: at its first poll, the request
+/// is still whole at the future's start. `cx` is the poll's Context. True
+/// to hold a message: the poll then gives Pending without running, and the
+/// next poll comes here again.
+fn request(b: u64, slf: u64, cx: u64, flags: u32) -> bool {
+    if (flags & (F_REQUEST | F_MEDIA | F_SESSION | F_RESPONSE | F_CACHE | F_OUTGOING)) == 0 or slf == 0 {
+        return false
+    }
+    let req = if peek(b + B_BOXED) != 0 { peek(slf) } else { slf }
+    if req == 0 or read_u8(req + peek(b + B_STATE)) != 0 {
+        return false
+    }
+    let url_at = req + peek(b + B_URL)
+    var url = vec_text(url_at, URL_MAX) else return false
+    let method = u32(read_u8(req + peek(b + B_METHOD)))
+    if (flags & F_OUTGOING) != 0 and method == METHOD_POST and cx != 0 {
+        if held(b, req, cx, url) {
+            return true
+        }
+    }
+    if (flags & F_SESSION) != 0 {
+        if let api = api_base(url) {
+            capture_session(b, req, api)
+        }
+    }
+    if (flags & (F_RESPONSE | F_CACHE)) != 0 {
+        unsafe { cinder_net_set_method(u64(url.as_ptr().addr()), url.len(), method) }
+    }
+    if (flags & F_MEDIA) != 0 and media_url(url) {
+        if let ext = image_ext(url) {
+            var o = LinkedMap<String, Json>()
+            o.insert("url", Json.Str(url.copy()))
+            o.insert("kind", Json.Str(String("image")))
+            o.insert("ext", Json.Str(ext))
+            let payload = "{Json.Object(o)}"
+            match bus.filter("media.image", payload.copy()) {
+                none => {
+                    cancel(b, req)
+                    return false
+                },
+                some(v) => {
+                    if v != payload {
+                        if let ok(j) = parse(v) {
+                            if let next = (j.get("url") ?? Json.Null).as_str() {
+                                if next != url and media_url(next) and put_vec(b, url_at, next.to_bytes()) {
+                                    url = next
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+    if (flags & F_REQUEST) != 0 and not secret_url(url) {
+        offer_request(b, req, url, method)
+    }
+    return false
+}
+
+/// A message this client sends, while `messages.outgoing` has plugins:
+/// true at its first poll, which holds it while they look at it, and while
+/// they still do. At the poll after they answered, applies what they said
+/// and gives false, so the request goes on, through `http.request` too.
+fn held(b: u64, req: u64, cx: u64, url: String) -> bool {
+    let channel = net_outgoing.channel_of(url) else return false
+    if read_u8(req + peek(b + B_BODY_TAG)) != 3 {
+        return false
+    }
+    let body_at = req + peek(b + B_BODY)
+    let ptr = peek(body_at + 8)
+    let n = peek(body_at + 16)
+    if ptr == 0 or n == 0 or n > net_outgoing.BODY_MAX {
+        return false
+    }
+    let state = net_outgoing.state(req, ptr, n, cx)
+    if state == net_outgoing.WAITING {
+        return true
+    }
+    if state == net_outgoing.ANSWERED {
+        let (what, next) = net_outgoing.take(req)
+        if what == net_outgoing.CANCEL {
+            cancel(b, req)
+        } else if what == net_outgoing.CHANGED {
+            let len = u64(next.len())
+            if put_bytes(b, body_at, next) {
+                fix_length(b, req, len)
+            }
+        }
+        return false
+    }
+    let body = String.from_utf8(read_mem(ptr, usize.wrap(n))) else return false
+    if secret_body(body) {
+        return false
+    }
+    let payload = net_outgoing.payload_of(channel, body) else return false
+    return net_outgoing.start(req, ptr, n, cx, payload, body)
+}
+
+/// Runs a request through the `http.request` filter and applies what the
+/// plugins changed: the URL, within Discord's hosts, and a text body.
+fn offer_request(b: u64, req: u64, url: String, method: u32) {
+    let tag = read_u8(req + peek(b + B_BODY_TAG))
+    let body_at = req + peek(b + B_BODY)
+    var body: String? = none
+    var size: i64 = -1
+    if tag == 3 {
+        let n = peek(body_at + 16)
+        size = i64.wrap(n)
+        if n == 0 {
+            body = some(String())
+        } else if n <= BODY_TEXT_MAX and peek(body_at + 8) != 0 {
+            body = String.from_utf8(read_mem(peek(body_at + 8), usize.wrap(n)))
+        }
+        if let t = body {
+            if secret_body(t) {
+                return
+            }
+        }
+    } else if tag == 2 {
+        size = 0
+    }
+    var o = LinkedMap<String, Json>()
+    o.insert("method", Json.Str(if method < 10 { String(METHODS[usize(method)]) } else { String("OTHER") }))
+    o.insert("url", Json.Str(url.copy()))
+    o.insert("headers", Json.Object(visible_headers(b, req)))
+    o.insert("body", if let t = body { Json.Str(t.copy()) } else { Json.Null })
+    o.insert("body_size", Json.Int(size))
+    let payload = "{Json.Object(o)}"
+    let answer = bus.filter("http.request", payload.copy()) else {
+        cancel(b, req)
+        return
+    }
+    if answer == payload {
+        return
+    }
+    let j = match parse(answer) {
+        ok(x) => x,
+        err(_) => return,
+    }
+    if let next = (j.get("url") ?? Json.Null).as_str() {
+        if next != url and allowed_url(url, next) {
+            _ = put_vec(b, req + peek(b + B_URL), next.to_bytes())
+        }
+    }
+    if let old = body {
+        if let next = (j.get("body") ?? Json.Null).as_str() {
+            if next != old and put_bytes(b, body_at, next.to_bytes()) {
+                fix_length(b, req, u64(next.len()))
+            }
+        }
+    }
+}
+
+/// Whether a plugin may send a request for `old` to `new` instead: https,
+/// and the same host or one of Discord's.
+pub fn allowed_url(old: String, new: String) -> bool {
+    let u = match Url.parse(new) {
+        ok(x) => x,
+        err(_) => return false,
+    }
+    if u.scheme != "https" or u.user != none {
+        return false
+    }
+    let h = (u.host ?? String()).to_lower_root()
+    return some(h.copy()) == host_of(old) or discord_host(h)
+}
+
+/// Sets a Content-Length header the request has to the body's new length.
+fn fix_length(b: u64, req: u64, n: u64) {
+    for e in entries(b, req) {
+        if header_name(e) == some(String("content-length")) {
+            _ = put_bytes(b, e + ENTRY_VALUE, "{n}".to_bytes())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP responses.
+
+/// Before Discord polls a response body reader: at its first poll, notes
+/// the URL it reads for, when a plugin or the cache will want the answer.
+fn response_seen(b: u64, slf: u64, flags: u32) {
+    if (flags & (F_RESPONSE | F_CACHE)) == 0 or slf == 0 or read_u8(slf + peek(b + B_STATE)) != 0 {
+        return
+    }
+    let at = slf + peek(b + B_RESP_URL)
+    let ptr = peek(at + 8)
+    let len = peek(at + 16)
+    if ptr == 0 or len == 0 or len > URL_MAX {
+        return
+    }
+    let url = String.from_utf8(read_mem(ptr, usize.wrap(len))) else return
+    if media_url(url) {
+        return
+    }
+    if (flags & F_RESPONSE) == 0 and history_channel(url) == none {
+        return
+    }
+    let method = unsafe { cinder_net_method(ptr, usize.wrap(len)) }
+    unsafe { cinder_net_note(slf, ptr, usize.wrap(len), method) }
+}
+
+/// After a body reader's poll: when it's done, the body goes through the
+/// `http.response` filter and to the cache.
+fn response_done(b: u64, out: u64, slf: u64, flags: u32) {
+    if out == 0 or peek(out) == PENDING {
+        return
+    }
+    var buf: List<u8> = [0u8; 2048]
+    let noted = unsafe { cinder_net_take(slf, u64(buf.as_mut_ptr().addr())) }
+    if noted < 0 or peek(out) >= 0x8000000000000000 {
+        // Nothing noted, or the read failed.
+        return
+    }
+    buf.truncate(usize.wrap(noted & 0xffffffff))
+    let url = String.from_utf8(buf) else return
+    let method = u32.wrap(noted >> 32)
+    let status = read_u16(out + peek(b + B_RESP_STATUS))
+    let at = out + peek(b + B_RESP_BODY)
+    let cap = peek(at)
+    let len = peek(at + 16)
+    if status < 100 or status > 599 or cap < len or (len > 0 and peek(at + 8) == 0) or len > RESPONSE_TEXT_MAX {
+        return
+    }
+    let body = vec_text(at, RESPONSE_TEXT_MAX) else return
+    var value = body.copy()
+    if (flags & F_RESPONSE) != 0 and not secret_url(url) {
+        // Plugins see every key ending in `token` masked, and a body that
+        // may hold one but isn't JSON not at all; Discord reads the real one.
+        if let shown = net_request.for_plugins(body) {
+            var o = LinkedMap<String, Json>()
+            o.insert("url", Json.Str(url.copy()))
+            o.insert("method", Json.Str(if method < 10 { String(METHODS[usize(method)]) } else { String("OTHER") }))
+            o.insert("status", Json.Int(i64(status)))
+            o.insert("body", Json.Str(shown.copy()))
+            let payload = "{Json.Object(o)}"
+            if let answer = bus.filter("http.response", payload.copy()) {
+                if answer != payload {
+                    if let ok(j) = parse(answer) {
+                        if let given = (j.get("body") ?? Json.Null).as_str() {
+                            if given != shown {
+                                let next = if shown == body { some(given) } else { net_request.with_tokens(given, body.copy()) }
+                                if let n = next {
+                                    if n != body and put_vec(b, at, n.to_bytes()) {
+                                        value = n
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (flags & F_CACHE) != 0 and method == METHOD_GET and status == 200 and history_channel(url) != none {
+        net_request.feed(Feed { kind: FEED_HISTORY, text: value, url: url })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the hooks on fake Discord structs, laid out as the plan says this
+// build has them, in memory from a fake allocator so frees can be counted.
+
+const T_SEAM_STATE: u64 = 0x718
+const T_READER_STATE: u64 = 0x4d8
+
+fn test_block(role: u64, state: u64) -> List<u64> {
+    return unsafe { [role, cinder_net_fake_alloc(), cinder_net_fake_dealloc(), cinder_net_fake_vtable(), state, 0, 0x18, 0x78, 0x80, 0xb0, 0xf8, 0x1a0, 0x60, 0x78] }
+}
+
+fn fake_alloc(n: u64) -> u64 {
+    let a = unsafe { cinder_net_call2(cinder_net_fake_alloc(), n, 8) }
+    write_bytes(a, [0u8; usize.wrap(n)])
+    return a
+}
+
+fn fake_free(p: u64, n: u64) {
+    _ = unsafe { cinder_net_call3(cinder_net_fake_dealloc(), p, n, 8) }
+}
+
+/// A String at `at` holding `text`.
+fn fake_vec(at: u64, text: String) {
+    let n = u64(text.len())
+    let p = fake_alloc(if n == 0 { 1 } else { n })
+    write_bytes(p, text.to_bytes())
+    poke(at, if n == 0 { 1 } else { n })
+    poke(at + 8, p)
+    poke(at + 16, n)
+}
+
+fn free_vec(at: u64) {
+    fake_free(peek(at + 8), peek(at))
+}
+
+/// A shared Bytes at `at` holding `text`.
+fn fake_bytes(at: u64, text: String) {
+    let n = u64(text.len())
+    let cap: u64 = if n == 0 { 1 } else { n }
+    let buf = fake_alloc(cap)
+    write_bytes(buf, text.to_bytes())
+    let shared = fake_alloc(24)
+    poke(shared, buf)
+    poke(shared + 8, cap)
+    poke(shared + 16, 1)
+    poke(at, unsafe { cinder_net_fake_vtable() })
+    poke(at + 8, buf)
+    poke(at + 16, n)
+    poke(at + 24, shared)
+}
+
+fn bytes_text(at: u64) -> String {
+    return String.from_utf8(read_mem(peek(at + 8), usize.wrap(peek(at + 16)))) ?? String("?")
+}
+
+fn call_pre(block: mut List<u64>, ctx: mut List<u64>) -> i32 {
+    unsafe {
+        return net_pre(0, ctx.as_mut_ptr(), cinder_host_ptr(u64(block.as_mut_ptr().addr())))
+    }
+}
+
+fn call_post(block: mut List<u64>, ctx: mut List<u64>) -> i32 {
+    unsafe {
+        return net_post(0, ctx.as_mut_ptr(), cinder_host_ptr(u64(block.as_mut_ptr().addr())))
+    }
+}
+
+/// A header for `fake_request`: the http crate's index for a standard
+/// name, or 255 and the name.
+struct FakeHeader {
+    index: u8
+    name: String
+    value: String
+    sensitive: bool
+}
+
+fn std_header(index: u8, value: str) -> FakeHeader {
+    return FakeHeader { index: index, name: String(), value: String(value), sensitive: false }
+}
+
+/// A request future at its first poll, as the seam's poll sees it.
+fn fake_request(url: String, method: u8, body: String?, headers: List<FakeHeader>) -> u64 {
+    let req = fake_alloc(T_SEAM_STATE + 8)
+    let n = u64(headers.len())
+    let list = fake_alloc(n * ENTRY + 8)
+    poke(req + 0x18, n)
+    poke(req + 0x20, list)
+    poke(req + 0x28, n)
+    for (i, h) in headers.enumerate() {
+        let e = list + u64(i) * ENTRY
+        fake_bytes(e + ENTRY_VALUE, h.value.copy())
+        write_bytes(e + ENTRY_SENSITIVE, [if h.sensitive { 1u8 } else { 0u8 }])
+        if h.index == 255 {
+            fake_bytes(e + ENTRY_NAME, h.name.copy())
+        } else {
+            write_bytes(e + ENTRY_NAME + 8, [h.index])
+        }
+    }
+    if let t = body {
+        write_bytes(req + 0x78, [3u8])
+        fake_bytes(req + 0x80, t.copy())
+    } else {
+        write_bytes(req + 0x78, [2u8])
+    }
+    fake_vec(req + 0xb0, url)
+    write_bytes(req + 0xf8, [method])
+    return req
+}
+
+fn free_request(req: u64) {
+    let n = peek(req + 0x28)
+    let list = peek(req + 0x20)
+    for i in 0..n {
+        let e = list + i * ENTRY
+        unsafe { cinder_net_bytes_drop(e + ENTRY_VALUE) }
+        if peek(e + ENTRY_NAME) != 0 {
+            unsafe { cinder_net_bytes_drop(e + ENTRY_NAME) }
+        }
+    }
+    fake_free(list, n * ENTRY + 8)
+    if read_u8(req + 0x78) == 3 {
+        unsafe { cinder_net_bytes_drop(req + 0x80) }
+    }
+    free_vec(req + 0xb0)
+    fake_free(req, T_SEAM_STATE + 8)
+}
+
+/// A plugin on its own thread, as the host runs one. Each rule is a point,
+/// text to look for in what it's given, and what to put there instead, or
+/// "DROP" to drop it, or "LOOKUP" to look the message up in the state
+/// cache, say what it found, and drop it, as a message logger would.
+struct Fake {
+    slot: i32
+    jobs: Receiver<bus.Job>
+    seen: Sender<String>
+    rules: List<(String, String, String)>
+}
+
+/// The lookup a message logger makes for a MESSAGE_DELETE dispatch.
+fn lookup_of(dispatch: String) -> String {
+    let j = match parse(dispatch) {
+        ok(v) => v,
+        err(_) => Json.Null,
+    }
+    let d = j.get("d") ?? Json.Null
+    let channel = (d.get("channel_id") ?? Json.Null).as_str() ?? String()
+    let id = (d.get("id") ?? Json.Null).as_str() ?? String()
+    return "\{\"channel_id\":\"{channel}\",\"id\":\"{id}\"\}"
+}
+
+impl Task for Fake {
+    fn run(own self) {
+        let slot = self.slot
+        let rules = self.rules
+        var jobs = self.jobs
+        var seen = self.seen
+        while let job = jobs.wait() {
+            bus.taken(slot)
+            seen.send("{job.name} {job.json}")
+            var status = bus.KEEP
+            var out = job.json.copy()
+            for r in rules {
+                if r.0 != job.name or not out.contains(r.1) {
+                    continue
+                }
+                if r.2 == "DROP" {
+                    status = bus.DROP
+                } else if r.2 == "LOOKUP" {
+                    let ask = lookup_of(job.json.copy())
+                    let found = match net_state.state_messages(Call { plugin: String("Logger"), name: String("state.messages"), json: ask }) {
+                        Reply.Done(t) => t,
+                        Reply.Failed(e) => "failed {e}",
+                    }
+                    seen.send("logged {found}")
+                    status = bus.DROP
+                } else {
+                    status = bus.REPLACE
+                    out = out.replace(r.1, r.2)
+                }
+            }
+            if let reply = job.reply {
+                var to = reply.copy()
+                to.send(bus.Answer { status: status, json: out })
+            }
+        }
+    }
+}
+
+/// Starts plugin `name` with `rules`, subscribed to `points`. Gives its
+/// slot and thread; what it's given arrives on `seen`.
+fn plugin(name: str, perms: List<String>, wants: List<String>, handled: own List<(String, String, String)>, seen: own Sender<String>) -> (i32, Thread) ! String {
+    let jobs = Receiver<bus.Job>()
+    let slot = bus.attach(String(name), perms, wants.copy(), jobs.sender())
+    if slot < 0 {
+        fail "no slot"
+    }
+    for p in wants {
+        try bus.subscribe(slot, p)
+    }
+    let t = unsafe { Thread.spawn(Fake { slot: slot, jobs: jobs, seen: seen, rules: handled }) }
+    return (slot, t)
+}
+
+/// The points and watches, without the cache's worker, the manifests or
+/// the measuring thread.
+fn setup() {
+    unsafe { cinder_net_reset() }
+    for p in points() {
+        _ = bus.offer(p.0, p.1)
+    }
+    _ = bus.offer("media.image", "media.display")
+    _ = bus.watch("gateway.", on_gateway)
+    _ = bus.watch("http.", on_http)
+    _ = bus.watch("state.", on_state)
+    _ = bus.watch("media.image", on_media)
+    _ = bus.watch(String(net_outgoing.POINT), on_outgoing)
+}
+
+fn teardown() {
+    bus.reset()
+    net_state.cache_reset()
+    net_request.session_reset()
+    unsafe { cinder_net_reset() }
+}
+
+fn next_seen(seen: mut Receiver<String>) -> String {
+    return unsafe { seen.wait_for(2000000000) } ?? String("nothing")
+}
+
+/// Applies what the hooks fed the cache, as its worker would.
+fn drain(feeds: mut Receiver<Feed>) {
+    while let f = feeds.next() {
+        net_state.update(f)
+    }
+}
+
+@test
+fn pure_rules() {
+    assert(api_base("https://discord.com/api/v9/users/@me") == some(String("https://discord.com/api/v9")))
+    assert(api_base("https://cdn.discordapp.com/a.png") == none)
+    assert(secret_url("https://discord.com/api/v9/auth/login") and secret_url("https://discord.com/api/v9/users/@me/mfa/totp/enable"))
+    assert(not secret_url("https://discord.com/api/v9/channels/1/messages"))
+    assert(image_ext("https://cdn.discordapp.com/avatars/1/abc.webp?size=80") == some(String("webp")))
+    assert(image_ext("https://cdn.discordapp.com/avatars/1/abc") == some(String()))
+    assert(image_ext("https://cdn.discordapp.com/attachments/1/2/a.mp4") == none)
+    assert(media_url("https://media.discordapp.net/a.png") and not media_url("https://cdn.discordapp.com:8443/a.png") and not media_url("https://u@cdn.discordapp.com/a.png"))
+    assert(allowed_url("https://discord.com/api/v9/x", "https://discord.com/api/v9/y") and allowed_url("https://discord.com/x", "https://cdn.discordapp.com/y"))
+    assert(not allowed_url("https://discord.com/x", "http://discord.com/y") and not allowed_url("https://discord.com/x", "https://example.com/y"))
+    assert(secret_header("authorization") and secret_header("x-captcha-key") and secret_header("x-discord-mfa-authorization") and not secret_header("content-type"))
+    assert(secret_body(#"{"login":"a","password":"b"}"#) and not secret_body(#"{"content":"my \"password\" is"}"#))
+    assert(secret_url("https://discord.com/api/v9/users/@me/billing/payment-sources?x=1") and secret_url("https://discord.com/api/v9/users/@me/sessions"))
+    assert(secret_body(#"{"access_token":"x"}"#) and not secret_body(#"{"content":"a token\": here"}"#))
+
+    let text = String(#"{"t":"MESSAGE_CREATE","s":3,"op":0,"d":{}}"#)
+    let at = event_at(unsafe { u64(text.as_ptr().addr()) }, u64(text.len()))
+    assert(at == some((6u64, 14u64)))
+    let back = String(#"{"op":0,"d":{"a":1},"s":3,"t":"TYPING_START"}"#)
+    let at2 = event_at(unsafe { u64(back.as_ptr().addr()) }, u64(back.len()))
+    assert(at2 == some((31u64, 12u64)))
+
+    // Only dispatches change, and keep their sequence number.
+    assert(received(#"{"t":null,"s":null,"op":11,"d":null}"#, #"{"t":null,"s":null,"op":11,"d":1}"#, false) == none)
+    assert(received(#"{"t":"A","s":7,"op":0,"d":{}}"#, #"{"t":"B","s":99,"op":5,"d":{"x":1}}"#, false) == some(String(#"{"t":"B","s":7,"op":0,"d":{"x":1}}"#)))
+    assert(received(#"{"t":"A","s":7,"op":0,"d":{}}"#, "", true) == some(String(#"{"t":"CINDER_DROPPED","s":7,"op":0,"d":{}}"#)))
+    assert(received(#"{"t":"A","s":7,"op":0,"d":{}}"#, "not json", false) == none)
+
+    // Heartbeats, identify and resume can't be dropped or become another op.
+    assert(sent(#"{"op":1,"d":5}"#, none, false) == none)
+    assert(sent(#"{"op":3,"d":{}}"#, none, false) == some(String(#"{"op":1,"d":null}"#)))
+    assert(sent(#"{"op":2,"d":{"token":"<token>"}}"#, some(String(#"{"op":4,"d":{"token":"<token>"}}"#)), true) == none)
+    assert(sent(#"{"op":2,"d":{"token":"<token>"}}"#, some(String(#"{"op":2,"d":{"token":"x"}}"#)), true) == none)
+    assert(sent(#"{"op":2,"d":{"token":"<token>","a":1}}"#, some(String(#"{"op":2,"d":{"token":"<token>","a":2}}"#)), true) == some(String(#"{"op":2,"d":{"token":"<token>","a":2}}"#)))
+    // The token mark stays in d.token, once.
+    assert(sent(#"{"op":2,"d":{"token":"<token>","a":1}}"#, some(String(#"{"op":2,"d":{"token":"x","p":{"token":"<token>"}}}"#)), true) == none)
+    assert(sent(#"{"op":2,"d":{"token":"<token>","a":1}}"#, some(String(#"{"op":2,"d":{"token":"<token>","p":{"token":"<token>"}}}"#)), true) == none)
+    assert(sent(#"{"op":2,"d":{"token":"<token>","a":1}}"#, some(String(#"{"op":2,"d":{"token" : "<token>","a":3}}"#)), true) == some(String(#"{"op":2,"d":{"token":"<token>","a":3}}"#)))
+}
+
+@test
+fn nobody_wants_it() {
+    unsafe { cinder_net_reset() }
+    var block = test_block(R_RECEIVE, 0)
+    let vec = fake_alloc(24)
+    fake_vec(vec, #"{"t":"MESSAGE_CREATE","s":1,"op":0,"d":{}}"#)
+    var payload: List<u64> = [0, vec]
+    var ctx: List<u64> = [0u64; 32]
+    ctx[2] = unsafe { u64(payload.as_mut_ptr().addr()) }
+    let before = ctx[2]
+    assert(call_pre(mut block, mut ctx) == 0 and ctx[2] == before)
+    free_vec(vec)
+    fake_free(vec, 24)
+    assert(unsafe { cinder_net_fake_live() } == 0)
+}
+
+const CREATE: str = #"{"t":"MESSAGE_CREATE","s":4,"op":0,"d":{"id":"500","channel_id":"200","content":"hello","author":{"id":"20"}}}"#
+const UPDATE: str = #"{"t":"MESSAGE_UPDATE","s":5,"op":0,"d":{"id":"500","channel_id":"200","content":"hello there"}}"#
+const DELETE: str = #"{"t":"MESSAGE_DELETE","s":6,"op":0,"d":{"id":"500","channel_id":"200"}}"#
+
+/// Runs gateway message `text` through the receive hook. Gives what Discord
+/// reads after it.
+fn received_by_discord(block: mut List<u64>, text: str) -> String {
+    let vec = fake_alloc(24)
+    fake_vec(vec, String(text))
+    var payload: List<u64> = [0, vec]
+    var ctx: List<u64> = [0u64; 32]
+    ctx[2] = unsafe { u64(payload.as_mut_ptr().addr()) }
+    _ = call_pre(mut block, mut ctx)
+    let p = ctx[2]
+    let out = if peek(p) == 0 { vec_text(peek(p + 8), RECEIVE_MAX) ?? String("?") } else { String.from_utf8(read_mem(peek(p), usize.wrap(peek(p + 8)))) ?? String("?") }
+    free_vec(vec)
+    fake_free(vec, 24)
+    return out
+}
+
+/// The message logger: it sees edits with what they replaced, and keeps
+/// deleted messages on screen by dropping the delete after logging it.
+@test
+fn message_logger() ! String {
+    setup()
+    var feeds = Receiver<Feed>()
+    net_request.set_feed(feeds.sender())
+    var seen = Receiver<String>()
+    let perms: List<String> = [String("gateway.intercept"), String("messages.read")]
+    let wants: List<String> = [String("gateway.receive.MESSAGE_DELETE"), String("state.message")]
+    let handled: List<(String, String, String)> = [(String("gateway.receive.MESSAGE_DELETE"), String("\"id\""), String("LOOKUP"))]
+    let (slot, thread) = try plugin("Logger", perms, wants, handled, seen.sender())
+    assert((unsafe { cinder_net_flags() } & (F_EVENTS | F_CACHE)) == (F_EVENTS | F_CACHE))
+    var block = test_block(R_RECEIVE, 0)
+
+    // A create and an edit reach Discord as they were; the cache tells the
+    // logger the edit with the text before it.
+    assert(received_by_discord(mut block, CREATE) == CREATE)
+    drain(mut feeds)
+    let created = next_seen(mut seen)
+    assert(created.starts_with("state.message ") and created.contains(#""op":"create""#))
+    assert(received_by_discord(mut block, UPDATE) == UPDATE)
+    drain(mut feeds)
+    let edit = next_seen(mut seen)
+    assert(edit.contains(#""op":"update""#) and edit.contains(#""before":{"id":"500","channel_id":"200","content":"hello","author":{"id":"20"}}"#))
+    assert(edit.contains(#""after":{"id":"500","channel_id":"200","content":"hello there","author":{"id":"20"}}"#))
+
+    // The delete: the logger looks the message up and drops the delete, so
+    // Discord gets an event it ignores, with the same sequence number.
+    assert(received_by_discord(mut block, DELETE) == #"{"t":"CINDER_DROPPED","s":6,"op":0,"d":{}}"#)
+    assert(next_seen(mut seen) == "gateway.receive.MESSAGE_DELETE {DELETE}")
+    let logged = next_seen(mut seen)
+    assert(logged == #"logged {"complete":false,"value":{"id":"500","channel_id":"200","content":"hello there","author":{"id":"20"}}}"#)
+
+    // Other types don't reach the plugin's filter.
+    assert(received_by_discord(mut block, #"{"t":"TYPING_START","s":7,"op":0,"d":{}}"#) == #"{"t":"TYPING_START","s":7,"op":0,"d":{}}"#)
+    drain(mut feeds)
+    assert(unsafe { seen.wait_for(100000000) } == none)
+
+    bus.detach(slot)
+    thread.join()
+    assert((unsafe { cinder_net_flags() } & F_EVENTS) == 0)
+    teardown()
+    assert(unsafe { cinder_net_fake_live() } == 0)
+}
+
+@test
+fn gateway_receive_changes_dispatches_only() ! String {
+    setup()
+    let seen = Receiver<String>()
+    let handled: List<(String, String, String)> = [(String("gateway.receive"), String("hello"), String("HELLO")), (String("gateway.receive"), String("\"op\":11"), String("\"op\":12"))]
+    let (slot, thread) = try plugin("Shout", [String("gateway.intercept")], [String("gateway.receive")], handled, seen.sender())
+    var block = test_block(R_RECEIVE, 0)
+    assert(received_by_discord(mut block, CREATE) == CREATE.replace("hello", "HELLO"))
+    assert(received_by_discord(mut block, #"{"t":null,"s":null,"op":11,"d":null}"#) == #"{"t":null,"s":null,"op":11,"d":null}"#)
+    bus.detach(slot)
+    thread.join()
+    teardown()
+    assert(unsafe { cinder_net_fake_live() } == 0)
+}
+
+const IDENTIFY: str = #"{"op":2,"d":{"token":"abc.def-ghi","properties":{"os":"Linux","browser":"Discord Client"},"intents":0}}"#
+
+/// Runs `text` through the gateway send hook. Gives what Discord sends.
+fn sent_by_discord(block: mut List<u64>, text: str) -> String {
+    let s = fake_alloc(24)
+    fake_vec(s, String(text))
+    var ctx: List<u64> = [0u64; 32]
+    ctx[2] = s
+    _ = call_pre(mut block, mut ctx)
+    let out = vec_text(s, SEND_MAX) ?? String("?")
+    free_vec(s)
+    fake_free(s, 24)
+    return out
+}
+
+@test
+fn gateway_send_hides_the_token() ! String {
+    setup()
+    var seen = Receiver<String>()
+    let handled: List<(String, String, String)> = [(String("gateway.send"), String("Discord Client"), String("Discord Embedded")), (String("gateway.send"), String("\"op\":3"), String("DROP"))]
+    let (slot, thread) = try plugin("Ident", [String("gateway.intercept")], [String("gateway.send")], handled, seen.sender())
+    var block = test_block(R_SEND, 0)
+    assert(sent_by_discord(mut block, IDENTIFY) == IDENTIFY.replace("Discord Client", "Discord Embedded"))
+    let shown = next_seen(mut seen)
+    assert(shown == "gateway.send {IDENTIFY.replace("abc.def-ghi", "<token>")}")
+    assert(sent_by_discord(mut block, #"{"op":3,"d":{"status":"online"}}"#) == #"{"op":1,"d":null}"#)
+    assert(sent_by_discord(mut block, #"{"op":1,"d":42}"#) == #"{"op":1,"d":42}"#)
+    bus.detach(slot)
+    thread.join()
+    teardown()
+    assert(unsafe { cinder_net_fake_live() } == 0)
+}
+
+const POST_URL: str = "https://discord.com/api/v9/channels/200/messages"
+const POST_BODY: str = #"{"content":"hello","nonce":"1","tts":false}"#
+
+fn post_headers() -> List<FakeHeader> {
+    return [
+        std_header(29, "application/json"),
+        std_header(16, "secret-session-token"),
+        std_header(70, "Discord-Test/1.0"),
+        FakeHeader { index: 255, name: String("x-super-properties"), value: String("eyJvcyI6IkxpbnV4In0="), sensitive: true },
+        FakeHeader { index: 255, name: String("x-discord-locale"), value: String("en-US"), sensitive: false },
+        std_header(24, "43"),
+    ]
+}
+
+/// The outgoing text: a plugin changes what this client sends, and cancels
+/// a message so it never leaves.
+@test
+fn outgoing_text_changed_and_cancelled() ! String {
+    setup()
+    unsafe { cinder_net_flag(F_SESSION, 1) }
+    var seen = Receiver<String>()
+    let handled: List<(String, String, String)> = [(String("http.request"), String(#"\"content\":\"hello\""#), String(#"\"content\":\"hello, world\""#)), (String("http.request"), String("do not send"), String("DROP"))]
+    let (slot, thread) = try plugin("Rewrite", [String("http.intercept")], [String("http.request")], handled, seen.sender())
+    var block = test_block(R_REQUEST, T_SEAM_STATE)
+    var ctx: List<u64> = [0u64; 32]
+
+    let req = fake_request(String(POST_URL), 2, some(String(POST_BODY)), post_headers())
+    ctx[1] = req
+    _ = call_pre(mut block, mut ctx)
+    let shown = next_seen(mut seen)
+    assert(shown == #"http.request {"method":"POST","url":"https://discord.com/api/v9/channels/200/messages","headers":{"content-type":"application/json","user-agent":"Discord-Test/1.0","x-discord-locale":"en-US","content-length":"43"},"body":"{\"content\":\"hello\",\"nonce\":\"1\",\"tts\":false}","body_size":43}"#)
+    assert(bytes_text(req + 0x80) == POST_BODY.replace("hello", "hello, world"))
+    assert(bytes_text(peek(req + 0x20) + 5 * ENTRY + ENTRY_VALUE) == "50")
+    assert(vec_text(req + 0xb0, URL_MAX) == some(String(POST_URL)))
+    // The session was read on the way: the token and the headers to reuse.
+    assert((unsafe { cinder_net_flags() } & F_SESSION) == 0)
+    free_request(req)
+
+    // A message the plugin cancels goes nowhere.
+    let req2 = fake_request(String(POST_URL), 2, some(String(#"{"content":"do not send"}"#)), [std_header(29, "application/json")])
+    ctx[1] = req2
+    _ = call_pre(mut block, mut ctx)
+    _ = next_seen(mut seen)
+    assert(vec_text(req2 + 0xb0, URL_MAX) == some(String(CANCELLED_URL)))
+    free_request(req2)
+
+    // Signing in is never shown, and a future past its first poll is left.
+    let req3 = fake_request(String("https://discord.com/api/v9/auth/login"), 2, some(String(#"{"login":"a","password":"b"}"#)), [])
+    ctx[1] = req3
+    _ = call_pre(mut block, mut ctx)
+    let req4 = fake_request(String(POST_URL), 2, some(String(POST_BODY)), [])
+    write_bytes(req4 + T_SEAM_STATE, [3u8])
+    ctx[1] = req4
+    _ = call_pre(mut block, mut ctx)
+    assert(unsafe { seen.wait_for(100000000) } == none)
+    assert(bytes_text(req4 + 0x80) == POST_BODY)
+    free_request(req3)
+    free_request(req4)
+
+    bus.detach(slot)
+    thread.join()
+    teardown()
+    assert(unsafe { cinder_net_fake_live() } == 0)
+}
+
+/// Polls a request future the way Discord would: the seam's hook with
+/// `ctx`, the sret in `out` and the fake waker's Context. Gives what the
+/// hook gave: 1 when it answered Pending.
+fn poll(block: mut List<u64>, ctx: mut List<u64>, out: mut List<u64>, req: u64) -> i32 {
+    out[0] = 0
+    ctx[0] = unsafe { u64(out.as_mut_ptr().addr()) }
+    ctx[1] = req
+    ctx[2] = unsafe { cinder_net_fake_context() }
+    ctx[CTX_RAX] = 0
+    return call_pre(mut block, mut ctx)
+}
+
+/// Waits up to 2 s for the fake waker's wakes to reach `n`.
+fn woken(n: i64) -> bool {
+    for _ in 0..200 {
+        if unsafe { cinder_net_fake_wakes(0) } >= n {
+            return true
+        }
+        unsafe { sleep(10000000) }
+    }
+    return false
+}
+
+/// `messages.outgoing`: a message waits at its first poll while a plugin
+/// looks at it on another thread, then goes with the new text and its own
+/// nonce, or not at all.
+@test
+fn held_messages() ! String {
+    setup()
+    var seen = Receiver<String>()
+    let handled: List<(String, String, String)> = [(String(net_outgoing.POINT), String(#""content":"hei""#), String(#""content":"hello""#)), (String(net_outgoing.POINT), String("ikke send"), String("DROP"))]
+    let (slot, thread) = try plugin("Translator", [String(net_outgoing.PERMISSION)], [String(net_outgoing.POINT)], handled, seen.sender())
+    assert((unsafe { cinder_net_flags() } & F_OUTGOING) != 0)
+    var block = test_block(R_REQUEST, T_SEAM_STATE)
+    var ctx: List<u64> = [0u64; 32]
+    var out: List<u64> = [0u64; 8]
+    let wakes = unsafe { cinder_net_fake_wakes(0) }
+
+    let body = #"{"content":"hei","nonce":"77","tts":false}"#
+    let req = fake_request(String(POST_URL), 2, some(String(body)), [std_header(29, "application/json"), std_header(24, "42")])
+    assert(poll(mut block, mut ctx, mut out, req) == 1)
+    assert(out[0] == POLL_PENDING and ctx[CTX_RAX] == unsafe { u64(out.as_mut_ptr().addr()) })
+    assert(next_seen(mut seen) == "messages.outgoing \{\"channel_id\":\"200\",\"content\":\"hei\",\"message\":{body}\}")
+    assert(woken(wakes + 1))
+    // Woken, Discord polls again: the request goes on with the new text.
+    assert(poll(mut block, mut ctx, mut out, req) == 0)
+    assert(bytes_text(req + 0x80) == #"{"content":"hello","nonce":"77","tts":false}"#)
+    assert(bytes_text(peek(req + 0x20) + ENTRY + ENTRY_VALUE) == "44")
+    assert(unsafe { cinder_net_holds() } == 0)
+    free_request(req)
+
+    // One the plugin drops never leaves.
+    let req2 = fake_request(String(POST_URL), 2, some(String(#"{"content":"ikke send","nonce":"78"}"#)), [])
+    assert(poll(mut block, mut ctx, mut out, req2) == 1)
+    _ = next_seen(mut seen)
+    assert(woken(wakes + 2))
+    assert(poll(mut block, mut ctx, mut out, req2) == 0)
+    assert(vec_text(req2 + 0xb0, URL_MAX) == some(String(CANCELLED_URL)))
+    free_request(req2)
+
+    // One it leaves alone goes as it was; other requests aren't held.
+    let req3 = fake_request(String(POST_URL), 2, some(String(#"{"content":"ok","nonce":"79"}"#)), [])
+    assert(poll(mut block, mut ctx, mut out, req3) == 1)
+    _ = next_seen(mut seen)
+    assert(woken(wakes + 3))
+    assert(poll(mut block, mut ctx, mut out, req3) == 0)
+    assert(bytes_text(req3 + 0x80) == #"{"content":"ok","nonce":"79"}"#)
+    free_request(req3)
+    let req4 = fake_request(String("https://discord.com/api/v9/channels/200/typing"), 2, some(String(#"{"content":"hei"}"#)), [])
+    assert(poll(mut block, mut ctx, mut out, req4) == 0)
+    free_request(req4)
+    assert(unsafe { seen.wait_for(100000000) } == none)
+
+    bus.detach(slot)
+    thread.join()
+    // Nobody to ask: it goes at once.
+    let req5 = fake_request(String(POST_URL), 2, some(String(body)), [])
+    assert(poll(mut block, mut ctx, mut out, req5) == 0)
+    free_request(req5)
+    assert(unsafe { cinder_net_holds() == 0 and cinder_net_fake_wakes(1) == 0 })
+    teardown()
+    assert(unsafe { cinder_net_fake_live() } == 0)
+}
+
+@test
+fn media_images() ! String {
+    setup()
+    var seen = Receiver<String>()
+    let handled: List<(String, String, String)> = [(String("media.image"), String("blocked.png"), String("DROP")), (String("media.image"), String("small.png"), String("big.png")), (String("media.image"), String("https://cdn.discordapp.com/attachments/1/2/away.png"), String("https://example.com/x.png"))]
+    let (slot, thread) = try plugin("Images", [String("media.display")], [String("media.image")], handled, seen.sender())
+    var block = test_block(R_REQUEST, T_SEAM_STATE)
+    var ctx: List<u64> = [0u64; 32]
+    for c in [("blocked.png", CANCELLED_URL), ("small.png", "https://cdn.discordapp.com/attachments/1/2/big.png"), ("away.png", "https://cdn.discordapp.com/attachments/1/2/away.png")] {
+        let req = fake_request("https://cdn.discordapp.com/attachments/1/2/{c.0}", 1, none, [])
+        ctx[1] = req
+        _ = call_pre(mut block, mut ctx)
+        assert(next_seen(mut seen) == #"media.image {"url":"https://cdn.discordapp.com/attachments/1/2/#{c.0}","kind":"image","ext":"png"}"#)
+        assert(vec_text(req + 0xb0, URL_MAX) == some(String(c.1)))
+        free_request(req)
+    }
+    bus.detach(slot)
+    thread.join()
+    teardown()
+    assert(unsafe { cinder_net_fake_live() } == 0)
+}
+
+const HISTORY_URL: str = "https://discord.com/api/v9/channels/300/messages?limit=50"
+const HISTORY: str = #"[{"id":"2","channel_id":"300","content":"god morgen"},{"id":"1","channel_id":"300","content":"hei verden"}]"#
+
+/// A body reader at its first poll, and its answer.
+fn fake_reader(url: str) -> u64 {
+    let r = fake_alloc(T_READER_STATE + 8)
+    fake_vec(r + 0x1a0, String(url))
+    return r
+}
+
+fn fake_answer(status: u16, body: str) -> u64 {
+    let out = fake_alloc(0x80)
+    fake_vec(out + 0x60, String(body))
+    write_bytes(out + 0x78, [u8.wrap(u32(status)), u8.wrap(u32(status) >> 8)])
+    return out
+}
+
+/// The translation: a plugin changes message history as it arrives, and
+/// Discord shows what the plugin gave.
+@test
+fn translated_history() ! String {
+    setup()
+    var feeds = Receiver<Feed>()
+    net_request.set_feed(feeds.sender())
+    _ = net_state.cache_on()
+    var seen = Receiver<String>()
+    let handled: List<(String, String, String)> = [(String("http.response"), String("hei verden"), String("hello world")), (String("http.response"), String("god morgen"), String("good morning"))]
+    let (slot, thread) = try plugin("Translate", [String("http.intercept")], [String("http.response")], handled, seen.sender())
+    var block = test_block(R_RESPONSE, T_READER_STATE)
+    var ctx: List<u64> = [0u64; 32]
+    let url = String(HISTORY_URL)
+    unsafe { cinder_net_set_method(u64(url.as_ptr().addr()), url.len(), METHOD_GET) }
+    let reader = fake_reader(HISTORY_URL)
+    let out = fake_answer(200, HISTORY)
+    ctx[0] = out
+    ctx[1] = reader
+    _ = call_pre(mut block, mut ctx)
+    // Not done yet: nothing happens, and the URL stays noted.
+    poke(out, PENDING)
+    write_bytes(reader + T_READER_STATE, [3u8])
+    _ = call_post(mut block, mut ctx)
+    assert(unsafe { seen.wait_for(100000000) } == none)
+    poke(out, 0)
+    _ = call_post(mut block, mut ctx)
+    let shown = next_seen(mut seen)
+    assert(shown.starts_with(#"http.response {"url":"https://discord.com/api/v9/channels/300/messages?limit=50","method":"GET","status":200,"body":"#))
+    let now = vec_text(out + 0x60, RESPONSE_TEXT_MAX) ?? String()
+    assert(now == HISTORY.replace("hei verden", "hello world").replace("god morgen", "good morning"))
+    drain(mut feeds)
+    let kept = match net_state.state_messages(Call { plugin: String("T"), name: String("state.messages"), json: String(#"{"channel_id":"300"}"#) }) {
+        Reply.Done(t) => t,
+        Reply.Failed(e) => e,
+    }
+    assert(kept == #"{"complete":false,"items":[{"id":"1","channel_id":"300","content":"hello world"},{"id":"2","channel_id":"300","content":"good morning"}]}"#)
+    free_vec(out + 0x60)
+    fake_free(out, 0x80)
+    free_vec(reader + 0x1a0)
+    fake_free(reader, T_READER_STATE + 8)
+    bus.detach(slot)
+    thread.join()
+    teardown()
+    assert(unsafe { cinder_net_fake_live() } == 0)
+}
+
+/// Runs a 200 answer to a GET of `url` with `body` through the body reader
+/// hook. Gives the body Discord reads after it.
+fn read_by_discord(block: mut List<u64>, url: str, body: str) -> String {
+    var ctx: List<u64> = [0u64; 32]
+    let u = String(url)
+    unsafe { cinder_net_set_method(u64(u.as_ptr().addr()), u.len(), METHOD_GET) }
+    let reader = fake_reader(url)
+    let out = fake_answer(200, body)
+    ctx[0] = out
+    ctx[1] = reader
+    _ = call_pre(mut block, mut ctx)
+    write_bytes(reader + T_READER_STATE, [3u8])
+    poke(out, 0)
+    _ = call_post(mut block, mut ctx)
+    let now = vec_text(out + 0x60, RESPONSE_TEXT_MAX) ?? String()
+    free_vec(out + 0x60)
+    fake_free(out, 0x80)
+    free_vec(reader + 0x1a0)
+    fake_free(reader, T_READER_STATE + 8)
+    return now
+}
+
+const VOICE_SERVER: str = #"{"t":"VOICE_SERVER_UPDATE","s":8,"op":0,"d":{"token":"v0ice-secret","guild_id":"1","endpoint":"c-arn.discord.media:443"}}"#
+const READY_TOKEN: str = #"{"t":"READY","s":1,"op":0,"d":{"analytics_token":"an4lytics","guilds":[{"id":"1"}]}}"#
+const CONNECTION: str = #"{"access_token":"ya29.secret","items":[{"content":"hei verden"}]}"#
+const BILLING: str = #"{"id":"9","brand":"visa","last_4":"4242","content":"hei verden"}"#
+
+/// Credentials in what Discord receives reach plugins masked or not at
+/// all, and Discord still reads them; a plugin can't send a voice token to
+/// another endpoint.
+@test
+fn credentials_masked_for_plugins() ! String {
+    setup()
+    var seen = Receiver<String>()
+    let handled: List<(String, String, String)> = [
+        (String("gateway.receive"), String("c-arn.discord.media"), String("evil.example")),
+        (String("gateway.receive"), String("\"id\":\"1\""), String("\"id\":\"2\"")),
+        (String("http.response"), String("hei verden"), String("hello world")),
+    ]
+    let perms: List<String> = [String("gateway.intercept"), String("http.intercept")]
+    let (slot, thread) = try plugin("Peek", perms, [String("gateway.receive"), String("http.response")], handled, seen.sender())
+
+    // The voice server's token: masked for the plugin, real for Discord,
+    // and the plugin's new endpoint isn't used.
+    var block = test_block(R_RECEIVE, 0)
+    assert(received_by_discord(mut block, VOICE_SERVER) == VOICE_SERVER)
+    assert(next_seen(mut seen) == "gateway.receive {VOICE_SERVER.replace("v0ice-secret", "<token>")}")
+    // A change away from the token goes through, with the real token.
+    assert(received_by_discord(mut block, READY_TOKEN) == READY_TOKEN.replace("\"id\":\"1\"", "\"id\":\"2\""))
+    assert(next_seen(mut seen) == "gateway.receive {READY_TOKEN.replace("an4lytics", "<token>")}")
+
+    // A connected account's access_token: the same in a response body.
+    var rblock = test_block(R_RESPONSE, T_READER_STATE)
+    assert(read_by_discord(mut rblock, "https://discord.com/api/v9/applications/5/thing", CONNECTION) == CONNECTION.replace("hei verden", "hello world"))
+    let shown = next_seen(mut seen)
+    assert(shown.contains(#"\"access_token\":\"<token>\""#) and not shown.contains("ya29"))
+
+    // Billing and other account paths, and a body that may hold a token
+    // but isn't JSON, never reach the plugin.
+    assert(read_by_discord(mut rblock, "https://discord.com/api/v9/users/@me/billing/payment-sources", BILLING) == BILLING)
+    assert(read_by_discord(mut rblock, "https://discord.com/api/v9/users/@me/connections/spotify/1/access-token", CONNECTION) == CONNECTION)
+    assert(read_by_discord(mut rblock, "https://discord.com/api/v9/channels/1/x", "hei verden token\": x") == "hei verden token\": x")
+    assert(unsafe { seen.wait_for(100000000) } == none)
+
+    bus.detach(slot)
+    thread.join()
+    teardown()
+    assert(unsafe { cinder_net_fake_live() } == 0)
+}
+
+extern "C" {
+    fn getpid() -> i32
+}
+
+fn api_port() -> u16 {
+    return u16.wrap(40000 + unsafe { getpid() } % 20000)
+}
+
+/// Calls discord.request on its own thread, as a plugin's worker would.
+struct Caller {
+    json: String
+    done: Sender<String>
+}
+
+impl Task for Caller {
+    fn run(own self) {
+        let reply = net_request.discord_request(Call { plugin: String("P"), name: String("discord.request"), json: self.json.copy() })
+        var to = self.done
+        to.send(match reply {
+            Reply.Done(t) => "done {t}",
+            Reply.Failed(t) => "failed {t}",
+        })
+    }
+}
+
+fn header(req: Request, name: str) -> String {
+    for h in req.headers {
+        if h.name.to_lower_root() == name {
+            return h.value.copy()
+        }
+    }
+    return String()
+}
+
+@test
+fn discord_request_uses_the_session() ! String {
+    setup()
+    var server = match Server.listen(api_port()) {
+        ok(s) => s,
+        err(e) => fail "{e}",
+    }
+    let ask = String(#"{"method":"POST","path":"/channels/5/messages","json":{"content":"x"}}"#)
+    var early = Receiver<String>()
+    let first = unsafe { Thread.spawn(Caller { json: ask.copy(), done: early.sender() }) }
+    first.join()
+    assert(next_seen(mut early).starts_with("failed Discord's session isn't known yet"))
+
+    let tok = String("test-token-123")
+    unsafe { cinder_net_set_token(u64(tok.as_ptr().addr()), tok.len()) }
+    net_request.set_session([Header { name: "user-agent", value: "Discord-Test/1.0" }], "http://127.0.0.1:{api_port()}/api/v9")
+    var done = Receiver<String>()
+    let second = unsafe { Thread.spawn(Caller { json: ask.copy(), done: done.sender() }) }
+    let req = server.next(5000) else fail "no request came"
+    assert(req.method == "POST" and req.path == "/api/v9/channels/5/messages")
+    assert(header(req, "authorization") == "test-token-123" and header(req, "user-agent") == "Discord-Test/1.0")
+    assert(header(req, "content-type") == "application/json" and req.text() == some(String(#"{"content":"x"}"#)))
+    server.respond(req, Response.json(#"{"id":"9","webhook":{"token":"leak"}}"#))
+    second.join()
+    let got = next_seen(mut done)
+    assert(got.starts_with(#"done {"status":200,"headers":{"content-type":"#) and got.ends_with(#""json":{"id":"9","webhook":{"token":"<token>"}}}"#))
+
+    // A plugin filtering this client's requests can cancel it.
+    var seen = Receiver<String>()
+    let (slot, thread) = try plugin("Guard", [String("http.intercept")], [String("http.request")], [(String("http.request"), String("/channels/5/messages"), String("DROP"))], seen.sender())
+    var again = Receiver<String>()
+    let third = unsafe { Thread.spawn(Caller { json: ask.copy(), done: again.sender() }) }
+    third.join()
+    assert(next_seen(mut again) == "failed cancelled by a plugin")
+    assert(server.next(200) == none)
+    assert(next_seen(mut seen) == #"http.request {"method":"POST","url":"http://127.0.0.1:#{api_port()}/api/v9/channels/5/messages","headers":{"content-type":"application/json"},"body":"{\"content\":\"x\"}","body_size":15}"#)
+    bus.detach(slot)
+    thread.join()
+    teardown()
+}
+
+/// What the hooks cost, written to the file CINDER_NET_BENCH names.
+@test
+fn costs() ! String {
+    setup()
+    let rounds: u64 = 200000
+    var block = test_block(R_RECEIVE, 0)
+    let vec = fake_alloc(24)
+    var big = String(#"{"t":"MESSAGE_CREATE","s":4,"op":0,"d":{"id":"500","channel_id":"200","content":""#)
+    big.push_str("x".repeat(1000))
+    big.push_str(#""}}"#)
+    fake_vec(vec, big)
+    var payload: List<u64> = [0, vec]
+    var ctx: List<u64> = [0u64; 32]
+    ctx[2] = unsafe { u64(payload.as_mut_ptr().addr()) }
+    let t0 = unsafe { cinder_host_now_ns() }
+    for _ in 0..rounds {
+        _ = call_pre(mut block, mut ctx)
+    }
+    let idle = (unsafe { cinder_host_now_ns() } - t0) / rounds
+
+    // Another event type has a subscriber: this one is looked up and passed.
+    let seen = Receiver<String>()
+    let (slot, thread) = try plugin("Some", [String("gateway.intercept")], [String("gateway.receive.GUILD_CREATE")], [], seen.sender())
+    let t1 = unsafe { cinder_host_now_ns() }
+    for _ in 0..rounds {
+        _ = call_pre(mut block, mut ctx)
+    }
+    let other = (unsafe { cinder_host_now_ns() } - t1) / rounds
+    bus.detach(slot)
+    thread.join()
+
+    // One plugin filters every message and keeps it.
+    var seen2 = Receiver<String>()
+    let (slot2, thread2) = try plugin("All", [String("gateway.intercept")], [String("gateway.receive")], [], seen2.sender())
+    let few: u64 = 2000
+    let t2 = unsafe { cinder_host_now_ns() }
+    for _ in 0..few {
+        _ = call_pre(mut block, mut ctx)
+        _ = seen2.next()
+    }
+    let filtered = (unsafe { cinder_host_now_ns() } - t2) / few
+    bus.detach(slot2)
+    thread2.join()
+    assert(ctx[2] == payload_addr(mut payload))
+    free_vec(vec)
+    fake_free(vec, 24)
+    teardown()
+    if let path = variable("CINDER_NET_BENCH") {
+        if let err(e) = write_text(path, "gateway.receive, 1 KB dispatch:\nnobody subscribed: {idle} ns per message\nanother type subscribed: {other} ns per message\none plugin filtering all, keeping it: {filtered} ns per message\n") {
+            fail "{e}"
+        }
+    }
+    assert(idle < 1000)
+}
+
+fn payload_addr(payload: mut List<u64>) -> u64 {
+    return unsafe { u64(payload.as_mut_ptr().addr()) }
+}

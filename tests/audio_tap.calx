@@ -1,0 +1,432 @@
+module tests.audio_tap
+
+// Checks the audio frame tap in native/audio_core.c against stand-ins for
+// PipeWire, PulseAudio and Discord's media engine (tests/audio_fakes), so the
+// import patching runs for real with no sound server and no Discord.
+//
+//     calx run -L <folder with libcinder_audio.a> tests/audio_tap.calx -- /tmp/some-empty-folder
+//
+// Run it from the repository. It builds the stand-ins with cc into that
+// folder, then runs itself three times: once starting the tap before the
+// engine loads, so the program's dlopen is patched and patches the engine as
+// it loads; once after, so the engine is patched at once; and once after a
+// stand-in native plugin hooked one of the engine's imports, which must
+// keep its hook.
+
+import std.bytes.{f32_le, i16_le, put_f32_le, put_i16_le}
+import std.c.{CLibrary}
+import std.env.{args}
+import std.fs
+import std.fs.{read_text}
+import std.process.{Command, current_exe, exit}
+
+@link("cinder_audio")
+extern "C" {
+    fn cinder_audio_tap_install(engine: *const u8) -> i32
+    fn cinder_audio_tap_state() -> i32
+    fn cinder_audio_set_gain(direction: i32, factor: f32)
+    fn cinder_audio_level(direction: i32) -> f32
+    fn cinder_audio_add_filter(direction: i32, f: *u8, ctx: *u8) -> i32
+    fn cinder_audio_remove_filter(direction: i32, slot: i32)
+    fn cinder_audio_streams(out: *u8, cap: i32) -> i32
+    fn cinder_audio_buffers(direction: i32) -> u64
+}
+
+// How a native plugin's HOOK_SLOT writes a slot.
+@link("cinder_native_rt")
+extern "C" {
+    fn cinder_native_patch(addr: u64, old: u64, now: u64, n: u64, prot: i32) -> i32
+}
+
+const INPUT: i32 = 0
+const OUTPUT: i32 = 1
+const AUDIO: u32 = 1
+const VIDEO: u32 = 2
+const SPA_S16: u32 = 0x103
+const SPA_F32: u32 = 0x11b
+const PA_S16: u32 = 3
+const PA_F32: u32 = 5
+
+type EnginePw = extern "C" fn(i32, u32, u32, u32, u64, u32, u64) -> i32
+type EnginePa = extern "C" fn(i32, u32, u32, u64, u32, u64, i32) -> i32
+type SetFlags = extern "C" fn(u32)
+type Count = extern "C" fn() -> i32
+type FindSlot = extern "C" fn(*const u8, *const u8) -> u64
+type Word = extern "C" fn(u64) -> u64
+
+struct Fakes {
+    pw: EnginePw,
+    pa: EnginePa,
+    set_flags: SetFlags,
+    freed: Count,
+    calls: Count,
+    invert: *u8,
+    invert_count: *u8,
+    other_count: *u8,
+    other_calls: Count,
+}
+
+struct Hook {
+    find: FindSlot,
+    prepare: Word,
+    read: Word,
+    calls: Count,
+}
+
+struct Checks {
+    failed: i32,
+}
+
+impl Checks {
+    fn check(mut self, passed: bool, what: String, got: String) {
+        if passed {
+            println("ok    {what}")
+        } else {
+            println("FAIL  {what}: got {got}")
+            self.failed += 1
+        }
+    }
+}
+
+fn cstr(s: String) -> List<u8> {
+    var b = s.to_bytes()
+    b.push(0)
+    return b
+}
+
+fn s16(v: List<i16>) -> List<u8> {
+    var out = List<u8>()
+    for x in v {
+        put_i16_le(mut out, x)
+    }
+    return out
+}
+
+fn f32s(v: List<f32>) -> List<u8> {
+    var out = List<u8>()
+    for x in v {
+        put_f32_le(mut out, x)
+    }
+    return out
+}
+
+fn read_s16(b: List<u8>) -> List<i16> {
+    var out = List<i16>()
+    var at: usize = 0
+    while at + 2 <= b.len() {
+        out.push(i16_le(b, at))
+        at += 2
+    }
+    return out
+}
+
+fn read_f32(b: List<u8>) -> List<f32> {
+    var out = List<f32>()
+    var at: usize = 0
+    while at + 4 <= b.len() {
+        out.push(f32_le(b, at))
+        at += 4
+    }
+    return out
+}
+
+fn near(a: List<f32>, b: List<f32>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if (a[i] - b[i]).abs() > 0.00001 {
+            return false
+        }
+    }
+    return true
+}
+
+fn room() -> List<u8> {
+    var out = List<u8>()
+    for _i in 0..4096 {
+        out.push(0)
+    }
+    return out
+}
+
+fn kept(out: List<u8>, n: i32) -> List<u8> {
+    var b = List<u8>()
+    for i in 0..usize.wrap(n.max(0)) {
+        b.push(out[i])
+    }
+    return b
+}
+
+fn pw(f: Fakes, direction: i32, media: u32, format: u32, channels: u32, input: List<u8>) -> List<u8> {
+    var out = room()
+    let n = unsafe {
+        (f.pw)(direction, media, format, channels, u64(input.as_ptr().addr()), u32.wrap(input.len()), u64(out.as_mut_ptr().addr()))
+    }
+    return kept(out, n)
+}
+
+fn pa(f: Fakes, direction: i32, format: u32, channels: u32, input: List<u8>, lend: bool) -> List<u8> {
+    var out = room()
+    let n = unsafe {
+        (f.pa)(direction, format, channels, u64(input.as_ptr().addr()), u32.wrap(input.len()), u64(out.as_mut_ptr().addr()), if lend { 1 } else { 0 })
+    }
+    return kept(out, n)
+}
+
+fn streams() -> String {
+    var out = room()
+    let n = unsafe { cinder_audio_streams(out.as_mut_ptr(), 4096) }
+    return String.from_utf8(kept(out, n)) ?? "?"
+}
+
+fn open(path: String) -> CLibrary {
+    match unsafe { CLibrary.open(path) } {
+        ok(lib) => return lib,
+        err(why) => {
+            eprintln("{why}")
+            exit(1)
+        },
+    }
+}
+
+/// The permissions /proc/self/maps gives the page at `addr`, as "r--p".
+fn perms(addr: u64) -> String {
+    let maps = match read_text("/proc/self/maps") {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    for line in maps.split("\n") {
+        let fields = line.split(" ")
+        if fields.len() < 2 {
+            continue
+        }
+        let range = fields[0].split("-")
+        if range.len() != 2 {
+            continue
+        }
+        let lo = u64.parse_radix(range[0].copy(), 16) ?? 0
+        let hi = u64.parse_radix(range[1].copy(), 16) ?? 0
+        if addr >= lo and addr < hi {
+            return fields[1].copy()
+        }
+    }
+    return String()
+}
+
+/// Runs the checks in a fresh process. "later" starts the tap before the
+/// engine is loaded, "loaded" after, and "hooked" after a stand-in native
+/// plugin hooked the engine's pa_stream_disconnect import.
+fn child(dir: String, mode: String) {
+    var c = Checks { failed: 0 }
+    let name = cstr("libfake_media_core")
+    let engine_path = "{dir}/libfake_media_core.so"
+    let plugin = open("{dir}/libfake_hook.so")
+    let h = unsafe {
+        Hook {
+            find: plugin.symbol("fake_hook_slot").to_fn<FindSlot>(),
+            prepare: plugin.symbol("fake_hook_prepare").to_fn<Word>(),
+            read: plugin.symbol("fake_hook_read").to_fn<Word>(),
+            calls: plugin.symbol("fake_hook_calls").to_fn<Count>(),
+        }
+    }
+    var engine: CLibrary? = none
+    if mode == "later" {
+        let n = unsafe { cinder_audio_tap_install(name.as_ptr()) }
+        c.check(n == 0, "starts before the engine loads", "{n}")
+        let s = unsafe { cinder_audio_tap_state() }
+        c.check(s < 0, "waits for the engine", "{s}")
+        engine = some(open(engine_path.copy()))
+        let s2 = unsafe { cinder_audio_tap_state() }
+        // The program's dlopen, then the engine's dlsym and eight PulseAudio imports.
+        c.check(s2 >= 10, "patches the engine as it loads", "{s2}")
+    } else {
+        engine = some(open(engine_path.copy()))
+        var slot: u64 = 0
+        var hooked: u64 = 0
+        if mode == "hooked" {
+            // As a native plugin's HOOK_SLOT does, through the patch helper.
+            let object = cstr("libfake_media_core")
+            let symbol = cstr("pa_stream_disconnect")
+            slot = unsafe { (h.find)(object.as_ptr(), symbol.as_ptr()) }
+            var old = unsafe { (h.read)(slot) }
+            var hook = unsafe { (h.prepare)(slot) }
+            let rc = unsafe { cinder_native_patch(slot, u64(addr_of(mut old).addr()), u64(addr_of(mut hook).addr()), 8, -1) }
+            hooked = hook
+            let p = perms(slot)
+            c.check(slot != 0 and rc == 0 and p == "r--p", "a plugin hooks one of the engine's read-only imports", "slot {slot}, {rc}, {p}")
+        }
+        let n = unsafe { cinder_audio_tap_install(name.as_ptr()) }
+        c.check(n == 9, "patches an engine already loaded", "{n}")
+        if mode == "hooked" {
+            let held = unsafe { (h.read)(slot) }
+            let p = perms(slot)
+            c.check(held != hooked and p == "r--p", "patches the hooked import and leaves it read-only", "{held}, {p}")
+        }
+    }
+    let lib = engine ?? open(engine_path.copy())
+    let sound = open("{dir}/libfake_sound.so")
+    let f = unsafe {
+        Fakes {
+            pw: lib.symbol("engine_pw").to_fn<EnginePw>(),
+            pa: lib.symbol("engine_pa").to_fn<EnginePa>(),
+            set_flags: sound.symbol("fake_set_data_flags").to_fn<SetFlags>(),
+            freed: sound.symbol("fake_freed").to_fn<Count>(),
+            calls: sound.symbol("fake_invert_calls").to_fn<Count>(),
+            invert: sound.symbol("fake_invert"),
+            invert_count: sound.symbol("fake_invert_count"),
+            other_count: sound.symbol("fake_other_count"),
+            other_calls: sound.symbol("fake_other_calls").to_fn<Count>(),
+        }
+    }
+
+    // PipeWire.
+    let loud = s16([1000, -1000, 16000, 20000])
+    let same = read_s16(pw(f, INPUT, AUDIO, SPA_S16, 1, loud.copy()))
+    c.check(same == [1000, -1000, 16000, 20000], "passes the microphone through untouched", "{same}")
+    unsafe { cinder_audio_set_gain(INPUT, 2.0) }
+    let doubled = read_s16(pw(f, INPUT, AUDIO, SPA_S16, 1, loud.copy()))
+    c.check(doubled == [2000, -2000, 32000, 32767], "doubles the microphone and clips", "{doubled}")
+    let level = unsafe { cinder_audio_level(INPUT) }
+    let want = ((2000.0 * 2000.0 * 2.0 + 32000.0 * 32000.0 + 32767.0 * 32767.0) / 4.0).sqrt() / 32768.0
+    c.check((f64(level) - want).abs() < 0.001, "measures the microphone after the gain", "{level}, want {want}")
+    let video = read_s16(pw(f, INPUT, VIDEO, SPA_S16, 1, loud.copy()))
+    c.check(video == [1000, -1000, 16000, 20000], "leaves a video stream alone", "{video}")
+    unsafe { (f.set_flags)(1) }
+    let read_only = read_s16(pw(f, INPUT, AUDIO, SPA_S16, 1, loud.copy()))
+    unsafe { (f.set_flags)(3) }
+    c.check(read_only == [1000, -1000, 16000, 20000], "only measures a buffer it can't write", "{read_only}")
+    unsafe { cinder_audio_set_gain(INPUT, 1.0) }
+
+    unsafe { cinder_audio_set_gain(OUTPUT, 0.5) }
+    let halved = read_f32(pw(f, OUTPUT, AUDIO, SPA_F32, 2, f32s([0.5, -0.5, 1.0, 0.25])))
+    c.check(near(halved, [0.25, -0.25, 0.5, 0.125]), "halves what Discord plays", "{halved}")
+    unsafe { cinder_audio_set_gain(OUTPUT, 1.0) }
+
+    let slot = unsafe { cinder_audio_add_filter(INPUT, f.invert, f.invert_count) }
+    c.check(slot >= 0, "adds a native filter", "{slot}")
+    let inverted = read_f32(pw(f, INPUT, AUDIO, SPA_F32, 1, f32s([0.1, -0.2])))
+    let calls = unsafe { (f.calls)() }
+    c.check(near(inverted, [-0.1, 0.2]) and calls == 1, "runs the filter once per buffer", "{inverted}, {calls} calls")
+    unsafe { cinder_audio_remove_filter(INPUT, slot) }
+    let plain = read_f32(pw(f, INPUT, AUDIO, SPA_F32, 1, f32s([0.1, -0.2])))
+    let calls2 = unsafe { (f.calls)() }
+    c.check(near(plain, [0.1, -0.2]) and calls2 == 1, "stops running a removed filter", "{plain}, {calls2} calls")
+    // Two at once: each runs with its own context.
+    let first = unsafe { cinder_audio_add_filter(INPUT, f.invert, f.invert_count) }
+    let second = unsafe { cinder_audio_add_filter(INPUT, f.invert, f.other_count) }
+    let twice = read_f32(pw(f, INPUT, AUDIO, SPA_F32, 1, f32s([0.1, -0.2])))
+    let calls3 = unsafe { (f.calls)() }
+    let others = unsafe { (f.other_calls)() }
+    c.check(first >= 0 and second >= 0 and first != second and near(twice, [0.1, -0.2]) and calls3 == 2 and others == 1, "gives each filter its own context", "slots {first} {second}, {twice}, {calls3} and {others} calls")
+    unsafe { cinder_audio_remove_filter(INPUT, first) }
+    unsafe { cinder_audio_remove_filter(INPUT, second) }
+
+    // PulseAudio. Captured sound is in read-only memory: writing it crashes.
+    let quiet = s16([1000, 2000, -3000])
+    let pa_same = read_s16(pa(f, INPUT, PA_S16, 1, quiet.copy(), false))
+    c.check(pa_same == [1000, 2000, -3000], "reads PulseAudio's memory without writing it", "{pa_same}")
+    unsafe { cinder_audio_set_gain(INPUT, 2.0) }
+    let pa_doubled = read_s16(pa(f, INPUT, PA_S16, 1, quiet.copy(), false))
+    c.check(pa_doubled == [2000, 4000, -6000], "doubles a PulseAudio microphone through a copy", "{pa_doubled}")
+    unsafe { cinder_audio_set_gain(INPUT, 1.0) }
+
+    unsafe { cinder_audio_set_gain(OUTPUT, 0.5) }
+    let lent = read_f32(pa(f, OUTPUT, PA_F32, 2, f32s([0.5, -1.0]), true))
+    c.check(near(lent, [0.25, -0.5]), "halves sound written into PulseAudio's buffer", "{lent}")
+    let engine_buf = read_f32(pa(f, OUTPUT, PA_F32, 2, f32s([0.5, -1.0]), false))
+    let freed = unsafe { (f.freed)() }
+    c.check(near(engine_buf, [0.25, -0.5]) and freed == 1, "halves the engine's own buffer and frees it once", "{engine_buf}, freed {freed}")
+    unsafe { cinder_audio_set_gain(OUTPUT, 1.0) }
+    let own_plain = read_f32(pa(f, OUTPUT, PA_F32, 2, f32s([0.5, -1.0]), false))
+    let freed2 = unsafe { (f.freed)() }
+    c.check(near(own_plain, [0.5, -1.0]) and freed2 == 2, "passes the engine's buffer through untouched", "{own_plain}, freed {freed2}")
+
+    let seen_in = unsafe { cinder_audio_buffers(INPUT) }
+    let seen_out = unsafe { cinder_audio_buffers(OUTPUT) }
+    c.check(seen_in == 8 and seen_out == 4, "counts every audio buffer", "{seen_in} in, {seen_out} out")
+    let left = streams()
+    c.check(left.is_empty(), "forgets streams once they disconnect", "{left}")
+    if mode == "hooked" {
+        // Each of the five PulseAudio runs disconnects once.
+        let hook_calls = unsafe { (h.calls)() }
+        c.check(hook_calls == 5, "keeps the plugin's hook behind the tap", "{hook_calls} calls")
+    }
+
+    if c.failed > 0 {
+        exit(1)
+    }
+}
+
+fn cc(c: own Command) -> bool {
+    match c.output() {
+        ok(out) => {
+            if not out.status.success() {
+                eprintln("{out.error_text()}")
+            }
+            return out.status.success()
+        },
+        err(why) => {
+            eprintln("can't run cc: {why}")
+            return false
+        },
+    }
+}
+
+fn build(dir: String) -> bool {
+    let flags: List<String> = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"]
+    let sound = Command.new("cc").args(flags.copy()).args(["-Wl,-soname,libfake_sound.so", "-o"]).arg("{dir}/libfake_sound.so").arg("tests/audio_fakes/fake_sound.c")
+    // Bound at load and read-only after, as Discord's engine is.
+    var engine = Command.new("cc").args(flags.copy()).args(["-Wl,-z,now", "-Wl,-z,relro", "-o"]).arg("{dir}/libfake_media_core.so")
+    engine = engine.arg("tests/audio_fakes/fake_engine.c").arg("-L{dir}").arg("-lfake_sound").arg("-Wl,-rpath,{dir}").arg("-ldl")
+    let plugin = Command.new("cc").args(flags.copy()).arg("-o").arg("{dir}/libfake_hook.so").arg("tests/audio_fakes/fake_hook.c")
+    return cc(sound) and cc(engine) and cc(plugin)
+}
+
+fn main() {
+    let a = args()
+    if a.len() >= 3 and a[0] == "child" {
+        child(a[1].copy(), a[2].copy())
+        exit(0)
+    }
+    if a.len() < 1 {
+        eprintln("usage: audio_tap <empty folder>")
+        exit(2)
+    }
+    let dir = a[0].copy()
+    fs.make_dir_all(dir.copy())!
+    if not build(dir.copy()) {
+        exit(1)
+    }
+    var failed = false
+    for mode in ["later", "loaded", "hooked"] {
+        let when = if mode == "later" {
+            "before the engine loads"
+        } else if mode == "loaded" {
+            "after the engine loads"
+        } else {
+            "after a plugin hooked the engine"
+        }
+        println("-- tap started {when}")
+        match Command.new(current_exe()).arg("child").arg(dir.copy()).arg(mode).output() {
+            ok(out) => {
+                print("{out.text()}")
+                if not out.error_text().is_empty() {
+                    eprint("{out.error_text()}")
+                }
+                if not out.status.success() {
+                    failed = true
+                }
+            },
+            err(why) => {
+                eprintln("can't run the check: {why}")
+                failed = true
+            },
+        }
+    }
+    if failed {
+        println("failed")
+        exit(1)
+    }
+    println("ok")
+}

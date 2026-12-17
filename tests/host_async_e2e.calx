@@ -1,0 +1,331 @@
+module tests.host_async_e2e
+
+// Calls that don't wait (host.start), end to end: examples/plugins/host_demo
+// starts network.fetch calls to a fake server on 127.0.0.1, and other
+// capabilities, and stores each answer it gets as the event host.done. Run
+// it with `make test-host`, which gives it an empty CINDER_CONFIG folder of
+// its own and CINDER_WASMTIME.
+
+import std.env.{variable}
+import std.fs
+import std.http.server.{Request, Response, Server}
+import std.json
+import std.json.{Json}
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir}
+import native.host
+
+const PLUGIN: str = "host_demo"
+
+fn sleep_ms(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+fn parse_json(text: String) -> Json {
+    return match json.parse(text) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn text_at(j: Json, key: String) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// The fake server. It holds each request until it's due, so many can wait
+// at once: `/wait/<ms>` is answered after that many milliseconds with
+// `waited <ms>`, `/big` with 9 MiB, anything else at once with its path.
+// Each request is a line in `<config>/served`: its target and how many
+// requests were held then, itself included.
+
+struct Fake {
+    url: Sender<String>
+    halt: Receiver<bool>
+}
+
+struct Held {
+    req: Request
+    /// Milliseconds after the server started.
+    due: u64
+    body: List<u8>
+}
+
+impl Task for Fake {
+    fn run(own self) {
+        var url = self.url
+        var server = match Server.listen(0) {
+            ok(s) => s,
+            err(_) => {
+                url.send(String())
+                return
+            },
+        }
+        server.log = false
+        url.send(server.url())
+        let began = unsafe { Instant.now() }
+        var halt = self.halt
+        var held = List<Held>()
+        while halt.next() == none {
+            if let req = server.next(5) {
+                var wait: u64 = 0
+                var body = req.path.to_bytes()
+                if req.path.starts_with("/wait/") {
+                    wait = u64.parse(req.path[6..].copy()) ?? 0
+                    body = "waited {wait}".to_bytes()
+                } else if req.path == "/big" {
+                    let big: List<u8> = [120; 9437184]
+                    body = big
+                }
+                let target = req.target.copy()
+                held.push(Held { req: req, due: ms_since(began) + wait, body: body })
+                if let err(e) = fs.append_text("{config_dir()}/served", "{target} {held.len()}\n") {
+                    println("couldn't keep a request: {e}")
+                }
+            }
+            let now = ms_since(began)
+            var kept = List<Held>()
+            while let h = held.pop() {
+                if h.due <= now {
+                    server.respond(h.req, Response.new(200, "text/plain", h.body))
+                } else {
+                    kept.push(h)
+                }
+            }
+            held = kept
+        }
+        server.shutdown(1000)
+    }
+}
+
+/// What the fake server was asked: each line's target and how many it held.
+fn served() -> List<(String, usize)> {
+    var out = List<(String, usize)>()
+    let text = match fs.read_text("{config_dir()}/served") {
+        ok(some(t)) => t,
+        _ => return out,
+    }
+    for line in text.lines() {
+        if let at = line.find_last(" ") {
+            out.push((line[..at].copy(), usize.parse(line[at + 1..].copy()) ?? 0))
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Cinder's side.
+
+fn suffix(c: Call) -> Reply {
+    _ = c
+    return Reply.Done(#"{"suffix":"!"}"#)
+}
+
+/// test.later: answers after 300 ms with whether a filter it ran came back
+/// changed. A started call runs it on a thread of its own as the plugin,
+/// so the plugin's own filter skips it, as on the plugin's worker.
+fn later(c: Call) -> Reply {
+    _ = c
+    sleep_ms(300)
+    let changed = bus.filter("test.text", #"{"text":"x"}"#) != some(String(#"{"text":"x"}"#))
+    return Reply.Done("\{\"changed\":{changed}\}")
+}
+
+fn options() -> host.Options {
+    return host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{config_dir()}/logs", persist: false, only: [PLUGIN], dev: false }
+}
+
+fn install() ! String {
+    let plugins = "{config_dir()}/plugins"
+    if let err(e) = fs.make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("examples/plugins/host_demo/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("build/host_demo.wasm", "{plugins}/{PLUGIN}.wasm") {
+        fail "build/host_demo.wasm: {e}"
+    }
+}
+
+/// Waits up to `ms` for the plugin's init to subscribe.
+fn subscribed(ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if bus.wants("test.text") {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+/// A value the plugin stored, read from its storage.json.
+fn stored(key: String) -> String? {
+    let text = match fs.read_text("{config_dir()}/data/{PLUGIN}/storage.json") {
+        ok(some(t)) => t,
+        _ => return none,
+    }
+    return (parse_json(text).get(key) ?? Json.Null).as_str()
+}
+
+/// The host.done event the plugin got for call `id`, waiting up to `ms`.
+fn done_for(id: i64, ms: u64) -> Json? {
+    for _ in 0..ms / 10 {
+        if let s = stored("done.{id}") {
+            return some(parse_json(s))
+        }
+        sleep_ms(10)
+    }
+    return none
+}
+
+/// Starts capability `name` through the plugin, which calls host.start.
+/// Gives the call's id, or why it was refused.
+fn start(name: String, args: String) -> i64 ! String {
+    let answer = try bus.call("host_demo.start", "\{\"name\":{Json.Str(name.copy())},\"args\":{args}\}")
+    let id = (parse_json(answer.copy()).get("id") ?? Json.Null).as_i64() else fail "no id in {answer}"
+    return id
+}
+
+fn fetch_of(url: String) -> String {
+    return "\{\"url\":{Json.Str(url.copy())}\}"
+}
+
+fn cancel(id: i64) -> String ! String {
+    return try bus.call("host_demo.cancel", "\{\"id\":{id}\}")
+}
+
+@test
+fn calls_that_dont_wait() ! String {
+    if variable("CINDER_CONFIG") == none {
+        fail "run it with make test-host, which sets CINDER_CONFIG"
+    }
+    try install()
+    assert(bus.offer("test.*", ""))
+    assert(bus.provide("test.suffix", "", suffix))
+    assert(bus.provide("test.later", "", later))
+    var urls = Receiver<String>()
+    let halt = Receiver<bool>()
+    var stop_fake = halt.sender()
+    let fake = unsafe { Thread.spawn(Fake { url: urls.sender(), halt: halt }) }
+    let base = (urls.wait() ?? String()).trim_suffix("/").copy()
+    assert(base.starts_with("http://127.0.0.1:"))
+    let first = host.start(options())
+    assert(first.started == [PLUGIN] and first.problems.is_empty())
+    assert(subscribed(10000))
+
+    // The answer comes later as the event host.done, and the plugin answers
+    // filters while the request runs.
+    let t = unsafe { Instant.now() }
+    let id = try start("network.fetch", fetch_of("{base}/wait/800"))
+    assert(bus.filter("test.text", #"{"text":"world"}"#) == some(String(#"{"text":"HELLO WORLD!"}"#)))
+    assert(ms_since(t) < 500 and stored("done.{id}") == none)
+    let d = done_for(id, 5000) else fail "no host.done for the request"
+    assert(ms_since(t) >= 800)
+    assert(text_at(d, "name") == "network.fetch" and d.get("error") == none)
+    let value = d.get("value") ?? Json.Null
+    assert((value.get("status") ?? Json.Null).as_i64() == some(200) and text_at(value, "body") == "waited 800")
+
+    // Checked as the blocking call is, and refused at once: a host the
+    // manifest doesn't list, what would make std.http stop Cinder, the
+    // plugin's own things, and a capability nobody provides.
+    let port = base["http://127.0.0.1:".len()..].copy()
+    let refused: List<(String, String, String)> = [
+        ("network.fetch", fetch_of("http://localhost:{port}/x"), "localhost isn't one of the manifest's hosts"),
+        ("network.fetch", "\{\"url\":{Json.Str("{base}/x")},\"headers\":\{\"Connection\":\"close\"\}\}", "can't set the header"),
+        ("network.fetch", "\{\"url\":{Json.Str("{base}/x")},\"body\":\"x\"\}", "a GET request has no body"),
+        ("storage.get", #"{"key":"a"}"#, "storage.get answers at once"),
+        ("host.start", "\{\}", "host.start answers at once"),
+        ("test.nothing", "\{\}", "no capability test.nothing"),
+    ]
+    for (name, args, why) in refused {
+        match start(name, args) {
+            ok(_) => panic("started {name} {args}"),
+            err(e) => assert(e.contains(why)),
+        }
+    }
+
+    // A request that takes too long ends with an error.
+    let slow = try start("network.fetch", "\{\"url\":{Json.Str("{base}/wait/3000")},\"timeout_ms\":200\}")
+    let timed = done_for(slow, 2000) else fail "no host.done for the timeout"
+    assert(not text_at(timed, "error").is_empty() and timed.get("value") == none)
+
+    // A cancelled call's answer is dropped. Cancelling one that isn't
+    // running gives false.
+    let dropped = try start("network.fetch", fetch_of("{base}/wait/300"))
+    assert((try cancel(dropped)) == #"{"cancelled":true}"#)
+    assert((try cancel(dropped)) == #"{"cancelled":false}"#)
+    assert((try cancel(999)) == #"{"cancelled":false}"#)
+    sleep_ms(800)
+    assert(served().any(|s| s.0 == "/wait/300"))
+    assert(stored("done.{dropped}") == none)
+
+    // Many at once: 16 run together, and a 17th is refused while they do.
+    let t2 = unsafe { Instant.now() }
+    var ids = List<i64>()
+    for n in 0..16 {
+        ids.push(try start("network.fetch", fetch_of("{base}/wait/700?many={n}")))
+    }
+    match start("network.fetch", fetch_of("{base}/wait/1")) {
+        ok(_) => panic("started a 17th call"),
+        err(e) => assert(e.contains("16 calls are running already")),
+    }
+    for each in ids {
+        let got = done_for(each, 10000) else fail "no host.done for call {each}"
+        assert(text_at(got.get("value") ?? Json.Null, "body") == "waited 700")
+    }
+    let took = ms_since(t2)
+    var peak: usize = 0
+    for (target, held) in served() {
+        if target.contains("many=") and held > peak {
+            peak = held
+        }
+    }
+    println("16 requests of 700 ms took {took} ms, {peak} held at once")
+    assert(took < 4000 and peak >= 16)
+
+    // Any capability, not only network.fetch. test.later runs as the
+    // plugin, so the plugin's own filter skips what it filters.
+    let later_id = try start("test.later", "\{\}")
+    let l = done_for(later_id, 3000) else fail "no host.done for test.later"
+    assert(text_at(l, "name") == "test.later" and "{l.get("value") ?? Json.Null}" == #"{"changed":false}"#)
+
+    // An answer over 8 MiB fails.
+    let big = try start("network.fetch", fetch_of("{base}/big"))
+    let b = done_for(big, 5000) else fail "no host.done for the big answer"
+    assert(text_at(b, "error").contains("the request failed"))
+
+    // A plugin stopped while a call runs stops at once, and the call's
+    // answer goes nowhere: not to the plugin started after it either, whose
+    // calls are numbered from 1 again.
+    let orphan = try start("network.fetch", fetch_of("{base}/wait/1000"))
+    let t3 = unsafe { Instant.now() }
+    host.stop(first)
+    assert(ms_since(t3) < 1000)
+    if let err(e) = fs.remove_file("{config_dir()}/data/{PLUGIN}/storage.json") {
+        fail "{e}"
+    }
+    let second = host.start(options())
+    assert(second.started == [PLUGIN])
+    assert(subscribed(10000))
+    sleep_ms(1500)
+    assert(served().any(|s| s.0 == "/wait/1000"))
+    assert(stored("done.{orphan}") == none)
+    let fresh = try start("network.fetch", fetch_of("{base}/wait/1"))
+    assert(fresh == 1)
+    let f = done_for(fresh, 3000) else fail "no host.done after the restart"
+    assert(text_at(f.get("value") ?? Json.Null, "body") == "waited 1")
+    assert(bus.filter("test.text", #"{"text":"world"}"#) == some(String(#"{"text":"HELLO WORLD!"}"#)))
+    host.stop(second)
+    stop_fake.send(true)
+    fake.join()
+    bus.reset()
+}

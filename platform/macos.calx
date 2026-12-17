@@ -1,0 +1,983 @@
+module platform.macos
+
+import desktop.{config_dir}
+import native.macho_patch.{CS_REQUIRE_LV, CS_RUNTIME, ad_hoc_entitlements, add_dylib_to_file, commands_size, dylibs, file_entitlements, file_signature_flags, header, test_executable}
+import phoenix.{selected_version}
+import platform.linux
+import platform.paths.{Paths, Placed}
+import std.bytes.{hex, set_u32_be, u32_be}
+import std.env.{user_id, variable}
+import std.fs
+import std.hash.{Algorithm, file_digest}
+import std.path.{parent_dir}
+import std.process.{Command, Process, Stdio, attach, current_exe}
+import std.thread.{sleep}
+import std.toml.{toml}
+import std.uuid.{Uuid}
+
+// Cinder on macOS runs inside its own copy of Phoenix's Discord.app. Phoenix
+// is hardened and signed by Discord's team, so dyld won't load another team's
+// library into it. Cinder clones the bundle (an APFS clone, so it costs
+// little disk), adds an LC_LOAD_DYLIB for libcinder.dylib to the clone's
+// main binary, and signs the clone ad hoc without the hardened runtime and
+// without the entitlements that need Discord's provisioning profile. The
+// original stays as Discord's updater left it. Each Phoenix update, and each
+// Cinder release, gets a new copy.
+//
+// The copies live in `<data>/phoenix/phoenix-<version>/Discord.app`, with
+// `cinder.toml` (what the copy was made from) and `entitlements.plist` next
+// to the bundle.
+
+/// The load command the copy's main binary gets.
+pub const DYLIB_PATH: str = "@executable_path/../Frameworks/libcinder.dylib"
+const MAIN: str = "Contents/MacOS/Discord"
+const STAMP: str = "cinder.toml"
+/// Changes when the way a copy is made does, so older copies are made again.
+const COPY_FORMAT: u32 = 1
+/// The launcher app's bundle id, which marks it as Cinder's.
+const LAUNCHER_ID: str = "dev.ellipog.Cinder"
+
+pub fn paths() -> Paths ! Error {
+    let home = variable("HOME") ?? String()
+    if not home.starts_with("/") or home == "/" {
+        fail "Cinder needs an absolute home folder in HOME."
+    }
+    let data = "{home}/Library/Application Support/Cinder"
+    return Paths {
+        home: home.copy(),
+        data: data.copy(),
+        command: "{home}/.local/bin/cinder",
+        launcher: "{home}/Applications/Cinder.app",
+        config: config_dir(home),
+        cache: "{home}/Library/Caches/Cinder",
+    }
+}
+
+/// Discord's folder, where its updater installs `phoenix-<version>`. Inferred
+/// from the Electron client's root, not yet seen on a Mac.
+fn discord_root(home: String) -> String {
+    return "{home}/Library/Application Support/discord"
+}
+
+/// The folder with Cinder's copies of Phoenix.
+fn copies(data: String) -> String {
+    return "{data}/phoenix"
+}
+
+// --- the programs a copy needs --------------------------------------------
+
+/// The programs that make, check and open a copy, and list processes, so
+/// tests can stand in for them where they don't exist.
+pub interface Tools {
+    /// Copies the bundle `from` to `to`, sharing its blocks where the disk can.
+    fn clone_app(self, from: String, to: String) ! Error
+    /// Signs `target` ad hoc, with the entitlements plist at `entitlements`
+    /// if there's one, and the code nested in it too when `deep`.
+    fn sign(self, target: String, entitlements: String?, deep: bool) ! Error
+    /// Checks the signature of the bundle `app` and everything in it.
+    fn verify(self, app: String) ! Error
+    /// Opens the bundle `app` through LaunchServices, with `env` set if it starts.
+    fn open(self, app: String, env: List<(String, String)>) ! Error
+    /// The ID and executable of each of this user's processes.
+    fn processes(self) -> List<(u32, String)> ! Error
+}
+
+/// The system's own programs.
+pub struct System {}
+
+fn run(cmd: own Command, what: String, ms: u64) ! Error {
+    let result = try cmd.stdin(Stdio.Null).timeout(ms).output()
+    if not result.status.success() {
+        fail "{what}: {result.error_text().trim()}"
+    }
+}
+
+impl Tools for System {
+    fn clone_app(self, from: String, to: String) ! Error {
+        // -c clones with clonefile(2), and copies where the disk can't.
+        try run(Command.new("/bin/cp").args(["-c", "-R", from.copy(), to.copy()]), "Couldn't copy {from}", 600000)
+    }
+
+    fn sign(self, target: String, entitlements: String?, deep: bool) ! Error {
+        // No --options runtime: the copy must load an ad-hoc signed library.
+        var args: List<String> = ["--force", "--sign", "-"]
+        if deep {
+            args.push("--deep")
+        }
+        if let plist = entitlements {
+            args.push("--entitlements")
+            args.push(plist.copy())
+        }
+        args.push(target.copy())
+        try run(Command.new("/usr/bin/codesign").args(args), "Couldn't sign {target}", 600000)
+    }
+
+    fn verify(self, app: String) ! Error {
+        try run(Command.new("/usr/bin/codesign").args(["--verify", "--deep", "--strict", app.copy()]), "The signature of {app} doesn't check out", 600000)
+    }
+
+    fn open(self, app: String, env: List<(String, String)>) ! Error {
+        var args = List<String>()
+        for (name, value) in env {
+            args.push("--env")
+            args.push("{name}={value}")
+        }
+        args.push(app.copy())
+        try run(Command.new("/usr/bin/open").args(args), "Couldn't open {app}", 60000)
+    }
+
+    fn processes(self) -> List<(u32, String)> ! Error {
+        let uid = user_id() else fail "Cannot check whether Phoenix is running."
+        let result = try Command.new("/bin/ps").args(["-ax", "-o", "pid=,uid=,comm="]).stdin(Stdio.Null).timeout(10000).output()
+        if not result.status.success() {
+            fail "Cannot check whether Phoenix is running. {result.error_text().trim()}"
+        }
+        return parse_ps(result.text(), uid)
+    }
+}
+
+/// The ID and executable of `uid`'s processes in `ps -o pid=,uid=,comm=`
+/// output. The executable is the rest of the line, spaces and all.
+pub fn parse_ps(text: String, uid: u32) -> List<(u32, String)> {
+    var out = List<(u32, String)>()
+    for line in text.lines() {
+        let row = line.trim()
+        let a = row.find(" ") else continue
+        let rest = row[a..].trim()
+        let b = rest.find(" ") else continue
+        let pid = u32.parse(row[..a]) else continue
+        let owner = u32.parse(rest[..b]) else continue
+        let exe = rest[b..].trim()
+        if owner == uid and exe.starts_with("/") {
+            out.push((pid, exe.copy()))
+        }
+    }
+    return out
+}
+
+// --- finding Phoenix ----------------------------------------------------------
+
+/// The Phoenix version that starts next and its bundle, from Discord's
+/// install state in `root`.
+pub fn installed_app(root: String) -> (String, String) ! Error {
+    let state = "{root}/install-state/phoenix.toml"
+    if (try fs.kind(state)) == none {
+        fail "no Phoenix install in {root}"
+    }
+    let text = try fs.read_text(state)
+    let version = selected_version(text ?? String()) else fail "Invalid Phoenix install state."
+    let app = "{root}/phoenix-{version}/Discord.app"
+    if not fs.is_file("{app}/{MAIN}") {
+        fail "Phoenix {version}: {app} has no {MAIN}."
+    }
+    return (version, app)
+}
+
+/// The Phoenix version that starts next, from Discord's install state.
+pub fn phoenix_version(home: String) -> String ! Error {
+    return (try installed_app(discord_root(home))).0
+}
+
+/// The `phoenix-<version>` folder in `base` whose bundle's program is
+/// `path`, if it's one.
+fn version_dir(base: String, path: String) -> String? {
+    let prefix = "{base}/phoenix-"
+    let suffix = "/Discord.app/{MAIN}"
+    if path.len() <= prefix.len() + suffix.len() or not path.starts_with(prefix) or not path.ends_with(suffix) {
+        return none
+    }
+    let dir = path[..path.len() - suffix.len()]
+    if dir[prefix.len()..].contains("/") {
+        return none
+    }
+    return some(dir.copy())
+}
+
+/// Whether `path` is the program of a Phoenix that Discord's updater installed in `root`.
+fn is_official(root: String, path: String) -> bool {
+    return version_dir(root, path) != none
+}
+
+/// Whether `path` is the program of one of Cinder's copies in `folder`.
+fn is_copy(folder: String, path: String) -> bool {
+    return version_dir(folder, path) != none
+}
+
+/// Whether any of `running` runs from inside the folder `dir`.
+fn runs_from(running: List<(u32, String)>, dir: String) -> bool {
+    return running.any(|p| p.1.starts_with("{dir}/"))
+}
+
+fn running_with<T: Tools>(tools: T, root: String, folder: String) -> Process? ! Error {
+    var active: Process? = none
+    for (pid, path) in try tools.processes() {
+        if not is_official(root, path) and not is_copy(folder, path) {
+            continue
+        }
+        let client = attach(pid) else continue
+        if active != none {
+            fail "More than one Phoenix client is running. Quit them, then retry."
+        }
+        active = some(client)
+    }
+    return active
+}
+
+/// The Phoenix client that's running, Discord's or Cinder's copy, if one is.
+pub fn running_phoenix(home: String) -> Process? ! Error {
+    let p = try paths()
+    return try running_with(System {}, discord_root(home), copies(p.data))
+}
+
+/// The release folder the copy that `exe` is the program of was made with.
+fn release_of(folder: String, exe: String) -> String? {
+    let dir = version_dir(folder, exe) else return none
+    let stamp = match read_stamp(dir) {
+        ok(found) => found,
+        err(_) => return none,
+    }
+    if let s = stamp {
+        return some(s.release)
+    }
+    return none
+}
+
+/// The folder of the Cinder release the process `pid` loaded, if it runs
+/// from one of Cinder's copies.
+pub fn loaded_release(pid: u32) -> String? {
+    let p = match paths() {
+        ok(found) => found,
+        err(_) => return none,
+    }
+    let running = match (System {}).processes() {
+        ok(found) => found,
+        err(_) => return none,
+    }
+    for (id, exe) in running {
+        if id == pid {
+            return release_of(copies(p.data), exe)
+        }
+    }
+    return none
+}
+
+/// Asks Phoenix to quit and waits for it to. Never forces it.
+pub fn close_phoenix(home: String, client: Process) ! Error {
+    if not client.running() {
+        return
+    }
+    let current = try running_phoenix(home) else return
+    if current.id() != client.id() or current.started() != client.started() {
+        fail "Phoenix restarted. Try again to close the new instance."
+    }
+    try client.signal(15)
+    for i in 0..110 {
+        if not client.running() {
+            return
+        }
+        unsafe { sleep(if i < 10 { 10000000 } else { 100000000 }) }
+    }
+    fail "Phoenix is still running. Quit it from the menu bar, then retry."
+}
+
+// --- the copy -----------------------------------------------------------------
+
+/// What a copy was made from, kept next to it in `cinder.toml`.
+@toml
+struct Stamp {
+    format: u32
+    /// Phoenix's version.
+    phoenix: String
+    /// The bundle it's a copy of.
+    source: String
+    /// The Cinder release folder its libcinder.dylib came from. Cinder's
+    /// tool is `cinder` in it.
+    release: String
+    /// The SHA-256 of that libcinder.dylib.
+    dylib: String
+}
+
+fn read_stamp(dir: String) -> Stamp? ! Error {
+    let path = "{dir}/{STAMP}"
+    if (try fs.kind(path)) != some(fs.Kind.File) {
+        return none
+    }
+    let text = try fs.read_text(path) else return none
+    return match Stamp.from_toml_text(text) {
+        ok(stamp) => some(stamp),
+        err(_) => none,
+    }
+}
+
+/// Whether the copy `app` has its program, Cinder's library, and the load
+/// command for it.
+fn intact(app: String) -> bool ! Error {
+    let main = "{app}/{MAIN}"
+    if not fs.is_file(main) or not fs.is_file("{app}/Contents/Frameworks/libcinder.dylib") {
+        return false
+    }
+    let end = try commands_size(try fs.read_part(main, 0, 32))
+    return (try dylibs(try fs.read_part(main, 0, end))).contains(String(DYLIB_PATH))
+}
+
+/// What `prepare_copy` found or did.
+pub enum Prepared {
+    /// The copy was up to date.
+    Ready
+    /// It made the copy, or made it again.
+    Made
+    /// The copy is out of date, but Discord is open from it, so it's left as
+    /// it is until Discord quits.
+    InUse
+}
+
+/// Cinder's copy of the Phoenix that starts next.
+pub struct PhoenixCopy {
+    /// The copy's bundle.
+    pub app: String
+    pub version: String
+    pub state: Prepared
+    /// The entitlements the copy's signature left out, when it was made now.
+    pub dropped: List<String>
+}
+
+/// Makes sure Cinder's copy of the Phoenix that starts next exists, loads
+/// libcinder.dylib from `release`, and is signed, making it again when
+/// Phoenix or the release changed. Removes copies nothing runs from anymore.
+pub fn prepare_copy<T: Tools>(tools: T, home: String, data: String, release: String) -> PhoenixCopy ! Error {
+    let folder = copies(data)
+    try fs.make_dir_all(folder)
+    let lock = try fs.try_lock("{folder}/.lock", []) else fail "Cinder is making its copy of Discord already. Try again when it's done."
+    let done = match prepare_locked(tools, home, folder, release) {
+        ok(found) => found,
+        err(reason) => {
+            try lock.release()
+            fail reason
+        },
+    }
+    try lock.release()
+    return done
+}
+
+fn digest(path: String) -> String ! Error {
+    return hex(try file_digest(Algorithm.Sha256, path))
+}
+
+fn prepare_locked<T: Tools>(tools: T, home: String, folder: String, release: String) -> PhoenixCopy ! Error {
+    let (version, source) = try installed_app(discord_root(home))
+    let lib = "{release}/libcinder.dylib"
+    if not fs.is_file(lib) {
+        fail "{release} has no libcinder.dylib."
+    }
+    let want = Stamp { format: COPY_FORMAT, phoenix: version.copy(), source: source, release: release.copy(), dylib: try digest(lib) }
+    let dir = "{folder}/phoenix-{version}"
+    let app = "{dir}/Discord.app"
+    let running = try tools.processes()
+    var state = Prepared.Ready
+    var dropped = List<String>()
+    if (try read_stamp(dir)) != some(want.copy()) or not (try intact(app)) {
+        if runs_from(running, dir) {
+            return PhoenixCopy { app: app, version: version, state: Prepared.InUse, dropped: dropped }
+        }
+        dropped = try make_copy(tools, folder, dir, want)
+        state = Prepared.Made
+    }
+    try prune(folder, dir, running)
+    return PhoenixCopy { app: app, version: version, state: state, dropped: dropped }
+}
+
+/// Makes the copy in a staging folder next to `dir`, then puts it in place
+/// of `dir`. Gives the entitlements its signature left out.
+fn make_copy<T: Tools>(tools: T, folder: String, dir: String, want: Stamp) -> List<String> ! Error {
+    let staging = "{folder}/.phoenix-{want.phoenix}.{Uuid.random()}"
+    try fs.make_dir(staging)
+    let dropped = match build(tools, staging, want) {
+        ok(found) => found,
+        err(reason) => {
+            try fs.remove_dir_all(staging)
+            fail reason
+        },
+    }
+    if (try fs.kind(dir)) == none {
+        try fs.rename(staging, dir)
+        return dropped
+    }
+    let old = "{folder}/.old.{Uuid.random()}"
+    try fs.rename(dir, old)
+    try fs.rename(staging, dir)
+    try fs.remove_dir_all(old)
+    return dropped
+}
+
+fn build<T: Tools>(tools: T, staging: String, want: Stamp) -> List<String> ! Error {
+    let app = "{staging}/Discord.app"
+    try tools.clone_app(want.source, app)
+    let main = "{app}/{MAIN}"
+    if not fs.is_file(main) {
+        fail "The copy of {want.source} has no {MAIN}."
+    }
+    let frameworks = "{app}/Contents/Frameworks"
+    try fs.make_dir_all(frameworks)
+    let lib = "{frameworks}/libcinder.dylib"
+    try fs.copy("{want.release}/libcinder.dylib", lib)
+    try fs.set_mode(lib, 0o755)
+    let found = try file_entitlements(main)
+    try add_dylib_to_file(main, DYLIB_PATH)
+    var plist: String? = none
+    var dropped = List<String>()
+    if let text = found {
+        let e = try ad_hoc_entitlements(text)
+        let path = "{staging}/entitlements.plist"
+        try fs.write_text(path, e.plist)
+        plist = some(path)
+        dropped = e.dropped
+    }
+    try tools.sign(lib, none, false)
+    try tools.sign(app, plist, true)
+    try tools.verify(app)
+    let flags = (try file_signature_flags(main)) else fail "The copy's {MAIN} has no signature after signing."
+    if (flags & (CS_RUNTIME | CS_REQUIRE_LV)) != 0 {
+        fail "The copy is still signed with the hardened runtime or library validation (flags 0x{flags:x}), so it wouldn't load Cinder."
+    }
+    try fs.write_text("{staging}/{STAMP}", want.to_toml_text())
+    return dropped
+}
+
+/// Removes the copies in `folder` other than `keep` that nothing runs from,
+/// and what a failed or interrupted copy left.
+fn prune(folder: String, keep: String, running: List<(u32, String)>) ! Error {
+    for name in try fs.list(folder) {
+        let path = "{folder}/{name}"
+        let ours = name.starts_with("phoenix-") or name.starts_with(".phoenix-") or name.starts_with(".old.")
+        if path == keep or not ours or runs_from(running, path) {
+            continue
+        }
+        if (try fs.kind(path)) == some(fs.Kind.Dir) {
+            try fs.remove_dir_all(path)
+        }
+    }
+}
+
+/// The release folder `launch` uses: this program's, when it has
+/// libcinder.dylib next to it, or else the installed one.
+fn release_dir(p: Paths) -> String ! Error {
+    let dir = parent_dir(current_exe()) else fail "Cannot locate Cinder."
+    if fs.is_file("{dir}/libcinder.dylib") {
+        // Through `current`, the stamp would name the link, not the release.
+        return try fs.real_path(dir)
+    }
+    if not fs.is_file("{p.data}/current/libcinder.dylib") {
+        fail "Cinder isn't installed. Run `cinder install` first."
+    }
+    return try fs.real_path("{p.data}/current")
+}
+
+/// Opens Cinder's copy of Phoenix, making it first when it's missing or out
+/// of date. Refuses while Discord's own Phoenix is open, since LaunchServices
+/// would bring that one to the front instead.
+pub fn launch_with<T: Tools>(tools: T, home: String, data: String, release: String) ! Error {
+    let root = discord_root(home)
+    for (_, path) in try tools.processes() {
+        if is_official(root, path) {
+            fail "Discord is open without Cinder. Quit it, then open Cinder again."
+        }
+    }
+    let copy = try prepare_copy(tools, home, data, release)
+    // A copy that's open already comes to the front, and keeps its environment.
+    try tools.open(copy.app, [(String("CINDER_TOOL"), "{release}/cinder")])
+}
+
+/// Starts Cinder's copy of Phoenix with the Cinder release this program is in.
+pub fn launch(home: String) ! Error {
+    let p = try paths()
+    try launch_with(System {}, home, p.data, try release_dir(p))
+}
+
+/// Makes the copy for the installed release, for `cinder install`, so the
+/// first start is quick. Gives a note for the user when it didn't.
+pub fn prepare(p: Paths) -> String? {
+    if not fs.is_file("{discord_root(p.home)}/install-state/phoenix.toml") {
+        return some("Phoenix isn't installed yet. Cinder makes its copy of Discord when you first open it.")
+    }
+    let release = match fs.real_path("{p.data}/current") {
+        ok(dir) => dir,
+        err(reason) => return some("Couldn't find the installed release: {reason}"),
+    }
+    return match prepare_copy(System {}, p.home, p.data, release) {
+        ok(copy) => if copy.state == Prepared.InUse { some(String("Discord is open from Cinder's copy, so it keeps the old Cinder until it quits.")) } else { none },
+        err(reason) => some("Couldn't make Cinder's copy of Discord: {reason} Opening Cinder tries again."),
+    }
+}
+
+/// The folder with Cinder's copies of Phoenix, if there is one.
+pub fn copy_folder(p: Paths) -> String? {
+    let folder = copies(p.data)
+    return if fs.is_dir(folder) { some(folder) } else { none }
+}
+
+fn remove_copies_with<T: Tools>(tools: T, data: String) ! Error {
+    let folder = copies(data)
+    if (try fs.kind(folder)) == none {
+        return
+    }
+    if runs_from(try tools.processes(), folder) {
+        fail "Discord is open from Cinder's copy. Quit it, then try again."
+    }
+    let lock = try fs.try_lock("{folder}/.lock", []) else fail "Cinder is making its copy of Discord. Try again when it's done."
+    if let err(reason) = fs.remove_dir_all(folder) {
+        try lock.release()
+        fail reason
+    }
+    try lock.release()
+}
+
+/// Removes Cinder's copies of Phoenix. Refuses while Discord runs from one.
+pub fn remove_copies(p: Paths) ! Error {
+    try remove_copies_with(System {}, p.data)
+}
+
+// --- the launcher app and the command ----------------------------------------
+
+/// `text` as one word for sh, in single quotes.
+fn sh_quote(text: String) -> String {
+    return "'{text.replace("'", "'\\''")}'"
+}
+
+fn plist_text(text: String) -> String {
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// The launcher app's Info.plist and its program, a script that runs
+/// `cinder launch` from the install in `data`. `cinder launch` shows its own
+/// errors when there's no terminal.
+fn launcher_files(data: String) -> (String, String) {
+    let info = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleExecutable</key>\n\t<string>Cinder</string>\n\t<key>CFBundleIdentifier</key>\n\t<string>{plist_text(LAUNCHER_ID)}</string>\n\t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n\t<key>CFBundleName</key>\n\t<string>Cinder</string>\n\t<key>CFBundlePackageType</key>\n\t<string>APPL</string>\n\t<key>LSMinimumSystemVersion</key>\n\t<string>13.0</string>\n\t<key>LSUIElement</key>\n\t<true/>\n</dict>\n</plist>\n"
+    let lines: List<String> = [
+        "#!/bin/sh",
+        "cinder={sh_quote("{data}/current/cinder")}",
+        "if [ ! -x \"$cinder\" ]; then",
+        "    exec /usr/bin/osascript -e 'on run argv' -e 'display alert \"Cinder\" message (item 1 of argv)' -e 'end run' \"Cinder isn't installed anymore. Install it again to open Discord with it.\"",
+        "fi",
+        "exec \"$cinder\" launch",
+        "",
+    ]
+    return (info, lines.join("\n"))
+}
+
+fn read_small(path: String) -> String? ! Error {
+    if (try fs.kind(path)) != some(fs.Kind.File) {
+        return none
+    }
+    return String.from_utf8(try fs.read_part(path, 0, 16384))
+}
+
+/// Whether the app at `path` is a launcher app Cinder made.
+fn our_launcher(path: String) -> bool ! Error {
+    if (try fs.kind(path)) != some(fs.Kind.Dir) {
+        return false
+    }
+    let info = (try read_small("{path}/Contents/Info.plist")) else return false
+    return info.contains("<string>{plist_text(LAUNCHER_ID)}</string>")
+}
+
+/// Adds the launcher app, or brings it up to date.
+pub fn add_launcher(p: Paths) -> Placed ! Error {
+    let (info, script) = launcher_files(p.data)
+    if (try fs.kind(p.launcher)) != none {
+        let same = (try read_small("{p.launcher}/Contents/Info.plist")) == some(info.copy()) and (try read_small("{p.launcher}/Contents/MacOS/Cinder")) == some(script.copy())
+        if same {
+            return Placed.Kept
+        }
+        if not (try our_launcher(p.launcher)) {
+            return Placed.Blocked
+        }
+    }
+    let dir = parent_dir(p.launcher) else fail "Invalid launcher path."
+    try fs.make_dir_all(dir)
+    let pending = "{p.launcher}.{Uuid.random()}"
+    try fs.make_dir_all("{pending}/Contents/MacOS")
+    try fs.write_text("{pending}/Contents/Info.plist", info)
+    try fs.write_text("{pending}/Contents/MacOS/Cinder", script)
+    try fs.set_mode("{pending}/Contents/MacOS/Cinder", 0o755)
+    if (try fs.kind(p.launcher)) == none {
+        try fs.rename(pending, p.launcher)
+        return Placed.Added
+    }
+    let old = "{p.launcher}.old.{Uuid.random()}"
+    try fs.rename(p.launcher, old)
+    try fs.rename(pending, p.launcher)
+    try fs.remove_dir_all(old)
+    return Placed.Added
+}
+
+/// Removes the launcher app if it's Cinder's. Gives whether it did.
+pub fn remove_launcher(p: Paths) -> bool ! Error {
+    if not (try our_launcher(p.launcher)) {
+        return false
+    }
+    try fs.remove_dir_all(p.launcher)
+    return true
+}
+
+/// Links the `cinder` command to the current release, as on Linux.
+pub fn add_command(p: Paths) -> Placed ! Error {
+    return try linux.add_command(p)
+}
+
+/// Removes the `cinder` command if it's Cinder's link, as on Linux.
+pub fn remove_command(p: Paths) -> bool ! Error {
+    return try linux.remove_command(p)
+}
+
+/// Shows a notification, or prints `text` where that fails.
+pub fn notify(text: String) {
+    let script: List<String> = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"Cinder\"", "-e", "end run", text.copy()]
+    let cmd = Command.new("/usr/bin/osascript").args(script)
+    if let err(_) = cmd.stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).timeout(5000).status() {
+        eprintln(text)
+    }
+}
+
+// --- tests ----------------------------------------------------------------------
+
+const TEST_ENTITLEMENTS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>com.apple.security.device.camera</key>\n\t<true/>\n\t<key>keychain-access-groups</key>\n\t<array>\n\t\t<string>53Q6R32WPB.com.hnc.Discord</string>\n\t</array>\n</dict>\n</plist>\n"
+
+/// Stands in for the system's programs: notes each call in `log`, copies
+/// where `cp -c` clones, and signs a bundle by setting its program's code
+/// directory flags to `flags`.
+struct Fake {
+    log: String
+    running: List<(u32, String)>
+    flags: u32
+}
+
+fn fake(log: String, running: List<(u32, String)>, flags: u32) -> Fake {
+    return Fake { log: log.copy(), running: running.copy(), flags: flags }
+}
+
+fn note(log: String, line: String) ! Error {
+    try fs.append(log, "{line}\n".to_bytes())
+}
+
+/// Sets the code directory flags in the signature of the Mach-O `file`.
+fn set_flags(file: String, flags: u32) ! Error {
+    var bytes = try fs.read(file)
+    let at = (try header(bytes.copy())).signature.0
+    let count = usize(u32_be(bytes, at + 8))
+    for i in 0usize..count {
+        let blob = at + usize(u32_be(bytes, at + 16 + i * 8))
+        if u32_be(bytes, blob) == 0xFADE0C02 {
+            set_u32_be(mut bytes, blob + 12, flags)
+        }
+    }
+    try fs.write(file, bytes)
+}
+
+impl Tools for Fake {
+    fn clone_app(self, from: String, to: String) ! Error {
+        try note(self.log, "clone {from} {to}")
+        try fs.copy_dir_all(from, to)
+    }
+
+    fn sign(self, target: String, entitlements: String?, deep: bool) ! Error {
+        let plist = entitlements.copy() ?? String("-")
+        try note(self.log, "sign {target} {plist} {deep}")
+        if plist != "-" and not fs.is_file(plist) {
+            fail "no entitlements at {plist}"
+        }
+        if deep {
+            try set_flags("{target}/{MAIN}", self.flags)
+        }
+    }
+
+    fn verify(self, app: String) ! Error {
+        try note(self.log, "verify {app}")
+        if not (try dylibs(try fs.read("{app}/{MAIN}"))).contains(String(DYLIB_PATH)) {
+            fail "verified before the load command went in"
+        }
+    }
+
+    fn open(self, app: String, env: List<(String, String)>) ! Error {
+        var line = "open {app}"
+        for (name, value) in env {
+            line = "{line} {name}={value}"
+        }
+        try note(self.log, line)
+    }
+
+    fn processes(self) -> List<(u32, String)> ! Error {
+        return self.running.copy()
+    }
+}
+
+/// A home with Phoenix 2.0.5 and a Cinder release, in a new temporary folder.
+struct Setup {
+    dir: String
+    home: String
+    data: String
+    release: String
+    log: String
+}
+
+/// Installs a stand-in Phoenix `version` in `home`'s Discord folder and makes
+/// it the one that starts next.
+fn install_phoenix(home: String, version: String) ! Error {
+    let root = discord_root(home)
+    let app = "{root}/phoenix-{version}/Discord.app"
+    try fs.make_dir_all("{app}/Contents/MacOS")
+    try fs.make_dir_all("{app}/Contents/Frameworks")
+    try fs.write("{app}/{MAIN}", test_executable(256, TEST_ENTITLEMENTS, CS_RUNTIME))
+    try fs.write_text("{app}/Contents/Info.plist", "<plist/>")
+    try fs.write_text("{app}/Contents/Frameworks/libother.dylib", "other")
+    try fs.make_dir_all("{root}/install-state")
+    try fs.write_text("{root}/install-state/phoenix.toml", "next = \"{version}\"\n")
+}
+
+fn setup() -> Setup ! Error {
+    let dir = try fs.temp_dir()
+    let home = "{dir}/home"
+    let data = "{home}/Library/Application Support/Cinder"
+    let release = "{data}/releases/r1"
+    try fs.make_dir_all(release)
+    try fs.write_text("{release}/libcinder.dylib", "one")
+    try fs.write_text("{release}/cinder", "tool")
+    try install_phoenix(home, "2.0.5")
+    return Setup { dir: dir.copy(), home: home, data: data, release: release, log: "{dir}/log" }
+}
+
+fn log_lines(log: String) -> List<String> ! Error {
+    let text = (try fs.read_text(log)) ?? String()
+    var out = List<String>()
+    for line in text.lines() {
+        out.push(line.copy())
+    }
+    return out
+}
+
+@test
+fn makes_a_copy_and_keeps_it() ! Error {
+    let s = try setup()
+    let root = discord_root(s.home)
+    let source = "{root}/phoenix-2.0.5/Discord.app"
+    let original = try fs.read("{source}/{MAIN}")
+    let folder = copies(s.data)
+    let dir = "{folder}/phoenix-2.0.5"
+    let app = "{dir}/Discord.app"
+    let made = try prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release)
+    assert(made.app == app)
+    assert(made.version == "2.0.5")
+    assert(made.state == Prepared.Made)
+    assert(made.dropped == [String("keychain-access-groups")])
+    let main = "{app}/{MAIN}"
+    assert((try dylibs(try fs.read(main))).contains(String(DYLIB_PATH)))
+    assert((try fs.read_text("{app}/Contents/Frameworks/libcinder.dylib")) == some(String("one")))
+    assert((try fs.read_text("{app}/Contents/Frameworks/libother.dylib")) == some(String("other")))
+    let plist = (try fs.read_text("{dir}/entitlements.plist")) ?? String()
+    assert(plist == (try ad_hoc_entitlements(TEST_ENTITLEMENTS)).plist)
+    assert(plist.contains("com.apple.security.device.camera"))
+    assert(not plist.contains("keychain-access-groups"))
+    assert((try file_signature_flags(main)) == some(0u32))
+    let stamp = (try read_stamp(dir)) else fail "The copy has no stamp."
+    assert(stamp.format == COPY_FORMAT)
+    assert(stamp.phoenix == "2.0.5")
+    assert(stamp.source == source)
+    assert(stamp.release == s.release)
+    assert(release_of(folder, main) == some(s.release.copy()))
+    // Discord's own bundle is as it was.
+    assert((try fs.read("{source}/{MAIN}")) == original)
+    assert(not fs.is_file("{source}/Contents/Frameworks/libcinder.dylib"))
+    // Cloned, then the library signed, then the bundle, then checked, all in staging.
+    let lines = try log_lines(s.log)
+    assert(lines.len() == 4)
+    assert(lines[0].starts_with("clone {source} {folder}/.phoenix-2.0.5."))
+    assert(lines[0].ends_with("/Discord.app"))
+    assert(lines[1].starts_with("sign {folder}/.phoenix-2.0.5."))
+    assert(lines[1].ends_with("/Discord.app/Contents/Frameworks/libcinder.dylib - false"))
+    assert(lines[2].starts_with("sign {folder}/.phoenix-2.0.5."))
+    assert(lines[2].ends_with("/Discord.app {folder}/.phoenix-2.0.5.{lines[2].split("/.phoenix-2.0.5.")[1].split("/")[0]}/entitlements.plist true"))
+    assert(lines[3].starts_with("verify {folder}/.phoenix-2.0.5."))
+    assert((try fs.list(folder)) == [String(".lock"), String("phoenix-2.0.5")])
+    // Up to date: nothing to do.
+    let again = try prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release)
+    assert(again.state == Prepared.Ready)
+    assert(again.dropped.is_empty())
+    assert((try log_lines(s.log)).len() == 4)
+    try fs.remove_dir_all(s.dir)
+}
+
+@test
+fn makes_it_again_when_cinder_or_phoenix_changes() ! Error {
+    let s = try setup()
+    let folder = copies(s.data)
+    let lib = "{s.release}/libcinder.dylib"
+    _ = try prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release)
+    // A new libcinder.dylib.
+    try fs.write_text(lib, "two")
+    let again = try prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release)
+    assert(again.state == Prepared.Made)
+    assert((try fs.read_text("{again.app}/Contents/Frameworks/libcinder.dylib")) == some(String("two")))
+    assert((try fs.list(folder)) == [String(".lock"), String("phoenix-2.0.5")])
+    // A copy that lost its library.
+    try fs.remove_file("{again.app}/Contents/Frameworks/libcinder.dylib")
+    assert((try prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release)).state == Prepared.Made)
+    // A new Phoenix gets a copy of its own, and the old copy goes.
+    try install_phoenix(s.home, "2.0.6")
+    let newer = try prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release)
+    assert(newer.state == Prepared.Made)
+    assert(newer.app == "{folder}/phoenix-2.0.6/Discord.app")
+    assert((try fs.list(folder)) == [String(".lock"), String("phoenix-2.0.6")])
+    // While Discord is open from the copy, it stays as it is.
+    let open: List<(u32, String)> = [(7u32, "{folder}/phoenix-2.0.6/Discord.app/{MAIN}")]
+    try fs.write_text(lib, "three")
+    let busy = try prepare_copy(fake(s.log, open.copy(), 0), s.home, s.data, s.release)
+    assert(busy.state == Prepared.InUse)
+    assert((try fs.read_text("{busy.app}/Contents/Frameworks/libcinder.dylib")) == some(String("two")))
+    // And it's kept when the next Phoenix comes.
+    try install_phoenix(s.home, "2.0.7")
+    assert((try prepare_copy(fake(s.log, open, 0), s.home, s.data, s.release)).state == Prepared.Made)
+    assert((try fs.list(folder)) == [String(".lock"), String("phoenix-2.0.6"), String("phoenix-2.0.7")])
+    // What an interrupted copy left goes. Files Cinder doesn't know stay.
+    try fs.make_dir("{folder}/.phoenix-2.0.7.x")
+    try fs.make_dir("{folder}/.old.x")
+    try fs.write_text("{folder}/notes", "mine")
+    assert((try prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release)).state == Prepared.Ready)
+    assert((try fs.list(folder)) == [String(".lock"), String("notes"), String("phoenix-2.0.7")])
+    try fs.remove_dir_all(s.dir)
+}
+
+@test
+fn refuses_a_copy_that_keeps_the_hardened_runtime() ! Error {
+    let s = try setup()
+    let folder = copies(s.data)
+    match prepare_copy(fake(s.log, [], CS_RUNTIME), s.home, s.data, s.release) {
+        ok(_) => fail "It made a copy signed with the hardened runtime.",
+        err(reason) => assert("{reason}".contains("hardened runtime")),
+    }
+    assert((try fs.list(folder)) == [String(".lock")])
+    // The lock is free again, and library validation alone is refused too.
+    match prepare_copy(fake(s.log, [], CS_REQUIRE_LV), s.home, s.data, s.release) {
+        ok(_) => fail "It made a copy signed with library validation.",
+        err(reason) => assert("{reason}".contains("library validation")),
+    }
+    assert((try prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release)).state == Prepared.Made)
+    try fs.remove_dir_all(s.dir)
+}
+
+@test
+fn says_what_is_missing() ! Error {
+    let s = try setup()
+    let root = discord_root(s.home)
+    let state = "{root}/install-state/phoenix.toml"
+    try fs.write_text(state, "next = \"2.0\"\n")
+    match installed_app(root) {
+        ok(_) => fail "It took an invalid version.",
+        err(reason) => assert("{reason}" == "Invalid Phoenix install state."),
+    }
+    try fs.write_text(state, "next = \"2.0.9\"\n")
+    match installed_app(root) {
+        ok(_) => fail "It took a version that isn't there.",
+        err(reason) => assert("{reason}" == "Phoenix 2.0.9: {root}/phoenix-2.0.9/Discord.app has no {MAIN}."),
+    }
+    try fs.remove_file(state)
+    match installed_app(root) {
+        ok(_) => fail "It found Phoenix without an install state.",
+        err(reason) => assert("{reason}".starts_with("no Phoenix install")),
+    }
+    try fs.write_text(state, "next = \"2.0.5\"\n")
+    try fs.remove_file("{s.release}/libcinder.dylib")
+    match prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release) {
+        ok(_) => fail "It made a copy without libcinder.dylib.",
+        err(reason) => assert("{reason}" == "{s.release} has no libcinder.dylib."),
+    }
+    try fs.remove_dir_all(s.dir)
+}
+
+@test
+fn opens_the_copy_with_cinder() ! Error {
+    let s = try setup()
+    let root = discord_root(s.home)
+    let official: List<(u32, String)> = [(9u32, "{root}/phoenix-2.0.5/Discord.app/{MAIN}")]
+    match launch_with(fake(s.log, official, 0), s.home, s.data, s.release) {
+        ok => fail "It opened the copy while Discord's own Phoenix was open.",
+        err(reason) => assert("{reason}" == "Discord is open without Cinder. Quit it, then open Cinder again."),
+    }
+    assert(not fs.is_dir(copies(s.data)))
+    try launch_with(fake(s.log, [], 0), s.home, s.data, s.release)
+    let lines = try log_lines(s.log)
+    assert(lines[lines.len() - 1] == "open {copies(s.data)}/phoenix-2.0.5/Discord.app CINDER_TOOL={s.release}/cinder")
+    // Open already: it comes to the front.
+    let open: List<(u32, String)> = [(7u32, "{copies(s.data)}/phoenix-2.0.5/Discord.app/{MAIN}")]
+    try launch_with(fake(s.log, open, 0), s.home, s.data, s.release)
+    assert((try log_lines(s.log)).len() == lines.len() + 1)
+    try fs.remove_dir_all(s.dir)
+}
+
+@test
+fn removes_the_copies_unless_discord_runs_from_one() ! Error {
+    let s = try setup()
+    let folder = copies(s.data)
+    try remove_copies_with(fake(s.log, [], 0), s.data)
+    _ = try prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release)
+    let helper = "{folder}/phoenix-2.0.5/Discord.app/Contents/Frameworks/Discord Helper.app/Contents/MacOS/Discord Helper"
+    match remove_copies_with(fake(s.log, [(7u32, helper)], 0), s.data) {
+        ok => fail "It removed a copy Discord was running from.",
+        err(reason) => assert("{reason}" == "Discord is open from Cinder's copy. Quit it, then try again."),
+    }
+    assert(fs.is_dir(folder))
+    try remove_copies_with(fake(s.log, [], 0), s.data)
+    assert(not fs.is_dir(folder))
+    assert(fs.is_file("{discord_root(s.home)}/phoenix-2.0.5/Discord.app/{MAIN}"))
+    try fs.remove_dir_all(s.dir)
+}
+
+@test
+fn finds_phoenix_processes() {
+    let root = "/Users/me/Library/Application Support/discord"
+    let main = "{root}/phoenix-2.0.5/Discord.app/{MAIN}"
+    let text = "    1     0 /sbin/launchd\n  501   501 {main}\n  502   501 (Discord Helper)\n  503   502 /usr/bin/other\nbad\n"
+    assert(parse_ps(text, 501) == [(501u32, main.copy())])
+    assert(is_official(root, main))
+    assert(version_dir(root, main) == some("{root}/phoenix-2.0.5"))
+    assert(not is_official(root, "{root}/phoenix-2.0.5/x/Discord.app/{MAIN}"))
+    assert(not is_official(root, "{root}/phoenix-/Discord.app/{MAIN}"))
+    assert(not is_official(root, "{root}/phoenix-2.0.5/Discord.app/Contents/Frameworks/Discord Helper.app/Contents/MacOS/Discord Helper"))
+    assert(not is_official(root, "/Applications/Discord.app/{MAIN}"))
+    assert(not is_copy(root, "{root}/.phoenix-2.0.5.x/Discord.app/{MAIN}"))
+    assert(release_of(root, "/Applications/Discord.app/{MAIN}") == none)
+}
+
+@test
+fn adds_and_removes_the_launcher_app() ! Error {
+    let dir = try fs.temp_dir()
+    let home = "{dir}/home"
+    let p = Paths {
+        home: home.copy(),
+        data: "{home}/Library/Application Support/Cin'der",
+        command: "{home}/.local/bin/cinder",
+        launcher: "{home}/Applications/Cinder.app",
+        config: "{home}/.config/cinder",
+        cache: "{home}/Library/Caches/Cinder",
+    }
+    let script = "{p.launcher}/Contents/MacOS/Cinder"
+    assert((try add_launcher(p.copy())) == Placed.Added)
+    assert((try add_launcher(p.copy())) == Placed.Kept)
+    let text = (try fs.read_text(script)) ?? String()
+    assert(text.starts_with("#!/bin/sh\n"))
+    assert(text.contains("\ncinder='{home}/Library/Application Support/Cin'\\''der/current/cinder'\n"))
+    assert(((try fs.metadata(script)).mode & 0o777) == 0o755)
+    assert((try Command.new("/bin/sh").args(["-n", script.copy()]).stdin(Stdio.Null).output()).status.success())
+    // One of Cinder's that changed is put back.
+    try fs.write_text(script, "old")
+    assert((try add_launcher(p.copy())) == Placed.Added)
+    assert((try fs.read_text(script)) == some(text.copy()))
+    assert((try fs.list("{home}/Applications")) == [String("Cinder.app")])
+    assert(try remove_launcher(p.copy()))
+    assert((try fs.kind(p.launcher)) == none)
+    // Someone else's app is left alone.
+    try fs.make_dir_all("{p.launcher}/Contents")
+    try fs.write_text("{p.launcher}/Contents/Info.plist", "<plist><dict/></plist>")
+    assert((try add_launcher(p.copy())) == Placed.Blocked)
+    assert(not (try remove_launcher(p.copy())))
+    assert(fs.is_file("{p.launcher}/Contents/Info.plist"))
+    try fs.remove_dir_all(dir)
+}

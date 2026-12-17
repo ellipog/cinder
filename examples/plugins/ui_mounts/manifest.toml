@@ -1,0 +1,56 @@
+name = "ui_mounts"
+version = "1.0.0"
+description = "Adds one test item at every plugin UI mount point."
+authors = ["Cinder"]
+abi = 3
+permissions = ["ui.mount", "ui.toast"]
+points = ["menu.*", "ui.*"]
+
+[[settings]]
+type = "section"
+label = "Test settings"
+
+[[settings]]
+key = "greet"
+type = "switch"
+label = "Say hi"
+default = true
+
+[[settings]]
+key = "name"
+type = "text"
+label = "Name"
+placeholder = "xi"
+default = ""
+
+[[settings]]
+key = "size"
+type = "select"
+label = "Size"
+default = "medium"
+options = [{ value = "small", label = "Small" }, { value = "medium", label = "Medium" }, { value = "large", label = "Large" }]
+
+[[settings]]
+key = "volume"
+type = "number"
+label = "Volume"
+min = 0
+max = 100
+step = 5
+default = 50
+
+[[settings]]
+key = "accent"
+type = "color"
+label = "Accent"
+
+[[settings]]
+key = "shortcut"
+type = "keybind"
+label = "Shortcut"
+
+[[settings]]
+key = "words"
+type = "list"
+label = "Words"
+max_items = 5

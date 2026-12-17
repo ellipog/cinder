@@ -1,0 +1,511 @@
+module native.voice_device
+
+// The microphone and speaker voice messages use, opened for 48 kHz mono
+// 16-bit sound the system's way: PulseAudio's simple API on Linux, which
+// PipeWire serves too, and waveIn/waveOut on Windows, polled so nothing
+// calls back on a system thread. macOS isn't done: AudioQueue only calls
+// back, and a callback can't reach Calx state until std.memory.Global
+// lands in the installed Calx.
+//
+// Every C library is opened while running, so libcinder builds the same
+// everywhere and a system without one fails with a message, not at load.
+// Pointers are passed as u64 addresses: the installed Calx can't make a
+// null pointer yet, and C passes both the same way.
+
+import native.voice_encode.{FRAME, RATE}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.math.{sin}
+import std.thread
+import std.time.{Instant}
+
+type PaNew = extern "C" fn(u64, u64, i32, u64, u64, u64, u64, u64, u64) -> u64
+type PaIo = extern "C" fn(u64, u64, usize, u64) -> i32
+type PaDo = extern "C" fn(u64, u64) -> i32
+type PaFree = extern "C" fn(u64)
+type PaError = extern "C" fn(i32) -> *const u8
+
+const PA_STREAM_PLAYBACK: i32 = 1
+const PA_STREAM_RECORD: i32 = 2
+const PA_SAMPLE_S16LE: u32 = 3
+const FRAME_BYTES: usize = 1920
+
+struct Pulse {
+    conn: u64
+    read: PaIo
+    write: PaIo
+    drain: PaDo
+    flush: PaDo
+    free: PaFree
+    error: PaError
+}
+
+type WaveOpen = extern "C" fn(u64, u32, u64, u64, u64, u32) -> u32
+type WaveHeader = extern "C" fn(u64, u64, u32) -> u32
+type WaveCall = extern "C" fn(u64) -> u32
+
+const WAVE_MAPPER: u32 = 0xFFFFFFFF
+const WHDR_DONE: u32 = 1
+/// Buffers queued at once: 100 ms in all.
+const WAVE_BUFFERS: usize = 5
+const WAVEHDR_SIZE: usize = 48
+
+struct Wave {
+    handle: u64
+    input: bool
+    /// waveInAddBuffer or waveOutWrite.
+    queue: WaveHeader
+    unprepare: WaveHeader
+    reset: WaveCall
+    close: WaveCall
+    /// The headers, one after another, and their buffers.
+    headers: List<u8>
+    buffers: List<List<i16>>
+    /// The next buffer to finish.
+    next: usize
+}
+
+/// A tone for tests, so they never open the user's microphone.
+struct Synth {
+    hz: f64
+    at: usize
+    /// Samples it gives before it ends, as a device that went away does.
+    limit: usize
+}
+
+enum Backend {
+    PulseBackend(Pulse)
+    WaveBackend(Wave)
+    SynthBackend(Synth)
+    /// A speaker for tests: keeps what's played.
+    SinkBackend(List<i16>)
+}
+
+/// An open microphone or speaker.
+pub struct Device {
+    backend: Backend
+    /// Test devices only: give and take 20 ms of sound every 20 ms, as a
+    /// real device does, from when the first frame went through.
+    pace: bool
+    started: Instant?
+    frames: u64
+}
+
+fn of(backend: own Backend) -> Device {
+    return Device { backend: backend, pace: false, started: none, frames: 0 }
+}
+
+impl Device {
+    /// This test device in real time. A recorder on its own thread needs
+    /// it, or it records minutes in a moment.
+    pub fn paced(own self) -> Device {
+        var d = self
+        d.pace = true
+        return d
+    }
+
+    /// Waits until the next frame is due, for a paced device.
+    fn wait_turn(mut self) {
+        if not self.pace {
+            return
+        }
+        let now = unsafe { Instant.now() }
+        let start = self.started ?? now
+        self.started = some(start)
+        let due = self.frames * 20000000
+        let gone = now.nanos_since(start)
+        if due > gone {
+            unsafe { thread.sleep(due - gone) }
+        }
+        self.frames += 1
+    }
+
+    /// The microphone: `device` is the system's name for it, or "" for the
+    /// default one.
+    pub fn microphone(device: String) -> Device ! String {
+        return match os() {
+            "linux" => of(Backend.PulseBackend(try pulse(PA_STREAM_RECORD, device))),
+            "windows" => of(Backend.WaveBackend(try wave(true, device))),
+            other => fail "recording isn't supported on {other} yet",
+        }
+    }
+
+    /// The speaker, for playing a recording back.
+    pub fn speaker() -> Device ! String {
+        return match os() {
+            "linux" => of(Backend.PulseBackend(try pulse(PA_STREAM_PLAYBACK, String()))),
+            "windows" => of(Backend.WaveBackend(try wave(false, String()))),
+            other => fail "playback isn't supported on {other} yet",
+        }
+    }
+
+    /// A microphone that hears a tone of `hz` for `ms` milliseconds.
+    pub fn tone(hz: f64, ms: usize) -> Device {
+        return of(Backend.SynthBackend(Synth { hz: hz, at: 0, limit: ms * usize(RATE) / 1000 }))
+    }
+
+    /// A speaker that keeps what it's given, for `played`.
+    pub fn sink() -> Device {
+        return of(Backend.SinkBackend([]))
+    }
+
+    /// The next 20 ms from the microphone. Waits for it.
+    pub fn read(mut self) -> List<i16> ! String {
+        self.wait_turn()
+        match mut self.backend {
+            PulseBackend(p) => {
+                var buf = zeros(FRAME)
+                var error: List<i32> = [0]
+                let r = unsafe { (p.read)(p.conn, u64(buf.as_mut_ptr().addr()), FRAME_BYTES, u64(error.as_mut_ptr().addr())) }
+                if r < 0 {
+                    fail "the microphone stopped: {pa_error(p.error, error[0])}"
+                }
+                return buf
+            },
+            WaveBackend(w) => return try wave_take(mut w),
+            SynthBackend(s) => {
+                if s.at >= s.limit {
+                    fail "the microphone stopped"
+                }
+                var out: List<i16> = []
+                for _i in 0..FRAME {
+                    let t = f64.nearest(s.at) / f64(RATE)
+                    out.push(i16.wrap(i32.saturate(9000.0 * sin(6.283185307179586 * s.hz * t))))
+                    s.at += 1
+                }
+                return out
+            },
+            SinkBackend(_kept) => fail "a speaker can't record",
+        }
+    }
+
+    /// Plays `pcm`, waiting while the system's buffer is full.
+    pub fn write(mut self, pcm: List<i16>) ! String {
+        self.wait_turn()
+        match mut self.backend {
+            PulseBackend(p) => {
+                var error: List<i32> = [0]
+                let r = unsafe { (p.write)(p.conn, u64(pcm.as_ptr().addr()), pcm.len() * 2, u64(error.as_mut_ptr().addr())) }
+                if r < 0 {
+                    fail "the speaker stopped: {pa_error(p.error, error[0])}"
+                }
+            },
+            WaveBackend(w) => try wave_give(mut w, pcm),
+            SinkBackend(kept) => kept.extend(pcm),
+            SynthBackend(_s) => fail "a microphone can't play",
+        }
+    }
+
+    /// Drops what's queued to play, so stopping a preview is quick.
+    pub fn flush(mut self) {
+        match mut self.backend {
+            PulseBackend(p) => {
+                var error: List<i32> = [0]
+                _ = unsafe { (p.flush)(p.conn, u64(error.as_mut_ptr().addr())) }
+            },
+            WaveBackend(w) => _ = unsafe { (w.reset)(w.handle) },
+            SinkBackend(kept) => kept.clear(),
+            SynthBackend(s) => s.at = s.limit,
+        }
+    }
+
+    /// Waits until what's queued has played.
+    pub fn drain(mut self) {
+        match mut self.backend {
+            PulseBackend(p) => {
+                var error: List<i32> = [0]
+                _ = unsafe { (p.drain)(p.conn, u64(error.as_mut_ptr().addr())) }
+            },
+            WaveBackend(w) => {
+                for _i in 0..WAVE_BUFFERS {
+                    _ = wave_wait(mut w)
+                }
+            },
+            SinkBackend(_kept) => {},
+            SynthBackend(s) => s.at = s.limit,
+        }
+    }
+
+    /// What a test speaker was given.
+    pub fn played(self) -> List<i16> {
+        return match self.backend {
+            SinkBackend(kept) => kept.copy(),
+            _ => [],
+        }
+    }
+
+    /// Closes it.
+    pub fn close(own self) {
+        var me = self
+        if let WaveBackend(w) = mut me.backend {
+            _ = unsafe { (w.reset)(w.handle) }
+            for k in 0..WAVE_BUFFERS {
+                _ = unsafe { (w.unprepare)(w.handle, header_at(mut w, k), u32.wrap(WAVEHDR_SIZE)) }
+            }
+            _ = unsafe { (w.close)(w.handle) }
+        }
+        if let PulseBackend(p) = me.backend {
+            unsafe { (p.free)(p.conn) }
+        }
+    }
+}
+
+fn zeros(n: usize) -> List<i16> {
+    var out: List<i16> = []
+    for _i in 0..n {
+        out.push(0)
+    }
+    return out
+}
+
+fn cstr(s: String) -> List<u8> {
+    var b = s.to_bytes()
+    b.push(0)
+    return b
+}
+
+fn le32(out: mut List<u8>, v: u32) {
+    out.push(u8.wrap(v))
+    out.push(u8.wrap(v >> 8))
+    out.push(u8.wrap(v >> 16))
+    out.push(u8.wrap(v >> 24))
+}
+
+fn le16(out: mut List<u8>, v: u16) {
+    out.push(u8.wrap(v))
+    out.push(u8.wrap(u32(v) >> 8))
+}
+
+fn le64(out: mut List<u8>, v: u64) {
+    le32(mut out, u32.wrap(v))
+    le32(mut out, u32.wrap(v >> 32))
+}
+
+fn read32(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | u32(b[at + 1]) << 8 | u32(b[at + 2]) << 16 | u32(b[at + 3]) << 24
+}
+
+// --- PulseAudio ------------------------------------------------------------
+
+fn pulse(direction: i32, device: String) -> Pulse ! String {
+    let lib = match unsafe { CLibrary.open("libpulse-simple.so.0") } {
+        ok(l) => l,
+        err(_e) => fail "PulseAudio isn't installed (libpulse-simple.so.0)",
+    }
+    let core = match unsafe { CLibrary.open("libpulse.so.0") } {
+        ok(l) => l,
+        err(_e) => fail "PulseAudio isn't installed (libpulse.so.0)",
+    }
+    let open = unsafe { lib.symbol("pa_simple_new").to_fn<PaNew>() }
+    let error_text = unsafe { core.symbol("pa_strerror").to_fn<PaError>() }
+    // pa_sample_spec: format, rate, channels.
+    var spec: List<u8> = []
+    le32(mut spec, PA_SAMPLE_S16LE)
+    le32(mut spec, RATE)
+    spec.extend([1, 0, 0, 0])
+    // pa_buffer_attr: maxlength, tlength, prebuf, minreq, fragsize. 20 ms
+    // fragments for the microphone and 100 ms queued for the speaker, so the
+    // timer moves smoothly and stopping a preview is quick.
+    var attr: List<u8> = []
+    let none32: u32 = 0xFFFFFFFF
+    le32(mut attr, none32)
+    le32(mut attr, if direction == PA_STREAM_PLAYBACK { u32.wrap(FRAME_BYTES) * 5 } else { none32 })
+    le32(mut attr, none32)
+    le32(mut attr, none32)
+    le32(mut attr, if direction == PA_STREAM_RECORD { u32.wrap(FRAME_BYTES) } else { none32 })
+    let app = cstr("Cinder")
+    let stream = cstr(if direction == PA_STREAM_RECORD { "Voice message" } else { "Voice message preview" })
+    let dev = cstr(device.copy())
+    var error: List<i32> = [0]
+    let conn = unsafe {
+        open(0, u64(app.as_ptr().addr()), direction, if device.is_empty() { 0 } else { u64(dev.as_ptr().addr()) },
+            u64(stream.as_ptr().addr()), u64(spec.as_ptr().addr()), 0, u64(attr.as_ptr().addr()),
+            u64(error.as_mut_ptr().addr()))
+    }
+    if conn == 0 {
+        let what = if direction == PA_STREAM_RECORD { "the microphone" } else { "the speaker" }
+        fail "can't open {what}: {pa_error(error_text, error[0])}"
+    }
+    unsafe {
+        return Pulse {
+            conn: conn,
+            read: lib.symbol("pa_simple_read").to_fn<PaIo>(),
+            write: lib.symbol("pa_simple_write").to_fn<PaIo>(),
+            drain: lib.symbol("pa_simple_drain").to_fn<PaDo>(),
+            flush: lib.symbol("pa_simple_flush").to_fn<PaDo>(),
+            free: lib.symbol("pa_simple_free").to_fn<PaFree>(),
+            error: error_text,
+        }
+    }
+}
+
+fn pa_error(f: PaError, code: i32) -> String {
+    var out: List<u8> = []
+    unsafe {
+        let p = f(code)
+        var k: usize = 0
+        while k < 200 {
+            let b = p.add(k).read()
+            if b == 0 {
+                break
+            }
+            out.push(b)
+            k += 1
+        }
+    }
+    return String.from_utf8(out) ?? "error {code}"
+}
+
+// --- Windows (waveIn and waveOut, polled) -----------------------------------
+
+fn wave(input: bool, device: String) -> Wave ! String {
+    let lib = match unsafe { CLibrary.open("winmm.dll") } {
+        ok(l) => l,
+        err(_e) => fail "winmm.dll is missing",
+    }
+    let prefix = if input { "waveIn" } else { "waveOut" }
+    let open = unsafe { lib.symbol("{prefix}Open").to_fn<WaveOpen>() }
+    let prepare = unsafe { lib.symbol("{prefix}PrepareHeader").to_fn<WaveHeader>() }
+    // WAVEFORMATEX: PCM, 1 channel, 48 kHz, 96000 bytes/s, block 2, 16 bits.
+    var format: List<u8> = []
+    le16(mut format, 1)
+    le16(mut format, 1)
+    le32(mut format, RATE)
+    le32(mut format, RATE * 2)
+    le16(mut format, 2)
+    le16(mut format, 16)
+    le16(mut format, 0)
+    var handle: List<u64> = [0]
+    let id = if device.is_empty() { WAVE_MAPPER } else { u32.parse(device) ?? WAVE_MAPPER }
+    let r = unsafe { open(u64(handle.as_mut_ptr().addr()), id, u64(format.as_ptr().addr()), 0, 0, 0) }
+    if r != 0 {
+        fail "can't open the {if input { "microphone" } else { "speaker" }}: winmm error {r}"
+    }
+    var w = Wave {
+        handle: handle[0],
+        input: input,
+        queue: unsafe { lib.symbol(if input { "waveInAddBuffer" } else { "waveOutWrite" }).to_fn<WaveHeader>() },
+        unprepare: unsafe { lib.symbol("{prefix}UnprepareHeader").to_fn<WaveHeader>() },
+        reset: unsafe { lib.symbol("{prefix}Reset").to_fn<WaveCall>() },
+        close: unsafe { lib.symbol("{prefix}Close").to_fn<WaveCall>() },
+        headers: [],
+        buffers: [],
+        next: 0,
+    }
+    for _k in 0..WAVE_BUFFERS {
+        w.buffers.push(zeros(FRAME))
+    }
+    for k in 0..WAVE_BUFFERS {
+        // WAVEHDR: lpData, dwBufferLength, dwBytesRecorded, dwUser,
+        // dwFlags, dwLoops, lpNext, reserved.
+        le64(mut w.headers, unsafe { u64(w.buffers[k].as_ptr().addr()) })
+        le32(mut w.headers, u32.wrap(FRAME_BYTES))
+        le32(mut w.headers, 0)
+        le64(mut w.headers, 0)
+        // A speaker's buffers start out done, so the first writes take them.
+        le32(mut w.headers, if input { 0 } else { WHDR_DONE })
+        le32(mut w.headers, 0)
+        le64(mut w.headers, 0)
+        le64(mut w.headers, 0)
+    }
+    for k in 0..WAVE_BUFFERS {
+        let flags = read32(w.headers, k * WAVEHDR_SIZE + 24)
+        _ = unsafe { prepare(w.handle, header_at(mut w, k), u32.wrap(WAVEHDR_SIZE)) }
+        if not input {
+            // Prepare clears dwFlags but WHDR_PREPARED; keep "done" so the
+            // buffer counts as free.
+            let at = k * WAVEHDR_SIZE + 24
+            w.headers[at] = w.headers[at] | u8.wrap(flags)
+        }
+    }
+    if input {
+        for k in 0..WAVE_BUFFERS {
+            _ = unsafe { (w.queue)(w.handle, header_at(mut w, k), u32.wrap(WAVEHDR_SIZE)) }
+        }
+        let start = unsafe { lib.symbol("waveInStart").to_fn<WaveCall>() }
+        _ = unsafe { start(w.handle) }
+    }
+    return w
+}
+
+fn header_at(w: mut Wave, k: usize) -> u64 {
+    return unsafe { u64(w.headers.as_mut_ptr().addr()) } + u64(k * WAVEHDR_SIZE)
+}
+
+/// Waits until the next buffer is done: recorded, or played and free.
+fn wave_wait(w: mut Wave) -> bool {
+    let at = w.next * WAVEHDR_SIZE + 24
+    for _tries in 0..400 {
+        let flags = read32(w.headers, at)
+        if flags & WHDR_DONE != 0 {
+            w.headers[at] = w.headers[at] & 0xFE
+            return true
+        }
+        unsafe { thread.sleep(5000000) }
+    }
+    return false
+}
+
+fn wave_take(w: mut Wave) -> List<i16> ! String {
+    if not wave_wait(mut w) {
+        fail "the microphone stopped"
+    }
+    let k = w.next
+    let out = w.buffers[k].copy()
+    _ = unsafe { (w.queue)(w.handle, header_at(mut w, k), u32.wrap(WAVEHDR_SIZE)) }
+    w.next = (k + 1) % WAVE_BUFFERS
+    return out
+}
+
+fn wave_give(w: mut Wave, pcm: List<i16>) ! String {
+    var at: usize = 0
+    while at < pcm.len() {
+        if not wave_wait(mut w) {
+            fail "the speaker stopped"
+        }
+        let k = w.next
+        let n = (pcm.len() - at).min(FRAME)
+        for i in 0..FRAME {
+            w.buffers[k][i] = if i < n { pcm[at + i] } else { 0 }
+        }
+        _ = unsafe { (w.queue)(w.handle, header_at(mut w, k), u32.wrap(WAVEHDR_SIZE)) }
+        w.next = (k + 1) % WAVE_BUFFERS
+        at += n
+    }
+}
+
+@test
+fn tone_device_gives_frames_then_ends() {
+    var mic = Device.tone(440.0, 60)
+    let a = mic.read()!
+    assert(a.len() == FRAME)
+    _ = mic.read()!
+    _ = mic.read()!
+    assert(match mic.read() {
+        ok(_f) => false,
+        err(_e) => true,
+    })
+    mic.close()
+}
+
+@test
+fn sink_keeps_what_it_plays() {
+    var out = Device.sink()
+    out.write([1, 2, 3])!
+    out.write([4])!
+    assert(out.played() == [1, 2, 3, 4])
+    out.close()
+}
+
+@test
+fn a_paced_device_keeps_real_time() {
+    var mic = Device.tone(440.0, 1000).paced()
+    let start = unsafe { Instant.now() }
+    for _i in 0..6 {
+        _ = mic.read()!
+    }
+    // Six frames: the first at once, then one every 20 ms.
+    let took = unsafe { Instant.now() }.nanos_since(start)
+    assert(took >= 100000000 and took < 400000000)
+    mic.close()
+}

@@ -1,0 +1,335 @@
+/* The page behind a share link, cinder.moe/p/NAME (registry/page.calx). */
+
+@font-face {
+  font-family: "Cinder Cut";
+  src: url("CinderCut.woff2") format("woff2");
+  font-display: block;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #15100e;
+  --fg: #ffffff;
+  --text: #ece4e0;
+  --muted: #a08f88;
+  --surface: rgb(255 255 255 / 0.07);
+  --surface-hover: rgb(255 255 255 / 0.13);
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", Ubuntu, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", "Fira Mono", Menlo, Consolas, monospace;
+  --cut: 7px;
+  --pad: clamp(1rem, 4vw, 4rem);
+  --side: 34rem;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f1efed;
+    --fg: #000000;
+    --text: #1f1b19;
+    --muted: #605753;
+    --surface: rgb(0 0 0 / 0.06);
+    --surface-hover: rgb(0 0 0 / 0.11);
+  }
+}
+
+* { box-sizing: border-box; }
+
+html {
+  height: 100%;
+  font-size: clamp(14px, 0.42vw + 0.62vh + 6px, 18px);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100%;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 1rem/1.5 var(--sans);
+  overflow-x: clip;
+}
+
+a { color: inherit; }
+
+:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 3px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+header,
+main,
+footer {
+  width: min(100% - 2 * var(--pad), var(--side));
+  margin-inline: auto;
+}
+
+header { padding-top: clamp(1rem, 4vh, 2.5rem); }
+
+.home {
+  color: var(--fg);
+  font: 400 1.75rem/1 "Cinder Cut", var(--sans);
+  text-decoration: none;
+}
+
+main {
+  align-self: center;
+  padding-block: clamp(1.5rem, 6vh, 4rem);
+}
+
+/* The plugin */
+
+.plugin {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 1.1rem;
+  align-items: center;
+}
+
+.tile svg {
+  display: block;
+  width: 4.5rem;
+  height: 4.5rem;
+}
+
+h1 {
+  margin: 0;
+  color: var(--fg);
+  font: 650 clamp(1.6rem, 4vw, 2.1rem)/1.15 var(--sans);
+  overflow-wrap: anywhere;
+}
+
+.by {
+  margin: 0.3rem 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.description,
+.only {
+  grid-column: 1 / -1;
+  margin: 1.2rem 0 0;
+  font-size: 1.05rem;
+  line-height: 1.5;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+
+.only {
+  margin-top: 0.6rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.missing h1 { margin-bottom: 0.8rem; }
+
+/* Get Cinder */
+
+.get { margin-top: clamp(2rem, 6vh, 3rem); }
+
+h2 {
+  margin: 0 0 0.8rem;
+  color: var(--fg);
+  font: 600 1.05rem/1.2 var(--sans);
+}
+
+.tabs {
+  display: flex;
+  gap: 1.25rem;
+  margin-bottom: 0.6rem;
+}
+
+.tabs button {
+  position: relative;
+  padding: 0.2rem 0 0.35rem;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: 500 0.9rem/1.2 var(--sans);
+  cursor: pointer;
+}
+
+.tabs button:hover { color: var(--text); }
+
+.tabs button[aria-selected="true"] { color: var(--fg); }
+
+.tabs button[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--fg);
+  clip-path: polygon(0 0, 100% 30%, 96% 100%, 3% 80%);
+}
+
+.command {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.5rem 0.5rem 1rem;
+  background: var(--surface);
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, var(--cut) 100%, 0 calc(100% - var(--cut)));
+}
+
+.command code {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+  font: 400 0.875rem/1.5 var(--mono);
+  overflow-wrap: anywhere;
+  user-select: all;
+  -webkit-user-select: all;
+}
+
+.command .nowrap { white-space: nowrap; }
+
+.copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  flex: none;
+  padding: 0.45rem 0.7rem;
+  border: 0;
+  background: var(--surface);
+  color: var(--text);
+  font: 500 0.85rem/1 var(--sans);
+  cursor: pointer;
+  clip-path: polygon(0 0, calc(100% - 4px) 0, 100% 4px, 100% 100%, 4px 100%, 0 calc(100% - 4px));
+}
+
+.copy:hover { background: var(--surface-hover); color: var(--fg); }
+
+.copy svg { width: 0.9rem; height: 0.9rem; }
+
+.copy .icon-done,
+.copy[data-copied] .icon-copy { display: none; }
+
+.copy[data-copied] .icon-done { display: block; }
+
+.copy[data-copied] { color: var(--fg); }
+
+.downloads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.download {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.65rem 1rem;
+  background: var(--surface);
+  color: var(--fg);
+  font: 500 0.95rem/1.2 var(--sans);
+  text-decoration: none;
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, var(--cut) 100%, 0 calc(100% - var(--cut)));
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.download:hover { background: var(--surface-hover); }
+
+.download.primary {
+  background: var(--fg);
+  color: var(--bg);
+  font-weight: 600;
+}
+
+.download.primary:hover { background: var(--text); }
+
+.download svg { width: 1rem; height: 1rem; flex: none; }
+
+.download .arch { font-weight: 400; opacity: 0.75; }
+
+.then {
+  margin: 1rem 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* Footer */
+
+footer {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 2rem;
+  padding-bottom: clamp(0.9rem, 3vh, 1.75rem);
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+footer p {
+  margin: 0;
+  text-wrap: pretty;
+}
+
+footer nav {
+  display: flex;
+  flex: none;
+  gap: 1.25rem;
+}
+
+footer a {
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+  text-underline-offset: 0.2em;
+}
+
+footer a:hover { color: var(--fg); }
+
+@media (max-width: 760px) {
+  :root { --pad: 1.25rem; }
+
+  .command { padding-left: 0.85rem; }
+
+  .command code { font-size: 0.8rem; }
+
+  .copy { padding: 0.55rem; }
+
+  .copy span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .downloads {
+    display: grid;
+    grid-template-columns: 1fr auto;
+  }
+
+  .download {
+    justify-content: center;
+    padding-block: 0.8rem;
+  }
+
+  footer {
+    flex-direction: column;
+    gap: 0.6rem;
+    font-size: 0.7rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .download { transition: none; }
+}

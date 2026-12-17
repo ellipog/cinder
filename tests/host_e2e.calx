@@ -1,0 +1,200 @@
+module tests.host_e2e
+
+// The plugin host end to end: examples/plugins/host_demo, built to
+// build/host_demo.wasm, runs in the host as it does inside Discord. Run it
+// with `make test-host`, which gives it an empty CINDER_CONFIG folder and
+// CINDER_WASMTIME.
+
+import std.env.{variable}
+import std.fs
+import std.json
+import std.thread
+import std.time.{Instant}
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir}
+import native.host
+
+const PLUGIN: str = "host_demo"
+/// A theme plugin, switched on beside the demo. The host leaves it alone:
+/// it has no module, and native/theme.calx applies it.
+const THEME: str = "Tide"
+
+fn suffix(c: Call) -> Reply {
+    _ = c
+    return Reply.Done(#"{"suffix":"!"}"#)
+}
+
+fn options() -> host.Options {
+    return host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{config_dir()}/logs", persist: false, only: [PLUGIN, THEME], dev: false }
+}
+
+fn sleep_ms(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+/// Waits up to `ms` for the plugin's init to subscribe.
+fn subscribed(ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if bus.wants("test.text") {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+fn running() -> bool {
+    return bus.running().contains(PLUGIN)
+}
+
+/// Waits up to `ms` for the plugin to stop running.
+fn stopped(ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if not running() {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+/// A value the plugin stored, read from its storage.json.
+fn stored(key: String) -> String? {
+    let text = match fs.read_text("{config_dir()}/data/{PLUGIN}/storage.json") {
+        ok(some(t)) => t,
+        _ => return none,
+    }
+    let doc = match json.parse(text) {
+        ok(d) => d,
+        err(_) => return none,
+    }
+    return (doc.get(key) ?? json.Json.Null).as_str()
+}
+
+/// Waits up to two seconds for the plugin to store `want` under `key`.
+fn stores(key: String, want: String) -> bool {
+    for _ in 0..200 {
+        if stored(key) == some(want.copy()) {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+fn logged(line: String) -> bool {
+    return match fs.read_text("{config_dir()}/logs/{PLUGIN}.log") {
+        ok(some(t)) => t.contains(line),
+        _ => false,
+    }
+}
+
+fn install() ! String {
+    let plugins = "{config_dir()}/plugins"
+    if let err(e) = fs.make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("examples/plugins/host_demo/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("build/host_demo.wasm", "{plugins}/{PLUGIN}.wasm") {
+        fail "build/host_demo.wasm: {e}"
+    }
+    let theme = "name = '{THEME}'\nversion = '1.0.0'\nauthors = ['x']\nabi = 3\npermissions = ['theme.change']\n"
+    if let err(e) = fs.write_text("{plugins}/{THEME}.toml", theme) {
+        fail "{e}"
+    }
+    if let err(e) = fs.make_dir_all("{plugins}/{THEME}") {
+        fail "{e}"
+    }
+    if let err(e) = fs.write_text("{plugins}/{THEME}/theme.toml", "[colors]\nbackground-brand = '#e8743b'\n") {
+        fail "{e}"
+    }
+}
+
+@test
+fn plugin_in_the_host() ! String {
+    if variable("CINDER_CONFIG") == none {
+        fail "run it with make test-host, which sets CINDER_CONFIG"
+    }
+    try install()
+    assert(bus.offer("test.*", ""))
+    assert(bus.provide("test.suffix", "", suffix))
+
+    // It starts, and its init subscribes. The theme plugin isn't started and
+    // isn't a problem.
+    let first = host.start(options())
+    assert(first.started == [PLUGIN] and first.problems.is_empty())
+    assert(subscribed(10000))
+    assert(not bus.wants("test.unused"))
+
+    // Filters: it calls test.suffix and reads its settings to change the
+    // payload, and can drop one.
+    assert(bus.filter("test.text", #"{"text":"world"}"#) == some(String(#"{"text":"HELLO WORLD!"}"#)))
+    assert(bus.filter("test.drop", "1") == none)
+
+    // Its capability, a mount point and a UI event.
+    assert((try bus.call("host_demo.echo", "[1,2]")) == "[1,2]")
+    let menu = bus.contributions("test.menu", #"{"instance":"1"}"#)
+    assert(menu.len() == 1 and menu[0].plugin == PLUGIN)
+    assert(menu[0].tree == #"[{"type":"menu_item","label":"Save image","on_click":"save"}]"#)
+    let answer = bus.ui_event(PLUGIN, "save", #"{"event":"click","context":{"url":"u"}}"#)
+    assert(answer == some(String(#"{"render":{"type":"text","text":"Saved u"}}"#)))
+
+    // Events, its timer, and a setting changed from Cinder's side.
+    bus.emit("test.ping", #"{"n":1}"#)
+    assert(stores("pinged", #"{"n":1}"#))
+    assert(stores("ticked", "1"))
+    assert((try bus.call("settings.set", #"{"plugin":"host_demo","key":"loud","value":false}"#)) == #"{"key":"loud","value":false}"#)
+    assert(stores("changed", "loud=false"))
+    assert(bus.filter("test.text", #"{"text":"world"}"#) == some(String(#"{"text":"hello world!"}"#)))
+    assert(logged("info started"))
+
+    // A filter that never ends is cut off and its payload passed on. After
+    // three in a row the plugin is skipped for a second, without waiting on
+    // it, then two seconds after the next one, and the fifth turns it off.
+    let began = unsafe { Instant.now() }
+    var tries = 0
+    var quick = 0
+    var benched = false
+    while running() and ms_since(began) < 15000 {
+        let t0 = unsafe { Instant.now() }
+        assert(bus.filter("test.slow", "1") == some(String("1")))
+        if ms_since(t0) < 5 {
+            quick += 1
+        }
+        if bus.trouble(PLUGIN) == "Too slow: skipped for now" {
+            benched = true
+        }
+        tries += 1
+        sleep_ms(20)
+    }
+    assert(stopped(5000) and benched and quick > 10, "{tries} tries, {quick} quick")
+    assert(ms_since(began) >= 3000, "turned off after {ms_since(began)} ms")
+    assert(logged("warn skipped at every point for 1 s: it took over its 50 ms at test.slow"))
+    assert(logged("warn skipped at every point for 2 s"))
+    assert(logged("turned off: it kept taking too long"))
+    let native_log = variable("CINDER_LOG") ?? "{config_dir()}/native.log"
+    let noted = match fs.read_text(native_log.copy()) {
+        ok(some(t)) => t.contains("plugin {PLUGIN}: skipped at every point for 1 s"),
+        _ => false,
+    }
+    assert(noted, "no note in {native_log}")
+    host.stop(first)
+
+    // A plugin that traps, here by growing its memory past the manifest's
+    // limit, is turned off at once.
+    let second = host.start(options())
+    assert(second.started == [PLUGIN])
+    assert(subscribed(10000))
+    assert(bus.filter("test.crash", "1") == some(String("1")))
+    assert(stopped(5000))
+    assert(logged("turned off: it crashed"))
+    host.stop(second)
+    bus.reset()
+}

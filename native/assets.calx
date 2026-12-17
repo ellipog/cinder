@@ -1,0 +1,363 @@
+module native.assets
+
+import native.hook.{CTX_RAX, Statics, ctx_get, ctx_set, peek, poke, read_mem, write_bytes}
+import native.settings_art.{page_art}
+import native.tile_art.{tile_art}
+import std.fs.{append_text, read_text}
+import std.toml.{Toml}
+
+extern "C" {
+    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
+    fn memcmp(a: u64, b: u64, n: usize) -> i32
+}
+
+const PAGE: u64 = 4096
+const PROT_WRITE: i32 = 2
+
+/// Cinder's logo as a 24-unit icon, and the path box Discord keeps for it.
+const ICON_SVG: [u8; 610] = embed("assets/cinder-icon.svg")
+const ICON_BOX: [f32; 4] = [1.0, 1.19, 23.0, 22.81]
+const ICON_PATH: str = "cinder/icon.svg"
+
+/// Cinder's logo as the composer button's lottie, which stays still through
+/// the hover and click segments the button plays.
+const ICON_LOTTIE: [u8; 1877] = embed("assets/cinder-icon.json")
+const LOTTIE_PATH: str = "cinder/icon.json"
+
+/// Discord's icon for Cinder's Plugins page.
+const PLUGINS_ICON: str = "PuzzlePiece"
+
+/// The paths the loader hook answers for. Others go to Discord's loader.
+const PREFIX: str = "cinder/"
+
+/// `AssetSource::load` results: borrowed bytes, and not found.
+const BORROWED: u64 = u64.MAX
+const NOT_FOUND: u64 = u64.MAX - 1
+
+/// Cinder's own icon in Discord's UI, and the files Discord's asset loader
+/// gets from Cinder.
+pub struct Assets {
+    /// The index of the asset loader hook in the plan's hooks.
+    pub hook: usize?
+    /// What the hook passes its handlers: `[prefix ptr, prefix len, count,
+    /// then path ptr, path len, data ptr, data len for each file]`.
+    pub table: u64
+    pub pre: u64
+    pub post: u64
+    /// The icon id that draws Cinder's logo once `apply` has patched its record.
+    pub icon: u64?
+    /// The plan's `[assets]` and `[settings]` entries `apply` patches with.
+    record: u64
+    layers: u64
+    bbox: u64
+    viewbox: u64
+    layer_size: u64
+    layer_path: u64
+    page_icons: u64
+    page: u64?
+    icon_count: u64
+    /// The page Cinder's Plugins page takes over, and Discord's icon it shows.
+    plugins_page: u64?
+    plugins_icon: u64?
+}
+
+fn word(t: Toml, key: str) -> u64 {
+    let v = t.get(key) else return 0
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+fn note(log: String, text: String) {
+    if let err(_) = append_text(log, "{text}\n") {
+        return
+    }
+}
+
+fn put_text(statics: mut Statics, text: str) -> (u64, u64) ! String {
+    let bytes = text.to_bytes()
+    return (try statics.put(bytes.copy()), u64(bytes.len()))
+}
+
+/// The index of the asset loader hook among the plan's hooks.
+fn loader_hook(plan: Toml) -> usize? {
+    let hooks = plan.get("hook") ?? Toml.Array([])
+    var i: usize = 0
+    loop {
+        let h = hooks.at(i) else break
+        if let role = h.get("role") {
+            if (role.as_str() ?? "") == "asset_loader" {
+                return some(i)
+            }
+        }
+        i += 1
+    }
+    return none
+}
+
+const RECORD_KEYS: [str; 8] = ["cinder_icon", "cinder_icon_record", "icon_layers", "icon_bbox", "icon_viewbox", "layer_size", "layer_path", "icon_count"]
+
+/// The icon id that shows Cinder's logo, when the plan has the asset loader
+/// and the icon record Cinder takes over.
+pub fn cinder_icon(plan: Toml) -> u64? {
+    if loader_hook(plan) == none {
+        return none
+    }
+    let t = plan.get("assets") else return none
+    for k in RECORD_KEYS {
+        let _v = t.get(k) else return none
+    }
+    return some(word(t, "cinder_icon"))
+}
+
+/// The composer button's lottie, when the plan has the asset loader that serves it.
+pub fn button_lottie(plan: Toml) -> String? {
+    if loader_hook(plan) == none {
+        return none
+    }
+    return some(String(LOTTIE_PATH))
+}
+
+/// The files and icon Cinder can show in this build, from the plan. Nothing
+/// is changed until `apply`; without the asset loader hook there is nothing.
+pub fn prepare_assets(plan: Toml, statics: mut Statics, log: String) -> Assets {
+    let serve_fn: extern "C" fn(u64, *u64, *u8) -> i32 = serve
+    let done_fn: extern "C" fn(u64, *u64, *u8) -> i32 = served
+    let t = plan.get("assets") ?? Toml.Table(LinkedMap())
+    let settings = plan.get("settings") ?? Toml.Table(LinkedMap())
+    var a = Assets {
+        hook: loader_hook(plan),
+        table: 0,
+        pre: unsafe { u64(serve_fn.addr()) },
+        post: unsafe { u64(done_fn.addr()) },
+        icon: cinder_icon(plan),
+        record: word(t, "cinder_icon_record"),
+        layers: word(t, "icon_layers"),
+        bbox: word(t, "icon_bbox"),
+        viewbox: word(t, "icon_viewbox"),
+        layer_size: word(t, "layer_size"),
+        layer_path: word(t, "layer_path"),
+        page_icons: word(t, "page_icons"),
+        page: if let p = settings.get("page") { some(u64.wrap(p.as_i64() ?? 0)) } else { none },
+        icon_count: word(t, "icon_count"),
+        plugins_page: if let p = settings.get("plugins_page") { some(u64.wrap(p.as_i64() ?? 0)) } else { none },
+        plugins_icon: if let i = (plan.get("icons") ?? Toml.Bool(false)).get(PLUGINS_ICON) { some(u64.wrap(i.as_i64() ?? 0)) } else { none },
+    }
+    if a.hook == none {
+        note(log.copy(), "assets: Discord's asset loader wasn't located, Cinder's icon stays off")
+        return a
+    }
+    if a.icon == none {
+        note(log.copy(), "assets: no icon record to take over, Cinder's items keep Discord's icons")
+    }
+    match file_table(mut statics) {
+        ok(at) => a.table = at,
+        err(e) => {
+            note(log.copy(), "assets: {e}")
+            a.hook = none
+        },
+    }
+    return a
+}
+
+/// The table `serve` reads, with Cinder's files in memory that never goes away.
+fn file_table(statics: mut Statics) -> u64 ! String {
+    var svg: List<u8> = []
+    svg.extend(ICON_SVG)
+    var lottie: List<u8> = []
+    lottie.extend(ICON_LOTTIE)
+    let prefix = try put_text(mut statics, PREFIX)
+    let svg_path = try put_text(mut statics, ICON_PATH)
+    let lottie_path = try put_text(mut statics, LOTTIE_PATH)
+    let svg_at = try statics.put(svg.copy())
+    let lottie_at = try statics.put(lottie.copy())
+    var words: List<u64> = [prefix.0, prefix.1, 2, svg_path.0, svg_path.1, svg_at, u64(svg.len()), lottie_path.0, lottie_path.1, lottie_at, u64(lottie.len())]
+    // The art of Cinder's settings pages (native/settings_art.calx) and the
+    // plugin tiles (native/tile_art.calx).
+    var art = page_art()
+    art.extend(tile_art())
+    for (path, text) in art {
+        let name = path.to_bytes()
+        let name_at = try statics.put(name.copy())
+        let bytes = text.to_bytes()
+        let at = try statics.put(bytes.copy())
+        words.extend([name_at, u64(name.len()), at, u64(bytes.len())])
+        words[2] += 1
+    }
+    return try statics.words(words)
+}
+
+impl Assets {
+    /// The state and handlers hook `j` is installed with: the asset loader
+    /// runs on Discord's loader threads as well as its main thread, so it
+    /// gets handlers of its own that read only Cinder's file table.
+    pub fn handlers(self, j: usize, state: u64, pre: u64, post: u64) -> (u64, u64, u64) {
+        if self.hook == some(j) {
+            return (self.table, self.pre, self.post)
+        }
+        return (state, pre, post)
+    }
+
+    /// Points the icon record Cinder took at Cinder's logo, and gives
+    /// Cinder's settings page that icon, once the asset loader hook is in
+    /// (`trampolines[hook]` nonzero). Runs before Phoenix's main, so
+    /// nothing reads the record while it changes.
+    pub fn apply(self, base: u64, trampolines: List<u64>, statics: mut Statics, log: String) {
+        // The Plugins page's icon is Discord's own, so it needs no loader.
+        if let p = self.plugins_page {
+            if let i = self.plugins_icon {
+                self.page_icon(base, p, i, log.copy())
+            }
+        }
+        let j = self.hook else return
+        if j >= trampolines.len() or trampolines[j] == 0 {
+            note(log.copy(), "assets: the asset loader hook isn't in, Cinder's icon stays off")
+            return
+        }
+        let id = self.icon else return
+        match self.patch_record(base, mut statics) {
+            ok => note(log.copy(), "assets: icon {id} draws Cinder's logo"),
+            err(e) => {
+                note(log.copy(), "assets: {e}")
+                return
+            },
+        }
+        let page = self.page else return
+        self.page_icon(base, page, id, log)
+    }
+
+    /// Gives settings page `page` icon `id` in Discord's table of page icons.
+    fn page_icon(self, base: u64, page: u64, id: u64, log: String) {
+        if self.page_icons == 0 or id >= self.icon_count {
+            return
+        }
+        let at = base + self.page_icons + page * 2
+        let b = read_mem(at, 2)
+        let old = u64(b[0]) | (u64(b[1]) << 8)
+        if old >= self.icon_count {
+            note(log.copy(), "assets: settings page {page} has icon {old}, not an icon id, leaving it")
+            return
+        }
+        match writable(at, 2, || write_bytes(at, [u8.wrap(id), u8.wrap(id >> 8)])) {
+            ok => note(log.copy(), "assets: settings page {page} has icon {id}"),
+            err(e) => note(log.copy(), "assets: {e}"),
+        }
+    }
+
+    /// Gives the record a layer that draws `cinder/icon.svg`, and the
+    /// logo's box. The record must be a single 24-unit layer, as the plan
+    /// chose it.
+    fn patch_record(self, base: u64, statics: mut Statics) ! String {
+        let rec = base + self.record
+        if peek(rec + self.layers + 8) != 1 {
+            fail "icon record {self.icon ?? 0} doesn't have one layer"
+        }
+        let vb = peek(rec + self.viewbox)
+        let side = u64((24.0f32).to_bits())
+        if vb != (side | (side << 32)) {
+            fail "icon record {self.icon ?? 0} isn't 24 units"
+        }
+        let path = try put_text(mut statics, ICON_PATH)
+        var layer: List<u8> = []
+        for _k in 0u64..self.layer_size {
+            layer.push(0)
+        }
+        let layer_at = try statics.put(layer)
+        poke(layer_at + self.layer_path, path.0)
+        poke(layer_at + self.layer_path + 8, path.1)
+        var bbox: List<u8> = []
+        for v in ICON_BOX {
+            let bits = v.to_bits()
+            for k in 0u32..4 {
+                bbox.push(u8.wrap(bits >> (k * 8)))
+            }
+        }
+        // The layer pointer goes last, in one aligned store, so the record
+        // never points at a layer without the box that fits it.
+        try writable(rec, usize.wrap(self.viewbox), || {
+            write_bytes(rec + self.bbox, bbox.copy())
+            poke(rec + self.layers, layer_at)
+        })
+    }
+}
+
+/// Runs `change` with `[at, at + n)` writable, then gives the pages back
+/// the protection they had.
+pub fn writable(at: u64, n: usize, change: Fn()) ! String {
+    let page = at & ~(PAGE - 1)
+    let span = usize.wrap(((at + u64(n) + PAGE - 1) & ~(PAGE - 1)) - page)
+    let prot = try protection(page)
+    let rc = unsafe { mprotect(page, span, prot | PROT_WRITE) }
+    if rc != 0 {
+        fail "cannot make 0x{at:x} writable"
+    }
+    change()
+    if unsafe { mprotect(page, span, prot) } != 0 {
+        fail "cannot protect 0x{at:x} again"
+    }
+}
+
+/// The protection of the mapping that holds `addr`, from /proc/self/maps.
+fn protection(addr: u64) -> i32 ! String {
+    let maps = match read_text("/proc/self/maps") {
+        ok(t) => t ?? "",
+        err(_) => fail "cannot read /proc/self/maps",
+    }
+    for line in maps.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() < 2 {
+            continue
+        }
+        let range = fields[0].split("-")
+        if range.len() != 2 {
+            continue
+        }
+        let lo = u64.parse_radix(range[0].copy(), 16) ?? 0
+        let hi = u64.parse_radix(range[1].copy(), 16) ?? 0
+        if addr < lo or addr >= hi {
+            continue
+        }
+        let perms = fields[1].to_bytes()
+        var prot: i32 = 0
+        if perms.len() >= 3 {
+            prot = (if perms[0] == 0x72 { 1 } else { 0 }) | (if perms[1] == 0x77 { 2 } else { 0 }) | (if perms[2] == 0x78 { 4 } else { 0 })
+        }
+        return prot
+    }
+    fail "0x{addr:x} isn't mapped"
+}
+
+/// The asset loader's pre handler: `AssetSource::load(out, self, path,
+/// len)`. Answers paths under `cinder/` from `table` with borrowed bytes,
+/// or not found, and leaves every other path to Discord. It runs on
+/// Discord's loader threads too, so it only reads `table`.
+@export_c("cinder_asset_pre", on_panic: 0)
+fn serve(_id: u64, ctx: *u64, table: *u8) -> i32 {
+    unsafe {
+        let t = u64(table.addr())
+        let path = ctx_get(ctx, 2)
+        let len = ctx_get(ctx, 3)
+        let prefix_len = peek(t + 8)
+        if len < prefix_len or memcmp(path, peek(t), usize.wrap(prefix_len)) != 0 {
+            return 0
+        }
+        let out = ctx_get(ctx, 0)
+        poke(out, NOT_FOUND)
+        let count = peek(t + 16)
+        for k in 0..count {
+            let e = t + 24 + k * 32
+            if peek(e + 8) == len and memcmp(path, peek(e), usize.wrap(len)) == 0 {
+                poke(out + 8, peek(e + 16))
+                poke(out + 16, peek(e + 24))
+                poke(out, BORROWED)
+                break
+            }
+        }
+        ctx_set(ctx, CTX_RAX, out)
+    }
+    return 1
+}
+
+/// The asset loader's post handler, after Discord loaded a path of its own.
+@export_c("cinder_asset_post", on_panic: 0)
+fn served(_id: u64, _ctx: *u64, _table: *u8) -> i32 {
+    return 0
+}

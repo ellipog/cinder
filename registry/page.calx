@@ -1,0 +1,309 @@
+module registry.page
+
+// The page behind a share link, https://cinder.moe/p/NAME: the plugin, how to
+// get Cinder, and the tags Discord and other sites read for a link preview.
+// Caddy sends cinder.moe/p/* here; the stylesheet, script, font and icons are
+// the website's (site/).
+import native.share_link.{share_url}
+import native.tile_art.{tile_colors, tile_glyph, tile_letter, tile_look, tile_svg}
+import std.html.{escape}
+import std.image.{Color, Filter, Image, Kind, Paint}
+
+/// What a plugin's page shows, from the store's index.
+pub struct Shown {
+    pub name: String
+    pub title: String
+    pub version: String
+    pub description: String
+    pub authors: List<String>
+    /// The systems a native plugin has builds for; empty for any.
+    pub platforms: List<String>
+}
+
+/// How wide and high the preview image is, in pixels.
+pub const TILE_PX: usize = 256
+
+/// Where a plugin's preview image is served.
+pub fn tile_url(name: String) -> String {
+    return "{share_url(name)}.png"
+}
+
+/// The name a request for /p/NAME or /p/NAME.png asks about, and whether it
+/// wants the image. A trailing slash is fine.
+pub fn page_target(path: String) -> (String, bool)? {
+    if not path.starts_with("/p/") {
+        return none
+    }
+    var rest = path[3..]
+    if rest.ends_with("/") {
+        rest = rest[..rest.len() - 1]
+    }
+    if rest.ends_with(".png") {
+        return some((rest[..rest.len() - 4].copy(), true))
+    }
+    return some((rest.copy(), false))
+}
+
+/// Which systems a native plugin is for, worded as the plugin's dialog in
+/// Discord words it (only_for in native/settings_model.calx).
+fn only_for(platforms: List<String>) -> String {
+    let known = [("linux-x86_64", "Linux"), ("linux-aarch64", "Linux on ARM"), ("windows-x86_64", "Windows"), ("windows-aarch64", "Windows on ARM"), ("macos-aarch64", "macOS on Apple silicon"), ("macos-x86_64", "macOS on Intel")]
+    var names: List<String> = []
+    for p in platforms {
+        var name = p.copy()
+        for (id, shown) in known {
+            if p == id {
+                name = String(shown)
+            }
+        }
+        if not names.contains(name) {
+            names.push(name)
+        }
+    }
+    if names.len() < 2 {
+        return "Only for {names.join("")}"
+    }
+    let last = names.pop() ?? String()
+    return "Only for {names.join(", ")} and {last}"
+}
+
+/// The page's head: its title, the link preview's tags, and the site's icons
+/// and stylesheet.
+fn head(title: String, description: String, url: String, image: String, found: bool) -> String {
+    var out = String("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    out.push_str("<title>{escape(title)}</title>\n")
+    out.push_str("<meta name=\"color-scheme\" content=\"dark light\">\n")
+    if found {
+        out.push_str("<meta name=\"description\" content=\"{escape(description)}\">\n")
+        out.push_str("<link rel=\"canonical\" href=\"{escape(url)}\">\n")
+        out.push_str("<meta property=\"og:type\" content=\"website\">\n<meta property=\"og:site_name\" content=\"Cinder\">\n")
+        out.push_str("<meta property=\"og:url\" content=\"{escape(url)}\">\n")
+        out.push_str("<meta property=\"og:title\" content=\"{escape(title)}\">\n")
+        out.push_str("<meta property=\"og:description\" content=\"{escape(description)}\">\n")
+        out.push_str("<meta property=\"og:image\" content=\"{escape(image)}\">\n<meta property=\"og:image:type\" content=\"image/png\">\n")
+        out.push_str("<meta property=\"og:image:width\" content=\"{TILE_PX}\">\n<meta property=\"og:image:height\" content=\"{TILE_PX}\">\n")
+        out.push_str("<meta name=\"twitter:card\" content=\"summary\">\n")
+    } else {
+        out.push_str("<meta name=\"robots\" content=\"noindex\">\n")
+    }
+    out.push_str("<link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n<link rel=\"icon\" href=\"/favicon.ico\" sizes=\"48x48\">\n")
+    out.push_str("<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">\n")
+    out.push_str("<link rel=\"preload\" href=\"/CinderCut.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n")
+    out.push_str("<link rel=\"stylesheet\" href=\"/plugin.css\">\n")
+    if found {
+        out.push_str("<noscript><style>.install \{ display: none; \}</style></noscript>\n")
+    }
+    out.push_str("</head>\n<body>\n<header><a class=\"home\" href=\"https://cinder.moe/\">Cinder</a></header>\n")
+    return out
+}
+
+const FOOT: str = "<footer>\n  <p>Not affiliated with or endorsed by Discord Inc. Client mods may break Discord’s Terms of Service. Use at your own risk.</p>\n  <nav>\n    <a href=\"https://github.com/ellipog/cinder\">GitHub</a>\n    <a href=\"https://github.com/ellipog/cinder/blob/main/LICENSE\">MIT license</a>\n  </nav>\n</footer>\n"
+
+/// The install section, the same markup as the website's, which /main.js fills in.
+const INSTALL: str = #"
+  <section class="get">
+    <h2>Get Cinder</h2>
+    <div class="install">
+      <div class="tabs" role="tablist" aria-label="Operating system">
+        <button type="button" role="tab" id="tab-linux" data-os="linux" aria-controls="install-panel" aria-selected="true">Linux</button>
+        <button type="button" role="tab" id="tab-macos" data-os="macos" aria-controls="install-panel" aria-selected="false" tabindex="-1">macOS</button>
+        <button type="button" role="tab" id="tab-windows" data-os="windows" aria-controls="install-panel" aria-selected="false" tabindex="-1">Windows</button>
+      </div>
+      <div class="panel" id="install-panel" role="tabpanel" aria-labelledby="tab-linux">
+        <div class="command">
+          <code id="cmd"></code>
+          <button type="button" class="copy" id="copy">
+            <svg class="icon-copy" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 1.5L14.5 1.2L14.8 10.5L12 10.6L12 8.6L12.6 8.6L12.4 3.4L7.6 3.6L7.6 4.2L5.6 4.2Z M1.2 5.5L10.4 5.2L10.8 14.6L1.5 14.8Z M3.3 7.6L3.4 12.7L8.6 12.5L8.4 7.4Z" fill="currentColor" fill-rule="evenodd"/></svg>
+            <svg class="icon-done" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.2 8.6L2.8 6.8L6.2 9.6L13 2.4L14.8 4L6.3 12.8Z" fill="currentColor"/></svg>
+            <span id="copy-label">Copy</span>
+          </button>
+        </div>
+        <div class="downloads">
+          <a class="download primary" id="dl-main" href="https://github.com/ellipog/cinder/releases/latest/download/cinder-linux-x86_64">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.8 1.2L9.4 1.4L9.3 7.6L12.2 5.4L13.6 7.4L8 11.6L2.4 7.2L3.9 5.3L6.8 7.6Z M1.6 12.6L14.4 12.4L14.6 14.8L1.4 14.9Z" fill="currentColor"/></svg>
+            <span>Download</span> <span class="arch" id="dl-main-arch">x86_64</span>
+          </a>
+          <a class="download" id="dl-alt" href="https://github.com/ellipog/cinder/releases/latest/download/cinder-linux-arm64">arm64</a>
+        </div>
+      </div>
+      <span class="sr-only" id="status" aria-live="polite"></span>
+    </div>
+    <noscript><p><a class="download primary" href="https://github.com/ellipog/cinder/releases/latest">Download from GitHub Releases</a></p></noscript>
+"#
+
+/// The page for plugin `p`.
+pub fn plugin_page(p: Shown) -> String {
+    let title = if p.title.is_empty() { p.name.copy() } else { p.title.copy() }
+    let url = share_url(p.name.copy())
+    var out = head(title.copy(), p.description.copy(), url, tile_url(p.name.copy()), true)
+    out.push_str("<main>\n  <article class=\"plugin\">\n")
+    out.push_str("    <div class=\"tile\" aria-hidden=\"true\">{tile_svg(tile_letter(p.name.copy()), tile_look(p.name.copy()))}</div>\n")
+    out.push_str("    <div class=\"about\">\n      <h1>{escape(title)}</h1>\n")
+    var line = String()
+    if not p.authors.is_empty() {
+        line.push_str("by {escape(p.authors.join(", "))} · ")
+    }
+    line.push_str("{escape(p.version)}")
+    out.push_str("      <p class=\"by\">{line}</p>\n    </div>\n")
+    if not p.description.is_empty() {
+        out.push_str("    <p class=\"description\">{escape(p.description)}</p>\n")
+    }
+    if not p.platforms.is_empty() {
+        out.push_str("    <p class=\"only\">{escape(only_for(p.platforms.copy()))}</p>\n")
+    }
+    out.push_str("  </article>\n")
+    out.push_str(INSTALL)
+    out.push_str("    <p class=\"then\">With Cinder installed, this link shows an Install button in Discord.</p>\n  </section>\n</main>\n")
+    out.push_str(FOOT)
+    out.push_str("<script src=\"/main.js\"></script>\n</body>\n</html>\n")
+    return out
+}
+
+/// The page for a name the store doesn't have.
+pub fn missing_page() -> String {
+    var out = head(String("Plugin not found · Cinder"), String(), String(), String(), false)
+    out.push_str("<main>\n  <article class=\"missing\">\n    <h1>Plugin not found</h1>\n")
+    out.push_str("    <p><a href=\"https://cinder.moe/\">cinder.moe</a></p>\n  </article>\n</main>\n")
+    out.push_str(FOOT)
+    out.push_str("</body>\n</html>\n")
+    return out
+}
+
+/// The polygons of a path of M, L and Z with whole numbers, in tile units.
+fn polygons(d: str, x: f32, y: f32, s: f32) -> List<List<(f32, f32)>> {
+    var out: List<List<(f32, f32)>> = []
+    var shape: List<(f32, f32)> = []
+    var n: f32 = 0.0
+    var digits = false
+    var first: f32 = 0.0
+    var have_x = false
+    for c in d.chars() {
+        if c >= '0' and c <= '9' {
+            n = n * 10.0 + f32.nearest(u32(c) - u32('0'))
+            digits = true
+            continue
+        }
+        if digits {
+            if have_x {
+                shape.push((x + first * s, y + n * s))
+            } else {
+                first = n
+            }
+            have_x = not have_x
+            n = 0.0
+            digits = false
+        }
+        if c == 'M' and not shape.is_empty() {
+            out.push(shape)
+            shape = []
+        }
+    }
+    if not shape.is_empty() {
+        out.push(shape)
+    }
+    return out
+}
+
+/// `v` rounded to a whole number of pixels.
+fn whole(v: f32) -> u32 {
+    return u32.wrap(i32.saturate(v.rint()).max(0))
+}
+
+fn color(hex: str) -> Color {
+    return Color.hex(String(hex)) ?? Color.rgb(0, 0, 0)
+}
+
+/// Plugin `name`'s tile as a PNG, TILE_PX square, drawn four times larger and
+/// shrunk, so its edges are smooth.
+pub fn tile_png(name: String) -> List<u8> {
+    let big = TILE_PX * 4
+    let unit = f32.nearest(big) / 100.0
+    let (bg, ink, edge) = tile_colors(tile_look(name.copy()))
+    var img = Image.new(big, big, Kind.Rgba, Color.rgba(0, 0, 0, 0))
+    let corner = whole(24.0 * unit)
+    let inset = i64.saturate(unit.rint())
+    let far = i64.wrap(big) - 1 - inset
+    if edge.is_empty() {
+        img.rounded_rectangle(inset, inset, far, far, corner, Paint.filled(color(bg)))
+    } else {
+        img.rounded_rectangle(inset, inset, far, far, corner, Paint.both(color(bg), color(edge), whole(2.0 * unit)))
+    }
+    let (d, x, y, s, stroke) = tile_glyph(tile_letter(name))
+    let shapes = polygons(d, x, y, s)
+    for (i, shape) in shapes.enumerate() {
+        var points: List<(i64, i64)> = []
+        for (px, py) in shape {
+            points.push((i64.saturate((px * unit).rint()), i64.saturate((py * unit).rint())))
+        }
+        if ink.is_empty() {
+            points.push(points[0])
+            img.line(points, Color.rgb(255, 255, 255), whole(stroke * s * unit), true)
+        } else {
+            // The first shape is the letter; the ones after are its holes.
+            img.polygon(points, Paint.filled(color(if i == 0 { ink } else { bg })))
+        }
+    }
+    return img.resize(TILE_PX, TILE_PX, Filter.Box).encode_png()
+}
+
+fn sample() -> Shown {
+    return Shown {
+        name: "hide_blocked",
+        title: "Hide <Blocked> & \"Ignored\"",
+        version: "1.2.0",
+        description: "Hides messages from people you've blocked.",
+        authors: ["Elliot", "A <b>"],
+        platforms: [],
+    }
+}
+
+@test
+fn targets() {
+    assert(page_target("/p/hide_blocked") == some((String("hide_blocked"), false)))
+    assert(page_target("/p/hide_blocked/") == some((String("hide_blocked"), false)))
+    assert(page_target("/p/hide_blocked.png") == some((String("hide_blocked"), true)))
+    assert(page_target("/v1/index.json") == none)
+    assert(tile_url("x") == "https://cinder.moe/p/x.png")
+}
+
+@test
+fn page() {
+    let html = plugin_page(sample())
+    assert(html.starts_with("<!doctype html>"))
+    assert(html.contains("<title>Hide &lt;Blocked&gt; &amp; &quot;Ignored&quot;</title>"))
+    assert(html.contains("<meta property=\"og:title\" content=\"Hide &lt;Blocked&gt; &amp; &quot;Ignored&quot;\">"))
+    assert(html.contains("<meta property=\"og:description\" content=\"Hides messages from people you&#x27;ve blocked.\">"))
+    assert(html.contains("<meta property=\"og:url\" content=\"https://cinder.moe/p/hide_blocked\">"))
+    assert(html.contains("<meta property=\"og:image\" content=\"https://cinder.moe/p/hide_blocked.png\">"))
+    assert(html.contains("<meta name=\"twitter:card\" content=\"summary\">"))
+    assert(html.contains("<link rel=\"canonical\" href=\"https://cinder.moe/p/hide_blocked\">"))
+    // Discord paints an embed's edge in theme-color.
+    assert(not html.contains("theme-color"))
+    assert(html.contains("by Elliot, A &lt;b&gt; · 1.2.0"))
+    assert(html.contains("id=\"tab-linux\"") and html.contains("id=\"cmd\"") and html.contains("<script src=\"/main.js\">"))
+    assert(html.contains("<svg xmlns='http://www.w3.org/2000/svg'"))
+    assert(not html.contains("<b>") and not html.contains("class=\"only\""))
+    var native = sample()
+    native.title = ""
+    native.authors = []
+    native.platforms = ["linux-x86_64", "macos-aarch64", "linux-x86_64"]
+    let n = plugin_page(native)
+    assert(n.contains("<h1>hide_blocked</h1>") and n.contains("<p class=\"by\">1.2.0</p>"))
+    assert(n.contains("<p class=\"only\">Only for Linux and macOS on Apple silicon</p>"))
+    let missing = missing_page()
+    assert(missing.contains("<h1>Plugin not found</h1>") and missing.contains("noindex") and not missing.contains("og:"))
+}
+
+@test
+fn tiles() {
+    let (path, _) = polygons("M1 4L27 0ZM2 131L3 60Z", 10.0, 20.0, 0.5)[1][0]
+    assert(path == 11.0)
+    assert(polygons("M1 4L27 0L28 37ZM2 131L3 60L4 5Z", 0.0, 0.0, 1.0).len() == 2)
+    for name in ["hide_blocked", "2fa", "Pinboard", "media_codecs", "keep_calls"] {
+        let png = tile_png(String(name))
+        assert(png.len() > 100 and png[1] == b'P' and png[2] == b'N' and png[3] == b'G')
+        let img = Image.decode(png)!
+        assert(img.width() == TILE_PX and img.height() == TILE_PX)
+    }
+}

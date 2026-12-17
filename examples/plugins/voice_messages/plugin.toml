@@ -1,0 +1,7 @@
+name = "voice_messages"
+version = "1.0.0"
+authors = ["Cinder"]
+description = "Records a voice message from the message box and sends it as a Discord voice message."
+abi = 3
+permissions = ["ui.mount", "ui.toast", "voice.record", "voice.send"]
+points = ["ui.composer_button", "voice.recording"]

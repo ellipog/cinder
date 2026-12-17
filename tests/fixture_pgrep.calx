@@ -1,0 +1,10 @@
+import std.env.{variable}
+import std.process.{attach, exit}
+
+fn main() {
+    let pid = u32.parse(variable("FIXTURE_PID") ?? String()) else exit(1)
+    if attach(pid) == none {
+        exit(1)
+    }
+    println("{pid}")
+}

@@ -1,0 +1,270 @@
+module native.experiments_locate
+
+// Locators for the plan's [experiments] table: Phoenix's developer-override
+// op, the analytics call it makes when an override is set, the function it
+// calls after every change (Cinder takes the client from its argument), and
+// Phoenix's static experiment definitions. docs/internals/experiments.md
+// says what each one is.
+
+import native.elf.{Image}
+import native.experiments.{name_hash}
+import native.locate.{CALL, LEA_RIP, Found, Step, functions_at_line, hexs, steps_in}
+
+const SOURCE: str = "developer_overrides.rs"
+/// The location the override op's handler loads, `developer_overrides.rs:148:39`.
+const LINE: u32 = 148
+const COL: u32 = 39
+/// The analytics source the handler reports a set override with.
+const SOURCE_TAG: str = "client_override"
+
+/// A legacy definition: id, title, treatments, source file, trigger, flags.
+const LEGACY_SIZE: u64 = 0x58
+
+fn in_section(image: Image, name: str, addr: u64) -> bool {
+    let s = image.section(name) else return false
+    return addr >= s.addr and addr < s.addr + s.size
+}
+
+/// The text of a `&str` at `slot` if it is one in .rodata with a length
+/// from `lo` to `hi`, else "".
+fn str_at(image: Image, slot: u64, lo: u64, hi: u64) -> String {
+    let p = image.u64_at(slot)
+    let n = image.u64_at(slot + 8)
+    if n < lo or n > hi or not in_section(image, ".rodata", p) {
+        return String()
+    }
+    return image.text_at(p, usize.wrap(n))
+}
+
+/// Whether `s` starts with a date as experiment names do, "2026-06" and
+/// then `sep`.
+fn dated(s: String, sep: u8) -> bool {
+    let b = s.to_bytes()
+    if b.len() < 9 or b[4] != 0x2d or b[7] != sep {
+        return false
+    }
+    for i in [0usize, 1, 2, 3, 5, 6] {
+        if b[i] < 0x30 or b[i] > 0x39 {
+            return false
+        }
+    }
+    let m = (b[5] - 0x30) * 10 + (b[6] - 0x30)
+    return b[0] == 0x32 and b[1] == 0x30 and m >= 1 and m <= 12
+}
+
+/// The override op's handler and, in its steps, the index of the call that
+/// reports a set override to Discord's analytics.
+fn handler(image: Image) -> (List<Step>, u64, usize)? {
+    for f in functions_at_line(image, String(SOURCE), LINE, COL) {
+        let ss = steps_in(image, f)
+        let want = SOURCE_TAG.to_bytes()
+        for k in 0..ss.len() {
+            if ss[k].kind != LEA_RIP or image.slice_at(ss[k].target, want.len()) != want {
+                continue
+            }
+            var j = k + 1
+            while j < ss.len() and j < k + 4 {
+                if ss[j].kind == CALL {
+                    return some((ss, f.start, j))
+                }
+                j += 1
+            }
+        }
+    }
+    return none
+}
+
+/// The op's small wrappers: functions that call the handler once with an
+/// op built on the stack. The one Phoenix's settings use stores 1 in the
+/// op's last byte (`mov byte [rsp+0x20], 1`).
+fn wrapper(image: Image, handler_at: u64) -> u64? {
+    for b in image.branches_to([handler_at]) {
+        let f = image.function(b.1) else continue
+        if f.end - f.start > 0x40 or b.1 < f.start {
+            continue
+        }
+        let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+        // sub rsp,0x28; ...; mov byte [rsp+0x20],1; lea rsi,[rsp+8]; call
+        let mark: List<u8> = [0xc6, 0x44, 0x24, 0x20, 0x01, 0x48, 0x8d, 0x74, 0x24, 0x08, 0xe8]
+        var i: usize = 0
+        while i + mark.len() <= code.len() {
+            if code[i..i + mark.len()] == mark {
+                return some(f.start)
+            }
+            i += 1
+        }
+    }
+    return none
+}
+
+/// Phoenix's legacy experiment definitions in .data.rel.ro: an id such as
+/// "2025-12_voice_channel_hoisting", a title, a slice of (label, id)
+/// treatments, and the client source file it came from.
+fn legacy_defs(image: Image) -> List<u64> {
+    var out: List<u64> = []
+    let s = image.section(".data.rel.ro") else return out
+    var at = s.addr
+    while at + LEGACY_SIZE <= s.addr + s.size {
+        let id = str_at(image, at, 9, 120)
+        if id.is_empty() or not dated(id.copy(), 0x5f) {
+            at += 8
+            continue
+        }
+        let path = str_at(image, at + 0x30, 5, 400)
+        let n = image.u64_at(at + 0x28)
+        if path.ends_with(".tsx") and n < 64 and (n == 0 or in_section(image, ".data.rel.ro", image.u64_at(at + 0x20))) {
+            out.push(at)
+            at += LEGACY_SIZE
+            continue
+        }
+        at += 8
+    }
+    return out
+}
+
+/// Whether the `n` words at `p` look like variant ids: in .rodata, and
+/// each one small.
+fn variants_at(image: Image, p: u64, n: u64) -> bool {
+    if (p & 7) != 0 or not in_section(image, ".rodata", p) {
+        return false
+    }
+    for i in 0..n {
+        if image.u64_at(p + i * 8) >= 64 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Phoenix's apex experiment definitions: a name such as
+/// "2026-06-some-feature", a slice of variant ids and the name's hash.
+/// Many definitions leave the hash out (0), so their variants are checked
+/// instead. Gives where each name is.
+fn apex_defs(image: Image) -> List<u64> {
+    var out: List<u64> = []
+    let s = image.section(".data.rel.ro") else return out
+    var at = s.addr
+    while at + 0x28 <= s.addr + s.size {
+        let hash = image.u64_at(at + 0x20)
+        let n = image.u64_at(at + 0x18)
+        if hash > 0xFFFFFFFF or n == 0 or n > 64 {
+            at += 8
+            continue
+        }
+        let name = str_at(image, at, 9, 120)
+        if name.is_empty() or not dated(name.copy(), 0x2d) {
+            at += 8
+            continue
+        }
+        let fits = if hash == 0 { variants_at(image, image.u64_at(at + 0x10), n) } else { u64(name_hash(name.copy())) == hash }
+        if not fits {
+            at += 8
+            continue
+        }
+        out.push(at)
+        at += 0x28
+    }
+    return out
+}
+
+/// Phoenix's handler for the few events that change experiments: it calls
+/// `changed` and also tail-jumps to it, passing its own client first.
+fn event_handler(image: Image, changed: u64) -> u64? {
+    var calls: List<u64> = []
+    var jumps: List<u64> = []
+    for b in image.branches_to([changed]) {
+        let f = image.function(b.1) else continue
+        if image.u8_at(b.1) == 0xe8 {
+            calls.push(f.start)
+        } else {
+            jumps.push(f.start)
+        }
+    }
+    for c in calls {
+        if jumps.contains(c) {
+            return some(c)
+        }
+    }
+    return none
+}
+
+/// Phoenix's dispatcher: every action and gateway event goes through it with
+/// the client first, and it hands both on to handlers such as
+/// `event_handler`. It's the largest function that calls that handler.
+/// Phoenix runs it from start-up on, so it gives Cinder the client on every
+/// start, not only after Discord changes an override itself.
+fn dispatcher(image: Image, events: u64) -> u64? {
+    var best: u64 = 0
+    var size: u64 = 0
+    for b in image.branches_to([events]) {
+        if image.u8_at(b.1) != 0xe8 {
+            continue
+        }
+        let f = image.function(b.1) else continue
+        if f.end - f.start > size {
+            best = f.start
+            size = f.end - f.start
+        }
+    }
+    // The dispatcher is a big match over every action; a small caller is a
+    // wrapper for one event.
+    return if size >= 0x800 { some(best) } else { none }
+}
+
+fn list_line(key: str, addrs: List<u64>) -> String {
+    var parts: List<String> = []
+    for a in addrs {
+        parts.push(hexs(a))
+    }
+    return "{key} = [{parts.join(", ")}]"
+}
+
+/// The [experiments] table and the hook that hands Cinder Phoenix's client.
+pub fn locate_experiments(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    let h = handler(image) else {
+        found.problems.push("experiments: the developer override op wasn't found")
+        return false
+    }
+    let ss = h.0
+    let call = ss[h.2]
+    // The analytics call is patched out, so it must be a 5-byte `call rel32`.
+    if image.u8_at(call.at) != 0xe8 {
+        found.problems.push("experiments: the override's analytics call isn't a direct call")
+        return false
+    }
+    // After the analytics call: the reducer (through the GOT), saving the
+    // pref, then the function that re-applies experiments with the client.
+    var direct: List<u64> = []
+    var k = h.2 + 1
+    while k < ss.len() and direct.len() < 2 {
+        if ss[k].kind == CALL and image.u8_at(ss[k].at) == 0xe8 {
+            direct.push(ss[k].target)
+        }
+        k += 1
+    }
+    if direct.len() < 2 or not image.is_function_start(direct[1]) {
+        found.problems.push("experiments: the function after an override change wasn't found")
+        return false
+    }
+    let set = wrapper(image, h.1) else {
+        found.problems.push("experiments: the override op's settings wrapper wasn't found")
+        return false
+    }
+    found.lines.push("set_override = {hexs(set)}")
+    found.lines.push("analytics_call = {hexs(call.at)}")
+    // Checked in memory before the call is patched out.
+    found.lines.push("analytics = {hexs(call.target)}")
+    found.lines.push("changed = {hexs(direct[1])}")
+    found.lines.push(list_line("legacy", legacy_defs(image)))
+    found.lines.push(list_line("apex", apex_defs(image)))
+    hooks.push("[[hook]]\nname = \"experiments.client\"\nrole = \"experiments_client\"\noffset = {hexs(direct[1])}\nstack_args = 0\n")
+    let events = event_handler(image, direct[1]) ?? 0
+    let dispatch: u64 = if events == 0 { 0 } else { dispatcher(image, events) ?? 0 }
+    if dispatch != 0 {
+        found.lines.push("dispatch = {hexs(dispatch)}")
+        hooks.push("[[hook]]\nname = \"experiments.dispatch\"\nrole = \"experiments_client\"\noffset = {hexs(dispatch)}\nstack_args = 0\n")
+    } else {
+        found.problems.push("experiments: Phoenix's dispatcher wasn't found, so overrides wait for Discord to change one itself")
+    }
+    return true
+}

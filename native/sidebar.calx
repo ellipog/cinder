@@ -1,0 +1,107 @@
+module native.sidebar
+
+import native.assets.{writable}
+import native.hook.{Statics, peek, read_mem, write_bytes}
+import std.toml.{Toml}
+
+/// The size of a sidebar group in Discord's table: whether its title is
+/// hidden, its title's i18n key, default text and key hash, and its pages
+/// as bytes.
+const GROUP_SIZE: u64 = 0x40
+const GROUP_WORDS: usize = 8
+
+/// Where the plan found Discord's settings sidebar groups.
+pub struct Groups {
+    pub table: u64
+    pub count: u64
+    /// The last group, which lists Cinder's page among Discord's own.
+    pub other: u64
+    /// The staff group, whose slot Cinder's group takes.
+    pub staff: u64
+}
+
+fn word(t: Toml, key: str) -> u64 {
+    let v = t.get(key) else return 0
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+/// The groups from the plan's `[settings]` table, or none without them.
+pub fn read_groups(plan: Toml, base: u64) -> Groups? {
+    let t = plan.get("settings") else return none
+    if word(t, "groups") == 0 or word(t, "group_count") == 0 {
+        return none
+    }
+    return some(Groups {
+        table: base + word(t, "groups"),
+        count: word(t, "group_count"),
+        other: word(t, "group_other"),
+        staff: word(t, "group_staff"),
+    })
+}
+
+fn group(at: u64) -> List<u64> {
+    var out: List<u64> = []
+    for k in 0..GROUP_WORDS {
+        out.push(peek(at + u64(k) * 8))
+    }
+    return out
+}
+
+fn bytes_of(words: List<u64>) -> List<u8> {
+    var out: List<u8> = []
+    for w in words {
+        for k in 0u64..8 {
+            out.push(u8.wrap(w >> (k * 8)))
+        }
+    }
+    return out
+}
+
+/// Puts a "Cinder" group with `pages` right after the first group, takes
+/// `pages` out of the other groups, and drops the staff group to keep the
+/// table's length. The last group keeps its place, since Discord adds Log
+/// Out to it by its index.
+pub fn add_group(g: Groups, pages: List<u8>, statics: mut Statics) ! String {
+    if g.count < 3 or g.other != g.count - 1 or g.staff == 0 or g.staff >= g.other {
+        fail "the plan's sidebar groups don't fit"
+    }
+    var groups: List<List<u64>> = []
+    for k in 0..g.count {
+        let w = group(g.table + k * GROUP_SIZE)
+        if w[0] > 1 or w[7] == 0 or w[7] > 64 or w[6] == 0 {
+            fail "sidebar group {k} doesn't look like one"
+        }
+        groups.push(w)
+    }
+    let key = try statics.put("CINDER_SETTINGS_SECTION".to_bytes())
+    let title = try statics.put("Cinder".to_bytes())
+    let mine = try statics.put(pages.copy())
+    var table: List<u64> = []
+    for k in 0..g.count {
+        if k == g.staff {
+            continue
+        }
+        var w = groups[usize.wrap(k)].copy()
+        let listed = read_mem(w[6], usize.wrap(w[7]))
+        var kept: List<u8> = []
+        for p in listed {
+            if not pages.contains(p) {
+                kept.push(p)
+            }
+        }
+        if kept.len() != listed.len() {
+            if kept.is_empty() {
+                fail "sidebar group {k} would be empty"
+            }
+            w[6] = try statics.put(kept.copy())
+            w[7] = u64(kept.len())
+        }
+        table.extend(w)
+        if k == 0 {
+            // A hash no translation has, so Discord shows the default text.
+            table.extend([0, key, 23, title, 6, 0, mine, u64(pages.len())])
+        }
+    }
+    let bytes = bytes_of(table)
+    try writable(g.table, bytes.len(), || write_bytes(g.table, bytes.copy()))
+}

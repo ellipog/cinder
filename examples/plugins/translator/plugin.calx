@@ -1,0 +1,1219 @@
+module examples.plugins.translator.plugin
+
+// Translator: translates a message from its menu, and what you send, with
+// Google Translate (no key), DeepL (your key) or LibreTranslate. Build it
+// from the repository root with
+// `calx build --target wasm32 -o translator.wasm examples/plugins/translator/plugin.calx`.
+//
+// - Only a message's text goes to the service. Mentions, emoji, links, code
+//   and timestamps are swapped for markers (⟦0⟧, ⟦1⟧, ...) and put back in
+//   the answer. When a marker comes back changed, the text between the
+//   markers is translated piece by piece instead.
+// - Translate on a message's menu starts the request apart (host.start), so
+//   the plugin keeps answering meanwhile. The translation shows under the
+//   message (ui.message_accessory), or in a toast while Cinder doesn't draw
+//   that point.
+// - The composer button opens a menu in Discord's own popover: translate
+//   what you send on or off, the language to send in, and the language
+//   messages are translated into. Those are the settings page's settings.
+// - What you send goes through the `messages.outgoing` filter, which only
+//   a Cinder thread waits on, so the filter translates the text there and
+//   then. It subscribes only while translating what you send is on.
+
+import std.json.{Json, json}
+import sdk.{DROP, Finished, KEEP, Node, UiEvent, answer_ui, button, call_json, column, contribute, event, icon_button, menu_item, menu_separator, monotonic_ns, object, open_composer_menu, parse, replace, row, set_setting, set_state, settings, spinner, start_call, state, storage_delete, storage_get, storage_keys, storage_set, subscribe, text, text_of, toast, ui_event, unsubscribe, warn}
+
+const OUTGOING: str = "messages.outgoing"
+const MESSAGE_MENU: str = "menu.message"
+const ACCESSORY: str = "ui.message_accessory"
+const COMPOSER: str = "ui.composer_button"
+
+/// Not one of Discord's composer icons, so Cinder draws its own.
+const ICON: str = "Translate"
+
+const GOOGLE: str = "google"
+const DEEPL: str = "deepl"
+const LIBRE: str = "libre"
+
+/// How long a sent message's translation may take in all. Cinder waits 10
+/// seconds for the filter.
+const SEND_BUDGET_MS: i64 = 9000
+/// A request for a message on screen.
+const READ_TIMEOUT_MS: i64 = 15000
+/// The least time worth a second request.
+const RETRY_MIN_MS: i64 = 500
+/// Translations kept for messages on screen, newest last.
+const SHOWN_MAX: usize = 200
+/// Runes of a translation a toast shows.
+const TOAST_MAX: usize = 300
+
+/// Where a run of kept text was: `⟦n⟧`.
+const OPEN: str = "⟦"
+const CLOSE: str = "⟧"
+const MARK_LEN: usize = 3
+
+// Storage keys. `tr:<message id>` holds a translation shown under a
+// message, `job:<call id>` a request that runs, and SHOWN the ids of the
+// messages with one, oldest first.
+const SHOWN: str = "shown"
+
+// State slots.
+/// 1 once Cinder has asked for `ui.message_accessory`, so it draws it.
+const DRAWN: i32 = 0
+
+/// The languages, as the manifest's selects list them: code, then name.
+const LANGUAGES: str = "ar Arabic;bg Bulgarian;ca Catalan;zh-CN Chinese (Simplified);zh-TW Chinese (Traditional);hr Croatian;cs Czech;da Danish;nl Dutch;en English;et Estonian;fi Finnish;fr French;de German;el Greek;he Hebrew;hi Hindi;hu Hungarian;is Icelandic;id Indonesian;it Italian;ja Japanese;ko Korean;lv Latvian;lt Lithuanian;nb Norwegian;fa Persian;pl Polish;pt Portuguese;ro Romanian;ru Russian;sr Serbian;sk Slovak;sl Slovenian;es Spanish;sv Swedish;th Thai;tr Turkish;uk Ukrainian;vi Vietnamese"
+
+/// The languages the composer's menu lists.
+const COMMON: str = "en nb sv da de fr es pt ru ja ko zh-CN"
+
+// ---------------------------------------------------------------------------
+// Languages.
+
+fn languages() -> List<(String, String)> {
+    var out = List<(String, String)>()
+    for item in String(LANGUAGES).split(";") {
+        if let (code, name) = item.split_once(" ") {
+            out.push((code.copy(), name.copy()))
+        }
+    }
+    return out
+}
+
+fn known(code: String) -> bool {
+    return languages().any(|l| l.0 == code)
+}
+
+/// A code a service gave, such as `NB`, `no`, `zh-Hans` or `en-US`, as the
+/// plugin's own.
+fn ours(code: String) -> String {
+    let c = code.trim().to_lower_root()
+    return match c.copy() {
+        "no" | "nn" | "nb" | "nb-no" => String("nb"),
+        "iw" => String("he"),
+        "zh" | "zh-cn" | "zh-hans" | "zh-sg" => String("zh-CN"),
+        "zh-tw" | "zh-hant" | "zh-hk" | "zt" => String("zh-TW"),
+        _ => if let (base, _) = c.split_once("-") { base.copy() } else { c.copy() },
+    }
+}
+
+/// The language's name, or its code in capitals when the plugin doesn't
+/// list it.
+fn name_of(code: String) -> String {
+    let c = ours(code)
+    for (k, v) in languages() {
+        if k == c {
+            return v.copy()
+        }
+    }
+    return code.trim().to_upper_root()
+}
+
+fn google_code(code: String) -> String {
+    return if code == "nb" { String("no") } else { code.copy() }
+}
+
+fn deepl_code(code: String) -> String {
+    return match code.copy() {
+        "en" => String("EN-US"),
+        "pt" => String("PT-BR"),
+        "zh-CN" => String("ZH-HANS"),
+        "zh-TW" => String("ZH-HANT"),
+        _ => code.to_upper_root(),
+    }
+}
+
+fn libre_code(code: String) -> String {
+    return match code.copy() {
+        "zh-CN" => String("zh-Hans"),
+        "zh-TW" => String("zh-Hant"),
+        _ => code.copy(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What goes to the service: the text, with what Discord draws itself kept
+// out of it.
+
+/// A run of a message: text for the service, or something kept as it is.
+struct Piece {
+    text: String
+    kept: bool
+}
+
+fn is_name_byte(b: u8) -> bool {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 43 or b == 45
+}
+
+/// Punctuation Discord leaves out of a link that ends a sentence.
+fn is_trailing(b: u8) -> bool {
+    return b == 46 or b == 44 or b == 33 or b == 63 or b == 58 or b == 59 or b == 39 or b == 34 or b == 41
+}
+
+/// Whether `inner`, between `<` and `>`, is Discord markup: a mention, a
+/// channel, a custom emoji, a timestamp, a command, a link or a guide link.
+fn markup(inner: String) -> bool {
+    if inner.is_empty() or inner.contains("<") or inner.contains("\n") {
+        return false
+    }
+    if inner.starts_with("/") {
+        return true
+    }
+    if inner.contains(" ") {
+        return false
+    }
+    for p in ["@", "#", ":", "a:", "t:", "http://", "https://", "id:"] {
+        if inner.starts_with(p) {
+            return true
+        }
+    }
+    return false
+}
+
+/// How many bytes from byte `i` of `t` (an ASCII byte) are kept as they
+/// are, or 0.
+fn kept_at(t: String, i: usize) -> usize {
+    let n = t.len()
+    let b = t.byte_at(i)
+    if b == 96 {
+        // Code: a block in ```, or inline in ` or ``. An open one is text,
+        // as Discord shows it.
+        var run: usize = 0
+        while i + run < n and t.byte_at(i + run) == 96 {
+            run += 1
+        }
+        let fence: usize = if run >= 3 { 3 } else { run }
+        if let close = t[i + fence..].find("`".repeat(fence)) {
+            return close + 2 * fence
+        }
+        return 0
+    }
+    if b == 60 {
+        let close = t[i + 1..].find(">") else return 0
+        if close > 120 or not markup(t[i + 1..i + 1 + close].copy()) {
+            return 0
+        }
+        return close + 2
+    }
+    if b == 104 {
+        if not (t[i..].starts_with("https://") or t[i..].starts_with("http://")) {
+            return 0
+        }
+        var j = i
+        while j < n and t.byte_at(j) > 32 {
+            j += 1
+        }
+        while j > i and is_trailing(t.byte_at(j - 1)) {
+            j -= 1
+        }
+        return j - i
+    }
+    if b == 58 {
+        // An emoji's name, such as :smile:.
+        var j = i + 1
+        while j < n and j - i <= 33 and is_name_byte(t.byte_at(j)) {
+            j += 1
+        }
+        if j > i + 1 and j < n and t.byte_at(j) == 58 {
+            return j - i + 1
+        }
+        return 0
+    }
+    if b == 64 {
+        if t[i..].starts_with("@everyone") {
+            return 9
+        }
+        if t[i..].starts_with("@here") {
+            return 5
+        }
+    }
+    return 0
+}
+
+/// `t` cut into text and kept runs, in order.
+fn pieces_of(t: String) -> List<Piece> {
+    var out = List<Piece>()
+    let n = t.len()
+    var start: usize = 0
+    var i: usize = 0
+    while i < n {
+        let k = if t.byte_at(i) < 128 { kept_at(t, i) } else { 0 }
+        if k == 0 {
+            // An open fence's other backticks are text too.
+            let tick = t.byte_at(i) == 96
+            i += 1
+            while tick and i < n and t.byte_at(i) == 96 {
+                i += 1
+            }
+            continue
+        }
+        if i > start {
+            out.push(Piece { text: t[start..i].copy(), kept: false })
+        }
+        out.push(Piece { text: t[i..i + k].copy(), kept: true })
+        i += k
+        start = i
+    }
+    if start < n {
+        out.push(Piece { text: t[start..].copy(), kept: false })
+    }
+    return out
+}
+
+fn is_letter(r: rune) -> bool {
+    let c = u32(r)
+    return (c >= 0x41 and c <= 0x5a) or (c >= 0x61 and c <= 0x7a) or (c >= 0xc0 and c < 0x2000 and c != 0xd7 and c != 0xf7) or (c >= 0x3040 and c < 0xd800) or (c >= 0xf900 and c < 0xfb00) or (c >= 0x20000 and c < 0x30000)
+}
+
+fn has_letter(t: String) -> bool {
+    for r in t.runes() {
+        if is_letter(r) {
+            return true
+        }
+    }
+    return false
+}
+
+/// The pieces a service would translate.
+fn wanted(p: Piece) -> bool {
+    return not p.kept and has_letter(p.text)
+}
+
+fn translatable(pieces: List<Piece>) -> bool {
+    return pieces.any(|p| wanted(p))
+}
+
+/// The text with a marker for each kept run.
+fn masked(pieces: List<Piece>) -> String {
+    var out = String()
+    var k: usize = 0
+    for p in pieces {
+        if p.kept {
+            out.push_str("{OPEN}{k}{CLOSE}")
+            k += 1
+        } else {
+            out.push_str(p.text)
+        }
+    }
+    return out
+}
+
+/// What goes to the service: the masked text, or with `parts`, each piece
+/// with letters on its own.
+fn texts_for(pieces: List<Piece>, parts: bool) -> List<String> {
+    if not parts {
+        return [masked(pieces)]
+    }
+    var out = List<String>()
+    for p in pieces {
+        if wanted(p) {
+            out.push(p.text.trim().copy())
+        }
+    }
+    return out
+}
+
+/// Whether the text has a marker's brackets of its own, so markers can't
+/// be told apart and it goes piece by piece from the start.
+fn marked(source: String) -> bool {
+    return source.contains(OPEN) or source.contains(CLOSE)
+}
+
+/// The translation of the masked text with the kept runs back in their
+/// markers' places, or none when a marker is missing, repeated or broken.
+fn restore(translated: String, pieces: List<Piece>) -> String? {
+    var kept = List<String>()
+    var seen = List<bool>()
+    for p in pieces {
+        if p.kept {
+            kept.push(p.text.copy())
+            seen.push(false)
+        }
+    }
+    var out = String()
+    var rest = translated.copy()
+    while let at = rest.find(OPEN) {
+        out.push_str(rest[..at].copy())
+        let after = rest[at + MARK_LEN..].copy()
+        let close = after.find(CLOSE) else return none
+        let k = usize.parse(after[..close].trim().copy()) else return none
+        if k >= kept.len() or seen[k] {
+            return none
+        }
+        seen[k] = true
+        out.push_str(kept[k])
+        rest = after[close + MARK_LEN..].copy()
+    }
+    if rest.contains(CLOSE) or seen.any(|s| not s) {
+        return none
+    }
+    out.push_str(rest)
+    return some(out)
+}
+
+/// The message put back together from its pieces' translations, each with
+/// the spaces it had around it.
+fn assemble(pieces: List<Piece>, translated: List<String>) -> String {
+    var out = String()
+    var k: usize = 0
+    for p in pieces {
+        if not wanted(p) or k >= translated.len() {
+            out.push_str(p.text)
+            continue
+        }
+        let lead = p.text.len() - p.text.trim_start().len()
+        let trail = p.text.trim_end().len()
+        out.push_str(p.text[..lead].copy())
+        out.push_str(translated[k].trim().copy())
+        out.push_str(p.text[trail..].copy())
+        k += 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The services.
+
+struct Service {
+    kind: String
+    deepl_key: String
+    libre_url: String
+    libre_key: String
+}
+
+fn service_name(kind: String) -> String {
+    return match kind.copy() {
+        "deepl" => String("DeepL"),
+        "libre" => String("LibreTranslate"),
+        _ => String("Google Translate"),
+    }
+}
+
+fn hex_digit(n: u32) -> rune {
+    return rune.try_from(if n < 10 { 48 + n } else { 55 + n }) ?? '0'
+}
+
+/// `t` for a form body, as browsers encode it.
+fn form_encode(t: String) -> String {
+    var out = String()
+    for b in t.to_bytes() {
+        if (is_name_byte(b) and b != 43) or b == 46 or b == 42 {
+            out.push(rune(b))
+        } else if b == 32 {
+            out.push('+')
+        } else {
+            out.push('%')
+            out.push(hex_digit(u32(b) >> 4))
+            out.push(hex_digit(u32(b) & 15))
+        }
+    }
+    return out
+}
+
+fn strings(texts: List<String>) -> Json {
+    return Json.Array(texts.map(|t| Json.Str(t.copy())))
+}
+
+/// network.fetch's arguments for translating `texts` into `to`.
+fn request_of(s: Service, texts: List<String>, to: String, timeout_ms: i64) -> Json ! String {
+    var headers = List<(String, Json)>()
+    var url = String()
+    var body = String()
+    if s.kind == DEEPL {
+        let key = s.deepl_key.trim().copy()
+        if key.is_empty() {
+            fail "add your DeepL key in Translator's settings"
+        }
+        let host = if key.ends_with(":fx") { "api-free.deepl.com" } else { "api.deepl.com" }
+        url = "https://{host}/v2/translate"
+        headers.push(("Authorization", Json.Str("DeepL-Auth-Key {key}")))
+        headers.push(("Content-Type", Json.Str("application/json")))
+        body = "{object([("text", strings(texts)), ("target_lang", Json.Str(deepl_code(to))), ("preserve_formatting", Json.Bool(true))])}"
+    } else if s.kind == LIBRE {
+        let base = s.libre_url.trim().trim_suffix("/").copy()
+        if not (base.starts_with("https://") or base.starts_with("http://")) {
+            fail "the LibreTranslate server must start with https://"
+        }
+        url = "{base}/translate"
+        headers.push(("Content-Type", Json.Str("application/json")))
+        var members: List<(String, Json)> = [("q", strings(texts)), ("source", Json.Str("auto")), ("target", Json.Str(libre_code(to))), ("format", Json.Str("text"))]
+        let key = s.libre_key.trim().copy()
+        if not key.is_empty() {
+            members.push(("api_key", Json.Str(key)))
+        }
+        body = "{object(members)}"
+    } else {
+        url = "https://translate.googleapis.com/translate_a/t?client=gtx&sl=auto&tl={google_code(to)}&dj=1"
+        headers.push(("Content-Type", Json.Str("application/x-www-form-urlencoded;charset=utf-8")))
+        body = texts.map(|t| "q={form_encode(t)}").join("&")
+    }
+    return object([("url", Json.Str(url)), ("method", Json.Str("POST")), ("headers", object(headers)), ("body", Json.Str(body)), ("timeout_ms", Json.Int(timeout_ms))])
+}
+
+/// What a service answered: a translation for each text, and the language
+/// it found, in its own code.
+struct Translated {
+    texts: List<String>
+    from: String
+}
+
+/// Why a service said no, from its status and body.
+fn refusal(kind: String, status: i64, body: String) -> String {
+    let name = service_name(kind)
+    let j = parse(body)
+    if kind == DEEPL and status == 403 {
+        return String("DeepL refused the key")
+    }
+    if kind == DEEPL and status == 456 {
+        return String("DeepL's quota for this month is used up")
+    }
+    if status == 429 {
+        return "{name} is limiting requests, try again in a minute"
+    }
+    let said = if kind == DEEPL { text_of(j, "message") } else { text_of(j, "error") }
+    if not said.is_empty() {
+        return "{name}: {said}"
+    }
+    return "{name} answered {status}"
+}
+
+/// The service's answer read, given it was asked for `n` texts.
+fn translated_of(kind: String, status: i64, body: String, n: usize) -> Translated ! String {
+    if status != 200 {
+        fail refusal(kind, status, body)
+    }
+    let unreadable = "{service_name(kind)} gave an answer Translator can't read"
+    let j = parse(body)
+    var texts = List<String>()
+    var from = String()
+    if kind == DEEPL {
+        let Json.Array(items) = j.get("translations") ?? Json.Null else fail unreadable
+        for it in items {
+            texts.push(text_of(it, "text"))
+            if from.is_empty() {
+                from = text_of(it, "detected_source_language")
+            }
+        }
+    } else if kind == LIBRE {
+        let given = j.get("translatedText") ?? Json.Null
+        if let Json.Array(items) = given {
+            for it in items {
+                texts.push(it.as_str() ?? String())
+            }
+        } else if let s = given.as_str() {
+            texts.push(s)
+        } else {
+            fail unreadable
+        }
+        let found = j.get("detectedLanguage") ?? Json.Null
+        if let Json.Array(items) = found {
+            if not items.is_empty() {
+                from = text_of(items[0], "language")
+            }
+        } else {
+            from = text_of(found, "language")
+        }
+    } else {
+        // [["text", "en"], ...]: a pair for each text.
+        let Json.Array(items) = j else fail unreadable
+        for it in items {
+            if let Json.Array(pair) = it {
+                if pair.is_empty() {
+                    fail unreadable
+                }
+                texts.push(pair[0].as_str() ?? String())
+                if from.is_empty() and pair.len() > 1 {
+                    from = pair[1].as_str() ?? String()
+                }
+            } else if let s = it.as_str() {
+                texts.push(s)
+            } else {
+                fail unreadable
+            }
+        }
+    }
+    if texts.len() != n {
+        fail unreadable
+    }
+    return Translated { texts: texts, from: from }
+}
+
+/// The translated message from what the service gave for
+/// `texts_for(pieces, parts)`, or none when the markers came back changed.
+fn finish(pieces: List<Piece>, parts: bool, got: Translated) -> String? {
+    if parts {
+        return some(assemble(pieces, got.texts))
+    }
+    return restore(got.texts[0], pieces)
+}
+
+/// network.fetch, waiting for the answer: its status and body.
+fn fetch_now(args: Json) -> (i64, String) ! String {
+    let got = try call_json("network.fetch", args)
+    return ((got.get("status") ?? Json.Null).as_i64() ?? 0, text_of(got, "body"))
+}
+
+struct Outcome {
+    text: String
+    /// The language the service found, as the plugin's code.
+    from: String
+    /// False when there was nothing to translate.
+    changed: bool
+}
+
+/// `source` in `to`, waiting for the service, within about `budget_ms`.
+fn translate_now(s: Service, source: String, to: String, budget_ms: i64) -> Outcome ! String {
+    let pieces = pieces_of(source)
+    if not translatable(pieces) {
+        return Outcome { text: source.copy(), from: String(), changed: false }
+    }
+    let began = monotonic_ns()
+    var parts = marked(source)
+    loop {
+        let left = budget_ms - (monotonic_ns() - began) / 1000000
+        if left < RETRY_MIN_MS {
+            fail "{service_name(s.kind)} took too long"
+        }
+        let texts = texts_for(pieces, parts)
+        let (status, body) = try fetch_now(try request_of(s, texts, to, left))
+        let got = try translated_of(s.kind, status, body, texts.len())
+        if let done = finish(pieces, parts, got) {
+            return Outcome { text: done, from: ours(got.from), changed: true }
+        }
+        parts = true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings.
+
+struct Options {
+    /// What messages are translated into.
+    receive: String
+    send_all: bool
+    /// What you send is translated into.
+    send: String
+    service: Service
+}
+
+fn text_or(values: Json, key: str, default: str) -> String {
+    let t = text_of(values, String(key)).trim().copy()
+    return if t.is_empty() { String(default) } else { t }
+}
+
+fn language_of(values: Json, key: str) -> String {
+    let code = text_or(values, key, "en")
+    return if known(code) { code } else { String("en") }
+}
+
+fn options_of(values: Json) -> Options {
+    return Options {
+        receive: language_of(values, "receive_language"),
+        send_all: (values.get("send_all") ?? Json.Null).as_bool() ?? false,
+        send: language_of(values, "send_language"),
+        service: Service { kind: text_or(values, "service", GOOGLE), deepl_key: text_of(values, "deepl_key"), libre_url: text_or(values, "libre_url", "https://libretranslate.com"), libre_key: text_of(values, "libre_key") },
+    }
+}
+
+fn options() -> Options {
+    return options_of(match settings() {
+        ok(j) => j,
+        err(_) => Json.Null,
+    })
+}
+
+/// Subscribes to what you send only while it's translated, so Cinder holds
+/// no message otherwise.
+fn follow(on: bool) {
+    if not on {
+        unsubscribe(String(OUTGOING))
+    } else if let err(why) = subscribe(String(OUTGOING)) {
+        warn("not subscribed to {OUTGOING}: {why}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toasts and trees.
+
+fn toast_json(line: String, kind: str) -> Json {
+    return object([("text", Json.Str(line.copy())), ("kind", Json.Str(String(kind)))])
+}
+
+fn toast_answer(line: String, kind: str) -> i32 {
+    return answer_ui([("toast", toast_json(line, kind))])
+}
+
+fn say(line: String, kind: str) {
+    if let err(why) = toast(line, String(kind)) {
+        warn(why)
+    }
+}
+
+/// `s` cut to `max` runes, with "..." where it was cut.
+fn short(s: String, max: usize) -> String {
+    var out = String()
+    var n: usize = 0
+    for r in s.runes() {
+        if n == max {
+            out.push_str("...")
+            return out
+        }
+        out.push(r)
+        n += 1
+    }
+    return out
+}
+
+@json
+struct Shown {
+    text: String = ""
+    /// The plugin's code, or empty when the service didn't say.
+    from: String = ""
+    to: String = ""
+}
+
+fn translation_tree(s: Shown) -> Node {
+    let said = if s.from.is_empty() { String("Translated") } else { "Translated from {name_of(s.from)}" }
+    return column([
+        text(s.text).markdown(),
+        row([text(said).size("xs").color("text-muted"), button("Hide", "hide").variant("secondary").size("xs")]).gap(8).align("center"),
+    ]).gap(4)
+}
+
+fn waiting_tree() -> Node {
+    return row([spinner().size("sm"), text("Translating").size("xs").color("text-muted")]).gap(8).align("center")
+}
+
+fn drawn() -> bool {
+    return state(DRAWN) != 0
+}
+
+/// Sets what the message shows under it, or nothing.
+fn update_accessory(id: String, tree: Node?) {
+    let t = match tree {
+        some(n) => n.json(),
+        none => Json.Null,
+    }
+    if let err(why) = call_json("ui.update", object([("point", Json.Str(String(ACCESSORY))), ("instance", Json.Str(id.copy())), ("tree", t)])) {
+        warn(why)
+    }
+}
+
+fn composer_button(on: bool, code: String) -> Node {
+    let label = if on { "Translating to {name_of(code)}" } else { String("Translate") }
+    return icon_button(String(ICON), label, "menu")
+}
+
+/// Every composer's button, after a setting changed.
+fn refresh_buttons() {
+    let o = options()
+    if let err(why) = call_json("ui.update", object([("point", Json.Str(String(COMPOSER))), ("instance", Json.Str("*")), ("tree", composer_button(o.send_all, o.send).json())])) {
+        warn(why)
+    }
+}
+
+fn main_items(o: Options) -> List<Node> {
+    return [
+        menu_item("Translate what I send", "send_toggle").with("checked", Json.Bool(o.send_all)),
+        menu_item("Send in {name_of(o.send)}", "send_pick"),
+        menu_separator(),
+        menu_item("Translate messages into {name_of(o.receive)}", "read_pick"),
+    ]
+}
+
+/// The languages to pick from, `current` checked, each firing
+/// `<prefix><code>`.
+fn language_items(prefix: str, current: String) -> List<Node> {
+    var codes = List<String>()
+    if not String(COMMON).split(" ").any(|c| c == current) {
+        codes.push(current.copy())
+    }
+    for c in String(COMMON).split(" ") {
+        codes.push(c.copy())
+    }
+    var out = List<Node>()
+    for c in codes {
+        var item = menu_item(name_of(c), "{prefix}{c}")
+        if c == current {
+            item = item.with("checked", Json.Bool(true))
+        }
+        out.push(item)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Translations shown under messages.
+
+fn shown_of(id: String) -> Shown? {
+    let saved = storage_get("tr:{id}") else return none
+    return match Shown.from_json(parse(saved)) {
+        ok(s) => some(s),
+        err(_) => none,
+    }
+}
+
+fn shown_ids() -> List<String> {
+    var out = List<String>()
+    for id in (storage_get(String(SHOWN)) ?? String()).split(" ") {
+        if not id.is_empty() {
+            out.push(id.copy())
+        }
+    }
+    return out
+}
+
+/// Keeps `s` for message `id`, and lets the oldest go past SHOWN_MAX.
+fn keep_shown(id: String, s: Shown) {
+    if let err(why) = storage_set("tr:{id}", s.to_json_text()) {
+        warn(why)
+        return
+    }
+    var ids = shown_ids()
+    ids.retain(|x| x != id)
+    ids.push(id.copy())
+    var first: usize = 0
+    if ids.len() > SHOWN_MAX {
+        first = ids.len() - SHOWN_MAX
+        for i in 0..first {
+            _ = storage_delete("tr:{ids[i]}")
+        }
+    }
+    var left = List<String>()
+    for i in first..ids.len() {
+        left.push(ids[i].copy())
+    }
+    if let err(why) = storage_set(String(SHOWN), left.join(" ")) {
+        warn(why)
+    }
+}
+
+fn hide(id: String) {
+    _ = storage_delete("tr:{id}")
+    var ids = shown_ids()
+    ids.retain(|x| x != id)
+    if let err(why) = storage_set(String(SHOWN), ids.join(" ")) {
+        warn(why)
+    }
+    update_accessory(id, none)
+}
+
+/// A message's text from Cinder's state cache, or none when it doesn't
+/// hold the message.
+fn message_text(channel: String, id: String) -> String? {
+    var args: List<(String, Json)> = [("id", Json.Str(id.copy()))]
+    if not channel.is_empty() {
+        args.push(("channel_id", Json.Str(channel.copy())))
+    }
+    let got = match call_json("state.messages", object(args)) {
+        ok(j) => j,
+        err(why) => {
+            warn(why)
+            return none
+        },
+    }
+    let m = got.get("value") ?? Json.Null
+    if m.is_null() {
+        return none
+    }
+    return some(text_of(m, "content"))
+}
+
+// ---------------------------------------------------------------------------
+// Translating a message on screen: the request runs apart, and its answer
+// comes as the event host.done.
+
+@json
+struct Job {
+    message: String = ""
+    to: String = ""
+    /// The service it was sent to.
+    service: String = ""
+    /// Whether it went piece by piece.
+    parts: bool = false
+    source: String = ""
+}
+
+fn start_job(job: Job, s: Service) ! String {
+    let texts = texts_for(pieces_of(job.source), job.parts)
+    let id = try start_call("network.fetch", try request_of(s, texts, job.to, READ_TIMEOUT_MS))
+    try storage_set("job:{id}", job.to_json_text())
+}
+
+fn translate_message(e: UiEvent) -> i32 {
+    let id = text_of(e.context, "message_id")
+    let source = message_text(text_of(e.context, "channel_id"), id) else return toast_answer("Cinder doesn't have this message's text", "error")
+    if not translatable(pieces_of(source)) {
+        return toast_answer("Nothing to translate", "info")
+    }
+    let o = options()
+    let job = Job { message: id.copy(), to: o.receive.copy(), service: o.service.kind.copy(), parts: marked(source), source: source }
+    if let err(why) = start_job(job, o.service) {
+        return toast_answer("Not translated: {why}", "error")
+    }
+    if drawn() {
+        update_accessory(id, some(waiting_tree()))
+    }
+    return 0
+}
+
+/// What a request's answer does: shows the translation, or starts the
+/// piece by piece request when the markers came back changed.
+fn settle(job: Job, f: Finished) ! String {
+    if not f.error.is_empty() {
+        fail f.error.copy()
+    }
+    let pieces = pieces_of(job.source)
+    let n = texts_for(pieces, job.parts).len()
+    let got = try translated_of(job.service, (f.value.get("status") ?? Json.Null).as_i64() ?? 0, text_of(f.value, "body"), n)
+    let from = ours(got.from)
+    let done = finish(pieces, job.parts, got) else {
+        var s = options().service
+        s.kind = job.service.copy()
+        try start_job(Job { message: job.message.copy(), to: job.to.copy(), service: job.service.copy(), parts: true, source: job.source.copy() }, s)
+        return
+    }
+    if from == job.to {
+        if drawn() {
+            update_accessory(job.message, none)
+        }
+        say("Already in {name_of(job.to)}", "info")
+        return
+    }
+    let shown = Shown { text: done, from: from, to: job.to.copy() }
+    if not drawn() {
+        say("{name_of(shown.from)}: {short(shown.text, TOAST_MAX)}", "info")
+        return
+    }
+    update_accessory(job.message, some(translation_tree(shown)))
+    keep_shown(job.message, shown)
+}
+
+fn on_finished(f: Finished) {
+    let key = "job:{f.id}"
+    let saved = storage_get(key) else return
+    _ = storage_delete(key)
+    let job = match Job.from_json(parse(saved)) {
+        ok(j) => j,
+        err(_) => return,
+    }
+    if let err(why) = settle(job, f) {
+        if drawn() {
+            update_accessory(job.message, none)
+        }
+        say("Not translated: {why}", "error")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What you send.
+
+/// The message's JSON with `content` in place of its text.
+fn with_content(payload: Json, content: String) -> String {
+    var members = LinkedMap<String, Json>()
+    if let Json.Object(given) = payload {
+        members = given.copy()
+    }
+    members.insert("content", Json.Str(content.copy()))
+    return "{Json.Object(members)}"
+}
+
+fn on_outgoing(payload: Json) -> i32 {
+    let o = options()
+    if not o.send_all {
+        return KEEP
+    }
+    let content = text_of(payload, "content")
+    return match translate_now(o.service, content, o.send, SEND_BUDGET_MS) {
+        ok(out) => {
+            if not out.changed or out.from == o.send or out.text == content {
+                KEEP
+            } else {
+                replace(with_content(payload, out.text))
+            }
+        },
+        err(why) => {
+            // The translation is what should go out, so nothing does: Discord
+            // shows the message as failed, with its own retry.
+            say("Not sent: {why}", "error")
+            DROP
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers.
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    // An earlier run's requests and translations: call ids start at 1
+    // again, and what Discord showed is gone.
+    for key in storage_keys() {
+        if key.starts_with("job:") or key.starts_with("tr:") or key == SHOWN {
+            _ = storage_delete(key)
+        }
+    }
+    for point in [MESSAGE_MENU, ACCESSORY, COMPOSER] {
+        if let err(why) = subscribe(String(point)) {
+            warn("not subscribed to {point}: {why}")
+        }
+    }
+    follow(options().send_all)
+    return 0
+}
+
+@export_c("cinder_event")
+fn on_event(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if let f = e.finished() {
+        on_finished(f)
+        return 0
+    }
+    if e.name == "settings.changed" {
+        let key = text_of(e.data(), "key")
+        if key == "send_all" {
+            follow(options().send_all)
+        }
+        if key == "send_all" or key == "send_language" {
+            refresh_buttons()
+        }
+    }
+    return 0
+}
+
+fn on_message_menu(context: Json) -> i32 {
+    let id = text_of(context, "message_id")
+    if storage_get("tr:{id}") != none {
+        return contribute(menu_item("Hide translation", "hide"))
+    }
+    if let source = message_text(text_of(context, "channel_id"), id) {
+        if not translatable(pieces_of(source)) {
+            return KEEP
+        }
+    }
+    return contribute(menu_item("Translate", "translate"))
+}
+
+@export_c("cinder_filter")
+fn on_filter(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    let d = e.data()
+    if e.name == OUTGOING {
+        return on_outgoing(d)
+    }
+    if e.name == ACCESSORY {
+        set_state(DRAWN, 1)
+        let s = shown_of(text_of(d, "message_id")) else return KEEP
+        return contribute(translation_tree(s))
+    }
+    if e.name == MESSAGE_MENU {
+        return on_message_menu(d)
+    }
+    if e.name == COMPOSER {
+        let o = options()
+        return contribute(composer_button(o.send_all, o.send))
+    }
+    return KEEP
+}
+
+fn open_menu(channel: String, items: own List<Node>) -> i32 {
+    if let err(why) = open_composer_menu(channel, items) {
+        return toast_answer(why, "error")
+    }
+    return 0
+}
+
+/// Turns translating what you send on or off, in `code`. The plugin's own
+/// changes don't come back as `settings.changed`, so it follows them here.
+fn set_send(on: bool, code: String) -> i32 {
+    for (key, value) in [("send_language", Json.Str(code.copy())), ("send_all", Json.Bool(on))] {
+        if let err(why) = set_setting(String(key), value) {
+            return toast_answer(why, "error")
+        }
+    }
+    follow(on)
+    refresh_buttons()
+    let line = if on { "Sending in {name_of(code)}" } else { String("Sending as written") }
+    return answer_ui([("render", composer_button(on, code).json()), ("toast", toast_json(line, "success"))])
+}
+
+fn on_click(e: UiEvent) -> i32 {
+    let h = e.handler.copy()
+    if h == "translate" {
+        return translate_message(e)
+    }
+    if h == "hide" {
+        hide(text_of(e.context, "message_id"))
+        return 0
+    }
+    let channel = text_of(e.context, "channel_id")
+    let o = options()
+    if h == "menu" {
+        return open_menu(channel, main_items(o))
+    }
+    if h == "send_pick" {
+        return open_menu(channel, language_items("send:", o.send))
+    }
+    if h == "read_pick" {
+        return open_menu(channel, language_items("read:", o.receive))
+    }
+    if h == "send_toggle" {
+        return set_send(e.value.as_bool() ?? not o.send_all, o.send)
+    }
+    let code = h[5..].copy()
+    if not known(code) {
+        return 0
+    }
+    if h.starts_with("send:") {
+        return set_send(true, code)
+    }
+    if h.starts_with("read:") {
+        if let err(why) = set_setting("receive_language", Json.Str(code.copy())) {
+            return toast_answer(why, "error")
+        }
+        return toast_answer("Translating messages into {name_of(code)}", "success")
+    }
+    return 0
+}
+
+@export_c("cinder_ui")
+fn on_ui(handler_len: i32, json_len: i32) -> i32 {
+    return on_click(ui_event(handler_len, json_len))
+}
+
+// ---------------------------------------------------------------------------
+// Tests of what doesn't need the host (tests/translator_e2e.calx runs the
+// rest in it).
+
+fn kept_texts(t: String) -> List<String> {
+    var out = List<String>()
+    for p in pieces_of(t) {
+        if p.kept {
+            out.push(p.text.copy())
+        }
+    }
+    return out
+}
+
+@test
+fn discord_markup_stays() {
+    let t = "hi <@20> and <@&5>, see https://example.com/a?b=c. `x = 1` in <#100> :wave: <:cat:123> <a:dog:456> <t:1700000000:R> </ping run:789> @everyone"
+    assert(kept_texts(t) == ["<@20>", "<@&5>", "https://example.com/a?b=c", "`x = 1`", "<#100>", ":wave:", "<:cat:123>", "<a:dog:456>", "<t:1700000000:R>", "</ping run:789>", "@everyone"])
+    let m = masked(pieces_of(t))
+    assert(m == "hi ⟦0⟧ and ⟦1⟧, see ⟦2⟧. ⟦3⟧ in ⟦4⟧ ⟦5⟧ ⟦6⟧ ⟦7⟧ ⟦8⟧ ⟦9⟧ ⟦10⟧")
+    // A code block, whatever it holds, and text that only looks like markup.
+    assert(kept_texts("look:\n```\n<@1> https://x.io\n```\ndone") == ["```\n<@1> https://x.io\n```"])
+    assert(kept_texts("a < b > c, 1 <3, at 10:30 and an open ``` block") == [])
+    assert(kept_texts("use ``a`b`` here, not ` this") == ["``a`b``"])
+    assert(kept_texts("ok :+1: <https://example.com>") == [":+1:", "<https://example.com>"])
+    // Nothing left with letters: nothing to translate.
+    assert(not translatable(pieces_of("<@20> https://example.com :wave: 👍")))
+    assert(translatable(pieces_of("<@20> hei")) and translatable(pieces_of("日本語")))
+}
+
+@test
+fn markers_come_back() {
+    let pieces = pieces_of("hello <@20>, see https://example.com")
+    assert(restore("hei ⟦0⟧, se ⟦1⟧", pieces) == some(String("hei <@20>, se https://example.com")))
+    // Order can change, and spaces inside a marker don't matter.
+    assert(restore("se ⟦ 1 ⟧ hei ⟦0 ⟧", pieces) == some(String("se https://example.com hei <@20>")))
+    // A marker lost, repeated, broken or made up isn't a translation.
+    assert(restore("hei ⟦0⟧", pieces) == none)
+    assert(restore("hei ⟦0⟧ ⟦0⟧ ⟦1⟧", pieces) == none)
+    assert(restore("hei ⟦0⟧ [1⟧", pieces) == none)
+    assert(restore("hei ⟦0⟧ ⟦1⟧ ⟦2⟧", pieces) == none)
+    assert(restore("hei ⟦x⟧ ⟦1⟧", pieces) == none)
+    // Without markers the text is the translation.
+    assert(restore("hei", pieces_of("hello")) == some(String("hei")))
+    // Piece by piece: each piece keeps its spaces.
+    let ps = pieces_of(" hello <@20>, how are you? :wave:\n")
+    assert(texts_for(ps, true) == ["hello", ", how are you?"])
+    assert(assemble(ps, ["hei", ", hvordan går det?"]) == " hei <@20>, hvordan går det? :wave:\n")
+    assert(marked("a ⟦0⟧") and not marked("a [0]"))
+}
+
+@test
+fn requests_for_each_service() ! String {
+    let google = Service { kind: String(GOOGLE), deepl_key: String(), libre_url: String(), libre_key: String() }
+    let g = try request_of(google, ["hei på deg", "a&b+c"], "nb", 5000)
+    assert(text_of(g, "url") == "https://translate.googleapis.com/translate_a/t?client=gtx&sl=auto&tl=no&dj=1" and text_of(g, "method") == "POST")
+    assert(text_of(g, "body") == "q=hei+p%C3%A5+deg&q=a%26b%2Bc" and (g.get("timeout_ms") ?? Json.Null).as_i64() == some(5000))
+    let free = Service { kind: String(DEEPL), deepl_key: String(" abc:fx "), libre_url: String(), libre_key: String() }
+    let d = try request_of(free, ["hi"], "zh-CN", 100)
+    assert(text_of(d, "url") == "https://api-free.deepl.com/v2/translate" and text_of(d.get("headers") ?? Json.Null, "Authorization") == "DeepL-Auth-Key abc:fx")
+    assert(text_of(d, "body") == #"{"text":["hi"],"target_lang":"ZH-HANS","preserve_formatting":true}"#)
+    let pro = Service { kind: String(DEEPL), deepl_key: String("abc"), libre_url: String(), libre_key: String() }
+    assert(text_of(try request_of(pro, ["hi"], "en", 100), "url") == "https://api.deepl.com/v2/translate")
+    let none_set = Service { kind: String(DEEPL), deepl_key: String(""), libre_url: String(), libre_key: String() }
+    if let ok(_) = request_of(none_set, ["hi"], "en", 100) {
+        panic("DeepL needs a key")
+    }
+    let libre = Service { kind: String(LIBRE), deepl_key: String(), libre_url: String("http://127.0.0.1:5000/"), libre_key: String("k") }
+    let l = try request_of(libre, ["hi"], "zh-TW", 100)
+    assert(text_of(l, "url") == "http://127.0.0.1:5000/translate")
+    assert(text_of(l, "body") == #"{"q":["hi"],"source":"auto","target":"zh-Hant","format":"text","api_key":"k"}"#)
+    let bad = Service { kind: String(LIBRE), deepl_key: String(), libre_url: String("ftp://x"), libre_key: String() }
+    if let ok(_) = request_of(bad, ["hi"], "en", 100) {
+        panic("only http and https")
+    }
+}
+
+@test
+fn answers_for_each_service() ! String {
+    let g = try translated_of(String(GOOGLE), 200, #"[["hei ⟦0⟧","en"],["god morgen","en"]]"#, 2)
+    assert(g.texts == ["hei ⟦0⟧", "god morgen"] and g.from == "en")
+    let d = try translated_of(String(DEEPL), 200, #"{"translations":[{"detected_source_language":"NB","text":"hello"}]}"#, 1)
+    assert(d.texts == ["hello"] and ours(d.from) == "nb")
+    let l = try translated_of(String(LIBRE), 200, #"{"translatedText":["a","b"],"detectedLanguage":[{"confidence":90,"language":"de"}]}"#, 2)
+    assert(l.texts == ["a", "b"] and l.from == "de")
+    let one = try translated_of(String(LIBRE), 200, #"{"translatedText":"a","detectedLanguage":{"confidence":90,"language":"fr"}}"#, 1)
+    assert(one.texts == ["a"] and one.from == "fr")
+    // A count that doesn't match, and refusals, are errors.
+    for (kind, status, body, want) in [
+        (GOOGLE, i64(200), #"[["a","en"]]"#, "Google Translate gave an answer Translator can't read"),
+        (DEEPL, 403, "", "DeepL refused the key"),
+        (DEEPL, 456, "", "DeepL's quota for this month is used up"),
+        (DEEPL, 400, #"{"message":"Value for 'target_lang' not supported."}"#, "DeepL: Value for 'target_lang' not supported."),
+        (GOOGLE, 429, "", "Google Translate is limiting requests, try again in a minute"),
+        (LIBRE, 400, #"{"error":"Invalid API key"}"#, "LibreTranslate: Invalid API key"),
+        (LIBRE, 502, "bad gateway", "LibreTranslate answered 502"),
+    ] {
+        match translated_of(String(kind), status, String(body), 2) {
+            ok(_) => panic("{kind} {status} isn't a translation"),
+            err(why) => assert(why == want),
+        }
+    }
+}
+
+@test
+fn codes_and_names() {
+    assert(google_code("nb") == "no" and google_code("zh-TW") == "zh-TW")
+    assert(deepl_code("en") == "EN-US" and deepl_code("pt") == "PT-BR" and deepl_code("nb") == "NB" and deepl_code("zh-TW") == "ZH-HANT")
+    assert(libre_code("zh-CN") == "zh-Hans" and libre_code("de") == "de")
+    assert(ours("NO") == "nb" and ours("EN-US") == "en" and ours("zh-Hans") == "zh-CN" and ours("ZH") == "zh-CN" and ours("iw") == "he" and ours("pt-BR") == "pt")
+    assert(name_of("NB") == "Norwegian" and name_of("zh-CN") == "Chinese (Simplified)" and name_of("tl") == "TL")
+    assert(languages().len() == 40 and known("zh-TW") and not known("xx"))
+    for c in String(COMMON).split(" ") {
+        assert(known(c.copy()))
+    }
+    assert(form_encode("æ ø-å_.~*") == "%C3%A6+%C3%B8-%C3%A5_.%7E*")
+}
+
+@test
+fn settings_and_menus() {
+    let o = options_of(Json.Null)
+    assert(o.receive == "en" and not o.send_all and o.send == "en" and o.service.kind == GOOGLE and o.service.libre_url == "https://libretranslate.com")
+    let set = options_of(parse(#"{"receive_language":"nb","send_all":true,"send_language":"xx","service":"deepl","deepl_key":"k"}"#))
+    assert(set.receive == "nb" and set.send_all and set.send == "en" and set.service.kind == DEEPL and set.service.deepl_key == "k")
+    let main = "{Json.Array(main_items(set).map(|n| n.json()))}"
+    assert(main == #"[{"type":"menu_item","label":"Translate what I send","on_click":"send_toggle","checked":true},{"type":"menu_item","label":"Send in English","on_click":"send_pick"},{"type":"menu_separator"},{"type":"menu_item","label":"Translate messages into Norwegian","on_click":"read_pick"}]"#)
+    let langs = language_items("send:", String("fi"))
+    assert(langs.len() == 13 and "{langs[0].json()}" == #"{"type":"menu_item","label":"Finnish","on_click":"send:fi","checked":true}"#)
+    assert("{language_items("read:", String("nb"))[1].json()}" == #"{"type":"menu_item","label":"Norwegian","on_click":"read:nb","checked":true}"#)
+    assert("{composer_button(true, String("nb")).json()}" == #"{"type":"icon_button","icon":"Translate","label":"Translating to Norwegian","on_click":"menu"}"#)
+    let shown = "{translation_tree(Shown { text: String("hello"), from: String("nb"), to: String("en") }).json()}"
+    assert(shown.contains(#""text":"hello","markdown":true"#) and shown.contains("Translated from Norwegian") and shown.contains(#""on_click":"hide""#))
+    let payload = parse(#"{"channel_id":"1","content":"hei","message":{"content":"hei","nonce":"7"}}"#)
+    assert(with_content(payload, String("hi")) == #"{"channel_id":"1","content":"hi","message":{"content":"hei","nonce":"7"}}"#)
+    assert(short("héllo", 2) == "hé..." and short("hi", 2) == "hi")
+}

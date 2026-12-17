@@ -1,0 +1,99 @@
+name = "message_logger"
+title = "Message Logger"
+version = "2.0.0"
+authors = ["Cinder"]
+description = "Keeps deleted messages on screen, every earlier version of edited ones and their attachments, with a log you can search. Saved on this computer only."
+abi = 3
+memory = 512
+permissions = ["gateway.intercept", "messages.read", "state.read", "ui.mount", "ui.toast", "nav.open", "files.save", "media.fetch"]
+points = ["gateway.receive.MESSAGE_DELETE", "gateway.receive.MESSAGE_DELETE_BULK", "state.message", "ui.message_accessory", "menu.message", "menu.channel", "menu.server", "menu.user", "ui.settings"]
+
+[[settings]]
+type = "section"
+label = "Logging"
+
+[[settings]]
+key = "deleted"
+type = "switch"
+label = "Keep deleted messages"
+default = true
+
+[[settings]]
+key = "edits"
+type = "switch"
+label = "Keep edit history"
+default = true
+
+[[settings]]
+key = "ghost_pings"
+type = "switch"
+label = "Tell me about ghost pings"
+default = true
+
+[[settings]]
+key = "ignore_bots"
+type = "switch"
+label = "Ignore bots"
+default = true
+
+[[settings]]
+key = "ignore_self"
+type = "switch"
+label = "Ignore your own messages"
+default = false
+
+[[settings]]
+key = "ignore_users"
+type = "list"
+label = "Ignored users"
+placeholder = "User ID"
+max_items = 1000
+
+[[settings]]
+key = "ignore_channels"
+type = "list"
+label = "Ignored channels"
+placeholder = "Channel ID"
+max_items = 1000
+
+[[settings]]
+key = "ignore_servers"
+type = "list"
+label = "Ignored servers"
+placeholder = "Server ID"
+max_items = 1000
+
+[[settings]]
+type = "section"
+label = "Storage"
+
+[[settings]]
+key = "limit"
+type = "number"
+label = "Log size (MiB)"
+min = 4
+max = 128
+step = 4
+default = 32
+
+[[settings]]
+key = "keep"
+type = "select"
+label = "Keep messages for"
+options = [{ value = "0", label = "Forever" }, { value = "1", label = "1 day" }, { value = "7", label = "7 days" }, { value = "30", label = "30 days" }, { value = "90", label = "90 days" }, { value = "365", label = "1 year" }]
+default = "0"
+
+[[settings]]
+key = "attachments"
+type = "switch"
+label = "Save attachments of deleted messages"
+default = true
+
+[[settings]]
+key = "attachments_limit"
+type = "number"
+label = "Attachments size (MiB)"
+min = 64
+max = 4096
+step = 64
+default = 512

@@ -1,0 +1,774 @@
+module native.experiments_live
+
+// Phoenix's side of the Experiments page (docs/internals/experiments.md):
+// the experiments Phoenix knows, read from its memory at the plan's
+// addresses; what Discord assigned, from Phoenix's cache; the overrides;
+// and changing them through Phoenix's own developer-override op, on the
+// main thread only. The page (native/experiments_page.calx) and the bus's
+// experiments.* capabilities go through here.
+//
+// Account safety: the op reports a set override to Discord's analytics
+// ("client_override"). That call is patched out at start, and overrides
+// stay off when it can't be.
+
+import native.bus
+import native.bus.{Call, Reply}
+import native.discord.{Text}
+import native.dispatch.{CALL, MainJob, MainPoster}
+import native.experiments.{Change, Experiment, Known, Override, Server, build, changed_json, decode_overrides, legacy_description, legacy_is_server, list_json, parse_assigned, parse_overrides, parse_server, read_set, with_overrides}
+import native.hook.{Statics, peek, read_mem, write_bytes}
+import native.settings_model.{restart_tool}
+import native.video.{phoenix_data_dir}
+import std.env.{variable}
+import std.fs.{append_text, exists, list, metadata, read_text}
+import std.json.{parse}
+import std.process.{Command, Stdio, attach}
+import std.sqlite.{Database, Value}
+import std.thread.{Task, sleep}
+import std.time.{Timestamp}
+import std.toml.{Toml}
+
+@link("cinder_experiments")
+extern "C" {
+    fn cinder_experiments_take() -> u64
+    fn cinder_experiments_try_take() -> u64
+    fn cinder_experiments_give(at: u64)
+    fn cinder_experiments_started() -> i32
+    fn cinder_experiments_take_client(inner: u64)
+    fn cinder_experiments_client() -> u64
+    fn cinder_experiments_ptr(at: u64) -> *u8
+}
+
+// Addresses go to libc as integers.
+extern "C" {
+    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
+    fn getpid() -> i32
+}
+
+const PROT_READ: i32 = 1
+const PROT_WRITE: i32 = 2
+const PROT_EXEC: i32 = 4
+const PAGE: u64 = 4096
+/// A 5-byte nop, in place of the analytics call.
+const NOP5: [u8; 5] = [0x0f, 0x1f, 0x44, 0x00, 0x00]
+/// The pref Phoenix keeps the overrides in.
+const PREF: str = "libdiscord.experiment_overrides"
+/// How long the list read from Phoenix's cache is used before it's read again.
+const LIST_MS: i64 = 60000
+/// How long a plugin's `experiments.set` waits for the main thread.
+const SET_WAIT_NS: u64 = 3000000000
+/// How long Restart Discord waits for Phoenix to save the overrides.
+const SAVE_WAIT_MS: u64 = 3000
+/// How many experiments the page lists at first, and how many more each
+/// Show more adds.
+pub const PAGE_ROWS: usize = 100
+/// The static memory the page's texts may take, which is never freed. Each
+/// experiment's texts are made once.
+const TEXT_BYTES: u64 = 4 << 20
+
+/// A change a plugin asked for, for the main thread to make.
+struct Ask {
+    name: String
+    change: Change
+    reply: Sender<String>
+}
+
+/// The page's filters, as the page sets them.
+pub struct View {
+    pub query: String
+    /// 0 All, 1 On, 2 Overridden.
+    pub show: u8
+    /// 0 users and servers, 1 users, 2 servers.
+    pub kinds: u8
+    /// The hashes of the experiments shown open.
+    pub open: List<u32>
+    /// How many experiments the page lists before its Show more row.
+    pub limit: usize
+}
+
+/// Everything the experiments page needs while Discord runs, in the cell
+/// native/experiments_rt.c keeps. Whoever holds it owns it.
+pub struct Live {
+    pub log: String
+    /// Phoenix's settings wrapper of the developer-override op, or 0 when
+    /// overrides are off.
+    set_override: u64
+    /// Why overrides are off, or "".
+    pub off_reason: String
+    known: List<Known>
+    data: String
+    /// The overrides Discord started with, and Cinder's changes since.
+    overrides: List<Override>
+    /// Experiments whose override changed since Discord started.
+    pub changed: List<String>
+    /// The list as last read from Phoenix's cache, with `overrides` in it.
+    pub list: List<Experiment>
+    read_at: i64
+    asks: List<Ask>
+    pub poster: MainPoster?
+    /// The settings host to redraw after a change, or 0.
+    pub entity: u64
+    pub view: View
+    /// Whether Restart Discord was pressed.
+    pub restarting: bool
+    /// Set while a thread reads the list again.
+    pub loading: bool
+    /// Why the last change from the page failed, or "".
+    pub error: String
+    /// The page's texts.
+    pub words: Words
+}
+
+impl Live {
+    /// Whether the list is missing or older than a minute.
+    pub fn stale(self) -> bool {
+        return self.list.is_empty() or now_ms() - self.read_at >= LIST_MS
+    }
+}
+
+/// Texts in static memory, made once each, since Discord keeps pointers to
+/// what it is given.
+pub struct Words {
+    statics: Statics
+    texts: Map<String, Text>
+    full: bool
+}
+
+impl Words {
+    pub fn new(bytes: u64) -> Words ! String {
+        return Words { statics: try Statics.new(bytes), texts: Map(), full: false }
+    }
+
+    /// `s` in static memory; empty once the memory is used up.
+    pub fn text(mut self, s: String) -> Text {
+        if let t = self.texts.get(s) {
+            return t
+        }
+        let bytes = s.to_bytes()
+        match self.statics.put(bytes.copy()) {
+            ok(ptr) => {
+                let t = Text { ptr: ptr, len: u64(bytes.len()) }
+                self.texts.insert(s.copy(), t)
+                return t
+            },
+            err(_) => {
+                self.full = true
+                return Text { ptr: self.statics.start, len: 0 }
+            },
+        }
+    }
+
+    /// Whether a text didn't fit.
+    pub fn is_full(self) -> bool {
+        return self.full
+    }
+}
+
+fn note(log: String, text: String) {
+    if let err(_) = append_text(log, "{text}\n") {
+        return
+    }
+}
+
+fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+/// The state, held until `put_back`. None when another thread holds it
+/// and `wait` is false, or before start.
+pub fn hold(wait: bool) -> Box<Live>? {
+    let at = unsafe { if wait { cinder_experiments_take() } else { cinder_experiments_try_take() } }
+    if at == 0 {
+        return none
+    }
+    return some(unsafe { cinder_experiments_ptr(at).cast<Live>().to_box() })
+}
+
+/// The state for the main thread, which never waits long: a worker holds
+/// it only to copy in or out of it. None after about 10 ms, so a state lost
+/// to a panic never stops Discord.
+pub fn hold_main() -> Box<Live>? {
+    if unsafe { cinder_experiments_started() } == 0 {
+        return none
+    }
+    for _ in 0..200 {
+        if let b = hold(false) {
+            return some(b)
+        }
+        unsafe { sleep(50000) }
+    }
+    return none
+}
+
+pub fn put_back(b: own Box<Live>) {
+    unsafe {
+        let p = b.into_ptr()
+        cinder_experiments_give(u64(p.addr()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Start-up
+
+fn word(t: Toml, key: str) -> u64 {
+    let v = t.get(key) else return 0
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+fn words(t: Toml, key: str) -> List<u64> {
+    var out: List<u64> = []
+    let v = t.get(key) else return out
+    for i in 0..v.len() {
+        if let n = (v.at(i) ?? Toml.Int(0)).as_i64() {
+            out.push(u64.wrap(n))
+        }
+    }
+    return out
+}
+
+/// A `&str` in memory: its pointer and length at `slot`.
+fn str_at(slot: u64) -> String {
+    let p = peek(slot)
+    let n = peek(slot + 8)
+    if p == 0 or n == 0 or n > 4096 {
+        return String()
+    }
+    return String.from_utf8(read_mem(p, usize.wrap(n))) ?? String()
+}
+
+/// Phoenix's definitions, at the addresses the plan found them in its image.
+fn read_known(t: Toml, base: u64) -> List<Known> {
+    var out: List<Known> = []
+    // Legacy: id, title, (label, id) treatments 0x18 apart, flags at 0x50.
+    for at in words(t, "legacy") {
+        let a = base + at
+        let name = str_at(a)
+        if name.is_empty() {
+            continue
+        }
+        let title = str_at(a + 0x10)
+        var ts: List<(i64, String)> = []
+        let tp = peek(a + 0x20)
+        let tn = peek(a + 0x28)
+        if tn < 64 {
+            for i in 0..tn {
+                ts.push((i64.wrap(peek(tp + i * 0x18 + 0x10)), str_at(tp + i * 0x18)))
+            }
+        }
+        out.push(Known { name: name, title: title.copy(), description: legacy_description(title, ts.copy()), legacy: true, server: legacy_is_server(peek(a + 0x50)), treatments: ts })
+    }
+    // Apex: name, then a slice of variant ids.
+    for at in words(t, "apex") {
+        let a = base + at
+        let name = str_at(a)
+        if name.is_empty() {
+            continue
+        }
+        var ts: List<(i64, String)> = []
+        let vp = peek(a + 0x10)
+        let vn = peek(a + 0x18)
+        if vn < 64 {
+            for i in 0..vn {
+                ts.push((i64.wrap(peek(vp + i * 8)), String()))
+            }
+        }
+        out.push(Known { name: name, title: String(), description: String(), legacy: false, server: false, treatments: ts })
+    }
+    return out
+}
+
+/// Replaces the op's analytics call with a nop, after checking it is the
+/// call the plan found. Overrides stay off when this fails.
+fn unhook_analytics(t: Toml, base: u64) ! String {
+    let at = word(t, "analytics_call")
+    let target = word(t, "analytics")
+    if at == 0 or target == 0 {
+        fail "the plan has no analytics call to patch out"
+    }
+    let site = base + at
+    let code = read_mem(site, 5)
+    if code == NOP5.to_list() {
+        return
+    }
+    if code[0] != 0xE8 {
+        fail "the override's analytics call isn't where the plan says"
+    }
+    let rel = u64(code[1]) | (u64(code[2]) << 8) | (u64(code[3]) << 16) | (u64(code[4]) << 24)
+    let rel64 = if (code[4] & 0x80) != 0 { rel | 0xFFFFFFFF00000000 } else { rel }
+    if site + 5 + rel64 != base + target {
+        fail "the override's analytics call goes somewhere else"
+    }
+    let page = site & ~(PAGE - 1)
+    let span = usize.wrap(((site + 5 + PAGE - 1) & ~(PAGE - 1)) - page)
+    unsafe {
+        if mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+            fail "cannot unprotect the analytics call"
+        }
+        write_bytes(site, NOP5.to_list())
+        if mprotect(page, span, PROT_READ | PROT_EXEC) != 0 {
+            fail "cannot protect the analytics call again"
+        }
+    }
+    if read_mem(site, 5) != NOP5.to_list() {
+        fail "the analytics call didn't change"
+    }
+}
+
+/// Reads the plan's `[experiments]` table and keeps the state: Phoenix's
+/// definitions, and the overrides Discord starts with. Overrides can be
+/// changed only once the analytics call is patched out. Gives why
+/// overrides are off, if they are.
+pub fn experiments_plan(plan: Toml, base: u64, log: String) ! String {
+    let t = plan.get("experiments") else fail "experiments: not located in this Discord build"
+    let known = read_known(t, base)
+    var set: u64 = 0
+    var reason = String()
+    if word(t, "set_override") == 0 {
+        reason = String("the override op wasn't located")
+    } else {
+        match unhook_analytics(t, base) {
+            ok => set = base + word(t, "set_override"),
+            err(e) => reason = e,
+        }
+    }
+    let page_words = match Words.new(TEXT_BYTES) {
+        ok(w) => w,
+        err(e) => fail "experiments: {e}",
+    }
+    let data = phoenix_data_dir()
+    let overrides = disk_overrides(data.copy()) ?? List<Override>()
+    let live = Live {
+        log: log.copy(),
+        set_override: set,
+        off_reason: reason.copy(),
+        known: known,
+        data: data,
+        overrides: overrides,
+        changed: [],
+        list: [],
+        read_at: 0,
+        asks: [],
+        poster: none,
+        entity: 0,
+        view: View { query: String(), show: 0, kinds: 0, open: [], limit: PAGE_ROWS },
+        restarting: false,
+        loading: false,
+        error: String(),
+        words: page_words,
+    }
+    note(log.copy(), "experiments: {live.known.len()} definitions, {live.overrides.len()} overrides at start")
+    unsafe {
+        let p = Box(live).into_ptr()
+        cinder_experiments_give(u64(p.addr()))
+    }
+    if not reason.is_empty() {
+        fail "experiments: overrides are off, {reason}"
+    }
+}
+
+/// The pre hook on the function Phoenix calls after its experiments change,
+/// with its client as the first argument (`&Arc<Inner>`).
+pub fn experiments_client(rdi: u64) {
+    if rdi != 0 and (rdi & 7) == 0 {
+        unsafe { cinder_experiments_take_client(peek(rdi)) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading Phoenix's files
+
+fn text_of(v: Value) -> String {
+    if let t = v.as_text() {
+        return t
+    }
+    if let b = v.as_blob() {
+        return String.from_utf8(b) ?? String()
+    }
+    return String()
+}
+
+/// The cache of the account in use: the one Discord wrote last.
+fn newest_cache(data: String) -> String? {
+    let ids = match list("{data}/store") {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    var best: String? = none
+    var when: i64 = 0
+    for id in ids {
+        let p = "{data}/store/{id}/cache.sqlite"
+        let m = match metadata(p.copy()) {
+            ok(v) => v,
+            err(_) => continue,
+        }
+        var t = m.modified.unix_ms
+        if let ok(w) = metadata("{p}-wal") {
+            if w.modified.unix_ms > t {
+                t = w.modified.unix_ms
+            }
+        }
+        if best == none or t > when {
+            best = some(p)
+            when = t
+        }
+    }
+    return best
+}
+
+/// A pref's value as Phoenix stores it: JSON text inside a JSON string,
+/// once or twice over.
+fn unwrap_pref(text: String) -> String {
+    var s = text.trim().copy()
+    for _ in 0..3 {
+        if not s.starts_with("\"") {
+            break
+        }
+        let inner = match parse(s.copy()) {
+            ok(v) => v.as_str() ?? String(),
+            err(_) => return s,
+        }
+        s = inner
+    }
+    return s
+}
+
+/// The overrides Phoenix saved, or none when no store has the pref. Where
+/// Phoenix keeps it isn't known yet: the device prefs or the account's
+/// cache, so both are read.
+fn disk_overrides(data: String) -> List<Override>? {
+    if let ok(got) = read_text("{data}/device_prefs.json") {
+        let text = got ?? String()
+        if let ok(j) = parse(text) {
+            if let v = j.get(String(PREF)) {
+                let s = unwrap_pref(v.as_str() ?? String())
+                return some(parse_overrides(decode_overrides(s) ?? String()))
+            }
+        }
+    }
+    let path = newest_cache(data) else return none
+    let db = match Database.open_read(path) {
+        ok(d) => d,
+        err(_) => return none,
+    }
+    let rows = match db.query(String("select v from prefs where k = ?"), [Value.Text(String(PREF))]) {
+        ok(r) => r,
+        err(_) => return none,
+    }
+    for r in rows {
+        let s = unwrap_pref(text_of(r[0].copy()))
+        return some(parse_overrides(decode_overrides(s) ?? String()))
+    }
+    return none
+}
+
+/// Each server's id, name, features and member count, built by SQLite so
+/// the rest of a server's record (roles, emojis) isn't read.
+const SERVERS_SQL: str = "select json_object('properties', json_object('id', json_extract(t, '$.properties.id'), 'name', json_extract(t, '$.properties.name'), 'features', json(coalesce(json_extract(t, '$.properties.features'), '[]'))), 'member_count', json_extract(t, '$.member_count')) from (select cast(v as text) as t from guilds)"
+
+/// Every experiment, from Phoenix's cache and definitions, with `overrides`.
+fn read_list(known: List<Known>, data: String, overrides: List<Override>) -> List<Experiment> ! String {
+    let path = newest_cache(data) else fail "Discord's cache isn't there yet"
+    let db = match Database.open_read(path) {
+        ok(d) => d,
+        err(e) => fail "cannot open Discord's cache: {e}",
+    }
+    var text = String()
+    match db.query(String("select v from meta where k = 'experiments'"), []) {
+        ok(rows) => {
+            for r in rows {
+                text = text_of(r[0].copy())
+            }
+        },
+        err(e) => fail "cannot read Discord's experiments: {e}",
+    }
+    var servers: List<Server> = []
+    match db.query(String(SERVERS_SQL), []) {
+        ok(rows) => {
+            for r in rows {
+                if let s = parse_server(text_of(r[0].copy())) {
+                    servers.push(s)
+                }
+            }
+        },
+        err(e) => fail "cannot read your servers: {e}",
+    }
+    return build(known, parse_assigned(text), servers, overrides)
+}
+
+/// Reads the list again when it's older than a minute, or when `now`.
+/// Call it while not holding the state; it takes it to store the list.
+pub fn refresh_list(now: bool) ! String {
+    let b = hold(true) else fail "experiments aren't running"
+    let s = b
+    if not now and not s.value.list.is_empty() and now_ms() - s.value.read_at < LIST_MS {
+        put_back(s)
+        return
+    }
+    let known = s.value.known.copy()
+    let data = s.value.data.copy()
+    put_back(s)
+    // Read without holding the state, so a frame doesn't wait on SQLite.
+    let fresh = try read_list(known, data, [])
+    let b2 = hold(true) else fail "experiments aren't running"
+    var s2 = b2
+    s2.value.list = with_overrides(fresh, s2.value.overrides.copy())
+    s2.value.read_at = now_ms()
+    put_back(s2)
+}
+
+// ---------------------------------------------------------------------------
+// Changing overrides, on the main thread
+
+/// Holds `name` at a treatment, or clears its override, through Phoenix's
+/// op. Main thread only. Gives the override the experiment has after.
+pub fn apply(s: mut Live, name: String, change: Change) -> i64? ! String {
+    if s.set_override == 0 {
+        fail "overrides are off: {s.off_reason}"
+    }
+    if name.is_empty() {
+        fail "Discord gave this experiment no name, so it can't be overridden"
+    }
+    let client = unsafe { cinder_experiments_client() }
+    if client == 0 {
+        fail "Discord hasn't loaded its experiments yet"
+    }
+    let (tag, variant): (u32, u32) = match change {
+        Change.Set(v) => (1, u32.wrap(v)),
+        Change.Clear => (0, 0),
+    }
+    let bytes = name.to_bytes()
+    unsafe {
+        let f = cinder_experiments_ptr(s.set_override).to_fn<extern "C" fn(u64, u64, u64, u32, u32)>()
+        f(client, u64(bytes.as_ptr().addr()), u64(bytes.len()), tag, variant)
+    }
+    var kept: List<Override> = []
+    for o in s.overrides {
+        if o.name != name {
+            kept.push(o.copy())
+        }
+    }
+    var now: i64? = none
+    if let Change.Set(v) = change {
+        kept.push(Override { name: name.copy(), variant: v })
+        now = some(v)
+    }
+    s.overrides = kept
+    s.list = with_overrides(s.list.copy(), s.overrides.copy())
+    if not s.changed.contains(name) {
+        s.changed.push(name.copy())
+    }
+    note(s.log.copy(), if let v = now { "experiments: {name} held at {v}" } else { "experiments: {name} back to what Discord assigned" })
+    return now
+}
+
+/// Tells plugins an override changed.
+pub fn tell_changed(name: String, now: i64?) {
+    if bus.wants(String("experiments.changed")) {
+        bus.emit(String("experiments.changed"), changed_json(name, now))
+    }
+}
+
+/// Keeps a poster for the main thread, from a handler GPUI gave the App to,
+/// and the settings host to redraw.
+pub fn keep_poster(p: own MainPoster?, entity: u64) {
+    let b = hold(false) else return
+    var s = b
+    if p != none {
+        s.value.poster = p
+    }
+    if entity != 0 {
+        s.value.entity = entity
+    }
+    put_back(s)
+}
+
+/// The poster the app area made at start, so `experiments.set` works before
+/// the Experiments page has been opened. One the page gave is kept.
+pub fn keep_start_poster(p: own MainPoster?) {
+    let b = hold_main() else return
+    var s = b
+    if s.value.poster == none {
+        s.value.poster = p
+    }
+    put_back(s)
+}
+
+/// The main thread's job (native/dispatch.calx's `CALL`, with the App's
+/// cell held): makes the changes plugins asked for.
+@export_c("cinder_experiments_run", on_panic: 0)
+fn run_asks(app: u64) -> u64 {
+    _ = app
+    let b = hold_main() else return 0
+    var s = b
+    var told: List<(String, i64?)> = []
+    let asks = s.value.asks.copy()
+    s.value.asks = []
+    for a in asks {
+        var reply = a.reply.copy()
+        match apply(mut s.value, a.name.copy(), a.change) {
+            ok(now) => {
+                told.push((a.name.copy(), now))
+                reply.send(String())
+            },
+            err(e) => reply.send(if e.is_empty() { String("failed") } else { e }),
+        }
+    }
+    let entity = s.value.entity
+    let poster = s.value.poster.copy()
+    put_back(s)
+    for t in told {
+        tell_changed(t.0.copy(), t.1)
+    }
+    if let p = poster {
+        if entity != 0 and not told.is_empty() {
+            var pp = p
+            _ = pp.refresh(entity)
+        }
+    }
+    return 0
+}
+
+fn run_address() -> u64 {
+    let f: extern "C" fn(u64) -> u64 = run_asks
+    return unsafe { u64(f.addr()) }
+}
+
+// ---------------------------------------------------------------------------
+// Restart Discord
+
+/// Starts Discord again once this one has quit, then asks this one to quit,
+/// after Phoenix has saved the overrides. Discord starts again with the
+/// installed Cinder (`{data}/current/cinder`), which is the newest one after
+/// an update. Linux and macOS.
+pub fn restart(s: mut Live) ! String {
+    if s.restarting {
+        return
+    }
+    let tool = restart_tool(variable("CINDER_TOOL") ?? String()) ?? String()
+    if tool.is_empty() or not exists(tool.copy()) {
+        fail "Close Discord and open it again to apply them."
+    }
+    s.restarting = true
+    let want = s.overrides.copy()
+    _ = unsafe { Thread.spawn(Restarter { tool: tool, data: s.data.copy(), want: want, log: s.log.copy() }) }
+}
+
+struct Restarter {
+    tool: String
+    data: String
+    want: List<Override>
+    log: String
+}
+
+fn same(a: List<Override>, b: List<Override>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for x in a {
+        if not b.any(|y| y.name == x.name and y.variant == x.variant) {
+            return false
+        }
+    }
+    return true
+}
+
+impl Task for Restarter {
+    fn run(own self) {
+        // Phoenix saves prefs as they change; wait for it to have them.
+        var waited: u64 = 0
+        while waited < SAVE_WAIT_MS {
+            if same(disk_overrides(self.data.copy()) ?? List<Override>(), self.want.copy()) {
+                break
+            }
+            unsafe { sleep(100000000) }
+            waited += 100
+        }
+        if waited >= SAVE_WAIT_MS {
+            note(self.log.copy(), "experiments: Discord's saved overrides don't match yet; restarting anyway")
+        }
+        let pid = unsafe { getpid() }
+        // `launch --after` waits for this Discord to quit.
+        match Command.new(self.tool.copy()).args([String("launch"), String("--after"), "{pid}"]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn() {
+            ok(_) => {},
+            err(e) => {
+                note(self.log.copy(), "experiments: cannot start Discord again: {e}")
+                return
+            },
+        }
+        note(self.log.copy(), "experiments: restarting Discord")
+        // SIGTERM, as Cinder's installer closes Phoenix.
+        if let p = attach(u32.wrap(pid)) {
+            if let err(e) = p.signal(15) {
+                note(self.log.copy(), "experiments: cannot quit Discord: {e}")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The bus
+
+/// Offers `experiments.changed` and provides `experiments.list` and
+/// `experiments.set`.
+pub fn start_experiments() {
+    _ = bus.offer(String("experiments.changed"), String("experiments.override"))
+    _ = bus.provide(String("experiments.list"), String("experiments.override"), list_call)
+    _ = bus.provide(String("experiments.set"), String("experiments.override"), set_call)
+}
+
+fn list_call(c: Call) -> Reply {
+    if let err(e) = refresh_list(false) {
+        return Reply.Failed(e)
+    }
+    let b = hold(true) else return Reply.Failed(String("experiments aren't running"))
+    let items = b.value.list.copy()
+    put_back(b)
+    return match list_json(items, c.json.copy()) {
+        ok(j) => Reply.Done(j),
+        err(e) => Reply.Failed(e),
+    }
+}
+
+fn set_call(c: Call) -> Reply {
+    if let err(e) = refresh_list(false) {
+        return Reply.Failed(e)
+    }
+    let b = hold(true) else return Reply.Failed(String("experiments aren't running"))
+    var s = b
+    let (e, change) = match read_set(s.value.list.copy(), c.json.copy()) {
+        ok(v) => v,
+        err(why) => {
+            put_back(s)
+            return Reply.Failed(why)
+        },
+    }
+    let poster = s.value.poster.copy() else {
+        put_back(s)
+        return Reply.Failed(String("Discord's main thread isn't reachable yet; try again once Discord has finished starting"))
+    }
+    var answers = Receiver<String>()
+    s.value.asks.push(Ask { name: e.id.copy(), change: change, reply: answers.sender() })
+    put_back(s)
+    note_plugin(c.plugin.copy(), e.id.copy(), change)
+    var pp = poster
+    if not pp.post(MainJob { kind: CALL, entity: run_address(), tries: 0 }) {
+        return Reply.Failed(String("cannot reach Discord's main thread"))
+    }
+    let answer = unsafe { answers.wait_for(SET_WAIT_NS) } else return Reply.Failed(String("Discord didn't answer in time"))
+    if not answer.is_empty() {
+        return Reply.Failed(answer)
+    }
+    return Reply.Done(String("\{\}"))
+}
+
+/// Logs which plugin changed what, so a change is never a mystery.
+fn note_plugin(plugin: String, name: String, change: Change) {
+    let b = hold(true) else return
+    let log = b.value.log.copy()
+    put_back(b)
+    let what = match change {
+        Change.Set(v) => "hold at {v}",
+        Change.Clear => String("clear"),
+    }
+    note(log, "experiments: plugin {plugin} asked to {what} {name}")
+}

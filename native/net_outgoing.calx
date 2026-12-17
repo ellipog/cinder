@@ -1,0 +1,221 @@
+module native.net_outgoing
+
+// `messages.outgoing` (docs/plugins/network.md): the messages this client
+// sends, held at the request seam while plugins look at them, so a plugin
+// can take seconds, such as to translate the text, without holding up any
+// of Discord's threads.
+//
+// At the request's first poll, native/net.calx asks `start`, which keeps the
+// task's waker in native/net_core.c and starts a thread that runs the
+// plugins. The seam answers Pending. When they've answered, the thread
+// stores the new body and wakes the task; its next poll `take`s the answer,
+// and the request goes on with it, with the nonce it had, so Discord's own
+// copy of the message turns into the one the server sends back.
+
+import native.bus
+import std.json.{Json, parse}
+import std.thread.{Task}
+import std.url.{Url}
+
+@link("cinder_net")
+extern "C" {
+    fn cinder_net_hold_state(key: u64, body: u64, len: usize, cx: u64, now: u64) -> i32
+    fn cinder_net_hold_start(key: u64, body: u64, len: usize, cx: u64, now: u64) -> u64
+    fn cinder_net_hold_answer(ticket: u64, verdict: i32, body: u64, len: usize) -> i32
+    fn cinder_net_hold_answered(key: u64) -> i64
+    fn cinder_net_hold_take(key: u64, out: u64)
+}
+
+@link("cinder_host")
+extern "C" {
+    fn cinder_host_now_ns() -> u64
+}
+
+pub const POINT: str = "messages.outgoing"
+pub const PERMISSION: str = "messages.change"
+
+/// What `state` gives.
+pub const FREE: i32 = 0
+pub const WAITING: i32 = 1
+pub const ANSWERED: i32 = 2
+
+/// What the plugins said.
+pub const SEND: i32 = 0
+pub const CHANGED: i32 = 1
+pub const CANCEL: i32 = 2
+
+/// The largest body held: Discord's own limit for a message's JSON is far
+/// less.
+pub const BODY_MAX: u64 = 64 * 1024
+/// How long each plugin has to answer.
+pub const WAIT_MS: u64 = 10000
+
+/// The channel a request sends a message to: a POST to
+/// `/api/v<n>/channels/<id>/messages` on Discord's API, with no query.
+pub fn channel_of(url: String) -> String? {
+    let u = match Url.parse(url) {
+        ok(x) => x,
+        err(_) => return none,
+    }
+    let host = u.host ?? String()
+    if u.scheme != "https" or u.query != none or not (host == "discord.com" or host.ends_with(".discord.com") or host == "discordapp.com") {
+        return none
+    }
+    let parts = u.path.split("/")
+    // "", "api", "v9", "channels", id, "messages"
+    if parts.len() != 6 or parts[1] != "api" or parts[3] != "channels" or parts[5] != "messages" {
+        return none
+    }
+    if parts[2].len() < 2 or not parts[2].starts_with("v") or not digits(parts[2][1..]) or not digits(parts[4]) {
+        return none
+    }
+    return some(parts[4].copy())
+}
+
+fn digits(s: String) -> bool {
+    if s.is_empty() or s.len() > 20 {
+        return false
+    }
+    for r in s.runes() {
+        if r < '0' or r > '9' {
+            return false
+        }
+    }
+    return true
+}
+
+/// What plugins get for a message's JSON `body`: the channel, the text and
+/// the whole message as Discord sends it. None for a body that isn't a
+/// message with text, such as a file upload's form.
+pub fn payload_of(channel: String, body: String) -> String? {
+    let message = match parse(body) {
+        ok(j) => j,
+        err(_) => return none,
+    }
+    let content = (message.get("content") ?? Json.Null).as_str() else return none
+    if content.is_empty() {
+        return none
+    }
+    var o = LinkedMap<String, Json>()
+    o.insert("channel_id", Json.Str(channel.copy()))
+    o.insert("content", Json.Str(content))
+    o.insert("message", message.copy())
+    return some("{Json.Object(o)}")
+}
+
+/// What to do with `body`, given `payload` and the plugins' answer to it
+/// (none when one dropped it): send it as it was, send the new body, or
+/// cancel it. Only `content` changes; the rest of an answer is ignored.
+pub fn verdict(payload: String, body: String, answer: String?) -> (i32, String) {
+    let given = answer else return (CANCEL, String())
+    if given == payload {
+        return (SEND, String())
+    }
+    let j = match parse(given) {
+        ok(x) => x,
+        err(_) => return (SEND, String()),
+    }
+    let content = (j.get("content") ?? Json.Null).as_str() else return (SEND, String())
+    if content.is_empty() {
+        return (SEND, String())
+    }
+    let message = match parse(body) {
+        ok(x) => x,
+        err(_) => return (SEND, String()),
+    }
+    let o = match message {
+        Json.Object(m) => m,
+        _ => return (SEND, String()),
+    }
+    if let old = o.find("content") {
+        if old.as_str() == some(content.copy()) {
+            return (SEND, String())
+        }
+    }
+    var next = o.copy()
+    next.insert("content", Json.Str(content))
+    return (CHANGED, "{Json.Object(next)}")
+}
+
+/// Where the request future `key` is: FREE when it isn't held, WAITING
+/// while plugins look at it, or ANSWERED. `body` is its body's address and
+/// `len` its length, which must be what it was held with; `cx` is the
+/// poll's Context, whose waker is kept while it waits.
+pub fn state(key: u64, body: u64, len: u64, cx: u64) -> i32 {
+    return unsafe { cinder_net_hold_state(key, body, usize.wrap(len), cx, cinder_host_now_ns()) }
+}
+
+/// The plugins' answer for `key` once it's ANSWERED: what to do, and the
+/// new body for CHANGED. The hold goes.
+pub fn take(key: u64) -> (i32, List<u8>) {
+    let got = unsafe { cinder_net_hold_answered(key) }
+    if got < 0 {
+        return (SEND, [])
+    }
+    let n = usize.wrap(got & 0xffffffff)
+    var buf: List<u8> = [0u8; n]
+    unsafe { cinder_net_hold_take(key, u64(buf.as_mut_ptr().addr())) }
+    return (i32.wrap(got >> 32), buf)
+}
+
+/// Holds the request future `key`, whose body is at `ptr` (`len` bytes,
+/// the text `body`), and starts the plugins on `payload`. False when it
+/// can't be held, and the request goes as it is.
+pub fn start(key: u64, ptr: u64, len: u64, cx: u64, payload: own String, body: own String) -> bool {
+    let ticket = unsafe { cinder_net_hold_start(key, ptr, usize.wrap(len), cx, cinder_host_now_ns()) }
+    if ticket == 0 {
+        return false
+    }
+    _ = unsafe { Thread.spawn(Asking { ticket: ticket, payload: payload, body: body }) }
+    return true
+}
+
+/// The thread that asks the plugins about one message and answers its hold.
+struct Asking {
+    ticket: u64
+    payload: String
+    body: String
+}
+
+impl Task for Asking {
+    fn run(own self) {
+        let answer = bus.filter_for(String(POINT), self.payload.copy(), WAIT_MS)
+        let (what, next) = verdict(self.payload, self.body, answer)
+        _ = unsafe { cinder_net_hold_answer(self.ticket, what, u64(next.as_ptr().addr()), next.len()) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests of what doesn't need a hook (native/net.calx tests the hold).
+
+@test
+fn which_requests() {
+    assert(channel_of("https://discord.com/api/v9/channels/200/messages") == some(String("200")))
+    assert(channel_of("https://canary.discord.com/api/v10/channels/1100000000000000001/messages") == some(String("1100000000000000001")))
+    assert(channel_of("https://discord.com/api/v9/channels/200/messages?x=1") == none)
+    assert(channel_of("https://discord.com/api/v9/channels/200/messages/300") == none)
+    assert(channel_of("https://discord.com/api/v9/channels/200/typing") == none)
+    assert(channel_of("https://discord.com/api/v9/channels/abc/messages") == none)
+    assert(channel_of("http://discord.com/api/v9/channels/200/messages") == none)
+    assert(channel_of("https://example.com/api/v9/channels/200/messages") == none)
+    assert(channel_of("https://evildiscord.com/api/v9/channels/200/messages") == none)
+}
+
+@test
+fn payloads_and_answers() {
+    let body = #"{"content":"hei","nonce":"1","tts":false}"#
+    let payload = payload_of("200", body) ?? panic("no payload")
+    assert(payload == #"{"channel_id":"200","content":"hei","message":{"content":"hei","nonce":"1","tts":false}}"#)
+    assert(payload_of("200", #"{"content":"","sticker_ids":["1"]}"#) == none)
+    assert(payload_of("200", "--form") == none)
+
+    assert(verdict(payload, body, some(payload.copy())).0 == SEND)
+    assert(verdict(payload, body, none).0 == CANCEL)
+    let (what, next) = verdict(payload, body, some(String(#"{"channel_id":"9","content":"hello","message":{"nonce":"2"}}"#)))
+    assert(what == CHANGED)
+    // Only the text changes: the nonce and the rest stay.
+    assert(next == #"{"content":"hello","nonce":"1","tts":false}"#)
+    assert(verdict(payload, body, some(String(#"{"content":""}"#))).0 == SEND)
+    assert(verdict(payload, body, some(String("nonsense"))).0 == SEND)
+    assert(verdict(payload, body, some(String(#"{"content":"hei","x":1}"#))).0 == SEND)
+}

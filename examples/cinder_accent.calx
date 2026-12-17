@@ -1,0 +1,8 @@
+module examples.cinder_accent
+
+import sdk.{accent}
+
+@export_c("cinder_v1_accent")
+fn cinder_accent(appearance: i32) -> i32 {
+    return accent(appearance, 0x000000, 0xFFFFFF)
+}

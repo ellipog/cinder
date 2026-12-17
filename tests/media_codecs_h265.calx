@@ -1,0 +1,689 @@
+module tests.media_codecs_h265
+
+// The media_codecs example's H.265 decoder end to end, without Discord.
+// Cinder's loader starts the plugin (build/media_codecs_test.so) as
+// Discord's start does, this process starts GStreamer as Phoenix does, and
+// then Phoenix's choice of decoder, its checks and both of its pipelines run
+// on H.265 that ffmpeg's libx265 made: 8, 10 and 12 bits, 4:2:0, 4:2:2,
+// 4:4:4 and monochrome, at sizes that aren't a multiple of 8. Every picture
+// that comes out must be ffmpeg's own decode, as the NV12 or P010 Phoenix
+// reads. Then the element as a plugin file (build/gst/libgstcinderh265.so)
+// decodes an MP4 with gst-launch-1.0. `make test-media-codecs` builds both,
+// sets the folders below and gives GStreamer only the system plugins it
+// needs, so no other H.265 decoder is there to be picked.
+
+import native.native_plugins.{prepare_native, start_native}
+import sdk_native.{read_bytes, read_u32, read_u64, rust_str, write_u64}
+import std.c.{CLibrary}
+import std.env.{variable}
+import std.fs.{copy, make_dir_all, read, read_text, write_text}
+import std.process.{Command}
+import std.toml.{parse}
+
+extern "C" {
+    fn strlen(s: u64) -> u64
+    fn calloc(n: u64, size: u64) -> u64
+}
+
+fn folder(name: String) -> String {
+    let v = variable(name.copy()) ?? ""
+    assert(not v.is_empty(), "{name} isn't set: run it with make test-media-codecs")
+    return v
+}
+
+/// Runs a tool and gives what it printed, or fails the test with its
+/// errors.
+fn run(tool: String, args: List<String>) -> String {
+    let out = Command.new(tool.copy()).args(args).output()!
+    assert(out.status.success(), "{tool} failed: {out.error_text()}")
+    return out.text()
+}
+
+fn ffmpeg(args: List<String>) {
+    var all: List<String> = ["-hide_banner", "-loglevel", "error", "-y"]
+    all.extend(args)
+    _ = run("ffmpeg", all)
+}
+
+// ---------------------------------------------------------------------------
+// Clips, and ffmpeg's pictures of them.
+
+/// A clip libx265 makes of testsrc: `frames` pictures at 25 a second, in
+/// ffmpeg's pixel format `pix_fmt`.
+struct Clip {
+    name: String
+    pix_fmt: String
+    width: usize
+    height: usize
+    frames: usize
+}
+
+fn make_clip(dir: String, c: Clip) -> String {
+    let file = "{dir}/{c.name}.mp4"
+    ffmpeg(["-f", "lavfi", "-i", "testsrc=size={c.width}x{c.height}:rate=25", "-frames:v", "{c.frames}", "-pix_fmt", c.pix_fmt.copy(), "-c:v", "libx265", "-x265-params", "log-level=error", file.copy()])
+    return file
+}
+
+/// How ffmpeg lays out a picture in a planar pixel format: chroma `sx` and
+/// `sy` times halved, samples of `depth` bits (in two bytes past 8), and no
+/// chroma when it's grey.
+struct Layout {
+    sx: usize
+    sy: usize
+    depth: u32
+    gray: bool
+}
+
+fn layout_of(pix_fmt: String) -> Layout {
+    var depth: u32 = 8
+    if pix_fmt.ends_with("10le") {
+        depth = 10
+    } else if pix_fmt.ends_with("12le") {
+        depth = 12
+    }
+    let gray = pix_fmt.starts_with("gray")
+    let sx: usize = if gray or not pix_fmt.contains("444") { 1 } else { 0 }
+    let sy: usize = if gray or pix_fmt.contains("420") { 1 } else { 0 }
+    return Layout { sx: sx, sy: sy, depth: depth, gray: gray }
+}
+
+/// Sample `i` of the plane at `at`, of two bytes when `wide`.
+fn sample_at(raw: List<u8>, at: usize, i: usize, wide: bool) -> u32 {
+    if wide {
+        return u32(raw[at + 2 * i]) | (u32(raw[at + 2 * i + 1]) << 8)
+    }
+    return u32(raw[at + i])
+}
+
+/// The planar picture at `at` in `raw` as the element gives it and Phoenix
+/// reads it: NV12 for 8 bits and P010 (each sample in a 16-bit word's top
+/// bits) for more, rows packed. Chroma finer than 4:2:0 is the rounded
+/// average of the samples each 4:2:0 one covers, and grey gets mid-grey
+/// chroma.
+fn phoenix_picture(raw: List<u8>, at: usize, l: Layout, w: usize, h: usize) -> List<u8> {
+    let wide = l.depth > 8
+    let up: u32 = if wide { 16 - l.depth } else { 0 }
+    let b: usize = if wide { 2 } else { 1 }
+    let sw = (w + l.sx) >> l.sx
+    let sh = (h + l.sy) >> l.sy
+    let cw = (w + 1) / 2
+    let ch = (h + 1) / 2
+    var out: List<u8> = []
+    out.reserve((w * h + 2 * cw * ch) * b)
+    if wide {
+        for i in 0..(w * h) {
+            let v = sample_at(raw, at, i, true) << up
+            out.push(u8.wrap(v))
+            out.push(u8.wrap(v >> 8))
+        }
+    } else {
+        out.extend(raw[at..at + w * h])
+    }
+    let u_at = at + w * h * b
+    let v_at = u_at + sw * sh * b
+    for y in 0..ch {
+        let r0 = if l.sy == 1 { y } else { 2 * y }
+        let r1 = if l.sy == 1 or r0 + 1 >= sh { r0 } else { r0 + 1 }
+        for x in 0..cw {
+            let c0 = if l.sx == 1 { x } else { 2 * x }
+            let c1 = if l.sx == 1 or c0 + 1 >= sw { c0 } else { c0 + 1 }
+            for plane in [u_at, v_at] {
+                var v: u32 = 1 << (l.depth - 1)
+                if not l.gray {
+                    let sum = sample_at(raw, plane, r0 * sw + c0, wide) + sample_at(raw, plane, r0 * sw + c1, wide) + sample_at(raw, plane, r1 * sw + c0, wide) + sample_at(raw, plane, r1 * sw + c1, wide)
+                    v = (sum + 2) >> 2
+                }
+                out.push(u8.wrap(v << up))
+                if wide {
+                    out.push(u8.wrap((v << up) >> 8))
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// ffmpeg's decode of `file`, each picture as phoenix_picture lays it out.
+/// For 4:2:0 at 8 and 10 bits, ffmpeg's own NV12 and P010, which must be
+/// what phoenix_picture makes of its planar decode.
+fn ffmpeg_pictures(file: String, clip: Clip) -> List<List<u8>> {
+    let l = layout_of(clip.pix_fmt)
+    let planar = "{file}.yuv"
+    ffmpeg(["-i", file.copy(), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", clip.pix_fmt.copy(), planar.copy()])
+    let raw = read(planar)!
+    let b: usize = if l.depth > 8 { 2 } else { 1 }
+    let chroma: usize = if l.gray { 0 } else { 2 * ((clip.width + l.sx) >> l.sx) * ((clip.height + l.sy) >> l.sy) }
+    let size = (clip.width * clip.height + chroma) * b
+    assert(raw.len() == size * clip.frames, "ffmpeg decoded {raw.len() / size} pictures of {clip.name}, not {clip.frames}")
+    var out: List<List<u8>> = []
+    if clip.pix_fmt != "yuv420p" and clip.pix_fmt != "yuv420p10le" {
+        for n in 0..clip.frames {
+            out.push(phoenix_picture(raw, n * size, l, clip.width, clip.height))
+        }
+        return out
+    }
+    let target: String = if l.depth > 8 { "p010le" } else { "nv12" }
+    let packed = "{file}.{target}"
+    ffmpeg(["-i", file.copy(), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", target.copy(), packed.copy()])
+    let nv = read(packed)!
+    let one = nv.len() / clip.frames
+    for n in 0..clip.frames {
+        out.push(nv[n * one..(n + 1) * one])
+    }
+    let checked: List<usize> = [0, clip.frames - 1]
+    for n in checked {
+        assert(phoenix_picture(raw, n * size, l, clip.width, clip.height) == out[n], "{clip.name}: ffmpeg's {target} isn't phoenix_picture's")
+    }
+    return out
+}
+
+/// An H.265 byte stream's access units, cut where h265parse cuts them:
+/// before a VPS, SPS, PPS, AUD or prefix SEI, or before a slice that starts
+/// a picture, once the unit so far has a slice.
+fn access_units(b: List<u8>) -> List<List<u8>> {
+    var units: List<List<u8>> = []
+    var start: usize = 0
+    var slices = false
+    var i: usize = 0
+    while i + 5 < b.len() {
+        if b[i] != 0 or b[i + 1] != 0 or b[i + 2] != 1 {
+            i += 1
+            continue
+        }
+        let nal = if i > 0 and b[i - 1] == 0 { i - 1 } else { i }
+        let t = (u32(b[i + 3]) >> 1) & 0x3F
+        let begins = if t < 32 { (b[i + 5] & 0x80) != 0 } else { t <= 35 or t == 39 or (t >= 41 and t <= 44) or (t >= 48 and t <= 55) }
+        if slices and begins {
+            units.push(b[start..nal])
+            start = nal
+            slices = false
+        }
+        if t < 32 {
+            slices = true
+        }
+        i += 3
+    }
+    units.push(b[start..])
+    return units
+}
+
+/// Each packet's pts and dts in `file`, in nanoseconds and in the file's
+/// order, moved so the first dts is 0.
+fn timestamps(file: String) -> (List<u64>, List<u64>) {
+    let base = run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=time_base", "-of", "csv=p=0", file.copy()])
+    let parts = base.trim().split("/")
+    let num = i64.parse(parts[0]) ?? panic("ffprobe gave the time base {base}")
+    let den = i64.parse(parts[1]) ?? panic("ffprobe gave the time base {base}")
+    let text = run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,dts", "-of", "csv=p=0", file.copy()])
+    var pts: List<i64> = []
+    var dts: List<i64> = []
+    for line in text.lines() {
+        let cells = line.trim().split(",")
+        if cells.len() < 2 {
+            continue
+        }
+        pts.push(i64.parse(cells[0]) ?? panic("ffprobe gave {line}"))
+        dts.push(i64.parse(cells[1]) ?? panic("ffprobe gave {line}"))
+    }
+    let first = dts.min() ?? 0
+    var p: List<u64> = []
+    var d: List<u64> = []
+    for k in 0..pts.len() {
+        p.push(u64.wrap((pts[k] - first) * 1000000000 * num / den))
+        d.push(u64.wrap((dts[k] - first) * 1000000000 * num / den))
+    }
+    return (p, d)
+}
+
+// ---------------------------------------------------------------------------
+// GStreamer, as Phoenix calls it.
+
+fn cstr(s: String) -> List<u8> {
+    var b = s.to_bytes()
+    b.push(0)
+    return b
+}
+
+fn addr_of(b: List<u8>) -> u64 {
+    return unsafe { u64(b.as_ptr().addr()) }
+}
+
+fn c_text(p: u64) -> String {
+    if p == 0 {
+        return String()
+    }
+    return rust_str(p, unsafe { strlen(p) })
+}
+
+fn gbool(r: u64) -> bool {
+    return (r & 0xFFFFFFFF) != 0
+}
+
+/// A picture Phoenix's appsink gave: its caps' format and size, its pts,
+/// and its rows without the padding GStreamer put after them.
+struct Picture {
+    format: String
+    width: usize
+    height: usize
+    pts: u64
+    bytes: List<u8>
+}
+
+struct Gst {
+    gst: CLibrary
+    app: CLibrary
+    video: CLibrary
+    gobject: CLibrary
+}
+
+impl Gst {
+    unsafe fn f(self, name: String) -> *u8 {
+        unsafe {
+            var p = self.gst.symbol(name.copy())
+            if p.is_null() {
+                p = self.app.symbol(name.copy())
+            }
+            if p.is_null() {
+                p = self.video.symbol(name.copy())
+            }
+            if p.is_null() {
+                p = self.gobject.symbol(name.copy())
+            }
+            assert(not p.is_null(), "GStreamer has no {name}")
+            return p
+        }
+    }
+
+    fn call1(self, name: String, a: u64) -> u64 {
+        unsafe {
+            let g = self.f(name).to_fn<extern "C" fn(u64) -> u64>()
+            return g(a)
+        }
+    }
+
+    fn call2(self, name: String, a: u64, b: u64) -> u64 {
+        unsafe {
+            let g = self.f(name).to_fn<extern "C" fn(u64, u64) -> u64>()
+            return g(a, b)
+        }
+    }
+
+    fn call3(self, name: String, a: u64, b: u64, c: u64) -> u64 {
+        unsafe {
+            let g = self.f(name).to_fn<extern "C" fn(u64, u64, u64) -> u64>()
+            return g(a, b, c)
+        }
+    }
+
+    fn call4(self, name: String, a: u64, b: u64, c: u64, d: u64) -> u64 {
+        unsafe {
+            let g = self.f(name).to_fn<extern "C" fn(u64, u64, u64, u64) -> u64>()
+            return g(a, b, c, d)
+        }
+    }
+
+    fn find(self, element: String) -> u64 {
+        let name = cstr(element)
+        return self.call1("gst_element_factory_find", addr_of(name))
+    }
+
+    /// The first error on `pipeline`'s bus, or "".
+    fn bus_error(self, pipeline: u64) -> String {
+        let bus = self.call1("gst_element_get_bus", pipeline)
+        let msg = self.call2("gst_bus_pop_filtered", bus, 2)
+        _ = self.call1("gst_object_unref", bus)
+        if msg == 0 {
+            return String()
+        }
+        let out = unsafe { calloc(2, 8) }
+        _ = self.call3("gst_message_parse_error", msg, out, out + 8)
+        let gerror = read_u64(out)
+        return "{c_text(read_u64(gerror + 8))} ({c_text(read_u64(out + 8))})"
+    }
+
+    /// The H.265 decoder Phoenix picks for its own pipeline (0xfc96610 in
+    /// 2.0.101652): of the decoders in its table (0x1974c3d0) that GStreamer
+    /// has, ranked 64 or more, the first of the highest rank, and only when
+    /// GStreamer has h265parse too (and vulkandownload for Vulkan's). The
+    /// ranks it sets when GStreamer starts (0xfcf7090) give v4l2codecs'
+    /// elements 128, which this one has already.
+    fn phoenix_h265(self) -> String {
+        let elements: List<String> = ["vah265dec", "nvh265dec", "nvh265sldec", "vulkanh265dec", "v4l2slh265dec", "vaapih265dec"]
+        let plugins: List<String> = ["va", "nvcodec", "nvcodec", "vulkan", "v4l2codecs", "vaapi"]
+        let parser = self.find("h265parse")
+        if parser == 0 {
+            return String()
+        }
+        _ = self.call1("gst_object_unref", parser)
+        var best = String()
+        var best_rank: u64 = 63
+        for i in 0..elements.len() {
+            let factory = self.find(elements[i])
+            if factory == 0 {
+                continue
+            }
+            let rank = self.call1("gst_plugin_feature_get_rank", factory) & 0xFFFFFFFF
+            _ = self.call1("gst_object_unref", factory)
+            if plugins[i] == "vulkan" {
+                let download = self.find("vulkandownload")
+                if download == 0 {
+                    continue
+                }
+                _ = self.call1("gst_object_unref", download)
+            }
+            if rank > best_rank {
+                best = elements[i].copy()
+                best_rank = rank
+            }
+        }
+        return best
+    }
+
+    /// Takes `sample` apart as Phoenix's reader does (0xfcc6c80): the caps'
+    /// format, which must be NV12 or P010_10LE, and size, and the two planes
+    /// where the buffer's GstVideoMeta puts them, or else where GStreamer
+    /// puts them by default.
+    fn picture(self, sample: u64) -> Picture {
+        let caps = self.call1("gst_sample_get_caps", sample)
+        let s = self.call2("gst_caps_get_structure", caps, 0)
+        let format_key = cstr("format")
+        let width_key = cstr("width")
+        let height_key = cstr("height")
+        let format = c_text(self.call2("gst_structure_get_string", s, addr_of(format_key)))
+        let out = unsafe { calloc(2, 8) }
+        assert(gbool(self.call3("gst_structure_get_int", s, addr_of(width_key), out)) and gbool(self.call3("gst_structure_get_int", s, addr_of(height_key), out + 8)))
+        let width = usize(read_u32(out))
+        let height = usize(read_u32(out + 8))
+        assert(format == "NV12" or format == "P010_10LE", "a picture in {format}, not NV12 or P010")
+        let b: usize = if format == "P010_10LE" { 2 } else { 1 }
+        let row = u64(width * b)
+        let chroma_row = u64((width + 1) / 2 * 2 * b)
+        let chroma_rows = (height + 1) / 2
+        let buf = self.call1("gst_sample_get_buffer", sample)
+        let pts = read_u64(buf + 72)
+        var offsets: List<u64> = []
+        var strides: List<u64> = []
+        let meta = self.call1("gst_buffer_get_video_meta", buf)
+        if meta != 0 {
+            assert(read_u32(meta + 0x2c) >= 2, "a GstVideoMeta of {read_u32(meta + 0x2c)} planes")
+            offsets = [read_u64(meta + 0x30), read_u64(meta + 0x38)]
+            strides = [u64(read_u32(meta + 0x50)), u64(read_u32(meta + 0x54))]
+        } else {
+            let stride = (row + 3) / 4 * 4
+            offsets = [0, stride * u64((height + 1) / 2 * 2)]
+            strides = [stride, stride]
+        }
+        let map = unsafe { calloc(32, 8) }
+        assert(gbool(self.call3("gst_buffer_map", buf, map, 1)))
+        let data = read_u64(map + 16)
+        let size = read_u64(map + 24)
+        assert(offsets[1] + strides[1] * u64(chroma_rows - 1) + chroma_row <= size, "a {width}x{height} {format} picture in {size} bytes")
+        var bytes: List<u8> = []
+        for y in 0..height {
+            bytes.extend(read_bytes(data + offsets[0] + strides[0] * u64(y), row))
+        }
+        for y in 0..chroma_rows {
+            bytes.extend(read_bytes(data + offsets[1] + strides[1] * u64(y), chroma_row))
+        }
+        _ = self.call2("gst_buffer_unmap", buf, map)
+        _ = self.call1("gst_mini_object_unref", sample)
+        return Picture { format: format, width: width, height: height, pts: pts, bytes: bytes }
+    }
+
+    /// Ends `pipeline` and fails the test if it failed or didn't finish.
+    fn finish(self, pipeline: u64, sink: u64, what: String) {
+        let eos = gbool(self.call1("gst_app_sink_is_eos", sink))
+        let why = self.bus_error(pipeline)
+        _ = self.call2("gst_element_set_state", pipeline, 1)
+        _ = self.call1("gst_object_unref", sink)
+        _ = self.call1("gst_object_unref", pipeline)
+        assert(why.is_empty(), "{what} failed: {why}")
+        assert(eos, "{what} didn't finish")
+    }
+
+    /// Runs Phoenix's pipeline for the videos it demuxes itself (built at
+    /// 0xfceb9d0, its caps set at 0xfcaebb0) on `units`, pushed as Phoenix
+    /// pushes them (0xfd18cc0): after each unit it takes the pictures that
+    /// are ready, and after 24 units with no picture it waits 2 seconds for
+    /// one and gives up on the video without it.
+    fn phoenix_lane(self, units: List<List<u8>>, pts: List<u64>, dts: List<u64>) -> List<Picture> {
+        let desc = cstr("appsrc name=src format=time is-live=false caps=\"video/x-h265,stream-format=byte-stream,alignment=au\" ! h265parse ! v4l2slh265dec ! appsink name=sink sync=false caps=\"video/x-raw,format=(string)\{NV12,P010_10LE\}\"")
+        let pipeline = self.call2("gst_parse_launch", addr_of(desc), 0)
+        assert(pipeline != 0, "Phoenix's pipeline doesn't parse")
+        let src_name = cstr("src")
+        let sink_name = cstr("sink")
+        let src = self.call2("gst_bin_get_by_name", pipeline, addr_of(src_name))
+        let sink = self.call2("gst_bin_get_by_name", pipeline, addr_of(sink_name))
+        assert(src != 0 and sink != 0)
+        assert(gbool(self.call2("gst_element_set_state", pipeline, 4)), "Phoenix's pipeline won't play")
+        var pictures: List<Picture> = []
+        for i in 0..units.len() {
+            let buf = self.call3("gst_buffer_new_allocate", 0, u64(units[i].len()), 0)
+            _ = self.call4("gst_buffer_fill", buf, 0, addr_of(units[i]), u64(units[i].len()))
+            // GstBuffer's pts, dts and duration.
+            write_u64(buf + 72, pts[i])
+            write_u64(buf + 80, dts[i])
+            write_u64(buf + 88, 40000000)
+            assert((self.call2("gst_app_src_push_buffer", src, buf) & 0xFFFFFFFF) == 0, "appsrc refused access unit {i}")
+            loop {
+                let ready = self.call2("gst_app_sink_try_pull_sample", sink, 0)
+                if ready == 0 {
+                    break
+                }
+                pictures.push(self.picture(ready))
+            }
+            if i + 1 >= 24 and pictures.is_empty() {
+                let waited = self.call2("gst_app_sink_try_pull_sample", sink, 2000000000)
+                assert(waited != 0, "no picture after {i + 1} access units {self.bus_error(pipeline)}")
+                pictures.push(self.picture(waited))
+            }
+        }
+        _ = self.call1("gst_app_src_end_of_stream", src)
+        _ = self.call1("gst_object_unref", src)
+        loop {
+            let rest = self.call2("gst_app_sink_try_pull_sample", sink, 10000000000)
+            if rest == 0 {
+                break
+            }
+            pictures.push(self.picture(rest))
+        }
+        self.finish(pipeline, sink, "Phoenix's pipeline")
+        return pictures
+    }
+
+    /// Plays `file` with Phoenix's other pipeline, playbin (0xfcc9730), into
+    /// a sink bin like the one it makes: videoconvertscale, then an appsink
+    /// for NV12 or P010.
+    fn playbin_lane(self, file: String) -> List<Picture> {
+        let desc = cstr("playbin uri=file://{file} flags=video video-sink=\"videoconvertscale ! appsink name=sink sync=false caps=video/x-raw,format=(string)\{NV12,P010_10LE\}\"")
+        let pipeline = self.call2("gst_parse_launch", addr_of(desc), 0)
+        assert(pipeline != 0, "playbin doesn't parse")
+        let out = unsafe { calloc(1, 8) }
+        let property = cstr("video-sink")
+        _ = self.call4("g_object_get", pipeline, addr_of(property), out, 0)
+        let bin = read_u64(out)
+        assert(bin != 0, "playbin has no video sink")
+        let sink_name = cstr("sink")
+        let sink = self.call2("gst_bin_get_by_name", bin, addr_of(sink_name))
+        _ = self.call1("gst_object_unref", bin)
+        assert(sink != 0)
+        assert(gbool(self.call2("gst_element_set_state", pipeline, 4)), "playbin won't play")
+        var pictures: List<Picture> = []
+        loop {
+            let ready = self.call2("gst_app_sink_try_pull_sample", sink, 10000000000)
+            if ready == 0 {
+                break
+            }
+            pictures.push(self.picture(ready))
+        }
+        self.finish(pipeline, sink, "playbin")
+        return pictures
+    }
+}
+
+/// Where two pictures first differ, as a byte offset and both values.
+fn first_difference(a: List<u8>, b: List<u8>) -> String {
+    if a.len() != b.len() {
+        return "{a.len()} bytes, not {b.len()}"
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return "byte {i} is {a[i]}, not {b[i]}"
+        }
+    }
+    return "the same"
+}
+
+/// Checks `got` against ffmpeg's pictures, in order, and against `pts`
+/// unless that's empty.
+fn same_pictures(lane: String, clip: Clip, got: List<Picture>, want: List<List<u8>>, pts: List<u64>) {
+    let format = if layout_of(clip.pix_fmt).depth > 8 { "P010_10LE" } else { "NV12" }
+    assert(got.len() == want.len(), "{lane}, {clip.name}: {got.len()} pictures, ffmpeg gave {want.len()}")
+    for i in 0..got.len() {
+        let p = got[i].format == format and got[i].width == clip.width and got[i].height == clip.height
+        assert(p, "{lane}, {clip.name}: picture {i} is {got[i].width}x{got[i].height} {got[i].format}")
+        assert(got[i].bytes == want[i], "{lane}, {clip.name}: picture {i} isn't ffmpeg's: {first_difference(got[i].bytes, want[i])}")
+        if not pts.is_empty() {
+            assert(got[i].pts == pts[i], "{lane}, {clip.name}: picture {i} has pts {got[i].pts}, not {pts[i]}")
+        }
+    }
+}
+
+fn log_line(log: String, part: String) -> String {
+    let text = match read_text(log) {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    for l in text.split("\n") {
+        if l.contains(part) {
+            return l.copy()
+        }
+    }
+    return String()
+}
+
+/// The plugin starts with Cinder and registers v4l2slh265dec once Phoenix's
+/// way of starting GStreamer runs, Phoenix picks it and its checks pass, and
+/// both of Phoenix's pipelines then give exactly ffmpeg's pictures, with
+/// the pts each picture had, in order.
+@test
+fn plays_h265_in_phoenix_pipelines() ! Error {
+    let dir = folder("CODECS_TEST_DIR")
+    let config = folder("CINDER_CONFIG")
+    _ = folder("GST_REGISTRY_1_0")
+    _ = folder("GST_PLUGIN_SYSTEM_PATH_1_0")
+
+    // Installed and started as in Discord.
+    try make_dir_all("{config}/plugins")
+    try copy("plugins/media_codecs/plugin.toml", "{config}/plugins/media_codecs.toml")
+    try copy("build/media_codecs_test.so", "{config}/plugins/media_codecs.so")
+    try write_text("{config}/native.toml", "[plugins]\nmedia_codecs = true\n")
+    let log = "{config}/native.log"
+    assert(prepare_native(try parse(""), 0, "e2e", "{config}/cache", log.copy()))
+    assert(start_native() == 1)
+
+    // Phoenix loads GStreamer and its app library, then starts it.
+    let g = Gst { gst: try unsafe { CLibrary.open("libgstreamer-1.0.so.0") }, app: try unsafe { CLibrary.open("libgstapp-1.0.so.0") }, video: try unsafe { CLibrary.open("libgstvideo-1.0.so.0") }, gobject: try unsafe { CLibrary.open("libgobject-2.0.so.0") } }
+    assert(gbool(g.call3("gst_init_check", 0, 0, 0)))
+    let said = log_line(log, "H.265")
+    assert(said.starts_with("media_codecs: v4l2slh265dec decodes H.265 with libavcodec") and not said.contains(" but "), "the plugin said: {said}")
+
+    // Phoenix's pick, and the element it gets.
+    assert(g.phoenix_h265() == "v4l2slh265dec", "Phoenix would pick {g.phoenix_h265()}")
+    let factory = g.find("v4l2slh265dec")
+    let klass_key = cstr("klass")
+    let klass = c_text(g.call2("gst_element_factory_get_metadata", factory, addr_of(klass_key)))
+    assert(c_text(g.call1("gst_plugin_feature_get_plugin_name", factory)) == "v4l2codecs")
+    assert((g.call1("gst_plugin_feature_get_rank", factory) & 0xFFFFFFFF) == 128)
+    // Phoenix's ranks at start (0xfcf29c0) take only Decoder and Video.
+    assert(klass.contains("Decoder") and klass.contains("Video"), "klass {klass}")
+    // Phoenix's check that it plays H.265 at all (0xfc760a0): a video
+    // decoder ranked 64 or more takes each of these.
+    let profiles: List<String> = ["main", "main-10", "main-12", "main-422-10", "main-444-10"]
+    for profile in profiles {
+        let text = cstr("video/x-h265, profile=(string){profile}")
+        let caps = g.call1("gst_caps_from_string", addr_of(text))
+        assert(gbool(g.call2("gst_element_factory_can_sink_any_caps", factory, caps)), "it doesn't take {profile}")
+        _ = g.call1("gst_mini_object_unref", caps)
+    }
+    _ = g.call1("gst_object_unref", factory)
+
+    let clips: List<Clip> = [
+        Clip { name: "p8", pix_fmt: "yuv420p", width: 642, height: 362, frames: 50 },
+        Clip { name: "p10", pix_fmt: "yuv420p10le", width: 1280, height: 720, frames: 30 },
+        Clip { name: "p12", pix_fmt: "yuv420p12le", width: 320, height: 240, frames: 30 },
+        Clip { name: "full8", pix_fmt: "yuv444p", width: 641, height: 361, frames: 30 },
+        Clip { name: "wide10", pix_fmt: "yuv422p10le", width: 482, height: 271, frames: 30 },
+        Clip { name: "grey10", pix_fmt: "gray10le", width: 160, height: 90, frames: 30 },
+    ]
+    for clip in clips {
+        let file = make_clip(dir, clip)
+        let want = ffmpeg_pictures(file, clip)
+        ffmpeg(["-i", file.copy(), "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "{file}.hevc"])
+        let units = access_units(try read("{file}.hevc"))
+        let times = timestamps(file)
+        assert(units.len() == clip.frames and times.0.len() == clip.frames, "{clip.name}: {units.len()} access units, {times.0.len()} packets")
+        var order = times.0.copy()
+        order.sort()
+        same_pictures("Phoenix's pipeline", clip, g.phoenix_lane(units, times.0, times.1), want, order)
+        same_pictures("playbin", clip, g.playbin_lane(file), want, [])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The element as a plugin file, with gst-launch-1.0.
+
+/// gst-launch-1.0 finds v4l2slh265dec in the plugin file, in a plugin named
+/// v4l2codecs, and decodes an MP4's 10-bit H.265 to ffmpeg's P010, and to
+/// NV12, rounded to 8 bits, when that's all that's taken after it.
+@test
+fn plugin_file_decodes_mp4() ! Error {
+    let dir = folder("CODECS_TEST_DIR")
+    let plugins = folder("CODECS_GST_PLUGINS")
+    let registry = "{dir}/launch-h265-registry.bin"
+    let clip = Clip { name: "launch10", pix_fmt: "yuv420p10le", width: 482, height: 272, frames: 30 }
+    let file = make_clip(dir, clip)
+    let want = ffmpeg_pictures(file, clip)
+
+    let inspect = try Command.new("gst-inspect-1.0").arg("v4l2slh265dec").env("GST_PLUGIN_PATH_1_0", plugins.copy()).env("GST_REGISTRY_1_0", registry.copy()).output()
+    assert(inspect.status.success(), "gst-inspect-1.0: {inspect.error_text()}")
+    let shown = inspect.text()
+    assert(shown.contains("Klass                    Codec/Decoder/Video") and shown.contains("Name                     v4l2codecs") and shown.contains("Rank                     secondary (128)"), shown)
+
+    for format in ["P010_10LE", "NV12"] {
+        let out = "{dir}/launch10.{format}"
+        let launch = try Command.new("gst-launch-1.0").args(["-q", "filesrc", "location={file}", "!", "qtdemux", "!", "h265parse", "!", "v4l2slh265dec", "!", "video/x-raw,format={format}", "!", "filesink", "location={out}"]).env("GST_PLUGIN_PATH_1_0", plugins.copy()).env("GST_REGISTRY_1_0", registry.copy()).output()
+        assert(launch.status.success(), "gst-launch-1.0 to {format}: {launch.error_text()}")
+        let got = try read(out)
+        var expected: List<u8> = []
+        if format == "P010_10LE" {
+            // 482 is a multiple of 2, so P010's rows have no padding.
+            for p in want {
+                expected.extend(p)
+            }
+        } else {
+            // NV12's rows are padded to 484 bytes, and the chroma plane
+            // starts after 272 of them.
+            for p in want {
+                for y in 0usize..408 {
+                    for x in 0usize..482 {
+                        let v = ((u32(p[2 * (y * 482 + x)]) | (u32(p[2 * (y * 482 + x) + 1]) << 8)) >> 6)
+                        let rounded = (v + 2) >> 2
+                        expected.push(u8.wrap(if rounded > 255 { 255u32 } else { rounded }))
+                    }
+                    expected.extend([0, 0])
+                }
+            }
+        }
+        assert(got.len() == expected.len(), "gst-launch-1.0 to {format}: {got.len()} bytes, not {expected.len()}")
+        // NV12's padding isn't written, so only the pictures are compared.
+        var differ = 0
+        for i in 0..got.len() {
+            let padding = format == "NV12" and i % 484 >= 482
+            if not padding and got[i] != expected[i] {
+                differ += 1
+            }
+        }
+        assert(differ == 0, "gst-launch-1.0 to {format}: {differ} bytes differ from ffmpeg's")
+    }
+}

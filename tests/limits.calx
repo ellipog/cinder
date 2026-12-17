@@ -1,0 +1,16 @@
+@export_c("cinder_v1_accent")
+fn limits(appearance: i32) -> i32 {
+    if appearance == 2 {
+        var data: List<u8> = []
+        data.reserve(32 * 1024 * 1024)
+        return i32.wrap(data.capacity())
+    }
+    if appearance == 0 {
+        panic("test trap")
+    }
+    var value = appearance
+    while value > 0 {
+        value = 1 + value % 2
+    }
+    return value
+}

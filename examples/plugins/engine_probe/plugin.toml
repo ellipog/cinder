@@ -1,0 +1,6 @@
+name = "engine_probe"
+version = "1.0.0"
+description = "Logs Discord's calls into its media engine."
+authors = ["Cinder"]
+abi = 3
+trust = "native"

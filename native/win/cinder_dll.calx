@@ -1,0 +1,258 @@
+module native.win.cinder_dll
+
+// cinder.dll, what loads Cinder into Phoenix on Windows. The launcher loads
+// it into a paused Phoenix by its path, then runs calx_init and cinder_start
+// on threads of their own, so DllMain is only the C runtime's and nothing of
+// Cinder's runs under the loader lock.
+//
+// Phoenix restarts itself (after an update, or from "Restart Discord") by
+// starting its own Discord.exe, so cinder_start points the imports of
+// CreateProcessW at a hook that loads Cinder into that Discord.exe too, as
+// preload.c's spawn and exec wrappers do on Linux.
+
+import platform.win32.{Kernel32, Program, SELF, first_argument, from_wide, maybe_discord, program_kind, u16_at, u32_at}
+import std.c.{CLibrary}
+import std.env.{variable}
+import std.fs
+
+const CREATE_SUSPENDED: u32 = 0x4
+
+/// Where this library writes what it did: `cinder.log` in Cinder's cache.
+fn log_path() -> String? {
+    var dir = variable("CINDER_CACHE") ?? String()
+    if dir.is_empty() {
+        let local = variable("LOCALAPPDATA") ?? String()
+        if local.is_empty() {
+            return none
+        }
+        dir = "{local}\\Cinder\\cache"
+    }
+    if let err(_) = fs.make_dir_all(dir) {
+        return none
+    }
+    return some("{dir}\\cinder.log")
+}
+
+fn log_line(text: String) {
+    let path = log_path() else return
+    if let err(_) = fs.append_text(path, "{text}\n") {
+        return
+    }
+}
+
+/// The path this library was loaded from.
+fn own_path(k: Kernel32) -> String ! Error {
+    return try k.module_path(try own_base(k))
+}
+
+fn own_base(k: Kernel32) -> u64 ! Error {
+    let entry: extern "C" fn(u64) -> u32 = start
+    return try k.module_at(unsafe { u64(entry.addr()) })
+}
+
+/// Calls the CreateProcessW that does the work, in kernelbase.dll. kernel32's
+/// own CreateProcessW calls through its imports, which point at the hook.
+/// Gives none when kernelbase.dll has none.
+// It resolves and calls in one: calx can't yet return a C function with
+// pointer parameters inside a result.
+unsafe fn real_create_process(app: *const u16, line: *u16, process_attrs: u64, thread_attrs: u64, inherit: i32, flags: u32, env: u64, dir: *const u16, info: *u8, out: *u8) -> i32? {
+    let lib = match unsafe { CLibrary.open("kernelbase.dll") } {
+        ok(found) => found,
+        err(_) => return none,
+    }
+    if not lib.has("CreateProcessW") {
+        return none
+    }
+    return unsafe { some(lib.symbol("CreateProcessW").to_fn<extern "C" fn(*const u16, *u16, u64, u64, i32, u32, u64, *const u16, *u8, *u8) -> i32>()(app, line, process_attrs, thread_attrs, inherit, flags, env, dir, info, out)) }
+}
+
+/// The text at `p`, up to its closing 0.
+unsafe fn text_at(p: *const u16) -> String {
+    var units = List<u16>()
+    if unsafe { p.is_null() } {
+        return String()
+    }
+    while units.len() < 32768 {
+        let unit = unsafe { p.add(units.len()).read() }
+        if unit == 0 {
+            break
+        }
+        units.push(unit)
+    }
+    return from_wide(units, units.len())
+}
+
+/// Loads Cinder into the paused process `process` when it's Phoenix, or
+/// Discord's launcher on its way to Phoenix.
+fn follow(process: u64) {
+    let k = match Kernel32.open() {
+        ok(found) => found,
+        err(reason) => {
+            log_line("follow: {reason}")
+            return
+        },
+    }
+    let image = match k.image_of(process) {
+        ok(found) => found,
+        err(reason) => {
+            log_line("follow: {reason}")
+            return
+        },
+    }
+    match program_kind(image) {
+        Program.Other => return,
+        _ => {},
+    }
+    let pid = unsafe { (k.process_id)(process) }
+    let dll = match own_path(k) {
+        ok(found) => found,
+        err(reason) => {
+            log_line("follow: {reason}")
+            return
+        },
+    }
+    match k.inject(process, dll) {
+        ok(_) => log_line("follow: loaded Cinder into pid {pid}, {image}"),
+        err(reason) => log_line("follow: couldn't load Cinder into pid {pid}, {image}: {reason}"),
+    }
+}
+
+/// What every import of CreateProcessW in Phoenix calls once cinder_start
+/// ran. Starts the program as CreateProcessW does, and when it could be
+/// Discord, starts it paused, loads Cinder into it if it's Phoenix, and then
+/// lets it run unless the caller asked for it paused.
+@export_c("cinder_create_process_w")
+fn create_process_w(app: *const u16, line: *u16, process_attrs: u64, thread_attrs: u64, inherit: i32, flags: u32, env: u64, dir: *const u16, info: *u8, out: *u8) -> i32 {
+    let named = unsafe { if app.is_null() { first_argument(text_at(line)) } else { text_at(app) } }
+    let discord = maybe_discord(named)
+    let asked = if discord { flags | CREATE_SUSPENDED } else { flags }
+    let started = unsafe { real_create_process(app, line, process_attrs, thread_attrs, inherit, asked, env, dir, info, out) } else {
+        log_line("follow: kernelbase.dll has no CreateProcessW")
+        return 0
+    }
+    if not discord or started == 0 {
+        return started
+    }
+    let process = unsafe { out.cast<u64>().read() }
+    let thread = unsafe { out.cast<u64>().add(1).read() }
+    follow(process)
+    if flags & CREATE_SUSPENDED == 0 {
+        if let ok(k) = Kernel32.open() {
+            _ = unsafe { (k.resume_thread)(thread) }
+        }
+    }
+    return started
+}
+
+/// Points the imports of CreateProcessW in the module at `base` at `to`.
+/// Gives how many it changed.
+fn patch_imports(k: Kernel32, base: u64, from: List<u64>, to: u64) -> usize ! Error {
+    let dos = try k.read(SELF, base, 64)
+    let nt = base + u64(u32_at(dos, 0x3C))
+    let head = try k.read(SELF, nt, 24 + 112 + 16)
+    if u32_at(head, 0) != 0x4550 or u16_at(head, 24) != 0x20B {
+        return 0
+    }
+    let imports = u64(u32_at(head, 24 + 112 + 8))
+    if imports == 0 {
+        return 0
+    }
+    var changed: usize = 0
+    var at = base + imports
+    var count = 0
+    while count < 4096 {
+        let entry = try k.read(SELF, at, 20)
+        let thunks = u64(u32_at(entry, 16))
+        if u32_at(entry, 12) == 0 and thunks == 0 {
+            break
+        }
+        if thunks != 0 {
+            var slot = base + thunks
+            var n = 0
+            while n < 65536 {
+                let value = try k.read_u64(SELF, slot)
+                if value == 0 {
+                    break
+                }
+                if from.contains(value) {
+                    try k.swap_pointer(slot, to)
+                    changed += 1
+                }
+                slot += 8
+                n += 1
+            }
+        }
+        at += 20
+        count += 1
+    }
+    return changed
+}
+
+/// Points every module's imports of CreateProcessW at the hook, except this
+/// library's own. Gives how many imports it changed.
+fn hook_starts(k: Kernel32) -> usize ! Error {
+    let hook: extern "C" fn(*const u16, *u16, u64, u64, i32, u32, u64, *const u16, *u8, *u8) -> i32 = create_process_w
+    let to = unsafe { u64(hook.addr()) }
+    var from = List<u64>()
+    for name in ["kernel32.dll", "kernelbase.dll"] {
+        let lib = match unsafe { CLibrary.open(name) } {
+            ok(found) => found,
+            err(_) => continue,
+        }
+        if lib.has("CreateProcessW") {
+            from.push(unsafe { u64(lib.symbol("CreateProcessW").addr()) })
+        }
+    }
+    if from.is_empty() {
+        fail "no CreateProcessW to hook"
+    }
+    let this = try own_base(k)
+    var changed: usize = 0
+    for base in try k.modules(SELF) {
+        if base == this {
+            continue
+        }
+        match patch_imports(k, base, from, to) {
+            ok(n) => changed += n,
+            err(reason) => log_line("start: imports of the module at 0x{base:x}: {reason}"),
+        }
+    }
+    return changed
+}
+
+fn describe(kind: Program) -> String {
+    return match kind {
+        Program.Phoenix => String("Phoenix"),
+        Program.Launcher => String("Discord's launcher"),
+        Program.Other => String("another program"),
+    }
+}
+
+/// Starts Cinder in this process. The launcher runs it on a thread of its own
+/// once calx_init ran. Gives 0, or what went wrong: 1 without kernel32, 2
+/// without this process's path. Failing to follow restarts is only logged,
+/// since Discord runs either way.
+@export_c("cinder_start")
+fn start(_arg: u64) -> u32 {
+    let k = match Kernel32.open() {
+        ok(found) => found,
+        err(reason) => {
+            log_line("start: {reason}")
+            return 1
+        },
+    }
+    let pid = unsafe { (k.current_process_id)() }
+    let image = match k.module_path(0) {
+        ok(found) => found,
+        err(reason) => {
+            log_line("start: pid {pid}: {reason}")
+            return 2
+        },
+    }
+    let kind = describe(program_kind(image))
+    match hook_starts(k) {
+        ok(n) => log_line("start: pid {pid}, {kind}, {image}: hooked {n} imports of CreateProcessW"),
+        err(reason) => log_line("start: pid {pid}, {kind}, {image}: can't follow restarts: {reason}"),
+    }
+    return 0
+}

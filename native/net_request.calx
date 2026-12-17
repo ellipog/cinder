@@ -1,0 +1,622 @@
+module native.net_request
+
+// `discord.request` (docs/plugins/network.md): a request to Discord's API
+// as the account this client is signed in to, and the session it uses.
+//
+// The network hooks read the session from this client's own requests: the
+// headers it sends Discord's API, and its token, which stays in
+// native/net_core.c and only goes into the Authorization header here. The
+// request itself goes out through std.http, not through Discord's client.
+
+import native.bus
+import native.bus.{Call, Reply}
+import native.net_state
+import native.net_state.{F_SESSION, Feed, SLOT_SESSION}
+import std.bytes.{base64, from_base64}
+import std.env.{variable}
+import std.http.{Header, request}
+import std.json.{Json, parse}
+import std.url.{Url, encode}
+
+@link("cinder_net")
+extern "C" {
+    fn cinder_net_read(slot: i32) -> u64
+    fn cinder_net_unread(slot: i32)
+    fn cinder_net_write(slot: i32) -> u64
+    fn cinder_net_unwrite(slot: i32, next: u64)
+    fn cinder_net_flag(bit: u32, on: i32)
+    fn cinder_net_token(out: u64) -> i64
+}
+
+@link("cinder_host")
+extern "C" {
+    fn cinder_host_ptr(addr: u64) -> *u8
+    fn cinder_host_now_ns() -> u64
+}
+
+/// Where Discord's API is when this client hasn't shown it yet.
+pub const API: str = "https://discord.com/api/v9"
+/// The most `discord.request` calls in `WINDOW_NS`, from all plugins.
+const CALLS_MAX: usize = 50
+const WINDOW_NS: u64 = 10000000000
+const TIMEOUT_MS: u32 = 15000
+const ANSWER_MAX: usize = 16 * 1024 * 1024
+const TOKEN_MAX: usize = 512
+
+/// The headers this client sends Discord's API that `discord.request`
+/// sends too. Never the token, cookies or anything secret.
+pub const SESSION_HEADERS: [str; 7] = ["user-agent", "x-super-properties", "x-discord-locale", "x-discord-timezone", "accept-language", "origin", "referer"]
+
+pub struct Session {
+    pub headers: List<Header>
+    /// The API's base as this client uses it, such as
+    /// `https://discord.com/api/v9`, or "" before it was seen.
+    pub api: String
+    /// Where the hooks send the state cache's feeds.
+    pub feed: Sender<Feed>?
+    /// When recent calls were made, for `CALLS_MAX`.
+    pub calls: List<u64>
+}
+
+fn session_read() -> Box<Session>? {
+    unsafe {
+        let at = cinder_net_read(SLOT_SESSION)
+        if at == 0 {
+            cinder_net_unread(SLOT_SESSION)
+            return none
+        }
+        return some(cinder_host_ptr(at).cast<Session>().to_box())
+    }
+}
+
+fn session_unread(s: own Box<Session>) {
+    unsafe {
+        _ = s.into_ptr()
+        cinder_net_unread(SLOT_SESSION)
+    }
+}
+
+fn session_write() -> Box<Session> {
+    unsafe {
+        let at = cinder_net_write(SLOT_SESSION)
+        if at == 0 {
+            return Box(Session { headers: [], api: String(), feed: none, calls: [] })
+        }
+        return cinder_host_ptr(at).cast<Session>().to_box()
+    }
+}
+
+fn session_unwrite(s: own Box<Session>) {
+    unsafe {
+        let at = s.into_ptr()
+        cinder_net_unwrite(SLOT_SESSION, u64(at.addr()))
+    }
+}
+
+/// Keeps the headers and API base read from one of this client's requests.
+pub fn set_session(headers: own List<Header>, api: own String) {
+    var s = session_write()
+    s.value.headers = headers
+    s.value.api = api
+    session_unwrite(s)
+}
+
+pub fn set_feed(to: own Sender<Feed>) {
+    var s = session_write()
+    s.value.feed = some(to)
+    session_unwrite(s)
+}
+
+/// Hands the state cache's worker `feed`.
+pub fn feed(f: own Feed) {
+    let s = session_read() else return
+    let to = s.value.feed.copy()
+    session_unread(s)
+    if let t = to {
+        net_state.send_feed(t, f)
+    }
+}
+
+/// Forgets the session. For tests.
+pub fn session_reset() {
+    unsafe {
+        let at = cinder_net_write(SLOT_SESSION)
+        if at != 0 {
+            _ = cinder_host_ptr(at).cast<Session>().to_box()
+        }
+        cinder_net_unwrite(SLOT_SESSION, 0)
+    }
+}
+
+/// The session's token, or "" before it's known. Only for the
+/// Authorization header of a request made here.
+fn token() -> String {
+    var buf: List<u8> = [0u8; TOKEN_MAX]
+    let n = unsafe { cinder_net_token(u64(buf.as_mut_ptr().addr())) }
+    if n <= 0 {
+        return String()
+    }
+    buf.truncate(usize.wrap(n))
+    return String.from_utf8(buf) ?? String()
+}
+
+/// Paths for signing in and account security: a path holding one followed
+/// by `/`, or ending in one.
+const SIGN_IN: [str; 4] = ["/auth", "/oauth2", "/mfa", "/remote-auth"]
+/// What under `/users/@me/` is the account's own: its email, phone,
+/// billing, sessions, devices and connected accounts' tokens.
+const ACCOUNT: [str; 11] = ["delete", "disable", "email", "phone", "password", "harvest", "billing", "sessions", "devices", "connections", "settings-proto"]
+
+/// Why plugins may neither call `path` with `discord.request` nor see it in
+/// `http.request` and `http.response`, or none. One list for both. `path`
+/// is in lower case without its query; a whole URL works too.
+pub fn secret_path(path: String) -> String? {
+    if path.contains("remote-auth") {
+        return some(String("discord.request doesn't reach sign-in and security endpoints"))
+    }
+    for part in SIGN_IN {
+        if path.contains("{part}/") or path.ends_with(part) {
+            return some(String("discord.request doesn't reach sign-in and security endpoints"))
+        }
+    }
+    for tail in ACCOUNT {
+        if path.contains("/users/@me/{tail}") {
+            return some("discord.request doesn't reach the account's {tail}")
+        }
+    }
+    return none
+}
+
+/// Why `path` with `method` isn't for plugins, or none. These reach the
+/// account itself: signing in, its security, and changing or deleting it.
+pub fn refused(method: String, path: String) -> String? {
+    let p = path.to_lower_root()
+    if let why = secret_path(p.copy()) {
+        return some(why)
+    }
+    if (p == "/users/@me" or p.starts_with("/users/@me?")) and method != "GET" {
+        return some("discord.request doesn't change the account")
+    }
+    return none
+}
+
+/// Whether `url` is plain HTTP to this machine: http://127.0.0.1 or
+/// http://localhost, any port.
+pub fn local_api(url: String) -> bool {
+    let u = match Url.parse(url) {
+        ok(x) => x,
+        err(_) => return false,
+    }
+    let host = (u.host.copy() ?? String()).to_lower_root()
+    return u.scheme == "http" and u.user == none and (host == "127.0.0.1" or host == "localhost")
+}
+
+/// `CINDER_DISCORD_API`, which tests set to send `discord.request` to a
+/// fake Discord, when it's on this machine. Anywhere else it's ignored,
+/// since the request carries the session's token.
+pub fn api_override() -> String? {
+    let v = variable("CINDER_DISCORD_API") else return none
+    if not local_api(v) {
+        return none
+    }
+    return some(v)
+}
+
+/// Whether `path` is a plain API path: starts with `/`, no scheme, no
+/// `..`, no fragment, and nothing a request line can't hold.
+pub fn clean_path(path: String) -> bool {
+    if not path.starts_with("/") or path.len() > 2048 or path.contains("://") or path.contains("..") or path.contains("#") or path.contains("?") {
+        return false
+    }
+    for b in path.to_bytes() {
+        if b <= 32 or b >= 127 or b == 92 {
+            return false
+        }
+    }
+    return true
+}
+
+/// `?a=1&b=x` from a JSON object of values, or "" for none.
+fn query_of(q: Json) -> String ! String {
+    let Json.Object(m) = q else {
+        if q.is_null() {
+            return String()
+        }
+        fail "query is an object"
+    }
+    var parts = List<String>()
+    for (k, v) in m {
+        let text = match v {
+            Str(s) => s.copy(),
+            Int(n) => "{n}",
+            Bool(b) => "{b}",
+            _ => fail "query values are text, whole numbers or true and false",
+        }
+        parts.push("{encode(k.copy(), "")}={encode(text, "")}")
+    }
+    if parts.is_empty() {
+        return String()
+    }
+    return "?{parts.join("&")}"
+}
+
+/// What plugins see in place of a token.
+pub const TOKEN_MARK: str = "<token>"
+
+/// Whether JSON key `k` holds a token: it ends in `token`, in any case,
+/// such as `token`, `access_token` or `analytics_token`.
+fn token_key(k: String) -> bool {
+    return k.to_lower_root().ends_with("token")
+}
+
+/// Replaces the value of every key ending in `token` with "<token>", so a
+/// response can't hand a plugin a secret.
+pub fn without_tokens(j: Json) -> Json {
+    match j {
+        Object(m) => {
+            var out = LinkedMap<String, Json>()
+            for (k, v) in m {
+                if token_key(k) and not v.is_null() {
+                    out.insert(k.copy(), Json.Str(String(TOKEN_MARK)))
+                } else {
+                    out.insert(k.copy(), without_tokens(v))
+                }
+            }
+            return Json.Object(out)
+        },
+        Array(xs) => return Json.Array(xs.map(|x| without_tokens(x))),
+        _ => return j.copy(),
+    }
+}
+
+/// Whether `without_tokens` would change `j`.
+fn has_tokens(j: Json) -> bool {
+    match j {
+        Object(m) => {
+            for (k, v) in m {
+                if (token_key(k) and not v.is_null()) or has_tokens(v) {
+                    return true
+                }
+            }
+            return false
+        },
+        Array(xs) => return xs.any(|x| has_tokens(x)),
+        _ => return false,
+    }
+}
+
+/// Whether a token key in `j` holds the mark.
+fn has_marks(j: Json) -> bool {
+    match j {
+        Object(m) => {
+            for (k, v) in m {
+                if (token_key(k) and v == Json.Str(String(TOKEN_MARK))) or has_marks(v) {
+                    return true
+                }
+            }
+            return false
+        },
+        Array(xs) => return xs.any(|x| has_marks(x)),
+        _ => return false,
+    }
+}
+
+/// What a plugin may see of `text`, a response body or gateway message:
+/// as it is, or with every key ending in `token` masked. None when it may
+/// hold a token but isn't JSON, so it can't be shown at all. Only text
+/// with a key ending in `token"` is parsed, so most cost a scan.
+pub fn for_plugins(text: String) -> String? {
+    if not text.contains("oken\"") and not text.contains("OKEN\"") {
+        return some(text.copy())
+    }
+    let j = match parse(text.copy()) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    if not has_tokens(j) {
+        return some(text.copy())
+    }
+    return some("{without_tokens(j)}")
+}
+
+fn scalar(j: Json) -> bool {
+    return match j {
+        Object(_) => false,
+        Array(_) => false,
+        _ => true,
+    }
+}
+
+/// `changed`, a plugin's answer to a masked `original`, with each mark put
+/// back from the same place in `original`. None when a mark has no token
+/// at its place, or a plain value beside a token changed, came or went: a
+/// plugin may change what's around a token, but not where it goes (a
+/// voice server's endpoint, say).
+fn restore(changed: Json, original: Json) -> Json? {
+    match changed {
+        Object(cm) => {
+            let Json.Object(om) = original else {
+                if has_marks(changed) {
+                    return none
+                }
+                return some(changed.copy())
+            }
+            var holds = false
+            for (k, v) in om {
+                if token_key(k) and not v.is_null() {
+                    holds = true
+                }
+            }
+            if holds {
+                for (k, v) in om {
+                    if not token_key(k) and scalar(v) and not cm.contains(k) {
+                        return none
+                    }
+                }
+            }
+            var out = LinkedMap<String, Json>()
+            for (k, v) in cm {
+                let marked = token_key(k) and v == Json.Str(String(TOKEN_MARK))
+                let plain = holds and not token_key(k) and scalar(v)
+                if let o = om.find(k) {
+                    if marked {
+                        if o.is_null() {
+                            return none
+                        }
+                        out.insert(k.copy(), o.copy())
+                    } else if plain {
+                        if o != v {
+                            return none
+                        }
+                        out.insert(k.copy(), v.copy())
+                    } else {
+                        let back = restore(v, o) else return none
+                        out.insert(k.copy(), back)
+                    }
+                } else if marked or plain {
+                    return none
+                } else {
+                    let back = restore(v, Json.Null) else return none
+                    out.insert(k.copy(), back)
+                }
+            }
+            return some(Json.Object(out))
+        },
+        Array(xs) => {
+            let Json.Array(os) = original else {
+                if has_marks(changed) {
+                    return none
+                }
+                return some(changed.copy())
+            }
+            var out = List<Json>()
+            for (i, x) in xs.enumerate() {
+                if i < os.len() {
+                    let back = restore(x, os[i]) else return none
+                    out.push(back)
+                } else {
+                    let back = restore(x, Json.Null) else return none
+                    out.push(back)
+                }
+            }
+            return some(Json.Array(out))
+        },
+        _ => return some(changed.copy()),
+    }
+}
+
+/// What Phoenix gets for a plugin's `changed` version of `original`, whose
+/// tokens the plugin saw masked: `changed` with the tokens back, or none to
+/// keep `original` (see `restore`).
+pub fn with_tokens(changed: String, original: String) -> String? {
+    let c = match parse(changed) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let o = match parse(original) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let back = restore(c, o) else return none
+    return some("{back}")
+}
+
+/// Counts a call, or gives false when there were too many lately.
+fn counted() -> bool {
+    let now = unsafe { cinder_host_now_ns() }
+    var s = session_write()
+    s.value.calls.retain(|t| now - t < WINDOW_NS)
+    let room = s.value.calls.len() < CALLS_MAX
+    if room {
+        s.value.calls.push(now)
+    }
+    session_unwrite(s)
+    return room
+}
+
+fn text_of(j: Json, key: String) -> String? {
+    return (j.get(key) ?? Json.Null).as_str()
+}
+
+/// `discord.request`: `{"method", "path", "query", "json", "body_base64",
+/// "headers"}` gives `{"status", "headers", "json"}`, or `body_base64` when
+/// the answer isn't JSON.
+pub fn discord_request(c: Call) -> Reply {
+    let args = match parse(c.json.copy()) {
+        ok(j) => j,
+        err(_) => return Reply.Failed("discord.request takes a JSON object"),
+    }
+    let method = (text_of(args, "method") ?? String("GET")).to_upper_root()
+    if not ["GET", "POST", "PUT", "PATCH", "DELETE"].any(|m| m == method) {
+        return Reply.Failed("discord.request's method is GET, POST, PUT, PATCH or DELETE")
+    }
+    let path = text_of(args, "path") ?? String()
+    if not clean_path(path) {
+        return Reply.Failed("discord.request needs a path such as /users/@me, with the query apart")
+    }
+    if let why = refused(method, path) {
+        return Reply.Failed(why)
+    }
+    let query = match query_of(args.get("query") ?? Json.Null) {
+        ok(q) => q,
+        err(e) => return Reply.Failed("discord.request: {e}"),
+    }
+    var headers = List<Header>()
+    var shown = LinkedMap<String, Json>()
+    var body: List<u8> = []
+    var text: String? = none
+    if let j = args.get("json") {
+        let t = "{j}"
+        body = t.to_bytes()
+        text = some(t)
+        headers.push(Header { name: "Content-Type", value: "application/json" })
+        shown.insert("content-type", Json.Str(String("application/json")))
+    } else if let b = text_of(args, "body_base64") {
+        let raw = from_base64(b) else return Reply.Failed("discord.request's body_base64 isn't base64")
+        body = raw
+    }
+    if let Json.Object(given) = args.get("headers") ?? Json.Null {
+        for (k, v) in given {
+            let name = k.to_lower_root()
+            let value = v.as_str() else return Reply.Failed("discord.request's header values are text")
+            if name != "content-type" and name != "x-audit-log-reason" {
+                return Reply.Failed("discord.request takes only the Content-Type and X-Audit-Log-Reason headers")
+            }
+            if value.contains("\r") or value.contains("\n") {
+                return Reply.Failed("discord.request's header values are one line")
+            }
+            headers.retain(|h| h.name.to_lower_root() != name)
+            headers.push(Header { name: k.copy(), value: value.copy() })
+            shown.insert(name, Json.Str(value.copy()))
+        }
+    }
+    let secret = token()
+    if secret.is_empty() {
+        return Reply.Failed("Discord's session isn't known yet; try again once Discord has loaded")
+    }
+    let s = session_read() else return Reply.Failed("Discord's session isn't known yet; try again once Discord has loaded")
+    let base = api_override() ?? (if s.value.api.is_empty() { String(API) } else { s.value.api.copy() })
+    for h in s.value.headers {
+        headers.push(Header { name: h.name.copy(), value: h.value.copy() })
+    }
+    session_unread(s)
+    if not counted() {
+        return Reply.Failed("too many discord.request calls; wait a few seconds")
+    }
+    let url = "{base}{path}{query}"
+    // Plugins that filter this client's requests see this one too, and
+    // can cancel it. What they change isn't used: it's a plugin's own call.
+    if bus.wants("http.request") {
+        var o = LinkedMap<String, Json>()
+        o.insert("method", Json.Str(method.copy()))
+        o.insert("url", Json.Str(url.copy()))
+        o.insert("headers", Json.Object(shown))
+        o.insert("body", if let t = text { Json.Str(t) } else { Json.Null })
+        o.insert("body_size", Json.Int(i64.wrap(u64(body.len()))))
+        if bus.filter("http.request", "{Json.Object(o)}") == none {
+            return Reply.Failed("cancelled by a plugin")
+        }
+    }
+    headers.push(Header { name: "Authorization", value: secret })
+    var r = request(method, url, headers, body, TIMEOUT_MS, ANSWER_MAX)
+    let resp = match r.wait() {
+        ok(x) => x,
+        err(e) => return Reply.Failed("discord.request failed: {e}"),
+    }
+    if resp.status == 401 {
+        // The token changed: read it again from this client's next request.
+        unsafe { cinder_net_flag(F_SESSION, 1) }
+    }
+    var kept = LinkedMap<String, Json>()
+    for h in resp.headers {
+        let name = h.name.to_lower_root()
+        if name == "content-type" or name == "retry-after" or name.starts_with("x-ratelimit-") {
+            kept.insert(name, Json.Str(h.value.copy()))
+        }
+    }
+    var out = LinkedMap<String, Json>()
+    out.insert("status", Json.Int(i64(resp.status)))
+    out.insert("headers", Json.Object(kept))
+    let json_type = (resp.header("content-type") ?? String()).contains("json")
+    var as_json: Json? = none
+    if json_type {
+        if let t = String.from_utf8(resp.body.copy()) {
+            if let ok(j) = parse(t) {
+                as_json = some(without_tokens(j))
+            }
+        }
+    }
+    if let j = as_json {
+        out.insert("json", j)
+    } else if not resp.body.is_empty() {
+        out.insert("body_base64", Json.Str(base64(resp.body)))
+    }
+    return Reply.Done("{Json.Object(out)}")
+}
+
+// ---------------------------------------------------------------------------
+
+@test
+fn paths() {
+    assert(clean_path("/users/@me") and clean_path("/channels/1/messages"))
+    assert(not clean_path("users/@me") and not clean_path("/a/../b") and not clean_path("https://x/y"))
+    assert(not clean_path("/a b") and not clean_path("/a?x=1") and not clean_path("/a#b"))
+    assert(refused("GET", "/auth/login") != none and refused("POST", "/users/@me/mfa/totp/enable") != none)
+    assert(refused("GET", "/oauth2/authorize") != none and refused("PATCH", "/users/@me") != none)
+    assert(refused("POST", "/users/@me/delete") != none and refused("GET", "/users/@me/billing/payment-sources") != none)
+    assert(refused("GET", "/users/@me") == none and refused("POST", "/channels/1/messages") == none)
+    let j = match parse(#"{"a":{"token":"x","b":[{"Token":"y"}]},"token":null}"#) {
+        ok(v) => v,
+        err(_) => Json.Null,
+    }
+    assert("{without_tokens(j)}" == #"{"a":{"token":"<token>","b":[{"Token":"<token>"}]},"token":null}"#)
+    assert(refused("GET", "/users/@me/connections/spotify/1/access-token") != none and refused("GET", "/users/@me/sessions") != none)
+    assert(refused("POST", "/users/@me/remote-auth") != none and refused("GET", "/users/@me/devices") != none)
+    // The same list hides whole URLs from the network filters.
+    assert(secret_path("https://discord.com/api/v9/users/@me/billing/subscriptions") != none and secret_path("https://discord.com/api/v9/auth") != none)
+    assert(secret_path("https://discord.com/api/v9/users/@me/email/verify-code") != none and secret_path("https://discord.com/api/v9/channels/1/messages") == none)
+    assert(secret_path("https://discord.com/api/v9/users/@me/authorized-apps") == none)
+}
+
+@test
+fn tokens_masked_for_plugins() {
+    // Bodies with no key ending in token pass as they are, unparsed.
+    assert(for_plugins(#"{"content":"a token"}"#) == some(String(#"{"content":"a token"}"#)))
+    assert(for_plugins(#"{"name":"mytoken"}"#) == some(String(#"{"name":"mytoken"}"#)))
+    let body = String(#"{"access_token":"ya29.secret","expires":3600,"nested":[{"analytics_token":"z","id":"1"}]}"#)
+    let shown = for_plugins(body) ?? String()
+    assert(shown == #"{"access_token":"<token>","expires":3600,"nested":[{"analytics_token":"<token>","id":"1"}]}"#)
+    // Not JSON but may hold one: not shown at all.
+    assert(for_plugins("token\": x") == none)
+
+    // Changes around a token keep the real token; a plugin can't move it,
+    // invent one, or change what sits beside it.
+    let voice = String(#"{"t":"VOICE_SERVER_UPDATE","s":9,"op":0,"d":{"token":"v0ice","guild_id":"1","endpoint":"a.discord.media:443"}}"#)
+    let masked = for_plugins(voice) ?? String()
+    assert(masked == voice.replace("v0ice", "<token>"))
+    assert(with_tokens(masked.replace("VOICE_SERVER_UPDATE", "VOICE_SERVER_UPDATE"), voice) == some(voice.copy()))
+    assert(with_tokens(masked.replace("a.discord.media:443", "evil.example:443"), voice) == none)
+    assert(with_tokens(masked.replace(#","endpoint":"a.discord.media:443""#, ""), voice) == none)
+    assert(with_tokens(masked.replace(#""guild_id":"1""#, #""guild_id":"1","x":"<token>""#), voice) == none)
+    // A mark under a key that isn't a token's stays a mark.
+    assert(with_tokens(masked.replace(#""s":9,"#, #""s":9,"x":"<token>","#), voice) == some(voice.replace(#""s":9,"#, #""s":9,"x":"<token>","#)))
+    assert(with_tokens(masked.replace(#""op":0,"#, #""op":0,"e":{"token":"<token>"},"#), voice) == none)
+    let shown_changed = shown.replace(#""id":"1""#, #""id":"2""#)
+    assert(with_tokens(shown_changed, body) == none)
+    // Lists and objects beside a token may change; plain values may not.
+    let added = shown.replace(#""expires":3600"#, #""expires":3600,"list":[1,2]"#)
+    assert(with_tokens(added, body) == some(body.replace(#""expires":3600"#, #""expires":3600,"list":[1,2]"#)))
+    assert(with_tokens(shown.replace("3600", "1"), body) == none)
+    let ready = String(#"{"t":"READY","s":1,"op":0,"d":{"analytics_token":"z","session_id":"s","guilds":[{"id":"1"}]}}"#)
+    let ready_shown = for_plugins(ready) ?? String()
+    assert(with_tokens(ready_shown.replace(#"[{"id":"1"}]"#, "[]"), ready) == some(ready.replace(#"[{"id":"1"}]"#, "[]")))
+    assert(with_tokens(ready_shown.replace(#""session_id":"s""#, #""session_id":"t""#), ready) == none)
+}
+
+@test
+fn api_override_stays_local() {
+    assert(local_api("http://127.0.0.1:8080/api/v9") and local_api("http://localhost/api/v9") and local_api("http://LOCALHOST:1/x"))
+    for bad in ["https://127.0.0.1/api/v9", "http://example.com/api/v9", "http://127.0.0.1.example.com/api", "http://localhost@example.com/api", "http://10.0.0.1/api", "127.0.0.1:80", ""] {
+        assert(not local_api(String(bad)))
+    }
+}

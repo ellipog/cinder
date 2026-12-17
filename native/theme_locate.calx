@@ -1,0 +1,409 @@
+module native.theme_locate
+
+// Locators for native/theme.calx: Discord's built-in themes and their
+// colour token names, the text system's font lookups, and window refresh.
+// Each feature is found on its own; one that's missing leaves the others.
+
+import native.elf.{Image, Range}
+import native.locate.{CALL, Found, hexs, steps_in}
+import native.x86.{decode}
+
+/// The `Font` GPUI passes by reference: family (24 bytes), features,
+/// fallbacks, weight, style. Font lookups key their caches on all of it.
+const FONT_BYTES: u64 = 0x30
+
+/// One accessor of Discord's built-in themes, decoded.
+struct Accessor {
+    start: u64
+    themes: u64
+    state: u64
+    size: u64
+    /// What it adds to a theme's address: 0 for `theme(id)`, the colours'
+    /// offset for `colors(id)`.
+    offset: u64
+}
+
+fn rd32(code: List<u8>, at: usize) -> u32 {
+    return u32(code[at]) | (u32(code[at + 1]) << 8) | (u32(code[at + 2]) << 16) | (u32(code[at + 3]) << 24)
+}
+
+fn sx32(v: u32) -> u64 {
+    return u64.wrap(i64(i32.wrap(v)))
+}
+
+fn le32(v: u64) -> List<u8> {
+    return [u8.wrap(v), u8.wrap(v >> 8), u8.wrap(v >> 16), u8.wrap(v >> 24)]
+}
+
+/// The plan's `[theme]` lines. Gives false when the theme colours weren't
+/// found; fonts and refresh are optional.
+pub fn locate_theme(image: Image, found: mut Found) -> bool {
+    if not theme_table(image, mut found) or not token_names(image, mut found) {
+        return false
+    }
+    windows(image, mut found)
+    fonts(image, mut found)
+    return true
+}
+
+/// Functions that load `text` from .rodata, by its address or the byte
+/// before it, where newer Rust puts a format template's first piece.
+fn loading(image: Image, text: String) -> List<Range> {
+    var targets: List<u64> = []
+    for h in image.find_bytes(".rodata", text.to_bytes()) {
+        targets.push(h - 1)
+        targets.push(h)
+    }
+    targets.sort()
+    var out: List<Range> = []
+    for r in image.rip_refs(targets) {
+        if let f = image.function(r.1) {
+            if not out.any(|g| g.start == f.start) {
+                out.push(f)
+            }
+        }
+    }
+    return out
+}
+
+/// The `[Theme; N]` static Discord parses its built-in theme file into.
+/// From the parser ("built-in theme file parses"), back through the
+/// closure that calls it, that closure's vtable, the `OnceLock`
+/// initializer naming the vtable, and the GOT slot holding the
+/// initializer, to the small accessors that call it through that slot.
+fn theme_table(image: Image, found: mut Found) -> bool {
+    let parsers = loading(image, "built-in theme file parses")
+    if parsers.is_empty() {
+        found.problems.push("theme: the built-in theme parser wasn't found")
+        return false
+    }
+    var starts: List<u64> = []
+    for p in parsers {
+        starts.push(p.start)
+    }
+    starts.sort()
+    var closures: List<u64> = []
+    for b in image.branches_to(starts) {
+        if let f = image.function(b.1) {
+            if not closures.contains(f.start) {
+                closures.push(f.start)
+            }
+        }
+    }
+    // A closure's vtable: drop, size, align, then its call methods.
+    var vtables: List<u64> = []
+    for c in closures {
+        for slot in image.pointers_to(c) {
+            for back in [0x18u64, 0x20, 0x28] {
+                if slot > back and not vtables.contains(slot - back) {
+                    vtables.push(slot - back)
+                }
+            }
+        }
+    }
+    vtables.sort()
+    var inits: List<u64> = []
+    for r in image.rip_refs(vtables) {
+        if let f = image.function(r.1) {
+            if not inits.contains(f.start) {
+                inits.push(f.start)
+            }
+        }
+    }
+    var slots: List<u64> = []
+    for i in inits {
+        for slot in image.pointers_to(i) {
+            if not slots.contains(slot) {
+                slots.push(slot)
+            }
+        }
+    }
+    slots.sort()
+    var colors: Accessor? = none
+    var theme: Accessor? = none
+    var init: u64 = 0
+    var seen: List<u64> = []
+    for r in image.rip_refs(slots) {
+        let f = image.function(r.1) else continue
+        if seen.contains(f.start) {
+            continue
+        }
+        seen.push(f.start)
+        let a = accessor(image, f, r.0) else continue
+        init = image.u64_at(r.0)
+        if a.offset == 0 {
+            theme = some(a)
+        } else {
+            colors = some(a)
+        }
+    }
+    let c = colors else {
+        found.problems.push("theme: the theme colour accessor wasn't found")
+        return false
+    }
+    let count = (c.state - c.themes) / c.size
+    if let t = theme {
+        if t.themes != c.themes or t.size != c.size {
+            found.problems.push("theme: the theme accessors disagree")
+            return false
+        }
+    }
+    found.lines.push("themes = {hexs(c.themes)}")
+    found.lines.push("theme_size = {hexs(c.size)}")
+    found.lines.push("theme_count = {count}")
+    found.lines.push("colors = {hexs(c.offset)}")
+    found.lines.push("theme_state = {hexs(c.state)}")
+    found.lines.push("theme_init = {hexs(init)}")
+    found.lines.push("colors_fn = {hexs(c.start)}")
+    return true
+}
+
+/// An accessor `f` that calls the initializer in GOT `slot`: it reads the
+/// `OnceLock`'s state, multiplies the theme id by the theme's size, and
+/// adds the static's address and, for colours, their offset.
+fn accessor(image: Image, f: Range, slot: u64) -> Accessor? {
+    if f.end - f.start > 0x100 {
+        return none
+    }
+    let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+    var themes: u64 = 0
+    var state: u64 = 0
+    var size: u64 = 0
+    var offset: u64 = 0
+    var calls = false
+    var i: usize = 0
+    while i < code.len() {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            break
+        }
+        let next = f.start + u64(i + insn.len)
+        let ext = (u32(insn.modrm) >> 3) & 7
+        if insn.map == 0 and insn.rip_disp_at > 0 {
+            let addr = next + sx32(rd32(code, i + insn.rip_disp_at))
+            if insn.opcode == 0x8D and themes == 0 {
+                themes = addr
+            } else if insn.opcode == 0x8B and state == 0 {
+                state = addr
+            } else if insn.opcode == 0xFF and addr == slot {
+                calls = true
+            }
+        } else if insn.map == 0 and insn.opcode == 0x69 and insn.has_modrm {
+            size = u64(rd32(code, i + insn.len - 4))
+        } else if insn.map == 0 and insn.opcode == 0x83 and insn.has_modrm and (u32(insn.modrm) >> 6) == 3 and ext == 0 and themes != 0 and offset == 0 {
+            offset = u64(code[i + insn.len - 1])
+        }
+        i += insn.len
+    }
+    if not calls or themes == 0 or size < 0x100 or size > 0x10000 or state <= themes {
+        return none
+    }
+    let count = (state - themes) / size
+    if (state - themes) % size != 0 or count == 0 or count > 16 {
+        return none
+    }
+    return some(Accessor { start: f.start, themes: themes, state: state, size: size, offset: offset })
+}
+
+/// Whether the `&str` at `at` looks like a colour token name.
+fn token_entry(image: Image, at: u64) -> bool {
+    let ro = image.section(".rodata") else return false
+    let p = image.u64_at(at)
+    let n = image.u64_at(at + 8)
+    if p < ro.addr or p >= ro.addr + ro.size or n == 0 or n > 64 {
+        return false
+    }
+    for b in image.slice_at(p, usize.wrap(n)) {
+        if not ((b >= 0x61 and b <= 0x7A) or (b >= 0x30 and b <= 0x39) or b == 0x2D) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The colour token names, a table of `&str` in the colours' order, found
+/// from `text-default`, which every Discord theme has.
+fn token_names(image: Image, found: mut Found) -> bool {
+    for h in image.find_bytes(".rodata", "text-default".to_bytes()) {
+        for slot in image.pointers_to(h) {
+            if image.u64_at(slot + 8) != 12 {
+                continue
+            }
+            var start = slot
+            while start >= 16 and token_entry(image, start - 16) {
+                start -= 16
+            }
+            var end = slot
+            while token_entry(image, end) {
+                end += 16
+            }
+            let count = (end - start) / 16
+            if count >= 100 {
+                found.lines.push("token_names = {hexs(start)}")
+                found.lines.push("token_count = {count}")
+                return true
+            }
+        }
+    }
+    found.problems.push("theme: the colour token names weren't found")
+    return false
+}
+
+/// `Window::refresh` and `Window::draw`. refresh is small and has one
+/// shape: it checks the invalidator's borrow and draw phase, sets the
+/// window's `refreshing` flag and tail-calls `set_dirty`. draw is the only
+/// function that clears that flag.
+fn windows(image: Image, found: mut Found) {
+    // mov %rdi,%rax; mov INV(%rdi),%rdi; movabs $isize::MAX,%rcx; cmp %rcx,0x10(%rdi)
+    let tail: List<u8> = [0x48, 0xB9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x48, 0x39, 0x4F, 0x10]
+    let head: List<u8> = [0x48, 0x89, 0xF8, 0x48, 0x8B, 0xBF]
+    var refresh: u64 = 0
+    var flag: u64 = 0
+    for h in image.find_bytes(".text", tail) {
+        if h < 10 or image.slice_at(h - 10, 6) != head {
+            continue
+        }
+        let body = image.slice_at(h + 14, 48)
+        var k: usize = 0
+        while k + 7 <= body.len() {
+            // movb $1, FLAG(%rax)
+            if body[k] == 0xC6 and body[k + 1] == 0x80 and body[k + 6] == 1 {
+                if refresh != 0 {
+                    found.problems.push("theme: Window::refresh is ambiguous")
+                    return
+                }
+                refresh = h - 10
+                flag = u64(rd32(body, k + 2))
+                break
+            }
+            k += 1
+        }
+    }
+    if refresh == 0 {
+        found.problems.push("theme: Window::refresh wasn't found")
+        return
+    }
+    // movb $0, FLAG(reg): C6 /0 with a disp32, the register any of the eight.
+    var needle = le32(flag)
+    needle.push(0)
+    var draw: u64 = 0
+    for h in image.find_bytes(".text", needle) {
+        if h < 2 {
+            continue
+        }
+        let pre = image.slice_at(h - 2, 2)
+        if pre[0] != 0xC6 or (pre[1] & 0xF8) != 0x80 {
+            continue
+        }
+        let f = image.function(h) else continue
+        if draw != 0 and draw != f.start {
+            found.problems.push("theme: Window::draw is ambiguous")
+            return
+        }
+        draw = f.start
+    }
+    if draw == 0 {
+        found.problems.push("theme: Window::draw wasn't found")
+        return
+    }
+    found.lines.push("window_refresh = {hexs(refresh)}")
+    found.lines.push("window_refreshing = {hexs(flag)}")
+    found.lines.push("window_draw = {hexs(draw)}")
+}
+
+/// Whether `f` calls through a vtable slot held in %rax: `call *d8(%rax)`.
+fn calls_vtable(image: Image, f: Range) -> bool {
+    let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+    var i: usize = 0
+    while i < code.len() {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            break
+        }
+        if insn.map == 0 and insn.opcode == 0xFF and insn.has_modrm and insn.modrm == 0x50 {
+            return true
+        }
+        i += insn.len
+    }
+    return false
+}
+
+/// GPUI's two font lookups: `resolve_font(&self, &Font)`, found by its
+/// panic ("failed to resolve font '"), and the cached `font_id` it calls
+/// for the font and each fallback, which asks the platform's text system
+/// through its vtable on a miss. Every caller passes its `Font` to one of
+/// them.
+fn fonts(image: Image, found: mut Found) {
+    let panics = loading(image, "failed to resolve font '")
+    if panics.len() != 1 {
+        found.problems.push("theme: resolve_font's panic wasn't found")
+        return
+    }
+    let thrower = panics[0].start
+    var resolve: u64 = 0
+    for b in image.branches_to([thrower]) {
+        let f = image.function(b.1) else continue
+        if resolve != 0 and resolve != f.start {
+            found.problems.push("theme: resolve_font is ambiguous")
+            return
+        }
+        resolve = f.start
+    }
+    let rf = image.function(resolve) else {
+        found.problems.push("theme: resolve_font wasn't found")
+        return
+    }
+    // The slow path calls font_id once for the font and once per fallback,
+    // so it is the vtable-calling callee with the most call sites.
+    var targets: List<u64> = []
+    var counts: List<u32> = []
+    for s in steps_in(image, rf) {
+        if s.kind != CALL or s.disp != 0 or s.target == thrower {
+            continue
+        }
+        let slow = image.function(s.target) else continue
+        for t in steps_in(image, slow) {
+            if t.kind != CALL or t.disp != 0 {
+                continue
+            }
+            var seen = false
+            for (i, x) in targets.enumerate() {
+                if x == t.target {
+                    counts[i] += 1
+                    seen = true
+                }
+            }
+            if seen {
+                continue
+            }
+            let g = image.function(t.target) else continue
+            if g.start == t.target and calls_vtable(image, g) {
+                targets.push(t.target)
+                counts.push(1)
+            }
+        }
+    }
+    var cache: u64 = 0
+    var best: u32 = 1
+    var tied = false
+    for (i, x) in targets.enumerate() {
+        if counts[i] > best {
+            best = counts[i]
+            cache = x
+            tied = false
+        } else if counts[i] == best and cache != 0 {
+            tied = true
+        }
+    }
+    if tied {
+        found.problems.push("theme: font_id is ambiguous")
+        return
+    }
+    if cache == 0 {
+        found.problems.push("theme: font_id wasn't found")
+        return
+    }
+    found.lines.push("resolve_font = {hexs(resolve)}")
+    found.lines.push("font_id = {hexs(cache)}")
+    found.lines.push("font_bytes = {hexs(FONT_BYTES)}")
+}

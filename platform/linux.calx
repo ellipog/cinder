@@ -1,0 +1,427 @@
+module platform.linux
+
+import desktop.{config_dir}
+import migration.{old_shortcut}
+import phoenix.{active_client, close_client, installed}
+import platform.paths.{Paths, Placed}
+import std.env.{variable}
+import std.fs
+import std.path.{parent_dir}
+import std.process.{Command, Process, Stdio, current_exe}
+import std.uuid.{Uuid}
+
+/// The launcher entry's file name, which old installers used too.
+const LAUNCHER_ID: str = "dev.ellipog.Cinder"
+
+fn home_dir() -> String ! Error {
+    let home = variable("HOME") ?? String()
+    if not home.starts_with("/") or home == "/" {
+        fail "Cinder needs an absolute home folder in HOME."
+    }
+    return home
+}
+
+fn xdg(name: String, fallback: String) -> String {
+    let value = variable(name) ?? String()
+    return if value.starts_with("/") { value } else { fallback.copy() }
+}
+
+pub fn paths() -> Paths ! Error {
+    let home = try home_dir()
+    let share = xdg("XDG_DATA_HOME", "{home}/.local/share")
+    return Paths {
+        home: home.copy(),
+        data: "{share}/cinder",
+        command: "{home}/.local/bin/cinder",
+        launcher: "{share}/applications/{LAUNCHER_ID}.desktop",
+        config: config_dir(home),
+        cache: "{xdg("XDG_CACHE_HOME", "{home}/.cache")}/cinder",
+    }
+}
+
+/// `value` as one argument of a desktop entry's Exec key: quoted, with the
+/// quoting escapes and then the string escape for backslashes the spec asks for.
+fn exec_arg(value: String) -> String {
+    let quoted = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("`", "\\`").replace("$", "\\$")
+    return "\"{quoted.replace("\\", "\\\\").replace("%", "%%")}\""
+}
+
+fn checked_data(data: String) ! Error {
+    if data.contains("\n") or data.contains("\r") {
+        fail "Cinder can't add a launcher entry for a folder with a line break in its name."
+    }
+}
+
+/// The launcher entry for an install in `data`. It opens Cinder's window.
+pub fn launcher_text(data: String) -> String ! Error {
+    try checked_data(data)
+    let exe = exec_arg("{data}/current/cinder")
+    let icon = "{data}/current/cinder.svg".replace("\\", "\\\\")
+    let lines: List<String> = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Cinder",
+        "Exec={exe}",
+        "Icon={icon}",
+        "Terminal=false",
+        "Categories=Network;InstantMessaging;",
+        "Keywords=Discord;Phoenix;Plugins;",
+        "",
+    ]
+    return lines.join("\n")
+}
+
+/// The launcher entry Cinder 0.1 made, which opened Discord.
+fn old_launcher_text(data: String) -> String ! Error {
+    try checked_data(data)
+    let exe = exec_arg("{data}/current/cinder")
+    let icon = "{data}/current/cinder.svg".replace("\\", "\\\\")
+    let lines: List<String> = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Cinder",
+        "Exec={exe} launch",
+        "Icon={icon}",
+        "Terminal=false",
+        "Categories=Network;InstantMessaging;",
+        "Keywords=Discord;Phoenix;",
+        "StartupWMClass=discord",
+        "",
+    ]
+    return lines.join("\n")
+}
+
+/// Cinder's Discord entry, in place of Discord's own, so opening Discord
+/// opens it with Cinder. It handles discord:// links like Discord's does.
+pub fn discord_text(data: String) -> String ! Error {
+    try checked_data(data)
+    let exe = exec_arg("{data}/current/cinder")
+    let lines: List<String> = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Discord",
+        "GenericName=Internet Messenger",
+        "Exec={exe} launch --url -- %u",
+        "Icon=discord",
+        "Terminal=false",
+        "Categories=Network;InstantMessaging;",
+        "MimeType=x-scheme-handler/discord;",
+        "StartupWMClass=discord",
+        "X-Cinder=true",
+        "",
+    ]
+    return lines.join("\n")
+}
+
+/// Where Cinder's Discord entry goes: next to its own launcher entry, under
+/// the name Discord's package uses, so it takes that entry's place.
+pub fn discord_entry(p: Paths) -> String {
+    return "{parent_dir(p.launcher) ?? String()}/discord.desktop"
+}
+
+/// Where a Discord entry the user made is kept while Cinder's is in its place.
+pub fn discord_backup(p: Paths) -> String {
+    return "{p.data}/discord.desktop.yours"
+}
+
+fn read_small(path: String) -> String? ! Error {
+    if (try fs.kind(path)) != some(fs.Kind.File) {
+        return none
+    }
+    return String.from_utf8(try fs.read_part(path, 0, 16384))
+}
+
+/// Whether the file at `path` is a launcher entry this or an older Cinder made.
+fn replaceable(path: String, data: String) -> bool ! Error {
+    let text = try read_small(path) else return false
+    if text == (try launcher_text(data)) or text == (try old_launcher_text(data)) {
+        return true
+    }
+    return try old_shortcut(path)
+}
+
+/// Whether the file at `path` is a Discord entry Cinder made.
+fn our_discord_entry(path: String) -> bool ! Error {
+    let text = try read_small(path) else return false
+    return text.contains("\nX-Cinder=true\n")
+}
+
+/// Puts Cinder's Discord entry in place. A Discord entry the user made is
+/// moved to `discord_backup`, and `remove_discord_entry` puts it back.
+/// Gives what it did, and whether it moved the user's entry.
+pub fn add_discord_entry(p: Paths) -> (Placed, bool) ! Error {
+    let path = discord_entry(p)
+    let text = try discord_text(p.data)
+    var moved = false
+    if (try fs.kind(path)) != none {
+        if (try read_small(path)) == some(text.copy()) {
+            return (Placed.Kept, false)
+        }
+        if not (try our_discord_entry(path)) {
+            let backup = discord_backup(p)
+            if (try fs.kind(path)) != some(fs.Kind.File) or (try fs.kind(backup)) != none {
+                return (Placed.Blocked, false)
+            }
+            try fs.make_dir_all(p.data)
+            try fs.rename(path, backup)
+            moved = true
+        }
+    }
+    let dir = parent_dir(path) else fail "Invalid launcher path."
+    try fs.make_dir_all(dir)
+    try replace_file(path, text)
+    return (Placed.Added, moved)
+}
+
+/// Removes Cinder's Discord entry and puts back the one the user made, if
+/// Cinder moved one. Gives whether it changed anything.
+pub fn remove_discord_entry(p: Paths) -> bool ! Error {
+    let path = discord_entry(p)
+    let backup = discord_backup(p)
+    var changed = false
+    if try our_discord_entry(path) {
+        try fs.remove_file(path)
+        changed = true
+    }
+    if (try fs.kind(backup)) == some(fs.Kind.File) and (try fs.kind(path)) == none {
+        try fs.rename(backup, path)
+        changed = true
+    }
+    return changed
+}
+
+fn replace_file(path: String, text: String) ! Error {
+    let pending = "{path}.{Uuid.random()}"
+    try fs.write_text(pending, text)
+    if let err(reason) = fs.rename(pending, path) {
+        try fs.remove_file(pending)
+        fail reason
+    }
+}
+
+/// Adds the launcher entry, or brings it up to date.
+pub fn add_launcher(p: Paths) -> Placed ! Error {
+    let text = try launcher_text(p.data)
+    if (try fs.kind(p.launcher)) != none {
+        if (try read_small(p.launcher)) == some(text.copy()) {
+            return Placed.Kept
+        }
+        if not (try replaceable(p.launcher, p.data)) {
+            return Placed.Blocked
+        }
+    }
+    let dir = parent_dir(p.launcher) else fail "Invalid launcher path."
+    try fs.make_dir_all(dir)
+    try replace_file(p.launcher, text)
+    return Placed.Added
+}
+
+/// Removes the launcher entry if it's Cinder's. Gives whether it did.
+pub fn remove_launcher(p: Paths) -> bool ! Error {
+    if not (try replaceable(p.launcher, p.data)) {
+        return false
+    }
+    try fs.remove_file(p.launcher)
+    return true
+}
+
+/// Whether the link at `path` is one install made: to a file in `data`.
+fn our_link(path: String, data: String) -> bool ! Error {
+    if (try fs.kind(path)) != some(fs.Kind.Link) {
+        return false
+    }
+    let link = try fs.read_link(path) else return false
+    return link.target.starts_with("{data}/")
+}
+
+/// Links the `cinder` command to the current release.
+pub fn add_command(p: Paths) -> Placed ! Error {
+    let target = "{p.data}/current/cinder"
+    if (try fs.kind(p.command)) != none {
+        let link = try fs.read_link(p.command) else return Placed.Blocked
+        if link.target == target {
+            return Placed.Kept
+        }
+        if not link.target.starts_with("{p.data}/") {
+            return Placed.Blocked
+        }
+    }
+    let dir = parent_dir(p.command) else fail "Invalid command path."
+    try fs.make_dir_all(dir)
+    let pending = "{p.command}.{Uuid.random()}"
+    try fs.make_link(target, pending)
+    if let err(reason) = fs.rename(pending, p.command) {
+        try fs.remove_file(pending)
+        fail reason
+    }
+    return Placed.Added
+}
+
+/// Removes the `cinder` command if it's Cinder's link. Gives whether it did.
+pub fn remove_command(p: Paths) -> bool ! Error {
+    if not (try our_link(p.command, p.data)) {
+        return false
+    }
+    try fs.remove_file(p.command)
+    return true
+}
+
+fn discord_root(home: String) -> String {
+    return "{home}/.config/discord"
+}
+
+/// The Phoenix version that starts next, from Discord's install state.
+pub fn phoenix_version(home: String) -> String ! Error {
+    let root = discord_root(home)
+    if (try fs.kind("{root}/install-state/phoenix.toml")) == none {
+        fail "no Phoenix install in {root}"
+    }
+    return try installed(root)
+}
+
+/// The installed Phoenix's executable.
+pub fn phoenix_exe(home: String) -> String ! Error {
+    let version = try phoenix_version(home.copy())
+    return "{discord_root(home)}/phoenix-{version}/bin/discord-phoenix"
+}
+
+/// The Phoenix client that's running, if one is.
+pub fn running_phoenix(home: String) -> Process? ! Error {
+    return try active_client(home)
+}
+
+/// The folder of the Cinder release process `pid` loaded, if it loaded one.
+pub fn loaded_release(pid: u32) -> String? {
+    let maps = match fs.read_text("/proc/{pid}/maps") {
+        ok(text) => text ?? String(),
+        err(_) => return none,
+    }
+    for line in maps.lines() {
+        let path = line.trim_suffix(" (deleted)")
+        if path.ends_with("/libcinder.so") {
+            let start = path.find(" /") else continue
+            return parent_dir(path[start + 1..].copy())
+        }
+    }
+    return none
+}
+
+/// Asks Phoenix to quit and waits for it to. Never forces it.
+pub fn close_phoenix(home: String, client: Process) ! Error {
+    try close_client(home, client)
+}
+
+/// Starts the selected Phoenix with the Cinder release this program is in
+/// loaded into it, through LD_PRELOAD.
+pub fn launch(home: String) ! Error {
+    try launch_args(home, [])
+}
+
+/// `launch`, passing `args` on to Phoenix.
+pub fn launch_args(home: String, args: List<String>) ! Error {
+    let root = discord_root(home)
+    let version = try installed(root)
+    var tool = current_exe()
+    var dir = parent_dir(tool) else fail "Cannot locate Cinder."
+    if not fs.is_file("{dir}/libcinder.so") {
+        // A copy outside the install, such as the download: use the installed release.
+        let p = try paths()
+        if not fs.is_file("{p.data}/current/libcinder.so") {
+            fail "Cinder isn't installed. Run `cinder install` first."
+        }
+        dir = try fs.real_path("{p.data}/current")
+        tool = "{dir}/cinder"
+    }
+    let lib = "{dir}/libcinder.so"
+    let others = variable("LD_PRELOAD") ?? String()
+    let preload = if others.is_empty() { lib.copy() } else { "{lib}:{others}" }
+    let exe = "{root}/phoenix-{version}/bin/discord-phoenix"
+    let cmd = Command.new(exe).args(args).env("LD_PRELOAD", preload).env("CINDER_TOOL", tool)
+    _ = try cmd.stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn()
+}
+
+/// Shows a desktop notification, where there's a notification daemon.
+pub fn notify(text: String) {
+    let cmd = Command.new("notify-send").args(["--app-name=Cinder", "Cinder", text.copy()])
+    if let err(_) = cmd.stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).timeout(5000).status() {
+        eprintln(text)
+    }
+}
+
+@test
+fn launcher_entry_quotes_its_paths() ! Error {
+    let text = try launcher_text("/home/a b/$x/100%/cinder")
+    assert(text.contains("\nExec=\"/home/a b/\\\\$x/100%%/cinder/current/cinder\"\n"))
+    assert(text.contains("\nIcon=/home/a b/$x/100%/cinder/current/cinder.svg\n"))
+    if let ok(_) = launcher_text("/home/a\nb") {
+        fail "accepted a line break"
+    }
+}
+
+fn placed_name(placed: Placed) -> String {
+    return match placed {
+        Placed.Added => String("added"),
+        Placed.Kept => String("kept"),
+        Placed.Blocked => String("blocked"),
+    }
+}
+
+fn test_paths(dir: String) -> Paths {
+    return Paths {
+        home: dir.copy(),
+        data: "{dir}/data",
+        command: "{dir}/bin/cinder",
+        launcher: "{dir}/apps/{LAUNCHER_ID}.desktop",
+        config: "{dir}/config",
+        cache: "{dir}/cache",
+    }
+}
+
+@test
+fn discord_entry_keeps_the_users_own() ! Error {
+    let dir = "/tmp/cinder-linux-test-{Uuid.random()}"
+    let p = test_paths(dir)
+    let entry = discord_entry(p)
+    assert(entry == "{dir}/apps/discord.desktop")
+    try fs.make_dir_all("{dir}/apps")
+    let mine = "[Desktop Entry]\nName=Discord\nExec=/usr/bin/discord --url -- %u\n"
+    try fs.write_text(entry, mine)
+    let added = try add_discord_entry(p)
+    assert(placed_name(added.0) == "added" and added.1)
+    let ours = try discord_text(p.data)
+    assert((try read_small(entry)) == some(ours.copy()))
+    assert((try read_small(discord_backup(p))) == some(String(mine)))
+    let again = try add_discord_entry(p)
+    assert(placed_name(again.0) == "kept" and not again.1)
+    assert(try remove_discord_entry(p))
+    assert((try read_small(entry)) == some(String(mine)))
+    assert((try fs.kind(discord_backup(p))) == none)
+    assert(not (try remove_discord_entry(p)))
+    try fs.remove_dir_all(dir)
+}
+
+@test
+fn discord_entry_without_one_of_the_users() ! Error {
+    let dir = "/tmp/cinder-linux-test-{Uuid.random()}"
+    let p = test_paths(dir)
+    let added = try add_discord_entry(p)
+    assert(placed_name(added.0) == "added" and not added.1)
+    let text = try read_small(discord_entry(p)) else fail "no entry"
+    assert(text.contains("\nExec=\"{dir}/data/current/cinder\" launch --url -- %u\n"))
+    assert(text.contains("\nMimeType=x-scheme-handler/discord;\n"))
+    assert(try remove_discord_entry(p))
+    assert((try fs.kind(discord_entry(p))) == none)
+    try fs.remove_dir_all(dir)
+}
+
+@test
+fn old_launcher_entry_is_replaced() ! Error {
+    let dir = "/tmp/cinder-linux-test-{Uuid.random()}"
+    let p = test_paths(dir)
+    try fs.make_dir_all("{dir}/apps")
+    try fs.write_text(p.launcher, try old_launcher_text(p.data))
+    assert(placed_name(try add_launcher(p)) == "added")
+    let text = try read_small(p.launcher) else fail "no entry"
+    assert(text.contains("\nExec=\"{dir}/data/current/cinder\"\n"))
+    try fs.remove_dir_all(dir)
+}

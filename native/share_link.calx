@@ -1,0 +1,178 @@
+module native.share_link
+
+// Share links for store plugins: https://cinder.moe/p/NAME, where NAME is the
+// plugin's id in the store's index. The registry serves the page behind the
+// link, and Cinder draws a card under a chat message that has one.
+import manifest.{valid_name}
+
+/// The address a share link starts with.
+pub const SHARE_BASE: str = "https://cinder.moe/p/"
+/// The most plugin cards one message gets.
+pub const SHARE_MOST: usize = 3
+
+/// The share link for store plugin `name`.
+pub fn share_url(name: String) -> String {
+    return "{SHARE_BASE}{name}"
+}
+
+/// Whether `text` might have a share link in it: a quick look, ignoring case,
+/// before reading it properly. A message without one costs one search.
+pub fn mentions_share(text: str) -> bool {
+    if text.contains("cinder.moe/p/") {
+        return true
+    }
+    if not text.contains("/p/") {
+        return false
+    }
+    return text.to_lower_root().contains("cinder.moe/p/")
+}
+
+/// Whether `b` can be in a plugin's name.
+fn name_byte(b: u8) -> bool {
+    return (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_' or b == b'-'
+}
+
+/// The plugin the share link `url` names: http or https, cinder.moe or
+/// www.cinder.moe in any case, then /p/NAME, with nothing after but a
+/// slash, a query, a fragment or punctuation that ends a sentence.
+pub fn link_name(url: str) -> String? {
+    let lower = url.to_lower_root()
+    var at: usize = 0
+    if lower.starts_with("https://") {
+        at = 8
+    } else if lower.starts_with("http://") {
+        at = 7
+    } else {
+        return none
+    }
+    if lower[at..].starts_with("www.") {
+        at += 4
+    }
+    // The host in any case, the path as the registry serves it.
+    if not lower[at..].starts_with("cinder.moe/") or not url[at + 10..].starts_with("/p/") {
+        return none
+    }
+    at += "cinder.moe/p/".len()
+    var end = at
+    while end < url.len() and name_byte(url.byte_at(end)) {
+        end += 1
+    }
+    let name = String(url[at..end])
+    if not valid_name(name.copy()) {
+        return none
+    }
+    if end < url.len() {
+        let next = url.byte_at(end)
+        if next == b'/' {
+            // Only a trailing slash: a deeper path is some other page.
+            if end + 1 < url.len() {
+                let after = url.byte_at(end + 1)
+                if after != b'?' and after != b'#' and not sentence_end(after) {
+                    return none
+                }
+            }
+        } else if next != b'?' and next != b'#' and not sentence_end(next) {
+            return none
+        }
+    }
+    return some(name)
+}
+
+fn sentence_end(b: u8) -> bool {
+    return b == b'.' or b == b',' or b == b'!' or b == b':' or b == b';' or b == b'\'' or b == b'"' or b == b')'
+}
+
+/// Where a link that starts at `at` in `text` ends: at white space or
+/// anything that can't be in one as Discord reads it.
+fn link_end(text: str, at: usize) -> usize {
+    var end = at
+    while end < text.len() {
+        let b = text.byte_at(end)
+        if b <= b' ' or b == b'<' or b == b'>' or b == b'`' or b == b'|' or b == b'*' or b == b'~' or b == b'[' or b == b']' or b == b'(' or b == b')' {
+            break
+        }
+        end += 1
+    }
+    return end
+}
+
+/// The plugins share links in a message's text name, first seen first,
+/// each once and at most SHARE_MOST. Links in code blocks and inline code
+/// don't count.
+pub fn shared_names(text: str) -> List<String> {
+    var out: List<String> = []
+    if not mentions_share(text) {
+        return out
+    }
+    var i: usize = 0
+    while i < text.len() and out.len() < SHARE_MOST {
+        let b = text.byte_at(i)
+        if b == b'`' {
+            // A code block runs to the next ```, inline code to the next `.
+            // A backtick with nothing to close it is only a backtick.
+            if text[i..].starts_with("```") {
+                if let close = text[i + 3..].find("```") {
+                    i += 3 + close + 3
+                    continue
+                }
+                i += 3
+                continue
+            }
+            if let close = text[i + 1..].find("`") {
+                i += 1 + close + 1
+                continue
+            }
+            i += 1
+            continue
+        }
+        if (b == b'h' or b == b'H') and (i == 0 or not name_byte(text.byte_at(i - 1))) {
+            let end = link_end(text, i)
+            if let name = link_name(text[i..end]) {
+                if not out.contains(name) {
+                    out.push(name)
+                }
+            }
+            if end > i {
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+@test
+fn links() {
+    assert(share_url("hide_blocked") == "https://cinder.moe/p/hide_blocked")
+    assert(link_name("https://cinder.moe/p/hide_blocked") == some(String("hide_blocked")))
+    assert(link_name("http://cinder.moe/p/hide_blocked/") == some(String("hide_blocked")))
+    assert(link_name("HTTPS://WWW.Cinder.Moe/p/Pinboard?x=1#top") == some(String("Pinboard")))
+    assert(link_name("https://cinder.moe/p/keep-calls.") == some(String("keep-calls")))
+    assert(link_name("https://cinder.moe/p/keep_calls/#a") == some(String("keep_calls")))
+    assert(link_name("https://cinder.moe/p/") == none)
+    assert(link_name("https://cinder.moe/p/_x") == none)
+    assert(link_name("https://cinder.moe/p/a/b") == none)
+    assert(link_name("https://cinder.moe/p/a%20b") == none)
+    assert(link_name("https://cinder.moe.evil.example/p/a") == none)
+    assert(link_name("https://evil.example/cinder.moe/p/a") == none)
+    assert(link_name("https://notcinder.moe/p/a") == none)
+    assert(link_name("ftp://cinder.moe/p/a") == none)
+    assert(link_name("https://cinder.moe/p/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == none)
+}
+
+@test
+fn messages() {
+    assert(shared_names("no links here").is_empty())
+    assert(shared_names("try https://cinder.moe/p/hide_blocked it's good") == [String("hide_blocked")])
+    assert(shared_names("<https://cinder.moe/p/a> and https://cinder.moe/p/b, also https://cinder.moe/p/a") == [String("a"), String("b")])
+    assert(shared_names("[pin](https://cinder.moe/p/Pinboard) ||https://cinder.moe/p/c||") == [String("Pinboard"), String("c")])
+    assert(shared_names("https://cinder.moe/p/a https://cinder.moe/p/b https://cinder.moe/p/c https://cinder.moe/p/d") == [String("a"), String("b"), String("c")])
+    assert(shared_names("`https://cinder.moe/p/a` https://cinder.moe/p/b") == [String("b")])
+    assert(shared_names("```\nhttps://cinder.moe/p/a\n``` and https://cinder.moe/p/b") == [String("b")])
+    assert(shared_names("a ` b https://cinder.moe/p/c") == [String("c")])
+    assert(shared_names("xhttps://cinder.moe/p/a") == [])
+    assert(shared_names("https://cinder.moe/p/a/b https://cinder.moe/p/c?ref=x") == [String("c")])
+    assert(mentions_share("HTTPS://CINDER.MOE/p/X") and not mentions_share("https://cinder.moe/") and not mentions_share(""))
+    assert(link_name("https://cinder.moe/P/a") == none)
+}

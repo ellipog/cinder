@@ -1,0 +1,90 @@
+module tools.pack
+
+// Appends Cinder's payload to a program, for setup.calx to unpack:
+//
+//   calx tools/pack.calx OUT PROGRAM VERSION PRESET DIR NAME...
+//
+// OUT is PROGRAM, then an xz tar (at PRESET, 0 to 9) of the files NAME... in
+// DIR, a JSON manifest with each file's SHA-256 and mode, and a 32-byte
+// trailer: "cinder-payload-1", the archive's length and the manifest's, each a
+// little-endian u64.
+import std.bytes.{hex, put_u64_le}
+import std.env.{args}
+import std.fs
+import std.hash.{sha256}
+import std.json.{json}
+import std.path.{parent_dir}
+import std.tar.{Writer}
+import std.uuid.{Uuid}
+
+const MAGIC: str = "cinder-payload-1"
+
+@json
+struct Packed {
+    name: String
+    sha256: String
+    mode: u32
+}
+
+@json
+struct Manifest {
+    version: String
+    archive: String
+    files: List<Packed>
+}
+
+fn megabytes(size: usize) -> String {
+    let tenths = (size * 10 + 524288) / 1048576
+    return "{tenths / 10}.{tenths % 10} MB"
+}
+
+fn main() ! Error {
+    let argv = args()
+    if argv.len() < 6 {
+        fail "usage: calx tools/pack.calx OUT PROGRAM VERSION PRESET DIR NAME..."
+    }
+    let out = argv[0].copy()
+    let program = argv[1].copy()
+    let release = argv[2].copy()
+    let preset = u32.parse(argv[3]) else fail "PRESET must be a number from 0 to 9."
+    if preset > 9 {
+        fail "PRESET must be a number from 0 to 9."
+    }
+    let dir = argv[4].copy()
+    var image = try fs.read(program)
+    if image.len() >= 32 and String.from_utf8(image[image.len() - 32..image.len() - 16]) == some(String(MAGIC)) {
+        fail "{program} has a payload already."
+    }
+    var w = Writer.new()
+    var files = List<Packed>()
+    var plain: usize = 0
+    for name in argv[5..] {
+        if name.starts_with("/") or name.contains("..") or name == "cinder" {
+            fail "Invalid payload name: {name}"
+        }
+        let path = "{dir}/{name}"
+        let bytes = try fs.read(path)
+        let mode = (try fs.metadata(path)).mode & 0o777
+        plain += bytes.len()
+        files.push(Packed { name: name.copy(), sha256: hex(sha256(bytes)), mode: mode })
+        w.add(name.copy(), bytes, mode: mode)
+    }
+    let archive = w.finish_xz(preset)
+    let manifest = Manifest { version: release, archive: hex(sha256(archive)), files: files }.to_json_text().to_bytes()
+    let program_size = image.len()
+    image.extend(archive)
+    image.extend(manifest)
+    image.extend(String(MAGIC).to_bytes())
+    put_u64_le(mut image, u64(archive.len()))
+    put_u64_le(mut image, u64(manifest.len()))
+    let folder = parent_dir(out) ?? String(".")
+    try fs.make_dir_all(folder)
+    let pending = "{folder}/.pack.{Uuid.random()}"
+    try fs.write(pending, image)
+    try fs.set_mode(pending, 0o755)
+    if let err(reason) = fs.rename(pending, out) {
+        try fs.remove_file(pending)
+        fail reason
+    }
+    println("{out}: {megabytes(image.len())} (program {megabytes(program_size)}, payload {megabytes(plain)} packed to {megabytes(archive.len())})")
+}

@@ -1,0 +1,11 @@
+module tests.panic_lib
+
+// A Calx library that panics on demand, for tests/panic_host.c: libcinder's
+// panic hook (native/panic_rt.c) gets a real panic from the Calx runtime.
+
+/// The `i`th of 1, 2, 3; past the end it panics, and gives -1.
+@export_c("panic_lib_number", on_panic: -1)
+fn number(i: i32) -> i32 {
+    let numbers: List<i32> = [1, 2, 3]
+    return numbers[usize.wrap(i)]
+}

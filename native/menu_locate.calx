@@ -1,0 +1,612 @@
+module native.menu_locate
+
+import native.elf.{Image, Range}
+import native.locate.{CALL, Found, LEA, LEA_RIP, LOAD, MOV_IMM, RCX, RDI, RDX, RSI, RSP, STORE, Step, calls, function_loading, hexs, is_location, lea_before, loads_text, steps_in}
+
+const R8: u8 = 8
+
+/// A function's steps, or none when `addr` isn't a function start or the
+/// function is bigger than `limit` bytes.
+fn small(image: Image, addr: u64, limit: u64) -> List<Step>? {
+    let f = image.function(addr) else return none
+    if f.start != addr or f.end - f.start > limit {
+        return none
+    }
+    return some(steps_in(image, f))
+}
+
+/// The immediate the last `mov $imm, reg` before step `k` loaded, if any
+/// came after the previous call.
+fn imm_before(ss: List<Step>, k: usize, reg: u8) -> u64? {
+    var j = k
+    while j > 0 {
+        j -= 1
+        if ss[j].kind == CALL {
+            return none
+        }
+        if ss[j].kind == MOV_IMM and ss[j].reg == reg {
+            return some(ss[j].disp)
+        }
+    }
+    return none
+}
+
+fn most_common(xs: List<u64>) -> u64 {
+    var best: u64 = 0
+    var best_n: usize = 0
+    for x in xs {
+        let n = xs.filter(|y| y == x).len()
+        if n > best_n {
+            best = x
+            best_n = n
+        }
+    }
+    return best
+}
+
+/// What the menu builders share: Discord's `MenuItem` setters, the
+/// allocator, `Vec<MenuItem>::grow_one` and `SmolStr::new`, from the
+/// message menu builder, which uses all of them.
+struct Items {
+    item_size: u64
+    props_offset: u64
+    props_new: u64
+    with_id: u64
+    with_icon: u64
+    smol_new: u64
+    alloc: u64
+    grow_one: u64
+    icon_args: List<u64>
+    ctors: List<Ctor>
+}
+
+fn locate_items(image: Image, message: Range, person: Range) -> Items ! String {
+    let ss = steps_in(image, message)
+    let cs = calls(ss)
+    // with_id(out, item, id_ptr, id_len) takes a string and a short length,
+    // and with_icon(out, item, icon) follows it with a small immediate.
+    var ids: List<u64> = []
+    var icons: List<u64> = []
+    var icon_args: List<u64> = []
+    for n in 0..cs.len() {
+        let k = cs[n]
+        let len = imm_before(ss, k, RCX) else continue
+        if len == 0 or len > 64 or lea_before(ss, k, RDX, 6) == 0 {
+            continue
+        }
+        ids.push(ss[k].target)
+        if n + 1 < cs.len() {
+            if let icon = imm_before(ss, cs[n + 1], RDX) {
+                if icon > 0 and icon < 0x2000 {
+                    icons.push(ss[cs[n + 1]].target)
+                    icon_args.push(icon)
+                }
+            }
+        }
+    }
+    let with_id = most_common(ids)
+    let with_icon = most_common(icons)
+    let id_steps = small(image, with_id, 400) else fail "with_id not found"
+    let id_calls = calls(id_steps)
+    if id_calls.is_empty() {
+        fail "with_id calls nothing"
+    }
+    let smol_new = id_steps[id_calls[0]].target
+    // with_icon picks the props offset for the item's variant, stores the
+    // icon there and moves the item: that gives the props offset and size.
+    let icon_steps = small(image, with_icon, 160) else fail "with_icon not found"
+    var offsets: List<u64> = []
+    var item_size: u64 = 0
+    for s in icon_steps {
+        if s.kind == MOV_IMM and s.reg == 0 and s.disp >= 0x10 {
+            offsets.push(s.disp)
+        }
+        if s.kind == MOV_IMM and s.reg == RDX {
+            item_size = s.disp
+        }
+    }
+    offsets.sort()
+    if offsets.is_empty() or item_size < 0x100 or item_size > 0x1000 {
+        fail "with_icon layout not found"
+    }
+    let props_offset = offsets[0]
+    let props_size = item_size - offsets[offsets.len() - 1]
+    let ctors = action_ctors(image, person, props_offset, props_size)
+    if ctors.is_empty() {
+        fail "props_new not found"
+    }
+    let props_new = ctors[0].props_new
+    // Discord boxes items with alloc(item_size, 8), and grows the menu's Vec
+    // with a small grow_one that passes the item size in r8.
+    var alloc: u64 = 0
+    var grow_one: u64 = 0
+    for k in cs {
+        if alloc == 0 and imm_before(ss, k, RDI) == some(item_size) and imm_before(ss, k, RSI) == some(8u64) {
+            alloc = ss[k].target
+        }
+        if grow_one == 0 {
+            if let gs = small(image, ss[k].target, 80) {
+                if gs.any(|s| s.kind == MOV_IMM and s.reg == R8 and s.disp == item_size) {
+                    grow_one = ss[k].target
+                }
+            }
+        }
+    }
+    if alloc == 0 or grow_one == 0 {
+        fail "allocator or grow_one not found"
+    }
+    return Items {
+        item_size: item_size,
+        props_offset: props_offset,
+        props_new: props_new,
+        with_id: with_id,
+        with_icon: with_icon,
+        smol_new: smol_new,
+        alloc: alloc,
+        grow_one: grow_one,
+        icon_args: icon_args,
+        ctors: ctors,
+    }
+}
+
+/// A small action item constructor: it makes the props on its own stack
+/// with props_new, moves them to out + props_offset, and stores its click
+/// handler's vtable just before them.
+struct Ctor {
+    props_new: u64
+    vtable: u64
+}
+
+fn action_ctors(image: Image, menu: Range, props_offset: u64, props_size: u64) -> List<Ctor> {
+    var out: List<Ctor> = []
+    let ps = steps_in(image, menu)
+    for k in calls(ps) {
+        let gs = small(image, ps[k].target, 240) else continue
+        let gc = calls(gs)
+        if gc.is_empty() {
+            continue
+        }
+        var moves_props = false
+        var vtable: u64 = 0
+        for j in 0..gs.len() {
+            if gs[j].kind == LEA and gs[j].reg == RDI and gs[j].disp == props_offset and gs[j].base != RSP {
+                if let size = imm_after(gs, j, RDX) {
+                    moves_props = size == props_size
+                }
+            }
+            if gs[j].kind == LEA_RIP and j + 1 < gs.len() and gs[j + 1].kind == STORE and gs[j + 1].disp == props_offset - 8 {
+                vtable = gs[j].target
+            }
+        }
+        if moves_props {
+            out.push(Ctor { props_new: gs[gc[0]].target, vtable: vtable })
+        }
+    }
+    return out
+}
+
+fn imm_after(ss: List<Step>, k: usize, reg: u8) -> u64? {
+    var j = k + 1
+    while j < ss.len() {
+        if ss[j].kind == CALL {
+            return none
+        }
+        if ss[j].kind == MOV_IMM and ss[j].reg == reg {
+            return some(ss[j].disp)
+        }
+        j += 1
+    }
+    return none
+}
+
+/// Where the message menu's input keeps the message and channel ids. The
+/// builder copies both into locals right after cloning the message, and
+/// looks the channel up first, with a `Location` in its own source file.
+fn locate_message_ids(image: Image, ss: List<Step>) -> (u64, u64) ! String {
+    var slot: u64? = none
+    for s in ss {
+        if s.kind == STORE and s.reg == RSI and s.base == RSP {
+            slot = some(s.disp)
+            break
+        }
+    }
+    let input = slot else fail "message menu input not found"
+    var regs: List<u8> = []
+    var fields: List<(u64, u64)> = []
+    for k in 0..ss.len() {
+        let s = ss[k]
+        if s.kind == LOAD and s.base == RSP and s.disp == input {
+            regs.push(s.reg)
+        } else if s.kind == LOAD and regs.contains(s.base) and s.disp >= 0x10 and s.disp < 0x400 and k + 1 < ss.len() {
+            let t = ss[k + 1]
+            if t.kind == STORE and t.reg == s.reg and t.base == RSP {
+                fields.push((s.disp, t.disp))
+            }
+        }
+        if fields.len() >= 8 {
+            break
+        }
+    }
+    for k in calls(ss) {
+        let loc = lea_before(ss, k, RDX, 6)
+        if loc == 0 or not is_location(image, loc) {
+            continue
+        }
+        var j = k
+        var back: usize = 0
+        while j > 0 and back < 6 {
+            j -= 1
+            back += 1
+            if ss[j].kind == LEA and ss[j].reg == RSI and ss[j].base == RSP {
+                for (n, f) in fields.enumerate() {
+                    if f.1 == ss[j].disp and n > 0 and fields[n - 1].0 == f.0 + 8 {
+                        return (fields[n - 1].0, f.0)
+                    }
+                }
+                fail "message menu ids not found"
+            }
+        }
+    }
+    fail "message menu channel lookup not found"
+}
+
+/// The channel list's menu: the one function that loads both
+/// COLLAPSE_ALL_CATEGORIES and EDIT_CHANNEL, leaving out the favorites
+/// menu, which calls it.
+fn locate_channel_menu(image: Image, keys: Loaders) -> Range ! String {
+    let both = loading_all(keys, ["COLLAPSE_ALL_CATEGORIES", "EDIT_CHANNEL"])
+    var out: List<Range> = []
+    for f in both {
+        let fs = steps_in(image, f)
+        let calls_other = fs.any(|s| s.kind == CALL and s.target != f.start and both.any(|g| g.start == s.target))
+        if not calls_other {
+            out.push(f)
+        }
+    }
+    if out.len() != 1 {
+        fail "channel menu not found ({out.len()} candidates)"
+    }
+    return out[0]
+}
+
+/// Every occurrence in .rodata of each of `texts`, as `(address, index)`,
+/// from a single pass instead of one `Image.find_bytes` per text.
+fn find_all(image: Image, texts: List<String>) -> List<(u64, usize)> {
+    var out: List<(u64, usize)> = []
+    let ro = image.section(".rodata") else return out
+    var needles: List<List<u8>> = []
+    var starts: List<bool> = []
+    for _c in 0..256 {
+        starts.push(false)
+    }
+    for t in texts {
+        let b = t.to_bytes()
+        if not b.is_empty() {
+            starts[usize(b[0])] = true
+        }
+        needles.push(b)
+    }
+    let start = usize.wrap(ro.offset)
+    let end = start + usize.wrap(ro.size)
+    unsafe {
+        let p = image.bytes.as_ptr()
+        var i = start
+        while i < end {
+            let c = p.add(i).read()
+            if starts[usize(c)] {
+                for (n, needle) in needles.enumerate() {
+                    if needle.is_empty() or needle[0] != c or i + needle.len() > end {
+                        continue
+                    }
+                    var j: usize = 1
+                    while j < needle.len() and p.add(i + j).read() == needle[j] {
+                        j += 1
+                    }
+                    if j == needle.len() {
+                        out.push((ro.addr + u64(i - start), n))
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    return out
+}
+
+/// Which functions load which of a few strings in .rodata, from a single
+/// pass over the code: `loads` pairs a function start with an index into
+/// `texts`.
+struct Loaders {
+    texts: List<String>
+    fns: List<Range>
+    loads: List<(u64, usize)>
+}
+
+fn loaders(image: Image, texts: List<String>) -> Loaders {
+    let hits = find_all(image, texts)
+    var targets: List<u64> = []
+    for h in hits {
+        targets.push(h.0)
+    }
+    targets.sort()
+    var loads: List<(u64, usize)> = []
+    var fns: List<Range> = []
+    for r in image.rip_refs(targets) {
+        let f = image.function(r.1) else continue
+        for h in hits {
+            if h.0 == r.0 and not loads.any(|l| l.0 == f.start and l.1 == h.1) {
+                loads.push((f.start, h.1))
+            }
+        }
+        if not fns.any(|g| g.start == f.start) {
+            fns.push(f)
+        }
+    }
+    return Loaders { texts: texts.copy(), fns: fns, loads: loads }
+}
+
+/// The functions that load every one of `texts`, which must be among the
+/// strings `keys` was made with.
+fn loading_all(keys: Loaders, texts: List<String>) -> List<Range> {
+    var out: List<Range> = []
+    for f in keys.fns {
+        var every = true
+        for t in texts {
+            if not keys.loads.any(|l| l.0 == f.start and keys.texts[l.1] == t) {
+                every = false
+            }
+        }
+        if every {
+            out.push(f)
+        }
+    }
+    return out
+}
+
+/// Addresses of the `call *slot(%rip)` instructions (`ff 15 rel32`) that
+/// go through one of `slots`. Cheaper than `Image.rip_refs`, which checks
+/// every displacement-sized word of the code.
+fn slot_calls(image: Image, slots: List<u64>) -> List<u64> {
+    var out: List<u64> = []
+    let text = image.section(".text") else return out
+    if slots.is_empty() {
+        return out
+    }
+    let start = usize.wrap(text.offset)
+    let end = start + usize.wrap(text.size) - 6
+    let base = text.addr - u64(start)
+    unsafe {
+        let p = image.bytes.as_ptr()
+        var i = start
+        while i < end {
+            if p.add(i).read() == 0xFF and p.add(i + 1).read() == 0x15 {
+                let disp = u64.wrap(i64(p.add(i + 2).cast<i32>().read()))
+                if slots.contains(u64(i) + base + 6 + disp) {
+                    out.push(u64(i) + base)
+                }
+            }
+            i += 1
+        }
+    }
+    return out
+}
+
+/// The functions that call `target`: through its GOT slot, directly, or
+/// with any other code that loads the slot, trying the cheaper scans first.
+fn callers_of(image: Image, target: u64) -> List<Range> {
+    var slots = image.pointers_to(target)
+    slots.sort()
+    var sites = slot_calls(image, slots)
+    if sites.is_empty() {
+        for r in image.branches_to([target]) {
+            sites.push(r.1)
+        }
+    }
+    if sites.is_empty() {
+        for r in image.rip_refs(slots) {
+            sites.push(r.1)
+        }
+    }
+    var out: List<Range> = []
+    for site in sites {
+        let f = image.function(site) else continue
+        if out.any(|g| g.start == f.start) {
+            continue
+        }
+        if steps_in(image, f).any(|s| s.kind == CALL and s.target == target) {
+            out.push(f)
+        }
+    }
+    return out
+}
+
+/// Whether `f`, a function it calls, or one those call makes MenuItem
+/// props with `props_new`, leaving out `skip` and anything it calls.
+fn makes_items(image: Image, f: Range, props_new: u64, skip: u64) -> bool {
+    var frontier: List<u64> = [f.start]
+    var seen: List<u64> = [skip, f.start]
+    for _level in 0..3 {
+        var next: List<u64> = []
+        for a in frontier {
+            let gs = small(image, a, 0x2000) else continue
+            for s in gs {
+                if s.kind != CALL {
+                    continue
+                }
+                if s.target == props_new {
+                    return true
+                }
+                if not seen.contains(s.target) {
+                    seen.push(s.target)
+                    next.push(s.target)
+                }
+            }
+        }
+        frontier = next
+    }
+    return false
+}
+
+/// The server list's menu. Discord builds it in two steps: one function
+/// lists its entries (0x498-byte items named by string ids, which the
+/// click handler matches on) and is the only one loading MARK_AS_READ,
+/// HIDE_MUTED_CHANNELS and LEAVE_SERVER together; its one caller,
+/// `fn(sret *Vec<MenuItem>, guild_id: u64, no_settings: bool, cx)`, maps
+/// them into MenuItems and returns those. Cinder hooks that caller.
+fn locate_guild_menu(image: Image, keys: Loaders, props_new: u64) -> Range ! String {
+    let candidates = loading_all(keys, ["MARK_AS_READ", "HIDE_MUTED_CHANNELS", "LEAVE_SERVER"])
+    if candidates.len() != 1 {
+        fail "guild menu entries not found ({candidates.len()} candidates)"
+    }
+    let entries = candidates[0]
+    let callers = callers_of(image, entries.start)
+    if callers.len() != 1 {
+        fail "guild menu not found ({callers.len()} callers of its entries)"
+    }
+    let menu = callers[0]
+    if menu.end - menu.start > 0x400 or not makes_items(image, menu, props_new, entries.start) {
+        fail "guild menu doesn't build MenuItems"
+    }
+    return menu
+}
+
+/// Discord's "copy and say Copied" helper, `fn(&String, toasts, app)`,
+/// and the getter that finds the toasts from a window, from the click
+/// handler of a "Copy ID" item: it formats the id, calls the getter with
+/// the window and app, then the helper, which has a Location in
+/// nav/menus.rs.
+fn locate_copy(image: Image, ctors: List<Ctor>) -> (u64, u64) ! String {
+    for c in ctors {
+        if c.vtable == 0 {
+            continue
+        }
+        let call = image.u64_at(c.vtable + 0x28)
+        let hs = small(image, call, 400) else continue
+        let hc = calls(hs)
+        for n in 1..hc.len() {
+            let copy = hs[hc[n]].target
+            let getter = hs[hc[n - 1]].target
+            let _g = small(image, getter, 64) else continue
+            let cs = small(image, copy, 400) else continue
+            let in_menus = cs.any(|s| s.kind == LEA_RIP and is_location(image, s.target) and image.text_at(image.u64_at(s.target), usize.wrap(image.u64_at(s.target + 8))).ends_with("nav/menus.rs"))
+            if in_menus {
+                return (copy, getter)
+            }
+        }
+    }
+    fail "copy helper not found"
+}
+
+/// Icon ids: the index of each name in the byte-sorted set of every
+/// `icons/<Name>.svg` path in the binary.
+pub fn icon_names(image: Image) -> List<String> {
+    let ro = image.section(".rodata") else return []
+    var names: List<String> = []
+    for h in image.find_bytes(".rodata", "icons/".to_bytes()) {
+        let tail = image.slice_at(h + 6, 64)
+        var n: usize = 0
+        while n < tail.len() and is_alnum(tail[n]) {
+            n += 1
+        }
+        if n == 0 or n + 4 > tail.len() or h + 6 + u64(n) + 4 > ro.addr + ro.size {
+            continue
+        }
+        if tail[n] == 0x2E and tail[n + 1] == 0x73 and tail[n + 2] == 0x76 and tail[n + 3] == 0x67 {
+            names.push(image.text_at(h + 6, n))
+        }
+    }
+    names.sort()
+    var out: List<String> = []
+    for name in names {
+        if out.is_empty() or out[out.len() - 1] != name {
+            out.push(name.copy())
+        }
+    }
+    return out
+}
+
+fn is_alnum(c: u8) -> bool {
+    return (c >= 0x30 and c <= 0x39) or (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A)
+}
+
+/// The plan's `[menu]` and `[icons]` tables and the menu hooks.
+pub fn locate_menus(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    let message = function_loading(image, "message_context_menu") else {
+        found.problems.push("menu: message menu not found")
+        return false
+    }
+    let ms = steps_in(image, message)
+    if loads_text(image, ms, "MessageContextMenu") == none {
+        found.problems.push("menu: message menu doesn't load MessageContextMenu")
+        return false
+    }
+    let person = function_loading(image, "GuildUserContextMenu") else {
+        found.problems.push("menu: user menu not found")
+        return false
+    }
+    let items = match locate_items(image, message, person) {
+        ok(i) => i,
+        err(e) => {
+            found.problems.push("menu: {e}")
+            return false
+        },
+    }
+    let ids = match locate_message_ids(image, ms) {
+        ok(i) => i,
+        err(e) => {
+            found.problems.push("menu: {e}")
+            return false
+        },
+    }
+    let copy = match locate_copy(image, items.ctors) {
+        ok(c) => c,
+        err(e) => {
+            found.problems.push("menu: {e}")
+            return false
+        },
+    }
+    found.lines.push("item_size = {hexs(items.item_size)}")
+    found.lines.push("props_offset = {hexs(items.props_offset)}")
+    found.lines.push("props_new = {hexs(items.props_new)}")
+    found.lines.push("with_id = {hexs(items.with_id)}")
+    found.lines.push("with_icon = {hexs(items.with_icon)}")
+    found.lines.push("smol_new = {hexs(items.smol_new)}")
+    found.lines.push("alloc = {hexs(items.alloc)}")
+    found.lines.push("grow_one = {hexs(items.grow_one)}")
+    found.lines.push("message_id = {hexs(ids.0)}")
+    found.lines.push("message_channel = {hexs(ids.1)}")
+    found.lines.push("copy_text = {hexs(copy.0)}")
+    found.lines.push("toasts = {hexs(copy.1)}")
+    // Check the icon table against an id Discord itself uses here: its
+    // Copy item has the Copy icon.
+    let icons = icon_names(image)
+    var copy_icon: u64? = none
+    for (n, name) in icons.enumerate() {
+        if name == "Copy" {
+            copy_icon = some(u64(n))
+        }
+    }
+    if let c = copy_icon {
+        if items.icon_args.contains(c) {
+            var table = String("\n[icons]\n")
+            for (n, name) in icons.enumerate() {
+                table.push_str("{name} = {n}\n")
+            }
+            found.lines.push(table)
+        } else {
+            found.problems.push("menu: icon ids don't match, items get no icons")
+        }
+    }
+    hooks.push("[[hook]]\nname = \"message_menu\"\nrole = \"menu_message\"\noffset = {hexs(message.start)}\nstack_args = 0\n")
+    hooks.push("[[hook]]\nname = \"user_menu\"\nrole = \"menu_user\"\noffset = {hexs(person.start)}\nstack_args = 2\n")
+    let keys = loaders(image, ["COLLAPSE_ALL_CATEGORIES", "EDIT_CHANNEL", "MARK_AS_READ", "HIDE_MUTED_CHANNELS", "LEAVE_SERVER"])
+    match locate_channel_menu(image, keys) {
+        ok(c) => hooks.push("[[hook]]\nname = \"channel_menu\"\nrole = \"menu_channel\"\noffset = {hexs(c.start)}\nstack_args = 0\n"),
+        err(e) => found.problems.push("menu: {e}"),
+    }
+    match locate_guild_menu(image, keys, items.props_new) {
+        ok(g) => hooks.push("[[hook]]\nname = \"guild_menu\"\nrole = \"menu_guild\"\noffset = {hexs(g.start)}\nstack_args = 0\n"),
+        err(e) => found.problems.push("menu: {e}"),
+    }
+    return true
+}

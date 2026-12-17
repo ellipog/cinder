@@ -1,0 +1,80 @@
+module tests.media_codecs_late
+
+// The media_codecs example turned on after GStreamer has started, as when
+// it's turned on while Discord runs: its watcher sees GStreamer loaded and
+// started, and registers avdec_aac and v4l2slh265dec from a thread of its
+// own. A process of its own, since GStreamer starts once. `make
+// test-media-codecs` runs it.
+
+import native.native_plugins.{prepare_native, start_native}
+import sdk_native.{rust_str}
+import std.c.{CLibrary}
+import std.env.{variable}
+import std.fs.{copy, make_dir_all, read_text, write_text}
+import std.thread.{sleep}
+import std.toml.{parse}
+
+extern "C" {
+    fn strlen(s: u64) -> u64
+}
+
+/// The lines the plugin logged.
+fn said(log: String) -> List<String> {
+    let text = match read_text(log) {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    var lines: List<String> = []
+    for l in text.split("\n") {
+        if l.starts_with("media_codecs: ") {
+            lines.push(l.copy())
+        }
+    }
+    return lines
+}
+
+@test
+fn registers_when_gstreamer_started_first() ! Error {
+    let config = variable("CINDER_CONFIG") ?? ""
+    assert(not config.is_empty() and variable("GST_REGISTRY_1_0") != none, "run it with make test-media-codecs")
+    let gst = try unsafe { CLibrary.open("libgstreamer-1.0.so.0") }
+    unsafe {
+        let init = gst.symbol("gst_init_check").to_fn<extern "C" fn(u64, u64, u64) -> u64>()
+        assert((init(0, 0, 0) & 0xFFFFFFFF) != 0)
+    }
+
+    try make_dir_all("{config}/plugins")
+    try copy("plugins/media_codecs/plugin.toml", "{config}/plugins/media_codecs.toml")
+    try copy("build/media_codecs_test.so", "{config}/plugins/media_codecs.so")
+    try write_text("{config}/native.toml", "[plugins]\nmedia_codecs = true\n")
+    let log = "{config}/native.log"
+    assert(prepare_native(try parse(""), 0, "e2e", "{config}/cache", log.copy()))
+    assert(start_native() == 1)
+
+    var lines: List<String> = []
+    for _ in 0..500 {
+        lines = said(log)
+        if lines.len() >= 2 {
+            break
+        }
+        unsafe { sleep(10000000) }
+    }
+    assert(lines.len() == 2, "the plugin said: {lines}")
+    assert(lines[0].starts_with("media_codecs: avdec_aac decodes AAC with "), "the plugin said: {lines[0]}")
+    assert(lines[1].starts_with("media_codecs: v4l2slh265dec decodes H.265 with "), "the plugin said: {lines[1]}")
+
+    let elements: List<String> = ["avdec_aac", "v4l2slh265dec"]
+    let plugins: List<String> = ["libav", "v4l2codecs"]
+    for i in 0..elements.len() {
+        var name = elements[i].to_bytes()
+        name.push(0)
+        unsafe {
+            let find = gst.symbol("gst_element_factory_find").to_fn<extern "C" fn(u64) -> u64>()
+            let plugin_of = gst.symbol("gst_plugin_feature_get_plugin_name").to_fn<extern "C" fn(u64) -> u64>()
+            let factory = find(u64(name.as_ptr().addr()))
+            assert(factory != 0, "no {elements[i]}")
+            let p = plugin_of(factory)
+            assert(rust_str(p, strlen(p)) == plugins[i], "{elements[i]} is from {rust_str(p, strlen(p))}")
+        }
+    }
+}

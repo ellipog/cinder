@@ -1,0 +1,1530 @@
+module store
+
+// The plugin store's client: installing approved plugins from the registry,
+// publishing plugin sources, reviewing them with the admin key, and building
+// plugins from local folders while developing them.
+import manifest.{MODULE_LIMIT, MODULE_LIMIT_V3, PluginManifest, plugin_manifest}
+import native.config.{config_dir, plugin_on, set_plugin}
+import registry.protocol.{
+    ADMIN_KEY, AUTHOR_KEY, Build, Chain, Entry, Hosted, ImportRequest, Index, Menu, Pending, Problem, RejectRequest,
+    ReviewRequest, RotateRequest, SOURCE_LIMIT, SourceFile, Submitted, WASM, admin_statement, build_ext, chain_extends,
+    chain_key, check_files, check_index, compare_versions, create_key, hosted_manifest, import_statement, index_text, pack,
+    public_text, read_archive, read_key, read_source, rotation_statement, runtime_manifest, sha256_hex, sign, source_file,
+    strip_wasm, submit_statement, valid_path, valid_public, verifies, write_source,
+}
+import std.crypto.{Ed25519Key}
+import std.env.{arch, os, variable}
+import std.fs
+import std.http
+import std.http.{Header}
+import std.json.{Json, from_text, parse as json_parse}
+import std.path.{parent_dir}
+import std.process.{Command, Stdio, current_exe}
+import std.time.{Timestamp}
+import std.toml.{Toml, parse}
+import std.toml.{write as toml_write}
+import std.uuid.{Uuid}
+
+/// The admin key the store's key chain starts at. Every index is checked
+/// against it or a key it handed over to. It is the public half of
+/// `~/.config/cinder/admin.key`, made with `cinder admin init`.
+const ROOT_KEY: str = "XDU3l6MO2cpNSNdz8VxjjNlvT9rO2bStwljsciOvJK0="
+/// The store used when native.toml's `[store] url` is unset.
+const DEFAULT_URL: str = "https://registry.cinder.moe"
+const TIMEOUT_MS: u32 = 30000
+const CONNECT_MS: u32 = 10000
+/// The longest a GitHub import may take: the server fetches the archive first.
+const IMPORT_TIMEOUT_MS: u32 = 90000
+const INDEX_LIMIT: usize = 4194304
+const KEYS_LIMIT: usize = 1048576
+const ANSWER_LIMIT: usize = 65536
+/// The store's download counts: the most read, and the longest waited for.
+const STATS_LIMIT: usize = 1048576
+const STATS_TIMEOUT_MS: u32 = 10000
+/// The longest a local build may run, in milliseconds.
+const DEV_BUILD_MS: u64 = 120000
+
+const USAGE: str = "usage:\n  cinder store refresh | list | install NAME | update [NAME] | remove NAME\n  cinder publish [DIR]\n  cinder publish --github OWNER/REPO@REF [--path DIR]\n  cinder admin init [PATH] | rotate NEW_PATH | pending | log ID\n  cinder admin source ID [--open] | approve ID | reject ID [REASON] | remove NAME\n  cinder dev add DIR | remove DIR | list | build DIR"
+
+/// Whether `argv` is one of the store's commands.
+pub fn is_store_command(argv: List<String>) -> bool {
+    if argv.is_empty() {
+        return false
+    }
+    let c = argv[0].copy()
+    return c == "store" or c == "admin" or c == "publish" or c == "dev"
+}
+
+/// Runs a store command and gives its exit code.
+pub fn store_command(argv: List<String>) -> u8 {
+    match run(argv) {
+        ok => return 0,
+        err(e) => {
+            eprintln("cinder: {e}")
+            return 1
+        },
+    }
+}
+
+fn run(argv: List<String>) ! String {
+    let cmd = argv[0].copy()
+    let rest = argv[1..].copy()
+    if cmd == "store" {
+        try store(rest)
+    } else if cmd == "admin" {
+        try admin(rest)
+    } else if cmd == "publish" {
+        try publish(rest)
+    } else {
+        try dev(rest)
+    }
+}
+
+fn usage() ! String {
+    fail USAGE
+}
+
+fn now() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}
+
+// Settings and files.
+
+struct Settings {
+    url: String
+    admin_key: String
+    dev: List<String>
+}
+
+fn native_path() -> String {
+    return "{config_dir()}/native.toml"
+}
+
+fn native_doc() -> Toml ! String {
+    let path = native_path()
+    let text = match fs.read_text(path.copy()) {
+        ok(t) => t,
+        err(fs.FsError.NotFound) => some(String()),
+        err(e) => fail "cannot read {path}: {e}",
+    }
+    let body = text else fail "{path} isn't UTF-8"
+    return match parse(body) {
+        ok(d) => d,
+        err(e) => fail "{path}: {e}",
+    }
+}
+
+fn settings() -> Settings ! String {
+    let doc = try native_doc()
+    var s = Settings { url: String(DEFAULT_URL), admin_key: "{config_dir()}/admin.key", dev: [] }
+    if let url = doc.path("store.url") {
+        let u = url.as_str() else fail "[store] url in {native_path()} must be a string"
+        if not u.starts_with("https://") and not u.starts_with("http://") {
+            fail "[store] url in {native_path()} must start with https://"
+        }
+        var trimmed = u.copy()
+        while trimmed.ends_with("/") {
+            trimmed = trimmed[..trimmed.len() - 1].copy()
+        }
+        s.url = trimmed
+    }
+    if let key = doc.path("store.admin_key") {
+        let k = key.as_str() else fail "[store] admin_key in {native_path()} must be a string"
+        if not k.starts_with("/") {
+            fail "[store] admin_key in {native_path()} must be an absolute path"
+        }
+        s.admin_key = k
+    }
+    if let folders = doc.path("dev.folders") {
+        for i in 0..folders.len() {
+            let item = folders.at(i) ?? Toml.Bool(false)
+            let f = item.as_str() else fail "[dev] folders in {native_path()} must be a list of paths"
+            s.dev.push(f)
+        }
+    }
+    return s
+}
+
+/// Sets `key` in table `table` of native.toml, keeping everything else.
+fn set_native(table: str, key: str, value: Toml) ! String {
+    let doc = try native_doc()
+    var top = LinkedMap<String, Toml>()
+    var found = false
+    for k in doc.keys() {
+        let v = doc.get(k.copy()) ?? Toml.Bool(false)
+        if k == table {
+            found = true
+            top.insert(k.copy(), with_key(v, key, value.copy()))
+        } else {
+            top.insert(k.copy(), v)
+        }
+    }
+    if not found {
+        top.insert(String(table), with_key(Toml.Table(LinkedMap()), key, value))
+    }
+    try write_atomic(native_path(), toml_write(Toml.Table(top)).to_bytes())
+}
+
+fn with_key(table: Toml, key: str, value: Toml) -> Toml {
+    var out = LinkedMap<String, Toml>()
+    var found = false
+    for k in table.keys() {
+        if k == key {
+            found = true
+            out.insert(k.copy(), value.copy())
+        } else {
+            out.insert(k.copy(), table.get(k.copy()) ?? Toml.Bool(false))
+        }
+    }
+    if not found {
+        out.insert(String(key), value.copy())
+    }
+    return Toml.Table(out)
+}
+
+/// Where the store keeps what it fetched: CINDER_CACHE, else the XDG cache dir.
+fn cache_dir() -> String ! String {
+    let mine = variable("CINDER_CACHE") ?? String()
+    if mine.starts_with("/") and mine.len() > 1 {
+        return mine
+    }
+    let xdg = variable("XDG_CACHE_HOME") ?? String()
+    if xdg.starts_with("/") {
+        return "{xdg}/cinder"
+    }
+    let home = variable("HOME") ?? String()
+    if not home.starts_with("/") or home.len() < 2 {
+        fail "set HOME or CINDER_CACHE to an absolute path"
+    }
+    return "{home}/.cache/cinder"
+}
+
+fn plugins_dir() -> String {
+    return "{config_dir()}/plugins"
+}
+
+/// The platform native plugins are installed for: `{os}-{arch}`, or
+/// CINDER_STORE_PLATFORM, which tests set.
+fn platform() -> String {
+    let mine = variable("CINDER_STORE_PLATFORM") ?? String()
+    if not mine.is_empty() {
+        return mine
+    }
+    return "{os()}-{arch()}"
+}
+
+/// Writes `bytes` to `path` through a file beside it, so readers see the old
+/// file or the new one, whole.
+fn write_atomic(path: String, bytes: List<u8>) ! String {
+    if let dir = parent_dir(path.copy()) {
+        if let err(e) = fs.make_dir_all(dir.copy()) {
+            fail "cannot make {dir}: {e}"
+        }
+    }
+    let tmp = "{path}.{Uuid.random()}.tmp"
+    if let err(e) = fs.write_parts(tmp.copy(), [(0u64, bytes.copy())], true) {
+        fail "cannot write {tmp}: {e}"
+    }
+    if let err(e) = fs.rename_synced(tmp.copy(), path.copy()) {
+        if let err(e2) = fs.remove_file(tmp) {
+            eprintln("warning: {e2}")
+        }
+        fail "cannot replace {path}: {e}"
+    }
+}
+
+/// The file at `path` if it's there and at most `limit` bytes.
+fn read_small(path: String, limit: usize) -> List<u8>? {
+    return match fs.read_part(path, 0, limit + 1) {
+        ok(d) => if d.len() > limit { none } else { some(d) },
+        err(_) => none,
+    }
+}
+
+fn read_text_small(path: String, limit: usize) -> String? {
+    let data = read_small(path, limit) else return none
+    return String.from_utf8(data)
+}
+
+fn absolute(path: String) -> String ! String {
+    return match fs.absolute(path.copy()) {
+        ok(p) => p,
+        err(e) => fail "{path}: {e}",
+    }
+}
+
+// Talking to the store.
+
+struct Answer {
+    status: u32
+    body: List<u8>
+}
+
+fn call(method: str, url: String, headers: List<Header>, body: List<u8>, limit: usize, timeout_ms: u32) -> Answer ! String {
+    var r = http.request(String(method), url.copy(), headers, body, timeout_ms, limit, redirects: 0, connect_timeout_ms: CONNECT_MS)
+    return match r.wait() {
+        ok(resp) => Answer { status: resp.status, body: resp.body },
+        err(e) => fail "cannot reach {url}: {e}",
+    }
+}
+
+/// What an error answer says.
+fn problem(a: Answer) -> String {
+    let text = String.from_utf8(a.body.copy()) ?? String()
+    return match Problem.from_json_text(text) {
+        ok(p) => "{a.status} {p.error}",
+        err(_) => "{a.status}",
+    }
+}
+
+fn get_text(url: String, limit: usize) -> String ! String {
+    let a = try call("GET", url.copy(), [], [], limit, TIMEOUT_MS)
+    if a.status != 200 {
+        fail "{url} answered {problem(a)}"
+    }
+    let text = String.from_utf8(a.body) else fail "{url} didn't answer with text"
+    return text
+}
+
+fn json_headers() -> List<Header> {
+    return [Header { name: "Content-Type", value: "application/json" }]
+}
+
+/// Headers that sign a request with the admin key.
+fn admin_headers(key: Ed25519Key, method: str, path: String) -> List<Header> {
+    let time = now()
+    let nonce = "{Uuid.random()}"
+    let sig = sign(key, admin_statement(String(method), path, time, nonce.copy()))
+    return [
+        Header { name: "X-Cinder-Time", value: "{time}" },
+        Header { name: "X-Cinder-Nonce", value: nonce },
+        Header { name: "X-Cinder-Signature", value: sig },
+    ]
+}
+
+// The verified key chain and index.
+
+/// What the cache holds, checked: the key chain from the trusted root, its
+/// current key, and the index that key signed, if there's one.
+struct Verified {
+    chain: Chain
+    key: String
+    index: Index?
+    text: String
+}
+
+fn root_key() -> String ! String {
+    if let r = variable("CINDER_STORE_ROOT") {
+        if not valid_public(r.copy()) {
+            fail "CINDER_STORE_ROOT isn't an Ed25519 public key in base64"
+        }
+        return r
+    }
+    return String(ROOT_KEY)
+}
+
+fn store_dir() -> String ! String {
+    return "{try cache_dir()}/store"
+}
+
+/// The cached chain and index, checked again. Anything missing, or that
+/// doesn't check, counts as not cached.
+fn load_cache() -> Verified ! String {
+    let root = try root_key()
+    let dir = try store_dir()
+    var out = Verified { chain: Chain { root: root.copy(), rotations: [] }, key: root.copy(), index: none, text: String() }
+    if let text = read_text_small("{dir}/keys.json", KEYS_LIMIT) {
+        match Chain.from_json_text(text) {
+            ok(chain) => match chain_key(chain, root.copy()) {
+                ok(key) => {
+                    out.chain = chain
+                    out.key = key
+                },
+                err(_) => {},
+            },
+            err(_) => {},
+        }
+    }
+    let text = read_text_small("{dir}/index.json", INDEX_LIMIT) else return out
+    let sig = read_text_small("{dir}/index.sig", 4096) else return out
+    if not verifies(out.key.copy(), text.copy(), sig) {
+        return out
+    }
+    match Index.from_json_text(text.copy()) {
+        ok(index) => {
+            out.index = some(index)
+            out.text = text
+        },
+        err(_) => {},
+    }
+    return out
+}
+
+/// Fetches the store's key chain and index, checks them against the trusted
+/// root and what's cached, and caches them.
+fn refresh(s: Settings) -> Verified ! String {
+    let old = try load_cache()
+    let root = try root_key()
+    let keys_text = try get_text("{s.url}/v1/keys", KEYS_LIMIT)
+    let chain = match Chain.from_json_text(keys_text.copy()) {
+        ok(c) => c,
+        err(e) => fail "the store's key chain: {e}",
+    }
+    let key = match chain_key(chain, root) {
+        ok(k) => k,
+        err(e) => fail "the store's key chain: {e}",
+    }
+    if not chain_extends(old.chain, chain) {
+        fail "the store's key chain doesn't extend the one cached before; refusing it"
+    }
+    var out = Verified { chain: chain, key: key.copy(), index: none, text: String() }
+    let a = try call("GET", "{s.url}/v1/index.json", [], [], INDEX_LIMIT, TIMEOUT_MS)
+    var sig = String()
+    if a.status == 404 {
+        if old.index != none {
+            fail "the store has no index, but one was cached before; refusing that"
+        }
+    } else if a.status != 200 {
+        fail "{s.url}/v1/index.json answered {problem(a)}"
+    } else {
+        let text = String.from_utf8(a.body) else fail "the store's index isn't text"
+        sig = (try get_text("{s.url}/v1/index.sig", 4096)).trim().copy()
+        if not verifies(key, text.copy(), sig.copy()) {
+            fail "the store's index isn't signed by the current admin key; refusing it"
+        }
+        let index = match Index.from_json_text(text.copy()) {
+            ok(i) => i,
+            err(e) => fail "the store's index: {e}",
+        }
+        if let err(e) = check_index(index) {
+            fail "the store's index: {e}"
+        }
+        try check_native_keys(index, out.chain)
+        if let prev = old.index {
+            if index.seq < prev.seq {
+                fail "the store's index (seq {index.seq}) is older than the one cached (seq {prev.seq}); refusing it"
+            }
+            if index.seq == prev.seq and text != old.text {
+                fail "the store's index changed without a new seq; refusing it"
+            }
+        }
+        out.index = some(index)
+        out.text = text
+    }
+    let dir = try store_dir()
+    try write_atomic("{dir}/keys.json", keys_text.to_bytes())
+    if out.index != none {
+        try write_atomic("{dir}/index.sig", "{sig}\n".to_bytes())
+        try write_atomic("{dir}/index.json", out.text.to_bytes())
+    }
+    save_stats(s, dir)
+    return out
+}
+
+/// How many times each plugin was installed, and when it was first
+/// approved, as the store's `/v1/stats` says. Not signed: they only order
+/// the list and say how many installed a plugin.
+struct Stats {
+    downloads: Map<String, i64>
+    published: Map<String, i64>
+}
+
+fn stats_numbers(doc: Json, key: str) -> Map<String, i64> {
+    var out = Map<String, i64>()
+    let v = doc.get(String(key)) else return out
+    for k in v.keys() {
+        if let n = (v.get(k.copy()) ?? Json.Null).as_i64() {
+            if n >= 0 {
+                out.insert(k.copy(), n)
+            }
+        }
+    }
+    return out
+}
+
+fn read_stats(text: String) -> Stats? {
+    let doc = match json_parse(text) {
+        ok(d) => d,
+        err(_) => return none,
+    }
+    if doc.get("downloads") == none {
+        return none
+    }
+    return some(Stats { downloads: stats_numbers(doc, "downloads"), published: stats_numbers(doc, "published") })
+}
+
+/// Fetches the store's stats into the cache. A store that has none drops
+/// what was cached; one that can't be reached leaves it.
+fn save_stats(s: Settings, dir: String) {
+    let path = "{dir}/stats.json"
+    let a = match call("GET", "{s.url}/v1/stats", [], [], STATS_LIMIT, STATS_TIMEOUT_MS) {
+        ok(a) => a,
+        err(_) => return,
+    }
+    if a.status == 404 and fs.exists(path.copy()) {
+        if let err(e) = fs.remove_file(path.copy()) {
+            eprintln("warning: cannot remove {path}: {e}")
+        }
+        return
+    }
+    if a.status != 200 {
+        return
+    }
+    let text = String.from_utf8(a.body) else return
+    if read_stats(text.copy()) == none {
+        return
+    }
+    if let err(e) = write_atomic(path, text.to_bytes()) {
+        eprintln("warning: {e}")
+    }
+}
+
+/// The cached stats, if there are any.
+fn cached_stats() -> Stats? {
+    let dir = match store_dir() {
+        ok(d) => d,
+        err(_) => return none,
+    }
+    let text = read_text_small("{dir}/stats.json", STATS_LIMIT) else return none
+    return read_stats(text)
+}
+
+/// What `store list` adds to a plugin's row from the stats: `downloads`
+/// when the store counted them, `updated` when its version was approved and
+/// `published` when its first one was.
+fn stats_row(stats: Stats?, name: String, approved_at: i64) -> String {
+    var out = "updated = {approved_at}\n"
+    var published = approved_at
+    if let st = stats {
+        if let n = st.downloads.find(name.copy()) {
+            out.push_str("downloads = {n}\n")
+        }
+        if let first = st.published.find(name.copy()) {
+            if first > 0 and first < published {
+                published = first
+            }
+        }
+    }
+    out.push_str("published = {published}\n")
+    return out
+}
+
+/// Checks that every native plugin in `index` came from an admin key of
+/// `chain`: only the admin publishes native code.
+fn check_native_keys(index: Index, chain: Chain) ! String {
+    var admins: List<String> = [chain.root.copy()]
+    for r in chain.rotations {
+        admins.push(r.new.copy())
+    }
+    for h in index.hosted {
+        let m = match hosted_manifest(h) {
+            ok(m) => m,
+            err(e) => fail "the store's index: {e}",
+        }
+        if m.trust == "native" and not admins.contains(h.author_key) {
+            fail "the store's index lists the native plugin {h.name} from a key that isn't the admin's; refusing it"
+        }
+    }
+}
+
+fn find_entry(v: Verified, name: String) -> Entry? {
+    let index = v.index else return none
+    for e in index.plugins {
+        if e.name == name {
+            return some(e.copy())
+        }
+    }
+    return none
+}
+
+fn find_hosted(v: Verified, name: String) -> Hosted? {
+    let index = v.index else return none
+    for h in index.hosted {
+        if h.name == name {
+            return some(h.copy())
+        }
+    }
+    return none
+}
+
+/// The version of `name` the index lists, or none.
+fn index_version(v: Verified, name: String) -> String? {
+    if let e = find_entry(v, name.copy()) {
+        return some(e.version)
+    }
+    if let h = find_hosted(v, name) {
+        return some(h.version)
+    }
+    return none
+}
+
+/// The build of `h` this client installs: its WebAssembly module, or the
+/// native library for this platform. None when there's none for it.
+fn pick_build(h: Hosted, m: PluginManifest) -> Build? {
+    let want = if m.trust == "native" { platform() } else { String(WASM) }
+    for b in h.builds {
+        if b.platform == want {
+            return some(b.copy())
+        }
+    }
+    return none
+}
+
+// What the store installed.
+
+/// A plugin `store install` or `dev build` put in the plugins folder, with
+/// the hashes of the files it wrote, so `remove` deletes only those.
+struct Record {
+    name: String
+    version: String
+    source: String
+    /// The hash of the module: `NAME.wasm`, or a native plugin's library.
+    wasm_sha256: String
+    manifest_sha256: String
+    dev_dir: String
+    /// The module's extension: `wasm`, or `so` for a native plugin.
+    ext: String
+}
+
+/// The extension of the module `r` wrote.
+fn module_ext(r: Record) -> String {
+    return if r.ext.is_empty() { String("wasm") } else { r.ext.copy() }
+}
+
+fn records_path() -> String {
+    return "{config_dir()}/store.toml"
+}
+
+fn read_records() -> List<Record> ! String {
+    let path = records_path()
+    let text = match fs.read_text(path.copy()) {
+        ok(t) => t ?? String(),
+        err(fs.FsError.NotFound) => String(),
+        err(e) => fail "cannot read {path}: {e}",
+    }
+    let doc = match parse(text) {
+        ok(d) => d,
+        err(e) => fail "{path}: {e}",
+    }
+    var out: List<Record> = []
+    let installed = doc.get("installed") else return out
+    for name in installed.keys() {
+        let t = installed.get(name.copy()) ?? Toml.Bool(false)
+        out.push(Record {
+            name: name.copy(),
+            version: field(t, "version"),
+            source: field(t, "source"),
+            wasm_sha256: field(t, "wasm_sha256"),
+            manifest_sha256: field(t, "manifest_sha256"),
+            dev_dir: field(t, "dev_dir"),
+            ext: field(t, "module"),
+        })
+    }
+    return out
+}
+
+fn field(t: Toml, key: str) -> String {
+    let v = t.get(String(key)) else return String()
+    return v.as_str() ?? String()
+}
+
+fn write_records(list: List<Record>) ! String {
+    var text = String()
+    for r in list {
+        if not text.is_empty() {
+            text.push_str("\n")
+        }
+        text.push_str("[installed.{r.name}]\n")
+        text.push_str("version = {Toml.Str(r.version.copy())}\n")
+        text.push_str("source = {Toml.Str(r.source.copy())}\n")
+        text.push_str("wasm_sha256 = {Toml.Str(r.wasm_sha256.copy())}\n")
+        text.push_str("manifest_sha256 = {Toml.Str(r.manifest_sha256.copy())}\n")
+        text.push_str("dev_dir = {Toml.Str(r.dev_dir.copy())}\n")
+        text.push_str("module = {Toml.Str(module_ext(r))}\n")
+    }
+    try write_atomic(records_path(), text.to_bytes())
+}
+
+fn find_record(list: List<Record>, name: String) -> Record? {
+    for r in list {
+        if r.name == name {
+            return some(r.copy())
+        }
+    }
+    return none
+}
+
+fn without(list: List<Record>, name: String) -> List<Record> {
+    var out: List<Record> = []
+    for r in list {
+        if r.name != name {
+            out.push(r.copy())
+        }
+    }
+    return out
+}
+
+/// The SHA-256 of the file at `path`, or empty if it can't be read.
+fn file_sha(path: String) -> String {
+    let data = read_small(path, MODULE_LIMIT_V3 * 4) else return String()
+    return sha256_hex(data)
+}
+
+/// Checks that installing `name` with a module ending in `ext` won't
+/// replace files someone else put there: either nothing is there, or the
+/// files are the ones `rec` wrote.
+fn check_replace(name: String, rec: Record?, ext: String) ! String {
+    let dir = plugins_dir()
+    for x in [ext.copy(), String("toml")] {
+        let path = "{dir}/{name}.{x}"
+        if not fs.exists(path.copy()) {
+            continue
+        }
+        let r = rec else fail "{path} is there and wasn't installed by the store; move it away first"
+        let want = if x == "toml" { r.manifest_sha256.copy() } else if x == module_ext(r) { r.wasm_sha256.copy() } else { String() }
+        if file_sha(path.copy()) != want {
+            fail "{path} changed since it was installed; move it away first"
+        }
+    }
+}
+
+/// Writes a plugin's module and manifest, the module first, and records them.
+fn put_plugin(rec: Record, bytes: List<u8>, manifest: String, fresh: bool) ! String {
+    let dir = plugins_dir()
+    try write_atomic("{dir}/{rec.name}.{module_ext(rec)}", bytes)
+    try write_atomic("{dir}/{rec.name}.toml", manifest.to_bytes())
+    var list = without(try read_records(), rec.name.copy())
+    list.push(rec.copy())
+    try write_records(list)
+    if fresh {
+        // Switches follow the name, so a new plugin starts off even if one
+        // of the same name was on before.
+        try set_plugin(rec.name.copy(), false)
+    }
+}
+
+/// Deletes the files `rec` wrote that are still as written, and forgets it.
+fn take_plugin(rec: Record) ! String {
+    let dir = plugins_dir()
+    for ext in [String("toml"), module_ext(rec)] {
+        let path = "{dir}/{rec.name}.{ext}"
+        if not fs.exists(path.copy()) {
+            continue
+        }
+        let want = if ext == "toml" { rec.manifest_sha256.copy() } else { rec.wasm_sha256.copy() }
+        if file_sha(path.copy()) != want {
+            eprintln("left {path} in place: it changed since it was installed")
+            continue
+        }
+        if let err(e) = fs.remove_file(path.copy()) {
+            fail "cannot remove {path}: {e}"
+        }
+    }
+    try write_records(without(try read_records(), rec.name.copy()))
+    try set_plugin(rec.name.copy(), false)
+}
+
+// store
+
+fn store(args: List<String>) ! String {
+    if args.len() == 1 and args[0] == "refresh" {
+        let s = try settings()
+        let v = try refresh(s)
+        match v.index {
+            some(index) => println("seq = {index.seq}\nplugins = {index.plugins.len() + index.hosted.len()}"),
+            none => println("seq = 0\nplugins = 0"),
+        }
+    } else if args.len() == 1 and args[0] == "list" {
+        try store_list()
+    } else if args.len() == 2 and args[0] == "install" {
+        try install(args[1].copy(), false)
+    } else if args.len() == 1 and args[0] == "update" {
+        try update_all()
+    } else if args.len() == 2 and args[0] == "update" {
+        try install(args[1].copy(), true)
+    } else if args.len() == 2 and args[0] == "remove" {
+        let rec = find_record(try read_records(), args[1].copy()) else fail "{args[1]} wasn't installed by the store"
+        if rec.source != "store" {
+            fail "{rec.name} was built from {rec.dev_dir}; remove it with cinder dev remove {rec.dev_dir}"
+        }
+        try take_plugin(rec)
+        println("removed {rec.name}")
+    } else {
+        try usage()
+    }
+}
+
+fn toml_strings(list: List<String>) -> String {
+    var items: List<Toml> = []
+    for x in list {
+        items.push(Toml.Str(x.copy()))
+    }
+    return "{Toml.Array(items)}"
+}
+
+/// Prints the cached index as TOML, with what's installed. Never fetches.
+fn store_list() ! String {
+    let v = try load_cache()
+    let records = try read_records()
+    var out = String()
+    match v.index {
+        some(index) => out.push_str("seq = {index.seq}\ngenerated = {index.generated}\n"),
+        none => {
+            eprintln("no store index is cached; run cinder store refresh")
+            out.push_str("seq = 0\ngenerated = 0\n")
+        },
+    }
+    // The store's address, and whether the admin key is on this machine.
+    let s = try settings()
+    out.push_str("url = {Toml.Str(s.url.copy())}\nadmin = {fs.exists(s.admin_key)}\n")
+    var listed: List<String> = []
+    let stats = cached_stats()
+    if let index = v.index {
+        for e in index.plugins {
+            out.push_str(listed_row(records, e.name.copy(), String(), e.version.copy(), e.description.copy(), e.authors.copy(), 2, false, true, e.permissions.copy(), [], []))
+            out.push_str(stats_row(stats, e.name.copy(), e.approved_at))
+            listed.push(e.name.copy())
+        }
+        for h in index.hosted {
+            let m = match hosted_manifest(h) {
+                ok(m) => m,
+                err(_) => continue,
+            }
+            let offered = pick_build(h, m) != none
+            // The systems a native plugin has builds for.
+            var platforms: List<String> = []
+            if m.trust == "native" {
+                for b in h.builds {
+                    platforms.push(b.platform.copy())
+                }
+            }
+            out.push_str(listed_row(records, h.name.copy(), m.title.copy(), h.version.copy(), m.description.copy(), m.authors.copy(), 3, m.trust == "native", offered, m.permissions.copy(), m.hosts.copy(), platforms))
+            out.push_str(stats_row(stats, h.name.copy(), h.approved_at))
+            listed.push(h.name.copy())
+        }
+    }
+    for r in records {
+        if r.source != "store" or listed.contains(r.name) {
+            continue
+        }
+        out.push_str("\n[[plugin]]\nname = {Toml.Str(r.name.copy())}\nversion = {Toml.Str(r.version.copy())}\n")
+        out.push_str("description = \"\"\nauthors = []\n")
+        out.push_str("installed = {Toml.Str(r.version.copy())}\nupdate = false\non = {plugin_on(r.name.copy())}\navailable = false\n")
+        out.push_str("native = {module_ext(r) != "wasm"}\n")
+    }
+    print(out)
+}
+
+/// One `[[plugin]]` of `store list` for a plugin the index lists.
+/// `offered` is false for a native plugin with no build for this platform.
+fn listed_row(records: List<Record>, name: String, title: String, version: String, description: String, authors: List<String>, abi: i64, native: bool, offered: bool, permissions: List<String>, hosts: List<String>, platforms: List<String>) -> String {
+    var installed = String()
+    if let r = find_record(records, name.copy()) {
+        if r.source == "store" {
+            installed = r.version.copy()
+        }
+    }
+    let update = offered and not installed.is_empty() and compare_versions(version.copy(), installed.copy()) > 0
+    var out = "\n[[plugin]]\nname = {Toml.Str(name.copy())}\ntitle = {Toml.Str(title.copy())}\nversion = {Toml.Str(version.copy())}\n"
+    out.push_str("description = {Toml.Str(description.copy())}\nauthors = {toml_strings(authors)}\n")
+    out.push_str("installed = {Toml.Str(installed)}\nupdate = {update}\non = {plugin_on(name)}\navailable = true\n")
+    out.push_str("abi = {abi}\nnative = {native}\noffered = {offered}\npermissions = {toml_strings(permissions)}\nhosts = {toml_strings(hosts)}\nplatforms = {toml_strings(platforms)}\n")
+    return out
+}
+
+/// Installs or updates `name` from the cached index.
+fn install(name: String, update: bool) ! String {
+    let s = try settings()
+    let v = try load_cache()
+    if v.index == none {
+        fail "no store index is cached; run cinder store refresh"
+    }
+    let records = try read_records()
+    let rec = find_record(records, name.copy())
+    let version = index_version(v, name.copy()) else fail "{name} isn't in the store's index; run cinder store refresh"
+    if let r = rec {
+        if r.source != "store" {
+            fail "{name} was built from {r.dev_dir}; remove it with cinder dev remove {r.dev_dir} first"
+        }
+        if compare_versions(version.copy(), r.version.copy()) <= 0 {
+            println("{name} {r.version} is up to date")
+            return
+        }
+    } else if update {
+        fail "{name} isn't installed; install it with cinder store install {name}"
+    }
+    var bytes: List<u8> = []
+    var manifest = String()
+    var record = Record { name: name.copy(), version: version.copy(), source: "store", wasm_sha256: "", manifest_sha256: "", dev_dir: "", ext: "wasm" }
+    var native = false
+    if let e = find_entry(v, name.copy()) {
+        try check_replace(name.copy(), rec, "wasm")
+        bytes = try download(s, name.copy(), version.copy(), e.wasm_sha256.copy(), e.wasm_size, "wasm")
+        manifest = try runtime_manifest(e.permissions, e.menus)
+        record.wasm_sha256 = e.wasm_sha256.copy()
+    } else {
+        let h = find_hosted(v, name.copy()) else fail "{name} isn't in the store's index; run cinder store refresh"
+        let m = try hosted_manifest(h)
+        native = m.trust == "native"
+        let b = pick_build(h, m) else fail "{name} is a native plugin with no build for {platform()}"
+        let ext = build_ext(b.platform.copy())
+        try check_replace(name.copy(), rec, ext.copy())
+        bytes = try download(s, name.copy(), version.copy(), b.sha256.copy(), b.size, ext.copy())
+        manifest = h.manifest.copy()
+        record.wasm_sha256 = b.sha256.copy()
+        record.ext = ext
+    }
+    record.manifest_sha256 = sha256_hex(manifest.to_bytes())
+    let fresh = rec == none
+    try put_plugin(record, bytes, manifest, fresh)
+    if fresh {
+        let trust = if native { " --trust-native" } else { "" }
+        println("installed {name} {version}; it's off until cinder --enable {name}{trust}")
+    } else {
+        println("updated {name} to {version}")
+    }
+}
+
+/// The build `sha`.`ext` of `name`, checked against its hash and size.
+fn download(s: Settings, name: String, version: String, sha: String, size: u64, ext: String) -> List<u8> ! String {
+    let url = "{s.url}/v1/files/{sha}.{ext}"
+    let a = try call("GET", url.copy(), [], [], MODULE_LIMIT_V3, TIMEOUT_MS)
+    if a.status != 200 {
+        fail "{url} answered {problem(a)}"
+    }
+    if u64(a.body.len()) != size or sha256_hex(a.body.copy()) != sha {
+        fail "the module for {name} {version} doesn't match the index; refusing it"
+    }
+    return a.body
+}
+
+fn update_all() ! String {
+    let v = try load_cache()
+    if v.index == none {
+        fail "no store index is cached; run cinder store refresh"
+    }
+    var any = false
+    for r in try read_records() {
+        if r.source != "store" {
+            continue
+        }
+        if let version = index_version(v, r.name.copy()) {
+            if compare_versions(version, r.version.copy()) > 0 {
+                try install(r.name.copy(), true)
+                any = true
+            }
+        }
+    }
+    if not any {
+        println("everything is up to date")
+    }
+}
+
+// publish
+
+fn author_key() -> Ed25519Key ! String {
+    let path = "{config_dir()}/author.key"
+    if fs.exists(path.copy()) {
+        return try read_key(path, AUTHOR_KEY)
+    }
+    let key = try create_key(path.copy(), AUTHOR_KEY)
+    eprintln("made {path}: it owns the plugin names you publish, so back it up")
+    return key
+}
+
+/// The files of the plugin source in `dir` the store takes. Fails on a link.
+fn collect(dir: String) -> List<SourceFile> ! String {
+    let root = match fs.real_path(dir.copy()) {
+        ok(p) => p,
+        err(e) => fail "{dir}: {e}",
+    }
+    if not fs.is_file("{root}/plugin.toml") {
+        fail "{dir} has no plugin.toml"
+    }
+    let entries = match fs.walk(root.copy()) {
+        ok(x) => x,
+        err(e) => fail "cannot read {root}: {e}",
+    }
+    var files: List<SourceFile> = []
+    var skipped: List<String> = []
+    var total: usize = 0
+    for e in entries {
+        if e.path.len() <= root.len() + 1 {
+            continue
+        }
+        let rel = e.path[root.len() + 1..].copy()
+        if e.kind == fs.Kind.Dir {
+            continue
+        }
+        if not source_file(rel.copy()) {
+            if not rel.starts_with(".") and not rel.contains("/.") {
+                skipped.push(rel)
+            }
+            continue
+        }
+        if e.kind != fs.Kind.File {
+            fail "{rel} isn't a regular file; the store takes no links"
+        }
+        let data = read_small(e.path.copy(), SOURCE_LIMIT) else fail "{rel} is over {SOURCE_LIMIT} bytes or unreadable"
+        total += data.len()
+        if total > SOURCE_LIMIT {
+            fail "the source is over {SOURCE_LIMIT} bytes"
+        }
+        files.push(SourceFile { name: rel, bytes: data })
+    }
+    if not skipped.is_empty() {
+        var shown = skipped[..skipped.len().min(5)].copy().join(", ")
+        if skipped.len() > 5 {
+            shown.push_str(" and {skipped.len() - 5} more")
+        }
+        eprintln("left out what the store doesn't take: {shown}")
+    }
+    return files
+}
+
+fn publish(args: List<String>) ! String {
+    let s = try settings()
+    if not args.is_empty() and args[0] == "--github" {
+        try publish_github(s, args)
+        return
+    }
+    if args.len() > 1 {
+        try usage()
+    }
+    let dir = if args.is_empty() { String(".") } else { args[0].copy() }
+    let files = try collect(dir)
+    let src = try check_files(files)
+    let archive = pack(files)
+    if archive.len() > SOURCE_LIMIT {
+        fail "the packed source is over {SOURCE_LIMIT} bytes"
+    }
+    let author = try signing_key(s, src.name.copy(), src.trust == "native")
+    let time = now()
+    let sha = sha256_hex(archive.copy())
+    let sig = sign(author, submit_statement(src.name.copy(), src.version.copy(), sha, time))
+    let headers: List<Header> = [
+        Header { name: "Content-Type", value: "application/x-tar" },
+        Header { name: "X-Cinder-Author", value: public_text(author) },
+        Header { name: "X-Cinder-Time", value: "{time}" },
+        Header { name: "X-Cinder-Signature", value: sig },
+    ]
+    let a = try call("POST", "{s.url}/v1/submit", headers, archive, ANSWER_LIMIT, TIMEOUT_MS)
+    try print_submitted(a)
+}
+
+/// The key a source is signed with: author.key, or for a native plugin the
+/// store's current admin key, since the store takes native plugins only from
+/// its admin.
+fn signing_key(s: Settings, name: String, native: bool) -> Ed25519Key ! String {
+    if not native {
+        return try author_key()
+    }
+    let key = try current_admin(s, try refresh(s))
+    eprintln("{name} is native, so it's signed with the admin key {s.admin_key}")
+    return key
+}
+
+fn print_submitted(a: Answer) ! String {
+    if a.status != 202 {
+        fail "the store refused it: {problem(a)}"
+    }
+    let text = String.from_utf8(a.body.copy()) ?? String()
+    let sub = match Submitted.from_json_text(text) {
+        ok(x) => x,
+        err(e) => fail "the store's answer: {e}",
+    }
+    println("id = {sub.id}\nname = {Toml.Str(sub.name)}\nversion = {Toml.Str(sub.version)}\nstatus = {Toml.Str(sub.status)}")
+}
+
+fn publish_github(s: Settings, args: List<String>) ! String {
+    if args.len() != 2 and not (args.len() == 4 and args[2] == "--path") {
+        try usage()
+    }
+    let (repo, git_ref) = args[1].split_once("@") else fail "--github takes OWNER/REPO@REF"
+    let path = if args.len() == 4 { args[3].copy() } else { String() }
+    if not path.is_empty() and not valid_path(path.copy()) {
+        fail "--path takes a folder inside the repository, such as plugins/name"
+    }
+    let author = try author_key()
+    let time = now()
+    let sig = sign(author, import_statement(repo.copy(), git_ref.copy(), path.copy(), time))
+    let body = ImportRequest { repo: repo, git_ref: git_ref, path: path, author: public_text(author), time: time, sig: sig }
+    let a = try call("POST", "{s.url}/v1/import", json_headers(), body.to_json_text().to_bytes(), ANSWER_LIMIT, IMPORT_TIMEOUT_MS)
+    try print_submitted(a)
+}
+
+// admin
+
+fn admin_key(s: Settings) -> Ed25519Key ! String {
+    let info = match fs.metadata(s.admin_key.copy()) {
+        ok(i) => i,
+        err(e) => fail "cannot read the admin key {s.admin_key}: {e}; make one with cinder admin init",
+    }
+    if info.mode & 0o077 != 0 {
+        fail "{s.admin_key} can be read by others; chmod 600 it"
+    }
+    return try read_key(s.admin_key.copy(), ADMIN_KEY)
+}
+
+/// The admin key, after checking it's the store's current one.
+fn current_admin(s: Settings, v: Verified) -> Ed25519Key ! String {
+    let key = try admin_key(s)
+    if public_text(key) != v.key {
+        fail "{s.admin_key} isn't the store's current admin key"
+    }
+    return key
+}
+
+fn admin(args: List<String>) ! String {
+    if args.is_empty() {
+        try usage()
+    }
+    let cmd = args[0].copy()
+    let s = try settings()
+    if cmd == "init" and args.len() <= 2 {
+        try admin_init(s, args)
+    } else if cmd == "rotate" and args.len() == 2 {
+        try admin_rotate(s, args[1].copy())
+    } else if cmd == "pending" and args.len() == 1 {
+        let key = try admin_key(s)
+        print(pending_toml(try fetch_pending(s, key)))
+    } else if cmd == "log" and args.len() == 2 {
+        let id = try submission_id(args[1].copy())
+        let key = try admin_key(s)
+        let path = "/v1/submissions/{id}/log"
+        let a = try call("GET", "{s.url}{path}", admin_headers(key, "GET", path), [], INDEX_LIMIT, TIMEOUT_MS)
+        if a.status != 200 {
+            fail "the store refused: {problem(a)}"
+        }
+        print(String.from_utf8(a.body) ?? String())
+    } else if cmd == "source" and (args.len() == 2 or (args.len() == 3 and args[2] == "--open")) {
+        try admin_source(s, try submission_id(args[1].copy()), args.len() == 3)
+    } else if cmd == "approve" and args.len() == 2 {
+        try admin_approve(s, try submission_id(args[1].copy()))
+    } else if cmd == "reject" and (args.len() == 2 or args.len() == 3) {
+        let id = try submission_id(args[1].copy())
+        let reason = if args.len() == 3 { args[2].copy() } else { String() }
+        let key = try admin_key(s)
+        let path = "/v1/submissions/{id}/reject"
+        let body = RejectRequest { reason: reason }
+        var headers = admin_headers(key, "POST", path.copy())
+        headers.extend(json_headers())
+        let a = try call("POST", "{s.url}{path}", headers, body.to_json_text().to_bytes(), ANSWER_LIMIT, TIMEOUT_MS)
+        if a.status != 200 {
+            fail "the store refused: {problem(a)}"
+        }
+        println("rejected submission {id}")
+    } else if cmd == "remove" and args.len() == 2 {
+        try admin_remove(s, args[1].copy())
+    } else {
+        try usage()
+    }
+}
+
+fn submission_id(text: String) -> i64 ! String {
+    let id = i64.parse(text.copy()) else fail "{text} isn't a submission ID"
+    if id < 1 {
+        fail "{text} isn't a submission ID"
+    }
+    return id
+}
+
+fn admin_init(s: Settings, args: List<String>) ! String {
+    var path = s.admin_key.copy()
+    if args.len() == 2 {
+        path = try absolute(args[1].copy())
+    }
+    let key = try create_key(path.copy(), ADMIN_KEY)
+    if path != s.admin_key {
+        try set_native("store", "admin_key", Toml.Str(path.copy()))
+    }
+    eprintln("made {path}: keep it secret and backed up. Its public key is below; give it to cinder-registry --root and set ROOT_KEY in store.calx to it")
+    println(public_text(key))
+}
+
+fn admin_rotate(s: Settings, new_path: String) ! String {
+    let v = try refresh(s)
+    let old_key = try current_admin(s, v)
+    let path = try absolute(new_path)
+    let new_key = try create_key(path.copy(), ADMIN_KEY)
+    let old_pub = public_text(old_key)
+    let new_pub = public_text(new_key)
+    let seq = i64.wrap(v.chain.rotations.len() + 1)
+    let sig = sign(old_key, rotation_statement(old_pub.copy(), new_pub.copy(), seq))
+    var text = String()
+    var text_sig = String()
+    if let index = v.index {
+        let next = Index { seq: index.seq + 1, generated: now(), plugins: index.plugins.copy(), hosted: index.hosted.copy() }
+        text = index_text(next)
+        text_sig = sign(new_key, text.copy())
+    }
+    let body = RotateRequest { old: old_pub, new: new_pub.copy(), seq: seq, sig: sig, index: text, index_sig: text_sig }
+    let a = try call("POST", "{s.url}/v1/keys", json_headers(), body.to_json_text().to_bytes(), ANSWER_LIMIT, TIMEOUT_MS)
+    if a.status != 200 {
+        fail "the store refused the rotation: {problem(a)}. {path} is left unused"
+    }
+    try set_native("store", "admin_key", Toml.Str(path.copy()))
+    var next_settings = s.copy()
+    next_settings.admin_key = path.copy()
+    _ = try refresh(next_settings)
+    eprintln("the admin key is now {path}; keep the old one until every client has refreshed")
+    println(new_pub)
+}
+
+fn fetch_pending(s: Settings, key: Ed25519Key) -> List<Pending> ! String {
+    let a = try call("GET", "{s.url}/v1/pending", admin_headers(key, "GET", String("/v1/pending")), [], INDEX_LIMIT, TIMEOUT_MS)
+    if a.status != 200 {
+        fail "the store refused: {problem(a)}"
+    }
+    let text = String.from_utf8(a.body.copy()) ?? String()
+    return match from_text<List<Pending>>(text) {
+        ok(list) => list,
+        err(e) => fail "the store's answer: {e}",
+    }
+}
+
+fn menu_toml(m: Menu) -> String {
+    return "\{ target = {Toml.Str(m.target.copy())}, label = {Toml.Str(m.label.copy())}, export = {Toml.Str(m.export.copy())} \}"
+}
+
+/// The submissions waiting for review, as TOML.
+fn pending_toml(list: List<Pending>) -> String {
+    var out = String()
+    for p in list {
+        if not out.is_empty() {
+            out.push_str("\n")
+        }
+        var menus: List<String> = []
+        for m in p.menus {
+            menus.push(menu_toml(m))
+        }
+        let created = Timestamp { unix_ms: p.created * 1000 }.iso(0)
+        // ABI 2 submissions have no manifest, so no title.
+        let title = match plugin_manifest(p.manifest.copy()) {
+            ok(m) => m.title,
+            err(_) => String(),
+        }
+        out.push_str("[[submission]]\nid = {p.id}\nname = {Toml.Str(p.name.copy())}\ntitle = {Toml.Str(title)}\nversion = {Toml.Str(p.version.copy())}\n")
+        out.push_str("status = {Toml.Str(p.status.copy())}\nupdate = {not p.update_from.is_empty()}\nupdate_from = {Toml.Str(p.update_from.copy())}\n")
+        out.push_str("description = {Toml.Str(p.description.copy())}\nauthors = {toml_strings(p.authors)}\n")
+        out.push_str("author_key = {Toml.Str(p.author_key.copy())}\npermissions = {toml_strings(p.permissions)}\n")
+        out.push_str("menus = [{menus.join(", ")}]\n")
+        out.push_str("abi = {p.abi}\ntrust = {Toml.Str(p.trust.copy())}\nplatform = {Toml.Str(p.platform.copy())}\nhosts = {toml_strings(p.hosts)}\n")
+        out.push_str("wasm_size = {p.wasm_size}\nwasm_sha256 = {Toml.Str(p.wasm_sha256.copy())}\n")
+        out.push_str("source_size = {p.source_size}\nsource_sha256 = {Toml.Str(p.source_sha256.copy())}\n")
+        out.push_str("origin = {Toml.Str(p.origin.copy())}\ncreated = {Toml.Str(created)}\n")
+    }
+    return out
+}
+
+fn admin_source(s: Settings, id: i64, open: bool) ! String {
+    let key = try admin_key(s)
+    let path = "/v1/submissions/{id}/source"
+    let a = try call("GET", "{s.url}{path}", admin_headers(key, "GET", path.copy()), [], SOURCE_LIMIT, TIMEOUT_MS)
+    if a.status != 200 {
+        fail "the store refused: {problem(a)}"
+    }
+    let files = try read_archive(a.body)
+    let dir = "{try cache_dir()}/review/{id}"
+    if fs.exists(dir.copy()) {
+        if let err(e) = fs.remove_dir_all(dir.copy()) {
+            fail "cannot clear {dir}: {e}"
+        }
+    }
+    for f in files {
+        let file = "{dir}/{f.name}"
+        try write_atomic(file, f.bytes.copy())
+    }
+    println(dir)
+    if open {
+        match Command.new("xdg-open").arg(dir.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn() {
+            ok(_) => {},
+            err(e) => fail "cannot run xdg-open: {e}",
+        }
+    }
+}
+
+/// Signs `index` with `key` and sends it to the store to publish.
+fn post_index(s: Settings, key: Ed25519Key, index: Index) ! String {
+    let text = index_text(index)
+    let sig = sign(key, text.copy())
+    let body = ReviewRequest { index: text, sig: sig }
+    let a = try call("POST", "{s.url}/v1/review", json_headers(), body.to_json_text().to_bytes(), ANSWER_LIMIT, TIMEOUT_MS)
+    if a.status != 200 {
+        fail "the store refused the index: {problem(a)}"
+    }
+}
+
+fn admin_approve(s: Settings, id: i64) ! String {
+    let v = try refresh(s)
+    let key = try current_admin(s, v)
+    var found: Pending? = none
+    for p in try fetch_pending(s, key) {
+        if p.id == id {
+            found = some(p.copy())
+        }
+    }
+    let p = found else fail "submission {id} isn't waiting for review"
+    if p.status != "built" {
+        fail "submission {id} is {p.status}; only a built submission can be approved (see cinder admin log {id})"
+    }
+    // The index without the plugin, which goes back in as the submission says.
+    var next = Index { seq: 1, generated: now(), plugins: [], hosted: [] }
+    if let index = v.index {
+        next = without_plugin(index, p.name.copy())
+        next.seq = index.seq + 1
+    }
+    if p.abi == 3 {
+        let build = Build { platform: p.platform.copy(), sha256: p.wasm_sha256.copy(), size: u64.wrap(p.wasm_size) }
+        let h = Hosted { name: p.name.copy(), version: p.version.copy(), author_key: p.author_key.copy(), manifest: p.manifest.copy(), builds: [build], source_sha256: p.source_sha256.copy(), approved_at: now() }
+        _ = try hosted_manifest(h)
+        next.hosted.push(h)
+        next.hosted.sort_by(|a, b| a.name.cmp(b.name))
+    } else {
+        next.plugins.push(Entry {
+            name: p.name.copy(),
+            version: p.version.copy(),
+            description: p.description.copy(),
+            authors: p.authors.copy(),
+            author_key: p.author_key.copy(),
+            permissions: p.permissions.copy(),
+            menus: p.menus.copy(),
+            wasm_sha256: p.wasm_sha256.copy(),
+            wasm_size: u64.wrap(p.wasm_size),
+            source_sha256: p.source_sha256.copy(),
+            approved_at: now(),
+        })
+        next.plugins.sort_by(|a, b| a.name.cmp(b.name))
+    }
+    let seq = next.seq
+    try post_index(s, key, next)
+    _ = try refresh(s)
+    println("approved {p.name} {p.version}; the index is at seq {seq}")
+}
+
+/// `index` without `name`, in either list, made now.
+fn without_plugin(index: Index, name: String) -> Index {
+    var out = Index { seq: index.seq, generated: now(), plugins: [], hosted: [] }
+    for e in index.plugins {
+        if e.name != name {
+            out.plugins.push(e.copy())
+        }
+    }
+    for h in index.hosted {
+        if h.name != name {
+            out.hosted.push(h.copy())
+        }
+    }
+    return out
+}
+
+fn admin_remove(s: Settings, name: String) ! String {
+    let v = try refresh(s)
+    let key = try current_admin(s, v)
+    let index = v.index else fail "the store has no index"
+    var next = without_plugin(index, name.copy())
+    if next.plugins.len() + next.hosted.len() == index.plugins.len() + index.hosted.len() {
+        fail "{name} isn't in the store's index"
+    }
+    next.seq = index.seq + 1
+    try post_index(s, key, next)
+    _ = try refresh(s)
+    println("removed {name} from the store; the index is at seq {index.seq + 1}")
+}
+
+// dev
+
+fn dev(args: List<String>) ! String {
+    if args.is_empty() {
+        try usage()
+    }
+    let cmd = args[0].copy()
+    let s = try settings()
+    if cmd == "list" and args.len() == 1 {
+        try dev_list(s)
+    } else if cmd == "add" and args.len() == 2 {
+        let dir = match fs.real_path(args[1].copy()) {
+            ok(p) => p,
+            err(e) => fail "{args[1]}: {e}",
+        }
+        if not fs.is_file("{dir}/plugin.toml") {
+            fail "{dir} has no plugin.toml"
+        }
+        if s.dev.contains(dir) {
+            println("{dir} is a dev folder already")
+            return
+        }
+        var folders = s.dev.copy()
+        folders.push(dir.copy())
+        try set_native("dev", "folders", Toml.Array(strings_toml(folders)))
+        println("added {dir}; build it with cinder dev build {dir}")
+    } else if cmd == "remove" and args.len() == 2 {
+        let dir = match fs.real_path(args[1].copy()) {
+            ok(p) => p,
+            err(_) => try absolute(args[1].copy()),
+        }
+        var folders: List<String> = []
+        for f in s.dev {
+            if f != dir {
+                folders.push(f.copy())
+            }
+        }
+        for r in try read_records() {
+            if r.source == "dev" and r.dev_dir == dir {
+                try take_plugin(r)
+                println("removed the plugin {r.name} built from {dir}")
+            }
+        }
+        if folders.len() == s.dev.len() {
+            println("{dir} isn't a dev folder")
+            return
+        }
+        try set_native("dev", "folders", Toml.Array(strings_toml(folders)))
+        println("removed {dir}")
+    } else if cmd == "build" and args.len() == 2 {
+        try dev_build(args[1].copy())
+    } else {
+        try usage()
+    }
+}
+
+fn strings_toml(list: List<String>) -> List<Toml> {
+    var out: List<Toml> = []
+    for x in list {
+        out.push(Toml.Str(x.copy()))
+    }
+    return out
+}
+
+fn dev_list(s: Settings) ! String {
+    let records = try read_records()
+    var out = String()
+    for dir in s.dev {
+        var name = String()
+        var version = String()
+        var problem_text = String()
+        match read_text_small("{dir}/plugin.toml", 65536) {
+            some(text) => match read_source(text) {
+                ok(src) => {
+                    name = src.name
+                    version = src.version
+                },
+                err(e) => problem_text = e,
+            },
+            none => problem_text = "no readable plugin.toml",
+        }
+        var installed = String()
+        for r in records {
+            if r.source == "dev" and r.dev_dir == dir {
+                installed = r.version.copy()
+            }
+        }
+        if not out.is_empty() {
+            out.push_str("\n")
+        }
+        out.push_str("[[folder]]\npath = {Toml.Str(dir.copy())}\nname = {Toml.Str(name.copy())}\nversion = {Toml.Str(version)}\n")
+        out.push_str("installed = {Toml.Str(installed)}\non = {if name.is_empty() { false } else { plugin_on(name) }}\nproblem = {Toml.Str(problem_text)}\n")
+    }
+    print(out)
+}
+
+/// The SDK a local build uses: CINDER_SDK, else `sdk.calx` beside
+/// Cinder's program or up to three folders above it, as in a checkout.
+fn find_sdk() -> String ! String {
+    if let p = variable("CINDER_SDK") {
+        if not fs.is_file(p.copy()) {
+            fail "CINDER_SDK ({p}) isn't a file"
+        }
+        return p
+    }
+    var dir = parent_dir(current_exe()) ?? String()
+    for _ in 0..4 {
+        if dir.is_empty() {
+            break
+        }
+        if fs.is_file("{dir}/sdk.calx") {
+            return "{dir}/sdk.calx"
+        }
+        dir = parent_dir(dir.copy()) ?? String()
+    }
+    fail "cannot find sdk.calx; set CINDER_SDK to its path"
+}
+
+/// Builds the plugin source in `dir` with the local calx, without a sandbox,
+/// and installs it as a dev plugin.
+fn dev_build(dir: String) ! String {
+    let root = match fs.real_path(dir.copy()) {
+        ok(p) => p,
+        err(e) => fail "{dir}: {e}",
+    }
+    let files = try collect(root.copy())
+    let src = try check_files(files)
+    if src.trust == "native" {
+        fail "{src.name} is native; dev build takes WebAssembly plugins, so build it with calx build --cdylib"
+    }
+    let sdk = try find_sdk()
+    let records = try read_records()
+    let rec = find_record(records, src.name.copy())
+    if let r = rec {
+        if r.source != "dev" {
+            fail "{src.name} is installed from the store; remove it with cinder store remove {src.name} first"
+        }
+        if r.dev_dir != root {
+            fail "{src.name} is built from {r.dev_dir}; remove it with cinder dev remove {r.dev_dir} first"
+        }
+    }
+    try check_replace(src.name.copy(), rec, "wasm")
+    let work = "{try cache_dir()}/dev-build/{Uuid.random()}"
+    var built: List<u8>? = none
+    var failure = String()
+    match build_in(work.copy(), files, sdk, if src.abi == 3 { MODULE_LIMIT_V3 } else { MODULE_LIMIT }) {
+        ok(w) => built = some(w),
+        err(e) => failure = e,
+    }
+    if let err(e) = fs.remove_dir_all(work.copy()) {
+        eprintln("warning: cannot remove {work}: {e}")
+    }
+    let wasm = built else fail failure
+    let manifest = if src.abi == 3 { src.manifest.copy() } else { try runtime_manifest(src.permissions, src.menus) }
+    let fresh = rec == none
+    let record = Record {
+        name: src.name.copy(),
+        version: src.version.copy(),
+        source: "dev",
+        wasm_sha256: sha256_hex(wasm.copy()),
+        manifest_sha256: sha256_hex(manifest.to_bytes()),
+        dev_dir: root.copy(),
+        ext: "wasm",
+    }
+    try put_plugin(record, wasm, manifest, fresh)
+    let state = if fresh { "; it's off until cinder --enable {src.name}" } else { String() }
+    println("built {src.name} {src.version} into {plugins_dir()}{state}")
+}
+
+fn build_in(work: String, files: List<SourceFile>, sdk: String, limit: usize) -> List<u8> ! String {
+    for sub in ["src", "out"] {
+        if let err(e) = fs.make_dir_all("{work}/{sub}") {
+            fail "cannot make {work}/{sub}: {e}"
+        }
+    }
+    let entry = try write_source("{work}/src", files, false)
+    if let err(e) = fs.copy(sdk.copy(), "{work}/src/sdk.calx") {
+        fail "cannot copy {sdk}: {e}"
+    }
+    let calx = variable("CALX") ?? String("calx")
+    let out = match Command.new(calx).args(["build", "--target", "wasm32", "-o", "{work}/out/plugin.wasm", entry]).dir("{work}/src").timeout(DEV_BUILD_MS).output() {
+        ok(o) => o,
+        err(e) => fail "cannot run calx: {e}",
+    }
+    if not out.status.success() {
+        let log = String.from_utf8(out.stdout) ?? String()
+        let errors = String.from_utf8(out.stderr) ?? String()
+        fail "the build failed:\n{log}{errors}"
+    }
+    let raw = read_small("{work}/out/plugin.wasm", limit * 4) else fail "the build made no module of at most {limit * 4} bytes"
+    let wasm = try strip_wasm(raw)
+    if wasm.len() > limit {
+        fail "the module is over {limit} bytes"
+    }
+    return wasm
+}

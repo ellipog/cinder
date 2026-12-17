@@ -1,0 +1,106 @@
+import cli
+import desktop.{ACTION_REFUSED, menu_action, plugins}
+import native.elf.{Image}
+import native.plan.{plan}
+import platform
+import std.env.{args, os, variable}
+import std.fs
+import std.fs.{set_current_dir}
+import std.io.{is_terminal}
+import std.path.{parent_dir}
+import std.process.{current_exe, exit}
+import std.thread.{sleep}
+import std.uuid.{Uuid}
+import store.{is_store_command, store_command}
+
+/// Writes the plan for the Phoenix executable at `exe` to `out`.
+fn locate(exe: String, out: String) ! Error {
+    let image = match Image.open(exe) {
+        ok(i) => i,
+        err(reason) => fail reason,
+    }
+    let result = plan(image)
+    for problem in result.1 {
+        eprintln("cinder: {problem}")
+    }
+    let pending = "{out}.{Uuid.random()}"
+    try fs.write_text(pending, result.0)
+    try fs.rename(pending, out)
+}
+
+/// Waits up to 30 seconds for process `pid` to end, where /proc says so.
+fn await_exit(pid: String) {
+    let n = u64.parse(pid) ?? 0
+    if n == 0 {
+        return
+    }
+    for _ in 0..150 {
+        if not fs.exists("/proc/{n}") {
+            return
+        }
+        unsafe { sleep(200000000) }
+    }
+}
+
+/// Starts Discord with Cinder, passing `url` on when it's a discord:// link.
+fn start_discord(home: String, url: String) ! Error {
+    if url.is_empty() {
+        try platform.launch(home)
+    } else {
+        try platform.launch_url(home, url)
+    }
+}
+
+fn main() ! Error {
+    let argv = args()
+    let home = variable("HOME") ?? String()
+    if argv.len() == 3 and argv[0] == "locate" {
+        try locate(argv[1], argv[2])
+        return
+    }
+    if not argv.is_empty() and argv[0] == "action" {
+        let root = parent_dir(current_exe()) ?? exit(ACTION_REFUSED)
+        exit(menu_action(root, home, argv))
+    }
+    if is_store_command(argv) {
+        exit(store_command(argv))
+    }
+    if try cli.handle(argv) {
+        return
+    }
+    if not argv.is_empty() and argv[0] == "launch" {
+        // Windows has no HOME; platform.launch finds its folders there.
+        if os() != "windows" and not home.starts_with("/") {
+            fail "Cinder needs an absolute home folder."
+        }
+        // Discord's own entry passes `--url -- %u`, and other options meant
+        // for Discord's launcher. Phoenix gets the discord:// link alone.
+        var url = String()
+        for (i, arg) in argv.enumerate() {
+            if arg.starts_with("discord:") and url.is_empty() {
+                url = arg.copy()
+            }
+            // Restarting from Cinder's page: the Discord that asked must be
+            // gone first, or the new one hands itself over to it.
+            if i > 0 and argv[i - 1] == "--after" {
+                await_exit(arg.copy())
+            }
+        }
+        if let err(reason) = start_discord(home, url) {
+            // Opened from the app launcher, nobody sees standard error.
+            if not is_terminal() {
+                platform.notify("Cinder couldn't open Discord. {reason}")
+            }
+            fail reason
+        }
+    } else if argv == ["--list"] or argv == ["--plugins"] or (argv.len() == 2 and (argv[0] == "--enable" or argv[0] == "--disable")) or (argv.len() == 3 and argv[0] == "--enable" and (argv[2] == "--trust-native" or argv[2] == "--grant-permissions")) {
+        if not home.starts_with("/") {
+            fail "Cinder needs an absolute home folder."
+        }
+        let root = parent_dir(current_exe()) else fail "Cannot locate bundled plugin worker."
+        try set_current_dir(root)
+        try plugins(home, argv)
+    } else {
+        fail "Unknown command: {argv[0]}. Run `cinder help`."
+    }
+}

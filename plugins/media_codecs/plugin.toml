@@ -1,0 +1,12 @@
+name = "media_codecs"
+title = "Media Codecs"
+version = "1.0.1"
+description = "Plays AAC audio and H.265 video with your system's FFmpeg when GStreamer can't."
+authors = ["Cinder"]
+abi = 3
+trust = "native"
+
+[build]
+c = ["codecs.c", "aac.c", "h265.c"]
+link = "media_codecs"
+pkg_config = ["gstreamer-audio-1.0", "gstreamer-video-1.0"]

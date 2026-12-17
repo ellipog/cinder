@@ -1,0 +1,840 @@
+module native.macho_patch
+
+import native.macho.{layout}
+import std.bytes.{put_u32_be, put_u32_le, set_u32_le, u32_be, u32_le, u64_le}
+import std.env.{variable}
+import std.fs
+import std.xml.{Element, escape, parse}
+
+// Adds a dylib to the load commands of a thin 64-bit Mach-O, and reads the
+// entitlements in its code signature, for the copy of Phoenix that Cinder
+// re-signs ad hoc on macOS. Only the header changes: the new load command
+// takes zero padding between the load commands and the first section's data.
+// The old LC_CODE_SIGNATURE stays as it is, last, pointing at the old
+// signature at the end of __LINKEDIT, which `codesign --force` replaces.
+
+const MH_MAGIC_64: u32 = 0xFEEDFACF
+const LC_SEGMENT_64: u32 = 0x19
+const LC_SYMTAB: u32 = 0x2
+const LC_DYSYMTAB: u32 = 0xB
+const LC_LOAD_DYLIB: u32 = 0xC
+const LC_LOAD_WEAK_DYLIB: u32 = 0x80000018
+const LC_REEXPORT_DYLIB: u32 = 0x8000001F
+const LC_LAZY_LOAD_DYLIB: u32 = 0x20
+const LC_LOAD_UPWARD_DYLIB: u32 = 0x80000023
+const LC_DYLD_INFO: u32 = 0x22
+const LC_DYLD_INFO_ONLY: u32 = 0x80000022
+const LC_CODE_SIGNATURE: u32 = 0x1D
+const LC_NOTE: u32 = 0x31
+
+const SUPERBLOB: u32 = 0xFADE0CC0
+const CODE_DIRECTORY: u32 = 0xFADE0C02
+const ENTITLEMENTS_XML: u32 = 0xFADE7171
+
+/// Code directory flags: the hardened runtime, and library validation. Either
+/// one keeps an ad-hoc signed libcinder.dylib out of the copy.
+pub const CS_RUNTIME: u32 = 0x10000
+pub const CS_REQUIRE_LV: u32 = 0x2000
+
+/// A load command: its type, and where it is in the file.
+pub struct Load {
+    pub cmd: u32
+    pub at: usize
+    pub size: usize
+}
+
+/// What patching needs from a Mach-O header.
+pub struct Header {
+    pub cpu: u32
+    pub filetype: u32
+    pub commands: List<Load>
+    /// Where the load commands end: 32 + sizeofcmds.
+    pub end: usize
+    /// The first file offset after the load commands that holds data. The
+    /// load commands can grow up to here.
+    pub limit: usize
+    /// The code signature's file offset and size, or (0, 0) without one.
+    pub signature: (usize, usize)
+}
+
+fn is_dylib(cmd: u32) -> bool {
+    return cmd == LC_LOAD_DYLIB or cmd == LC_LOAD_WEAK_DYLIB or cmd == LC_REEXPORT_DYLIB or cmd == LC_LAZY_LOAD_DYLIB or cmd == LC_LOAD_UPWARD_DYLIB
+}
+
+/// linkedit_data_command: code signature, split info, function starts, data
+/// in code, dylib code sign DRs, linker optimization hints, exports trie,
+/// chained fixups.
+fn is_linkedit_data(cmd: u32) -> bool {
+    return cmd == 0x1D or cmd == 0x1E or cmd == 0x26 or cmd == 0x29 or cmd == 0x2B or cmd == 0x2E or cmd == 0x80000033 or cmd == 0x80000034
+}
+
+fn is_universal(bytes: List<u8>) -> bool {
+    if bytes.len() < 4 {
+        return false
+    }
+    let magic = u32_be(bytes, 0)
+    return magic == 0xCAFEBABE or magic == 0xCAFEBABF
+}
+
+/// How many bytes from the start the load commands need, from the first 32.
+pub fn commands_size(first: List<u8>) -> usize ! Error {
+    if is_universal(first) {
+        fail "This is a universal Mach-O. Cinder patches only a thin one."
+    }
+    if first.len() < 32 or u32_le(first, 0) != MH_MAGIC_64 {
+        fail "This isn't a 64-bit Mach-O file."
+    }
+    return 32 + usize(u32_le(first, 20))
+}
+
+/// Narrows `limit` to `offset` when `count` says there's data there.
+fn bound(limit: mut u64, offset: u64, count: u64) {
+    if count > 0 and offset > 0 and offset < limit {
+        limit = offset
+    }
+}
+
+/// Reads the load commands. `bytes` holds at least the first `commands_size` bytes.
+pub fn header(bytes: List<u8>) -> Header ! Error {
+    let end = try commands_size(bytes)
+    if bytes.len() < end {
+        fail "The load commands need the first {end} bytes, but only {bytes.len()} were read."
+    }
+    let ncmds = usize(u32_le(bytes, 16))
+    var commands = List<Load>()
+    var limit: u64 = 0xFFFFFFFFFFFFFFFF
+    var signature: (usize, usize) = (0, 0)
+    var at: usize = 32
+    for _ in 0..ncmds {
+        if at + 8 > end {
+            fail "The load commands run past sizeofcmds."
+        }
+        let cmd = u32_le(bytes, at)
+        let size = usize(u32_le(bytes, at + 4))
+        if size < 8 or size % 8 != 0 or at + size > end {
+            fail "Bad load command size {size} at offset {at}."
+        }
+        if cmd == LC_SEGMENT_64 {
+            if size < 72 {
+                fail "Bad segment command at offset {at}."
+            }
+            bound(mut limit, u64_le(bytes, at + 40), u64_le(bytes, at + 48))
+            let nsects = usize(u32_le(bytes, at + 64))
+            if 72 + nsects * 80 > size {
+                fail "The segment at offset {at} has more sections than fit in it."
+            }
+            for j in 0..nsects {
+                let s = at + 72 + j * 80
+                // Zero-fill sections (S_ZEROFILL, S_GB_ZEROFILL,
+                // S_THREAD_LOCAL_ZEROFILL) have no bytes in the file.
+                let kind = u32_le(bytes, s + 64) & 0xFF
+                if kind != 1 and kind != 0xC and kind != 0x12 {
+                    bound(mut limit, u64(u32_le(bytes, s + 48)), u64_le(bytes, s + 40))
+                }
+            }
+        } else if is_linkedit_data(cmd) {
+            if size < 16 {
+                fail "Bad load command 0x{cmd:x} at offset {at}."
+            }
+            let dataoff = u32_le(bytes, at + 8)
+            let datasize = u32_le(bytes, at + 12)
+            bound(mut limit, u64(dataoff), u64(datasize))
+            if cmd == LC_CODE_SIGNATURE {
+                signature = (usize(dataoff), usize(datasize))
+            }
+        } else if cmd == LC_SYMTAB {
+            if size < 24 {
+                fail "Bad symbol table command at offset {at}."
+            }
+            bound(mut limit, u64(u32_le(bytes, at + 8)), u64(u32_le(bytes, at + 12)))
+            bound(mut limit, u64(u32_le(bytes, at + 16)), u64(u32_le(bytes, at + 20)))
+        } else if cmd == LC_DYSYMTAB {
+            if size < 80 {
+                fail "Bad dynamic symbol table command at offset {at}."
+            }
+            // tocoff, modtaboff, extrefsymoff, indirectsymoff, extreloff, locreloff and their counts.
+            var k: usize = 32
+            while k < 80 {
+                bound(mut limit, u64(u32_le(bytes, at + k)), u64(u32_le(bytes, at + k + 4)))
+                k += 8
+            }
+        } else if cmd == LC_DYLD_INFO or cmd == LC_DYLD_INFO_ONLY {
+            if size < 48 {
+                fail "Bad dyld info command at offset {at}."
+            }
+            var k: usize = 8
+            while k < 48 {
+                bound(mut limit, u64(u32_le(bytes, at + k)), u64(u32_le(bytes, at + k + 4)))
+                k += 8
+            }
+        } else if cmd == LC_NOTE {
+            if size < 40 {
+                fail "Bad note command at offset {at}."
+            }
+            bound(mut limit, u64_le(bytes, at + 24), u64_le(bytes, at + 32))
+        }
+        commands.push(Load { cmd: cmd, at: at, size: size })
+        at += size
+    }
+    if at != end {
+        fail "sizeofcmds doesn't match the load commands."
+    }
+    if limit == 0xFFFFFFFFFFFFFFFF {
+        limit = u64(end)
+    }
+    if limit < u64(end) {
+        fail "The load commands overlap the file's data."
+    }
+    return Header {
+        cpu: u32_le(bytes, 4),
+        filetype: u32_le(bytes, 12),
+        commands: commands,
+        end: end,
+        limit: usize.wrap(limit),
+        signature: signature,
+    }
+}
+
+/// The path a dylib load command names.
+fn dylib_name(bytes: List<u8>, c: Load) -> String {
+    let from = c.at + usize(u32_le(bytes, c.at + 8))
+    var to = from
+    while to < c.at + c.size and bytes[to] != 0 {
+        to += 1
+    }
+    if from >= to {
+        return String()
+    }
+    return String.from_utf8(bytes[from..to]) ?? String()
+}
+
+/// The paths of the dylibs the load commands in `bytes` name, in order.
+pub fn dylibs(bytes: List<u8>) -> List<String> ! Error {
+    let h = try header(bytes)
+    var out = List<String>()
+    for c in h.commands {
+        if is_dylib(c.cmd) and c.size >= 24 {
+            out.push(dylib_name(bytes, c))
+        }
+    }
+    return out
+}
+
+/// An LC_LOAD_DYLIB for `path`, padded to 8 bytes. No version requirement.
+fn dylib_command(path: String) -> List<u8> {
+    let name = path.to_bytes()
+    let size = (24 + name.len() + 1 + 7) / 8 * 8
+    var out = List<u8>()
+    put_u32_le(mut out, LC_LOAD_DYLIB)
+    put_u32_le(mut out, u32.wrap(size))
+    // The name's offset, the timestamp ld writes, current and compatibility version.
+    put_u32_le(mut out, 24)
+    put_u32_le(mut out, 2)
+    put_u32_le(mut out, 0)
+    put_u32_le(mut out, 0)
+    out.extend(name)
+    while out.len() < size {
+        out.push(0)
+    }
+    return out
+}
+
+/// Adds an LC_LOAD_DYLIB for `path` to the header in `bytes`, in place,
+/// right after the last dylib command, so the libraries already there keep
+/// their ordinals. The commands after it move down into the padding, and
+/// ncmds and sizeofcmds grow. `bytes` holds at least the first `limit` bytes
+/// of the file. Nothing at or after `limit` changes.
+pub fn add_dylib(bytes: mut List<u8>, path: String) ! Error {
+    if path.is_empty() or path.contains("\u{0}") {
+        fail "Invalid dylib path."
+    }
+    let h = try header(bytes)
+    if bytes.len() < h.limit {
+        fail "Patching needs the first {h.limit} bytes, but only {bytes.len()} were read."
+    }
+    for name in try dylibs(bytes) {
+        if name == path {
+            fail "This Mach-O already loads {path}."
+        }
+    }
+    let cmd = dylib_command(path)
+    let need = cmd.len()
+    let free = h.limit - h.end
+    if need > free {
+        fail "There's no room for another load command: {free} bytes are free after the load commands, and it needs {need}."
+    }
+    for i in h.end..h.end + need {
+        if bytes[i] != 0 {
+            fail "The {need} bytes after the load commands aren't empty padding."
+        }
+    }
+    var at = h.end
+    for c in h.commands {
+        if is_dylib(c.cmd) {
+            at = c.at + c.size
+        }
+    }
+    let moved = bytes[at..h.end].copy()
+    for i in 0..need {
+        bytes[at + i] = cmd[i]
+    }
+    for i in 0..moved.len() {
+        bytes[at + need + i] = moved[i]
+    }
+    set_u32_le(mut bytes, 16, u32.wrap(h.commands.len() + 1))
+    set_u32_le(mut bytes, 20, u32.wrap(h.end - 32 + need))
+}
+
+/// Adds an LC_LOAD_DYLIB for `path` to the Mach-O file at `file`, in place.
+/// Only the load commands are written; the rest of the file stays as it is.
+pub fn add_dylib_to_file(file: String, path: String) ! Error {
+    let size = (try fs.metadata(file)).size
+    let end = try commands_size(try fs.read_part(file, 0, 32))
+    let h = try header(try fs.read_part(file, 0, end))
+    if u64(h.limit) > size {
+        fail "{file}: the load commands point past the end of the file."
+    }
+    var head = try fs.read_part(file, 0, h.limit)
+    try add_dylib(mut head, path)
+    let written = 32 + usize(u32_le(head, 20))
+    try fs.write_parts(file, [(0, head[..written].copy())], true)
+}
+
+/// The offset and length of the first blob with the magic `magic` in a code
+/// signature superblob, if it has one.
+fn find_blob(blob: List<u8>, magic: u32) -> (usize, usize)? ! Error {
+    if blob.len() < 12 or u32_be(blob, 0) != SUPERBLOB {
+        fail "The code signature isn't a signature superblob."
+    }
+    let count = usize(u32_be(blob, 8))
+    if 12 + count * 8 > blob.len() {
+        fail "The code signature's index runs past its end."
+    }
+    for k in 0..count {
+        let off = usize(u32_be(blob, 16 + k * 8))
+        if off + 8 > blob.len() {
+            fail "A code signature blob runs past its end."
+        }
+        if u32_be(blob, off) == magic {
+            let len = usize(u32_be(blob, off + 4))
+            if len < 8 or off + len > blob.len() {
+                fail "A code signature blob runs past its end."
+            }
+            return some((off, len))
+        }
+    }
+    return none
+}
+
+/// The XML entitlements in a code signature superblob, if it has them.
+pub fn signature_entitlements(blob: List<u8>) -> String? ! Error {
+    let (off, len) = (try find_blob(blob, ENTITLEMENTS_XML)) else return none
+    let text = String.from_utf8(blob[off + 8..off + len]) else fail "The entitlements aren't UTF-8."
+    return some(text)
+}
+
+/// The flags of the code directory in a code signature superblob, such as
+/// CS_RUNTIME, if it has one.
+pub fn signature_flags(blob: List<u8>) -> u32? ! Error {
+    let (off, len) = (try find_blob(blob, CODE_DIRECTORY)) else return none
+    if len < 16 {
+        fail "The code directory is too short."
+    }
+    return some(u32_be(blob, off + 12))
+}
+
+/// The code signature of the Mach-O at `file`, if it has one.
+fn file_signature(file: String) -> List<u8>? ! Error {
+    let end = try commands_size(try fs.read_part(file, 0, 32))
+    let h = try header(try fs.read_part(file, 0, end))
+    if h.signature.1 == 0 {
+        return none
+    }
+    let blob = try fs.read_part(file, u64(h.signature.0), h.signature.1)
+    if blob.len() != h.signature.1 {
+        fail "{file}: the code signature runs past the end of the file."
+    }
+    return some(blob)
+}
+
+/// The XML entitlements the Mach-O at `file` is signed with, if any.
+pub fn file_entitlements(file: String) -> String? ! Error {
+    let blob = (try file_signature(file)) else return none
+    return try signature_entitlements(blob)
+}
+
+/// The code directory flags the Mach-O at `file` is signed with, if it's signed.
+pub fn file_signature_flags(file: String) -> u32? ! Error {
+    let blob = (try file_signature(file)) else return none
+    return try signature_flags(blob)
+}
+
+/// Whether the entitlement `key` needs a provisioning profile, which an
+/// ad-hoc signature can't have: macOS stops such a program when it starts.
+pub fn restricted(key: String) -> bool {
+    return key == "keychain-access-groups" or key == "application-identifier" or key == "com.apple.application-identifier" or key == "com.apple.security.application-groups" or key.starts_with("com.apple.developer.")
+}
+
+/// The entitlements an ad-hoc signature keeps, as a plist, and the names it drops.
+pub struct Entitlements {
+    pub plist: String
+    pub kept: List<String>
+    pub dropped: List<String>
+}
+
+const PLIST_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n"
+
+/// `plist` without the restricted entitlements.
+pub fn ad_hoc_entitlements(plist: String) -> Entitlements ! Error {
+    let root = match parse(plist) {
+        ok(found) => found,
+        err(reason) => fail "The entitlements aren't XML: {reason}",
+    }
+    if root.tag != "plist" or root.children.len() != 1 or root.children[0].tag != "dict" {
+        fail "The entitlements aren't a plist dictionary."
+    }
+    var kept = List<String>()
+    var dropped = List<String>()
+    var keep = Element.new("dict")
+    let dict = root.children[0].copy()
+    var i: usize = 0
+    while i < dict.children.len() {
+        if dict.children[i].tag != "key" or i + 1 >= dict.children.len() {
+            fail "The entitlements dictionary is malformed."
+        }
+        let key = dict.children[i].text.copy()
+        if restricted(key) {
+            dropped.push(key)
+        } else {
+            kept.push(key)
+            keep.add(dict.children[i].copy())
+            keep.add(dict.children[i + 1].copy())
+        }
+        i += 2
+    }
+    var out = String(PLIST_HEAD)
+    out.push_str(try value_text(keep, 0))
+    out.push_str("</plist>\n")
+    return Entitlements { plist: out, kept: kept, dropped: dropped }
+}
+
+/// A plist value as Apple writes it, tab indented.
+fn value_text(e: Element, depth: usize) -> String ! Error {
+    let tabs = "\t".repeat(depth)
+    let tag = e.tag.copy()
+    if tag == "true" or tag == "false" {
+        if not e.children.is_empty() or not e.text.trim().is_empty() {
+            fail "<{tag}> in the entitlements isn't empty."
+        }
+        return "{tabs}<{tag}/>\n"
+    }
+    if tag == "key" or tag == "string" or tag == "integer" or tag == "real" or tag == "date" or tag == "data" {
+        if not e.children.is_empty() {
+            fail "<{tag}> in the entitlements has elements in it."
+        }
+        return "{tabs}<{tag}>{escape(e.text)}</{tag}>\n"
+    }
+    if tag == "array" or tag == "dict" {
+        if e.children.is_empty() {
+            return "{tabs}<{tag}/>\n"
+        }
+        if tag == "dict" and e.children.len() % 2 != 0 {
+            fail "A dictionary in the entitlements is malformed."
+        }
+        var out = "{tabs}<{tag}>\n"
+        for c in e.children {
+            out.push_str(try value_text(c, depth + 1))
+        }
+        out.push_str("{tabs}</{tag}>\n")
+        return out
+    }
+    fail "Unknown plist element <{tag}> in the entitlements."
+}
+
+// Tests. A small arm64 executable stands in for Phoenix; when the macOS
+// build of Phoenix is unpacked at REAL (or CINDER_MACOS_PHOENIX), a copy of
+// it is patched too.
+
+const CINDER_DYLIB: str = "@executable_path/../Frameworks/libcinder.dylib"
+const SYSTEM_DYLIB: str = "/usr/lib/libSystem.B.dylib"
+const REAL: str = "/tmp/cinder-platforms/osx-arm64/files/Discord.app/Contents/MacOS/Discord"
+
+/// Phoenix 2.0.101652's entitlements, as its signature carries them.
+const PHOENIX_ENTITLEMENTS: str = #"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.application-identifier</key>
+	<string>53Q6R32WPB.com.hnc.Discord</string>
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>webcredentials:discord.com</string>
+	</array>
+	<key>com.apple.developer.team-identifier</key>
+	<string>53Q6R32WPB</string>
+	<key>com.apple.developer.usernotifications.communication</key>
+	<true/>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>com.apple.security.device.camera</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>53Q6R32WPB.com.hnc.Discord</string>
+		<string>53Q6R32WPB.com.hnc.dave-persistent-keys</string>
+		<string>53Q6R32WPB.com.hnc.agekeys</string>
+	</array>
+</dict>
+</plist>
+"#
+
+const AD_HOC_ENTITLEMENTS: str = #"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>com.apple.security.device.camera</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+</dict>
+</plist>
+"#
+
+fn put_u64(out: mut List<u8>, v: u64) {
+    put_u32_le(mut out, u32.wrap(v))
+    put_u32_le(mut out, u32.wrap(v >> 32))
+}
+
+fn put_name(out: mut List<u8>, name: str) {
+    let b = String(name).to_bytes()
+    for i in 0usize..16 {
+        out.push(if i < b.len() { b[i] } else { 0 })
+    }
+}
+
+fn segment(out: mut List<u8>, name: str, vmaddr: u64, size: u64, fileoff: u64, prot: u32, nsects: u32) {
+    put_u32_le(mut out, LC_SEGMENT_64)
+    put_u32_le(mut out, 72 + nsects * 80)
+    put_name(mut out, name)
+    put_u64(mut out, vmaddr)
+    put_u64(mut out, size)
+    put_u64(mut out, fileoff)
+    put_u64(mut out, if fileoff == 0 and vmaddr == 0 { 0 } else { size })
+    put_u32_le(mut out, prot)
+    put_u32_le(mut out, prot)
+    put_u32_le(mut out, nsects)
+    put_u32_le(mut out, 0)
+}
+
+fn data_command(out: mut List<u8>, cmd: u32, off: usize, size: usize) {
+    put_u32_le(mut out, cmd)
+    put_u32_le(mut out, 16)
+    put_u32_le(mut out, u32.wrap(off))
+    put_u32_le(mut out, u32.wrap(size))
+}
+
+/// A code signature superblob with a code directory that has only its
+/// flags, and the entitlements `xml`.
+fn superblob(xml: String, flags: u32) -> List<u8> {
+    let text = xml.to_bytes()
+    var out = List<u8>()
+    put_u32_be(mut out, SUPERBLOB)
+    put_u32_be(mut out, u32.wrap(text.len() + 28 + 44 + 8))
+    put_u32_be(mut out, 2)
+    put_u32_be(mut out, 0)
+    put_u32_be(mut out, 28)
+    put_u32_be(mut out, 5)
+    put_u32_be(mut out, 28 + 44)
+    put_u32_be(mut out, CODE_DIRECTORY)
+    put_u32_be(mut out, 44)
+    put_u32_be(mut out, 0x20400)
+    put_u32_be(mut out, flags)
+    while out.len() < 28 + 44 {
+        out.push(0)
+    }
+    put_u32_be(mut out, ENTITLEMENTS_XML)
+    put_u32_be(mut out, u32.wrap(8 + text.len()))
+    out.extend(text)
+    return out
+}
+
+/// A thin arm64 executable, for tests: __PAGEZERO, __TEXT with one 16-byte
+/// __text section `room` bytes after the load commands, __LINKEDIT with
+/// function starts and a signature at the end of the file with the code
+/// directory flags `flags` and the entitlements `entitlements`, and libSystem.
+pub fn test_executable(room: usize, entitlements: String, flags: u32) -> List<u8> {
+    let base: u64 = 0x100000000
+    let end: usize = 32 + 464
+    let text = end + room
+    let linkedit = (text + 16 + 15) / 16 * 16
+    let sig = superblob(entitlements, flags)
+    let sig_at = linkedit + 16
+    let size = sig_at + sig.len()
+    var out = List<u8>()
+    put_u32_le(mut out, MH_MAGIC_64)
+    put_u32_le(mut out, 0x0100000C)
+    put_u32_le(mut out, 0)
+    put_u32_le(mut out, 2)
+    put_u32_le(mut out, 9)
+    put_u32_le(mut out, 464)
+    put_u32_le(mut out, 0x00200085)
+    put_u32_le(mut out, 0)
+    segment(mut out, "__PAGEZERO", 0, base, 0, 0, 0)
+    segment(mut out, "__TEXT", base, u64(linkedit), 0, 5, 1)
+    put_name(mut out, "__text")
+    put_name(mut out, "__TEXT")
+    put_u64(mut out, base + u64(text))
+    put_u64(mut out, 16)
+    put_u32_le(mut out, u32.wrap(text))
+    put_u32_le(mut out, 2)
+    put_u32_le(mut out, 0)
+    put_u32_le(mut out, 0)
+    put_u32_le(mut out, 0x80000400)
+    put_u32_le(mut out, 0)
+    put_u32_le(mut out, 0)
+    put_u32_le(mut out, 0)
+    segment(mut out, "__LINKEDIT", base + u64(linkedit), u64(size - linkedit), u64(linkedit), 1, 0)
+    // LC_LOAD_DYLINKER
+    put_u32_le(mut out, 0xE)
+    put_u32_le(mut out, 32)
+    put_u32_le(mut out, 12)
+    out.extend(String("/usr/lib/dyld").to_bytes())
+    while out.len() % 8 != 0 {
+        out.push(0)
+    }
+    // LC_UUID
+    put_u32_le(mut out, 0x1B)
+    put_u32_le(mut out, 24)
+    for i in 0usize..16 {
+        out.push(u8.wrap(0xA0 + i))
+    }
+    // LC_MAIN
+    put_u32_le(mut out, 0x80000028)
+    put_u32_le(mut out, 24)
+    put_u64(mut out, u64(text))
+    put_u64(mut out, 0)
+    out.extend(dylib_command(String(SYSTEM_DYLIB)))
+    data_command(mut out, 0x26, linkedit, 8)
+    data_command(mut out, LC_CODE_SIGNATURE, sig_at, sig.len())
+    assert(out.len() == end)
+    while out.len() < text {
+        out.push(0)
+    }
+    for i in 0usize..16 {
+        out.push(u8.wrap(0xD5 + i))
+    }
+    while out.len() < linkedit {
+        out.push(0)
+    }
+    // Function starts: one function at the start of __text, as ULEB128.
+    var delta = text
+    while delta >= 0x80 {
+        out.push(u8.wrap((delta & 0x7F) | 0x80))
+        delta = delta >> 7
+    }
+    out.push(u8.wrap(delta))
+    while out.len() < sig_at {
+        out.push(0)
+    }
+    out.extend(sig)
+    return out
+}
+
+fn sample(room: usize) -> List<u8> {
+    return test_executable(room, "{PHOENIX_ENTITLEMENTS}\n", CS_RUNTIME)
+}
+
+fn last_command(bytes: List<u8>) -> Load ! Error {
+    let h = try header(bytes)
+    return h.commands[h.commands.len() - 1]
+}
+
+@test
+fn adds_a_dylib_after_the_last_one() ! Error {
+    let before = sample(1024)
+    let old = try header(before)
+    var after = before.copy()
+    try add_dylib(mut after, CINDER_DYLIB)
+    let h = try header(after)
+    assert(h.commands.len() == old.commands.len() + 1)
+    assert(h.end == old.end + 72)
+    assert(h.limit == old.limit)
+    assert((try dylibs(after)) == [String(SYSTEM_DYLIB), String(CINDER_DYLIB)])
+    // The new command is the eighth, right after libSystem's.
+    assert(h.commands[7].cmd == LC_LOAD_DYLIB and h.commands[7].at == old.commands[7].at)
+    assert(h.commands[6].at == old.commands[6].at)
+    // The signature command is still last and points where it did.
+    let sig = try last_command(after)
+    assert(sig.cmd == LC_CODE_SIGNATURE and sig.at == old.commands[8].at + 72)
+    assert(h.signature == old.signature)
+    // Only ncmds, sizeofcmds and the commands from the insertion on change.
+    for i in 0..before.len() {
+        let changed = (i >= 16 and i < 24) or (i >= old.commands[7].at and i < old.end + 72)
+        if not changed and before[i] != after[i] {
+            fail "byte {i} changed"
+        }
+    }
+    assert(after[old.commands[7].at + 72..old.end + 72] == before[old.commands[7].at..old.end])
+    var parsed = after.copy()
+    let parsed_layout = match layout(mut parsed) {
+        ok(found) => found,
+        err(reason) => fail reason,
+    }
+    assert(parsed_layout.arch == "arm64" and parsed_layout.build_id == "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf")
+    assert(parsed_layout.starts == [0x100000000 + u64(old.limit)])
+    assert((try signature_entitlements(after[h.signature.0..h.signature.0 + h.signature.1].copy())) == some("{PHOENIX_ENTITLEMENTS}\n"))
+}
+
+@test
+fn refuses_too_little_padding() {
+    var bytes = sample(64)
+    match add_dylib(mut bytes, CINDER_DYLIB) {
+        ok => panic("patched a header without room"),
+        err(reason) => assert("{reason}" == "There's no room for another load command: 64 bytes are free after the load commands, and it needs 72."),
+    }
+    assert(bytes == sample(64))
+}
+
+@test
+fn refuses_padding_that_isnt_empty() {
+    var bytes = sample(1024)
+    bytes[32 + 464 + 40] = 1
+    let kept = bytes.copy()
+    match add_dylib(mut bytes, CINDER_DYLIB) {
+        ok => panic("patched over data"),
+        err(reason) => assert("{reason}".contains("aren't empty padding")),
+    }
+    assert(bytes == kept)
+}
+
+@test
+fn refuses_to_add_it_twice() ! Error {
+    var bytes = sample(1024)
+    try add_dylib(mut bytes, CINDER_DYLIB)
+    match add_dylib(mut bytes, CINDER_DYLIB) {
+        ok => fail "added the dylib twice",
+        err(reason) => assert("{reason}".contains("already loads")),
+    }
+}
+
+@test
+fn refuses_universal_and_other_files() {
+    var fat: List<u8> = [0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2]
+    while fat.len() < 64 {
+        fat.push(0)
+    }
+    for bytes in [fat, [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0]] {
+        var copy = bytes.copy()
+        if let ok = add_dylib(mut copy, CINDER_DYLIB) {
+            panic("patched a file that isn't a thin Mach-O")
+        }
+    }
+}
+
+@test
+fn patches_a_file_in_place() ! Error {
+    let dir = try fs.temp_dir()
+    let file = "{dir}/Discord"
+    let before = sample(2048)
+    try fs.write(file, before)
+    try add_dylib_to_file(file, CINDER_DYLIB)
+    let after = try fs.read(file)
+    var expected = before.copy()
+    try add_dylib(mut expected, CINDER_DYLIB)
+    assert(after == expected)
+    assert((try file_entitlements(file)) == some("{PHOENIX_ENTITLEMENTS}\n"))
+    assert((try file_signature_flags(file)) == some(CS_RUNTIME))
+    try fs.remove_dir_all(dir)
+}
+
+@test
+fn keeps_only_unrestricted_entitlements() ! Error {
+    let e = try ad_hoc_entitlements(PHOENIX_ENTITLEMENTS)
+    assert(e.plist == "{AD_HOC_ENTITLEMENTS}\n")
+    assert(e.kept == ["com.apple.security.device.audio-input", "com.apple.security.device.camera", "com.apple.security.network.client"])
+    assert(e.dropped == ["com.apple.application-identifier", "com.apple.developer.associated-domains", "com.apple.developer.team-identifier", "com.apple.developer.usernotifications.communication", "keychain-access-groups"])
+    assert((try ad_hoc_entitlements(e.plist)).plist == e.plist)
+    let nested = "<plist version=\"1.0\"><dict><key>a&amp;b</key><dict><key>x</key><integer>3</integer><key>y</key><array/></dict><key>com.apple.security.application-groups</key><array><string>g</string></array></dict></plist>"
+    let n = try ad_hoc_entitlements(nested)
+    assert(n.plist == "{PLIST_HEAD}<dict>\n\t<key>a&amp;b</key>\n\t<dict>\n\t\t<key>x</key>\n\t\t<integer>3</integer>\n\t\t<key>y</key>\n\t\t<array/>\n\t</dict>\n</dict>\n</plist>\n")
+    assert(n.dropped == ["com.apple.security.application-groups"])
+    for bad in ["", "<plist><array/></plist>", "<plist><dict><key>a</key></dict></plist>", "<plist><dict><key>a</key><widget/></dict></plist>"] {
+        if let ok(_) = ad_hoc_entitlements(bad) {
+            fail "accepted {bad}"
+        }
+    }
+}
+
+/// Whether the files at `a` and `b` hold the same bytes from `from` on.
+fn same_from(a: String, b: String, from: u64) -> bool ! Error {
+    let size = (try fs.metadata(a)).size
+    if (try fs.metadata(b)).size != size {
+        return false
+    }
+    var at = from
+    while at < size {
+        let n: u64 = if size - at < 16777216 { size - at } else { 16777216 }
+        if (try fs.read_part(a, at, usize.wrap(n))) != (try fs.read_part(b, at, usize.wrap(n))) {
+            return false
+        }
+        at += n
+    }
+    return true
+}
+
+@test
+fn patches_the_real_phoenix() ! Error {
+    let real = variable("CINDER_MACOS_PHOENIX") ?? String(REAL)
+    if not fs.is_file(real) {
+        println("skipped: no macOS Phoenix at {real}")
+        return
+    }
+    let e = try ad_hoc_entitlements((try file_entitlements(real)) ?? String())
+    assert(e.plist == "{AD_HOC_ENTITLEMENTS}\n")
+    assert((try file_signature_flags(real)) == some(CS_RUNTIME))
+    let dir = try fs.temp_dir()
+    let file = "{dir}/Discord"
+    try fs.copy(real, file)
+    let first = try fs.read_part(real, 0, 65536)
+    let old = try header(first)
+    var insert: usize = 0
+    for c in old.commands {
+        if is_dylib(c.cmd) {
+            insert = c.at + c.size
+        }
+    }
+    try add_dylib_to_file(file, CINDER_DYLIB)
+    var bytes = try fs.read(file)
+    let h = try header(bytes)
+    let size = (try fs.metadata(real)).size
+    let ok_size = u64(bytes.len()) == size
+    // Everything after the grown load commands, padding included, is as it was.
+    let same_rest = try same_from(real, file, u64(old.end + 72))
+    // Before the new command only ncmds and sizeofcmds change, and after it the
+    // commands that were there move down by its size.
+    let same_head = bytes[..16] == first[..16] and bytes[24..insert] == first[24..insert]
+    let moved = bytes[insert + 72..old.end + 72] == first[insert..old.end]
+    let names = try dylibs(bytes)
+    try fs.remove_dir_all(dir)
+    assert(ok_size and same_rest and same_head and moved)
+    assert(h.cpu == 0x0100000C and h.filetype == 2)
+    assert(old.end == 32 + 5384 and old.limit == 0x8200)
+    assert(h.end == old.end + 72 and h.commands.len() == old.commands.len() + 1)
+    assert(names[names.len() - 1] == CINDER_DYLIB)
+    assert((try last_command(bytes)).cmd == LC_CODE_SIGNATURE)
+    // The signature ends the file, and __LINKEDIT, as codesign needs to replace it.
+    assert(u64(h.signature.0 + h.signature.1) == size)
+    let parsed_layout = match layout(mut bytes) {
+        ok(found) => found,
+        err(reason) => fail reason,
+    }
+    assert(parsed_layout.build_id == "4bf5a7a803513c5d8b58c90ff2bbe587")
+    let linkedit = parsed_layout.segments[parsed_layout.segments.len() - 1].copy()
+    assert(linkedit.name == "__LINKEDIT" and linkedit.offset + linkedit.size == size)
+}

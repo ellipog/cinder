@@ -1,0 +1,1360 @@
+module native.settings_locate
+
+import native.elf.{Image, Range, contains}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, STORE8, Step, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, next_call, steps_wide}
+import native.x86.{Branch, decode}
+
+/// Bytes the hook engine may overwrite at a function's entry: it copies the
+/// whole instructions that cover them into a trampoline.
+const HOOK_COVER: usize = 14
+
+/// The strings the settings locators start from.
+const NAME_KEY: str = "DESKTOP_PHOENIX_DEV"
+const SECTION_TEXT: str = "privacy-loading"
+const UPLOAD_TEXT: str = "phoenix-upload-logs"
+const SYSTEM_TEXT: str = "system-start-minimized"
+const SIDEBAR_TEXT: str = "us-logout"
+
+/// The title keys of the sidebar's last group (Developer, then Log Out) and
+/// of the staff group, which only Discord staff see.
+const OTHER_KEY: str = "USER_SETTINGS_UTILITY_SECTION"
+const STAFF_KEY: str = "USER_SETTINGS_STAFF_ONLY_SECTION"
+
+/// The size of a sidebar group: whether its title is hidden, its title's
+/// i18n key, default text and key hash, and its pages as bytes.
+const GROUP_SIZE: u64 = 0x40
+
+/// Discord's settings sidebar groups, as a static table.
+struct Groups {
+    table: u64
+    count: u64
+    other: u64
+    staff: u64
+    /// The staff pages Cinder's Plugins and Experiments pages take over:
+    /// Discord lists its own Experiments page first, and Plugins takes the next.
+    plugins_page: u64
+    experiments_page: u64
+}
+
+fn is_pointer(image: Image, slot: u64) -> bool {
+    return image.pointers_to(image.u64_at(slot)).contains(slot)
+}
+
+/// Whether a sidebar group starts at `at`.
+fn is_group(image: Image, at: u64) -> bool {
+    if image.u64_at(at) > 1 {
+        return false
+    }
+    for (ptr, len) in [(0x08u64, 0x10u64), (0x18, 0x20), (0x30, 0x38)] {
+        let n = image.u64_at(at + len)
+        if n == 0 or n > 64 or not is_pointer(image, at + ptr) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The sidebar group whose title key is `key`.
+fn group_with_key(image: Image, key: str) -> u64? {
+    for h in image.find_bytes(".rodata", key.to_bytes()) {
+        for slot in image.pointers_to(h) {
+            if image.u64_at(slot + 8) == u64(key.len()) and is_group(image, slot - 8) {
+                return some(slot - 8)
+            }
+        }
+    }
+    return none
+}
+
+/// The sidebar's group table, around the group that lists `page`. That
+/// group comes last and keeps its place; Cinder's group takes the staff
+/// group's slot.
+fn groups(image: Image, page: u64) -> Groups ! String {
+    let other_at = group_with_key(image, OTHER_KEY) else fail "{OTHER_KEY} group not found"
+    let staff_at = group_with_key(image, STAFF_KEY) else fail "{STAFF_KEY} group not found"
+    var start = other_at
+    while other_at - start < 32 * GROUP_SIZE and is_group(image, start - GROUP_SIZE) {
+        start -= GROUP_SIZE
+    }
+    if is_group(image, other_at + GROUP_SIZE) {
+        fail "the {OTHER_KEY} group isn't the last"
+    }
+    if staff_at < start or staff_at >= other_at {
+        fail "the {STAFF_KEY} group isn't before the {OTHER_KEY} group"
+    }
+    let other = (other_at - start) / GROUP_SIZE
+    let staff = (staff_at - start) / GROUP_SIZE
+    if staff == 0 {
+        fail "the {STAFF_KEY} group is the first"
+    }
+    let others = image.slice_at(image.u64_at(other_at + 0x30), usize.wrap(image.u64_at(other_at + 0x38)))
+    if not others.contains(u8.wrap(page)) {
+        fail "the {OTHER_KEY} group doesn't list page {hexs(page)}"
+    }
+    var taken: List<u64> = []
+    for p in image.slice_at(image.u64_at(staff_at + 0x30), usize.wrap(image.u64_at(staff_at + 0x38))) {
+        if u64(p) != page and taken.len() < 2 {
+            taken.push(u64(p))
+        }
+    }
+    if taken.len() < 2 {
+        fail "the {STAFF_KEY} group has {taken.len()} pages to take over, not 2"
+    }
+    return Groups { table: start, count: other + 1, other: other, staff: staff, plugins_page: taken[1], experiments_page: taken[0] }
+}
+
+/// The steps of the function that starts at `addr`, if it is at most
+/// `limit` bytes long.
+fn body(image: Image, addr: u64, limit: u64) -> List<Step>? {
+    let f = image.function(addr) else return none
+    if f.start != addr or f.end - f.start > limit {
+        return none
+    }
+    return some(steps_wide(image, f))
+}
+
+fn first_call(ss: List<Step>) -> u64 {
+    for s in ss {
+        if s.kind == CALL {
+            return s.target
+        }
+    }
+    return 0
+}
+
+fn calls_to(ss: List<Step>, target: u64) -> usize {
+    return ss.filter(|s| s.kind == CALL and s.target == target).len()
+}
+
+/// Every occurrence of each needle in .rodata, in one pass, as
+/// `(needle index, address)`.
+fn find_texts(image: Image, needles: List<str>) -> List<(usize, u64)> {
+    var out: List<(usize, u64)> = []
+    let ro = image.section(".rodata") else return out
+    var firsts: List<u32> = []
+    for _b in 0..256 {
+        firsts.push(0)
+    }
+    var wants: List<List<u8>> = []
+    for (k, n) in needles.enumerate() {
+        let w = n.to_bytes()
+        firsts[usize(w[0])] = firsts[usize(w[0])] | (1u32 << u32.wrap(k))
+        wants.push(w)
+    }
+    let start = usize.wrap(ro.offset)
+    let end = start + usize.wrap(ro.size)
+    unsafe {
+        let p = image.bytes.as_ptr()
+        let f = firsts.as_ptr()
+        var i = start
+        while i < end {
+            let m = f.add(usize(p.add(i).read())).read()
+            if m != 0 {
+                for (k, w) in wants.enumerate() {
+                    if (m >> u32.wrap(k)) & 1 == 0 or i + w.len() > end {
+                        continue
+                    }
+                    var j: usize = 1
+                    while j < w.len() and p.add(i + j).read() == w[j] {
+                        j += 1
+                    }
+                    if j == w.len() {
+                        out.push((k, ro.addr + u64(i - start)))
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    return out
+}
+
+/// What a second pass over .text gives: references to a function, by
+/// rel32 or through its GOT slots, as `(target, address of the
+/// displacement)`, and the address of every `mov %sil, store(%rdi)`.
+struct TextScan {
+    refs: List<(u64, u64)>
+    stores: List<u64>
+}
+
+/// One pass over .text for references to `direct` or one of `slots`
+/// (sorted, close together), and for the byte stores of sil at `store`
+/// from rdi, which a setter taking `(self, u8)` makes.
+fn scan_text(image: Image, direct: u64, slots: List<u64>, store: u64) -> TextScan {
+    var scan = TextScan { refs: [], stores: [] }
+    let text = image.section(".text") else return scan
+    let low = if slots.is_empty() { direct } else { slots[0] }
+    let span: u64 = if slots.is_empty() { 0 } else { slots[slots.len() - 1] - low }
+    let start = usize.wrap(text.offset)
+    let end = start + usize.wrap(text.size) - 8
+    let delta = text.addr - u64(start) + 4
+    let want = i32.wrap(store)
+    unsafe {
+        let p = image.bytes.as_ptr()
+        var i = start + 3
+        while i < end {
+            let raw = p.add(i).cast<i32>().read()
+            let target = u64(i) + delta + u64.wrap(i64(raw))
+            // One unsigned compare for the slot range: `target >= low` alone
+            // is a coin flip on random bytes and mispredicts every other time.
+            if target == direct {
+                scan.refs.push((target, u64(i) + delta - 4))
+            } else if target.wrapping_sub(low) <= span {
+                if contains(slots, target) {
+                    scan.refs.push((target, u64(i) + delta - 4))
+                }
+            }
+            if raw == want {
+                if p.add(i - 1).read() == 0xB7 and p.add(i - 2).read() == 0x88 and p.add(i - 3).read() == 0x40 {
+                    scan.stores.push(u64(i) + delta - 7)
+                }
+            }
+            i += 1
+        }
+    }
+    return scan
+}
+
+/// The functions with a reference to one of `hits`, in address order.
+fn loaders(image: Image, refs: List<(u64, u64)>, hits: List<u64>) -> List<Range> {
+    var out: List<Range> = []
+    for r in refs {
+        if not hits.contains(r.0) {
+            continue
+        }
+        let f = image.function(r.1) else continue
+        if not out.any(|g| g.start == f.start) {
+            out.push(f)
+        }
+    }
+    return out
+}
+
+fn sx32(v: u32) -> u64 {
+    return u64.wrap(i64(i32.wrap(v)))
+}
+
+/// The jump tables `f` dispatches through: `lea table(%rip), r` followed
+/// within a few instructions by `jmp *r`, with the table in .rodata.
+fn jump_tables(image: Image, f: Range) -> List<u64> {
+    var out: List<u64> = []
+    let ro = image.section(".rodata") else return out
+    let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+    var table: u64 = 0
+    var since: usize = 0
+    var i: usize = 0
+    while i < code.len() {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            break
+        }
+        let next = f.start + u64(i + insn.len)
+        let ext = (u32(insn.modrm) >> 3) & 7
+        if insn.map == 0 and insn.opcode == 0x8D and insn.rip_disp_at > 0 {
+            let t = next + sx32(u32(code[i + insn.rip_disp_at]) | (u32(code[i + insn.rip_disp_at + 1]) << 8) | (u32(code[i + insn.rip_disp_at + 2]) << 16) | (u32(code[i + insn.rip_disp_at + 3]) << 24))
+            if t >= ro.addr and t < ro.addr + ro.size {
+                table = t
+                since = 0
+            }
+        } else if insn.map == 0 and insn.opcode == 0xFF and insn.has_modrm and (u32(insn.modrm) >> 6) == 3 and ext == 4 and table != 0 and since < 4 {
+            if not out.contains(table) {
+                out.push(table)
+            }
+            table = 0
+        }
+        since += 1
+        i += insn.len
+    }
+    return out
+}
+
+/// The targets of a jump table's entries, read until one leaves `f`.
+fn table_arms(image: Image, f: Range, table: u64) -> List<u64> {
+    var out: List<u64> = []
+    for k in 0u64..256 {
+        let arm = table + sx32(image.u32_at(table + k * 4))
+        if arm < f.start or arm >= f.end {
+            break
+        }
+        out.push(arm)
+    }
+    return out
+}
+
+/// Whether the jump-table arm at `arm` loads `want` before it jumps on.
+fn arm_loads(image: Image, f: Range, arm: u64, want: u64) -> bool {
+    let end = if arm + 0x80 < f.end { arm + 0x80 } else { f.end }
+    for s in steps_wide(image, Range { start: arm, end: end }) {
+        if s.kind == JUMP {
+            return false
+        }
+        if s.kind == LEA_RIP and s.target == want {
+            return true
+        }
+    }
+    return false
+}
+
+/// Checks that the hook engine can detour the function at `f`: the whole
+/// instructions covering its first HOOK_COVER bytes must decode, hold no
+/// rel8 branch, and no branch or jump-table arm in the function may land
+/// inside them. Gives the covered bytes, with a note for the RIP-relative
+/// and rel32 operands the engine has to fix up.
+pub fn hook_site(image: Image, f: Range) -> String ! String {
+    let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+    var notes: List<String> = []
+    var n: usize = 0
+    while n < HOOK_COVER {
+        if n >= code.len() {
+            fail "function is shorter than {HOOK_COVER} bytes"
+        }
+        let insn = decode(code, n)
+        if insn.len == 0 {
+            fail "cannot decode the entry at +{n}"
+        }
+        match insn.branch {
+            Branch.None => {},
+            Branch.Short => fail "rel8 branch at +{n}",
+            _ => notes.push("rel32 branch at +{n}"),
+        }
+        if insn.rip_disp_at != 0 {
+            notes.push("rip-relative at +{n}")
+        }
+        n += insn.len
+    }
+    let covered = f.start + u64(n)
+    var i: usize = 0
+    while i < code.len() {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            break
+        }
+        let next = f.start + u64(i + insn.len)
+        var target: u64 = 0
+        if insn.branch == Branch.Short {
+            target = next + u64.wrap(i64(i8.wrap(code[i + insn.branch_at])))
+        } else if insn.branch != Branch.None {
+            let b = i + insn.branch_at
+            target = next + sx32(u32(code[b]) | (u32(code[b + 1]) << 8) | (u32(code[b + 2]) << 16) | (u32(code[b + 3]) << 24))
+        }
+        if target > f.start and target < covered {
+            fail "branch at {hexs(f.start + u64(i))} lands inside the entry"
+        }
+        i += insn.len
+    }
+    for t in jump_tables(image, f) {
+        for arm in table_arms(image, f, t) {
+            if arm > f.start and arm < covered {
+                fail "jump-table arm lands inside the entry"
+            }
+        }
+    }
+    var hex = String("")
+    for (k, b) in code[0..n].enumerate() {
+        hex.push_str(if k == 0 { "{b:02x}" } else { " {b:02x}" })
+    }
+    let what = if notes.is_empty() { String("nothing to fix up") } else { notes.join(", ") }
+    return "{n} bytes [{hex}], {what}"
+}
+
+/// A setter on a builder: `fn(out, self, value)` that stores a boxed
+/// callback's pointer and vtable at self + `offset`, then moves self, which
+/// is `size` bytes, to out.
+struct Setter {
+    offset: u64
+    size: u64
+}
+
+fn callback_setter(ss: List<Step>) -> Setter? {
+    for k in 0..ss.len() {
+        let s = ss[k]
+        if s.kind != STORE or s.disp < 0x100 or s.disp > 0x4000 {
+            continue
+        }
+        var j = k + 1
+        while j < ss.len() and j <= k + 3 {
+            if ss[j].kind == LEA_RIP and j + 1 < ss.len() {
+                let t = ss[j + 1]
+                if t.kind == STORE and t.reg == ss[j].reg and t.base == s.base and t.disp == s.disp + 8 {
+                    for m in j + 2..ss.len() {
+                        if ss[m].kind == MOV_IMM and ss[m].reg == RDX and ss[m].disp > s.disp + 8 {
+                            return some(Setter { offset: s.disp, size: ss[m].disp })
+                        }
+                    }
+                }
+            }
+            j += 1
+        }
+    }
+    return none
+}
+
+/// The size a `memcpy(dst, src, size)` before step `k` copied, if the last
+/// call before `k` was one: Discord calls memcpy through an unrelocated GOT
+/// slot, which reads as target 0.
+fn copied_before(ss: List<Step>, k: usize) -> u64 {
+    var j = k
+    var copy: usize? = none
+    while j > 0 {
+        j -= 1
+        if ss[j].kind == CALL {
+            if ss[j].target == 0 {
+                copy = some(j)
+            }
+            break
+        }
+    }
+    let c = copy else return 0
+    j = c
+    while j > 0 {
+        j -= 1
+        if ss[j].kind == CALL {
+            return 0
+        }
+        if ss[j].kind == MOV_IMM and ss[j].reg == RDX {
+            return ss[j].disp
+        }
+    }
+    return 0
+}
+
+/// `div.child(x)`: into_any(x), push it into the children, move the Div
+/// with memcpy. Gives the into_any and push callees. Calls after those
+/// three are the unwind path's.
+fn child_shape(image: Image, addr: u64) -> (u64, u64)? {
+    let ss = body(image, addr, 200) else return none
+    let cs = calls(ss)
+    if cs.len() < 3 or ss[cs[2]].target != 0 or ss[cs[0]].target == 0 or ss[cs[1]].target == 0 {
+        return none
+    }
+    return some((ss[cs[0]].target, ss[cs[1]].target))
+}
+
+/// The one function that loads the `Location` of `path:line:col`.
+/// For each `(path, line, col)`, the function that builds its element at
+/// that line. Callers often inline it, so the Location turns up in several
+/// functions; the builder is the one most called through the GOT.
+fn builders_at(image: Image, anchors: List<(str, u32, u32)>) -> List<u64> ! String {
+    let got = image.section(".got") else fail "no .got"
+    var found: List<List<Range>> = []
+    var slots: List<u64> = []
+    var owner: List<(u64, u64)> = []
+    for a in anchors {
+        let fs = functions_at_line(image, a.0, a.1, a.2)
+        if fs.is_empty() {
+            fail "nothing at {a.0}:{a.1}:{a.2}"
+        }
+        for f in fs {
+            for s in image.pointers_to(f.start) {
+                if s >= got.addr and s < got.addr + got.size {
+                    slots.push(s)
+                    owner.push((s, f.start))
+                }
+            }
+        }
+        found.push(fs)
+    }
+    slots.sort()
+    let refs = image.rip_refs(slots)
+    var out: List<u64> = []
+    for (k, fs) in found.enumerate() {
+        var best: u64 = 0
+        var best_n: usize = 0
+        var tie = false
+        for f in fs {
+            var n: usize = 0
+            for o in owner {
+                if o.1 == f.start {
+                    n += refs.filter(|r| r.0 == o.0).len()
+                }
+            }
+            if n > best_n {
+                best = f.start
+                best_n = n
+                tie = false
+            } else if n == best_n and n > 0 {
+                tie = true
+            }
+        }
+        if best_n == 0 or tie {
+            let a = anchors[k]
+            fail "no single builder at {a.0}:{a.1}:{a.2}"
+        }
+        out.push(best)
+    }
+    return out
+}
+
+struct Values {
+    lines: List<String>
+    hooks: List<String>
+    notes: List<String>
+}
+
+/// The source file of Mana's ButtonBase, a clickable box.
+const BUTTON_BASE: str = "mana-gpui/src/components/button_base.rs"
+
+/// The functions that call `target`, directly or through a GOT slot.
+fn callers_of(image: Image, target: u64) -> List<Range> {
+    var sites: List<u64> = []
+    var slots = image.pointers_to(target)
+    slots.sort()
+    for r in image.rip_refs(slots) {
+        sites.push(r.1)
+    }
+    for r in image.branches_to([target]) {
+        sites.push(r.1)
+    }
+    var out: List<Range> = []
+    for at in sites {
+        if let f = image.function(at) {
+            if not out.any(|g| g.start == f.start) {
+                out.push(f)
+            }
+        }
+    }
+    return out
+}
+
+/// Whether a `mov` into `reg` from another register comes within the
+/// `window` steps before step `k`.
+fn moved_before(ss: List<Step>, k: usize, reg: u8, window: usize) -> bool {
+    var j = k
+    var seen: usize = 0
+    while j > 0 and seen < window {
+        j -= 1
+        seen += 1
+        if ss[j].kind == MOV_REG and ss[j].reg == reg {
+            return true
+        }
+        if ss[j].kind == CALL {
+            return false
+        }
+    }
+    return false
+}
+
+/// The displacement of the `lea disp(%rsp), reg` within the `window`
+/// steps before step `k`, or none.
+fn stack_lea_before(ss: List<Step>, k: usize, reg: u8, window: usize) -> u64? {
+    var j = k
+    var seen: usize = 0
+    while j > 0 and seen < window {
+        j -= 1
+        seen += 1
+        if ss[j].kind == LEA and ss[j].reg == reg and ss[j].base == RSP {
+            return some(ss[j].disp)
+        }
+        if ss[j].kind == CALL {
+            return none
+        }
+    }
+    return none
+}
+
+/// The size of GPUI's Interactivity and `Interactivity::new`: `div()`
+/// allocates one, builds it with `new` and copies it in with a memcpy of
+/// its size.
+fn interactivity(image: Image, div_new: u64) -> (u64, u64)? {
+    let f = image.function(div_new) else return none
+    let ss = steps_wide(image, f)
+    for k in 0..ss.len() {
+        if ss[k].kind != MOV_IMM or ss[k].reg != RDX or ss[k].disp < 0x100 or ss[k].disp >= 0x1000 {
+            continue
+        }
+        var j = k
+        while j > 0 {
+            j -= 1
+            if ss[j].kind == CALL {
+                if ss[j].target != 0 {
+                    return some((ss[k].disp, ss[j].target))
+                }
+                break
+            }
+        }
+    }
+    return none
+}
+
+/// GPUI's `img(&str)`: it calls a small wrapper of `Interactivity::new`,
+/// then turns the path (in rsi and rdx) into an ImageSource, then copies
+/// the Interactivity in with a memcpy of its size.
+fn find_img_new(image: Image, size: u64, inew: u64) -> List<u64> {
+    var out: List<u64> = []
+    for w in callers_of(image, inew) {
+        if w.end - w.start > 0x40 {
+            continue
+        }
+        for f in callers_of(image, w.start) {
+            if f.end - f.start > 0x100 or out.contains(f.start) {
+                continue
+            }
+            let ss = steps_wide(image, f)
+            let cs = calls(ss)
+            if cs.len() < 3 or ss[cs[0]].target != w.start {
+                continue
+            }
+            let path = moved_before(ss, cs[1], RSI, 4) and moved_before(ss, cs[1], RDX, 4)
+            let copy = ss[cs[2]].target == 0 and ss[cs[1] + 1..cs[2]].any(|s| s.kind == MOV_IMM and s.reg == RDX and s.disp == size)
+            if path and copy {
+                out.push(f.start)
+            }
+        }
+    }
+    return out
+}
+
+/// Whether the function at `addr` turns an element of more than `size`
+/// bytes into an AnyElement: it copies the element with a memcpy and loads
+/// a vtable whose size is at least the element's and whose alignment is 8.
+fn into_any(image: Image, addr: u64, size: u64) -> bool {
+    let ss = body(image, addr, 0x400) else return false
+    var copied: u64 = 0
+    for k in 0..ss.len() {
+        if ss[k].kind == MOV_IMM and ss[k].reg == RDX and ss[k].disp > size and ss[k].disp < size + 0x200 {
+            if let n = next_call(ss, k) {
+                if ss[n].target == 0 {
+                    copied = ss[k].disp
+                }
+            }
+        }
+        if copied != 0 and ss[k].kind == LEA_RIP {
+            let v = ss[k].target
+            let vsize = image.u64_at(v + 8)
+            if image.u64_at(v + 16) == 8 and vsize >= copied and vsize < copied + 0x400 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// The function at `addr` if it passes the test of `into_any`, or the first
+/// one it calls that does when it is a small wrapper, or 0.
+fn any_in(image: Image, addr: u64, size: u64) -> u64 {
+    if into_any(image, addr, size) {
+        return addr
+    }
+    let ss = body(image, addr, 0x100) else return 0
+    for s in ss {
+        if s.kind == CALL and s.target != 0 and s.target != addr and into_any(image, s.target, size) {
+            return s.target
+        }
+    }
+    return 0
+}
+
+/// `Img` into an AnyElement: what most of `img`'s callers call after it,
+/// directly or through a small wrapper, that passes the test of `into_any`.
+fn find_img_any(image: Image, img_new: u64, size: u64) -> u64 {
+    var tried: Map<u64, u64> = Map()
+    var votes: Map<u64, u64> = Map()
+    for g in callers_of(image, img_new) {
+        let ss = steps_wide(image, g)
+        var after = false
+        var seen: usize = 0
+        for s in ss {
+            if s.kind != CALL {
+                continue
+            }
+            if s.target == img_new {
+                after = true
+                seen = 0
+                continue
+            }
+            if not after or s.target == 0 or seen >= 12 {
+                continue
+            }
+            seen += 1
+            if not tried.contains(s.target) {
+                tried.insert(s.target, any_in(image, s.target, size))
+            }
+            let any = tried.get(s.target) ?? 0
+            if any != 0 {
+                votes.insert(any, (votes.get(any) ?? 0) + 1)
+                after = false
+            }
+        }
+    }
+    var best: u64 = 0
+    var most: u64 = 0
+    for (t, n) in votes {
+        if n > most or (n == most and t < best) {
+            best = t
+            most = n
+        }
+    }
+    return best
+}
+
+/// `Div::id`: ButtonBase::new builds its box with `div()` and then gives
+/// it its id, passing the box it built.
+fn find_div_id(image: Image, div_new: u64) -> u64 {
+    for f in functions_at(image, BUTTON_BASE) {
+        let ss = steps_wide(image, f)
+        for k in 0..ss.len() {
+            if ss[k].kind != CALL or ss[k].target != div_new {
+                continue
+            }
+            let built = stack_lea_before(ss, k, RDI, 4) else continue
+            var j = k + 1
+            while j < ss.len() {
+                if ss[j].kind == CALL and ss[j].target != 0 and ss[j].target != div_new {
+                    if stack_lea_before(ss, j, RSI, 4) == some(built) {
+                        return ss[j].target
+                    }
+                }
+                j += 1
+            }
+        }
+    }
+    return 0
+}
+
+/// Where an Interactivity keeps its click listeners, a Vec (capacity,
+/// pointer, length). ButtonBase's render pushes its click handler onto it:
+/// it loads the length, then the pointer 8 bytes before it, and stores the
+/// length back. The render is found through the vtable of a closure that
+/// button_base.rs defines.
+fn find_clicks(image: Image, size: u64) -> u64 {
+    var vtables: List<u64> = []
+    // A closure's vtable: drop, size and alignment, then its three calls.
+    let backs: List<u64> = [0x18, 0x20, 0x28]
+    for f in functions_at(image, BUTTON_BASE) {
+        for slot in image.pointers_to(f.start) {
+            for back in backs {
+                if slot > back and not vtables.contains(slot - back) {
+                    vtables.push(slot - back)
+                }
+            }
+        }
+    }
+    vtables.sort()
+    var renders: List<Range> = []
+    for r in image.rip_refs(vtables) {
+        if let g = image.function(r.1) {
+            if not renders.any(|h| h.start == g.start) {
+                renders.push(g)
+            }
+        }
+    }
+    var votes: Map<u64, u64> = Map()
+    for g in renders {
+        let ss = steps_wide(image, g)
+        for k in 0..ss.len() {
+            let len_at = ss[k].disp
+            if ss[k].kind != LOAD or len_at < 0x18 or len_at + 8 > size {
+                continue
+            }
+            let hi = if k + 16 < ss.len() { k + 16 } else { ss.len() }
+            // The pointer's register, then the two words of the entry
+            // stored through it.
+            var ptr: u8? = none
+            var words: u8 = 0
+            for j in k + 1..hi {
+                let s = ss[j]
+                if s.kind == LOAD and s.base == ss[k].base and s.disp == len_at - 8 {
+                    ptr = some(s.reg)
+                } else if s.kind == STORE and some(s.base) == ptr and (s.disp == 0 or s.disp == 8) {
+                    words += 1
+                } else if words == 2 and s.kind == STORE and s.base == ss[k].base and s.disp == len_at {
+                    votes.insert(len_at - 16, (votes.get(len_at - 16) ?? 0) + 1)
+                    break
+                }
+            }
+        }
+    }
+    var best: u64 = 0
+    var most: u64 = 0
+    for (at, n) in votes {
+        if n > most {
+            best = at
+            most = n
+        }
+    }
+    return best
+}
+
+/// What Cinder's own pages are built from beyond Discord's form rows
+/// (native/settings_kit.calx): `img`, its AnyElement, `Div::id`, and where
+/// an Interactivity keeps its click listeners. A piece not found is a note,
+/// and then Cinder's pages fall back to the form rows.
+fn kit_pieces(image: Image, div_new: u64, out: mut Values) {
+    let found = interactivity(image, div_new) else {
+        out.notes.push("Interactivity's size not found")
+        return
+    }
+    let size = found.0
+    let imgs = find_img_new(image, size, found.1)
+    if imgs.len() == 1 {
+        out.lines.push("img_new = {hexs(imgs[0])}")
+        let any = find_img_any(image, imgs[0], size)
+        if any != 0 {
+            out.lines.push("img_any = {hexs(any)}")
+        } else {
+            out.notes.push("Img into_any not found")
+        }
+    } else {
+        out.notes.push("{imgs.len()} img() candidates")
+    }
+    let div_id = find_div_id(image, div_new)
+    if div_id != 0 {
+        out.lines.push("div_id = {hexs(div_id)}")
+    } else {
+        out.notes.push("Div::id not found")
+    }
+    let clicks = find_clicks(image, size)
+    if clicks != 0 {
+        out.lines.push("clicks = {hexs(clicks)}")
+    } else {
+        out.notes.push("click listeners not found")
+    }
+}
+
+fn settings(image: Image) -> Values ! String {
+    var out = Values { lines: [], hooks: [], notes: [] }
+    let needles: List<str> = [NAME_KEY, SECTION_TEXT, UPLOAD_TEXT, SYSTEM_TEXT, SIDEBAR_TEXT]
+    let hits = find_texts(image, needles)
+    var targets: List<u64> = []
+    for h in hits {
+        targets.push(h.1)
+    }
+    targets.sort()
+    let refs1 = image.rip_refs(targets)
+    var by: List<List<Range>> = []
+    for k in 0..needles.len() {
+        var mine: List<u64> = []
+        for h in hits {
+            if h.0 == k {
+                mine.push(h.1)
+            }
+        }
+        by.push(loaders(image, refs1, mine))
+    }
+
+    // Page name fn: the one function that loads the Phoenix Dev page's
+    // i18n key, in that page's arm of its jump table over the page enum.
+    if by[0].len() != 1 {
+        fail "{by[0].len()} loaders of {NAME_KEY}"
+    }
+    let name = by[0][0]
+    var key: u64 = 0
+    for h in hits {
+        if h.0 == 0 {
+            key = h.1
+        }
+    }
+    var pages: List<u64> = []
+    for t in jump_tables(image, name) {
+        for (n, arm) in table_arms(image, name, t).enumerate() {
+            if arm_loads(image, name, arm, key) {
+                pages.push(u64(n))
+            }
+        }
+    }
+    if pages.len() != 1 {
+        fail "{pages.len()} page name arms load {NAME_KEY}"
+    }
+    let page = pages[0]
+
+    // Section host: the one function that loads "privacy-loading". It
+    // switches on the current page byte through a jump table.
+    if by[1].len() != 1 {
+        fail "{by[1].len()} loaders of {SECTION_TEXT}"
+    }
+    let section = by[1][0]
+    let ss_section = steps_wide(image, section)
+    let section_tables = jump_tables(image, section)
+    var page_offset: u64 = 0
+    for k in 0..ss_section.len() {
+        let s = ss_section[k]
+        if s.kind == LOAD8 and k + 1 < ss_section.len() and ss_section[k + 1].kind == LEA_RIP and section_tables.contains(ss_section[k + 1].target) {
+            page_offset = s.disp
+            break
+        }
+    }
+    if page_offset == 0 or page_offset > 0x10000 {
+        fail "section host page switch not found"
+    }
+
+    // Sidebar render: the biggest loader of "us-logout". It reads the page
+    // too, names pages with the name fn and asks is_page_visible, a small
+    // leaf that rebases the page by 9 for its jump tables.
+    var sidebar: Range? = none
+    for f in by[4] {
+        if let g = sidebar {
+            if f.end - f.start > g.end - g.start {
+                sidebar = some(f)
+            }
+        } else {
+            sidebar = some(f)
+        }
+    }
+    let bar = sidebar else fail "sidebar not found"
+    let ss_bar = steps_wide(image, bar)
+    if calls_to(ss_bar, name.start) == 0 {
+        fail "sidebar doesn't call the page name fn"
+    }
+    if not ss_bar.any(|s| (s.kind == LOAD or s.kind == LOAD8) and s.disp == page_offset) {
+        fail "sidebar doesn't read the page at {hexs(page_offset)}"
+    }
+    var visible: List<u64> = []
+    for k in calls(ss_bar) {
+        let t = ss_bar[k].target
+        if visible.contains(t) {
+            continue
+        }
+        let vs = body(image, t, 400) else continue
+        if calls(vs).is_empty() and vs.any(|s| s.kind == LEA and s.disp == u64.MAX - 8) {
+            let f = image.function(t) else continue
+            if not jump_tables(image, f).is_empty() {
+                visible.push(t)
+            }
+        }
+    }
+    if visible.len() != 1 {
+        fail "{visible.len()} is_page_visible candidates"
+    }
+
+    // Upload-logs row: Button::new(id = "phoenix-upload-logs"), Text::new,
+    // div().flex().flex_col(), a form title, and the ActionRow.
+    if by[2].is_empty() {
+        fail "{UPLOAD_TEXT} not loaded"
+    }
+    let upload = by[2][0]
+    let us = steps_wide(image, upload)
+    let ucs = calls(us)
+    var id_at: usize? = none
+    for k in 0..us.len() {
+        if us[k].kind == LEA_RIP and hits.any(|h| h.0 == 2 and h.1 == us[k].target) {
+            id_at = some(k)
+            break
+        }
+    }
+    let id_k = id_at else fail "upload-logs id not found"
+    let button_k = next_call(us, id_k) else fail "Button::new not found"
+    let mana_button = us[button_k].target
+    var text_new: u64 = 0
+    for k in ucs {
+        let loc = lea_before(us, k, RCX, 6)
+        if loc != 0 and is_location(image, loc) {
+            text_new = us[k].target
+            break
+        }
+    }
+    if text_new == 0 {
+        fail "Text::new not found"
+    }
+    var flex_col: u64 = 0
+    var div_new: u64 = 0
+    for n in 0..ucs.len() {
+        if n + 2 >= ucs.len() {
+            break
+        }
+        let a = us[ucs[n]].target
+        let b = us[ucs[n + 1]].target
+        let c = us[ucs[n + 2]].target
+        var repeats = 0
+        for m in 0..ucs.len() - 2 {
+            if us[ucs[m]].target == a and us[ucs[m + 1]].target == b and us[ucs[m + 2]].target == c {
+                repeats += 1
+            }
+        }
+        let loc = lea_before(us, ucs[n], RSI, 6)
+        if repeats >= 2 and a != b and b != c and a != c and loc != 0 and is_location(image, loc) {
+            div_new = a
+            flex_col = c
+            break
+        }
+    }
+    if flex_col == 0 {
+        fail "div().flex().flex_col() not found"
+    }
+    var form_title: u64 = 0
+    var form_k: usize = 0
+    for k in ucs {
+        let t = us[k].target
+        if t == text_new or t == 0 {
+            continue
+        }
+        let fs = body(image, t, 400) else continue
+        if first_call(fs) == text_new {
+            form_title = t
+            form_k = k
+            break
+        }
+    }
+    if form_title == 0 {
+        fail "form title not found"
+    }
+    let child_text_k = next_call(us, form_k) else fail "child::<Text> not found"
+    let child_text = us[child_text_k].target
+    let text_shape = child_shape(image, child_text) else fail "child::<Text> has an unknown shape"
+    let text_any = text_shape.0
+    let push_raw = text_shape.1
+    let tas = body(image, text_any, 400) else fail "Text into_any not found"
+    if loads_text(image, tas, "mana_gpui::components::text::Text") == none {
+        fail "Text into_any doesn't name mana_gpui::components::text::Text"
+    }
+    var button: Setter? = none
+    var click_k: usize = 0
+    for k in ucs {
+        if k <= button_k or us[k].target == 0 {
+            continue
+        }
+        let cs = body(image, us[k].target, 600) else continue
+        if let s = callback_setter(cs) {
+            button = some(s)
+            click_k = k
+            break
+        }
+    }
+    let click = button else fail "Button on_click setter not found"
+    var action_row: u64 = 0
+    var row_k: usize = 0
+    for k in ucs {
+        if k > click_k and us[k].target != 0 and copied_before(us, k) == click.size {
+            action_row = us[k].target
+            row_k = k
+            break
+        }
+    }
+    if action_row == 0 {
+        fail "ActionRow not found"
+    }
+    let child_div_k = next_call(us, row_k) else fail "child::<Div> not found"
+    let child_div = us[child_div_k].target
+    let div_shape = child_shape(image, child_div) else fail "child::<Div> has an unknown shape"
+    let rs = body(image, action_row, 2000) else fail "ActionRow body not found"
+    if calls_to(rs, div_new) == 0 or calls_to(rs, child_div) == 0 {
+        fail "ActionRow doesn't build Divs"
+    }
+    var text_block: u64 = 0
+    for k in calls(rs) {
+        let bs = body(image, rs[k].target, 1000) else continue
+        if calls_to(bs, text_new) > 0 {
+            text_block = rs[k].target
+            break
+        }
+    }
+    let bs = body(image, text_block, 1000) else fail "text block not found"
+    var desc_text: u64 = 0
+    for k in calls(bs) {
+        let t = bs[k].target
+        if t == text_new or t == 0 or t == text_block {
+            continue
+        }
+        let ds = body(image, t, 400) else continue
+        if first_call(ds) == text_new {
+            desc_text = t
+            break
+        }
+    }
+    if desc_text == 0 {
+        fail "description text not found"
+    }
+
+    // System page: Switch::new(id = "system-start-minimized", checked), a
+    // translated label and description, an on_change setter, and the row
+    // that wraps the switch in a padded div.
+    if by[3].is_empty() {
+        fail "{SYSTEM_TEXT} not loaded"
+    }
+    let system = by[3][0]
+    let sy = steps_wide(image, system)
+    var sid_at: usize? = none
+    for k in 0..sy.len() {
+        if sy[k].kind == LEA_RIP and hits.any(|h| h.0 == 3 and h.1 == sy[k].target) {
+            sid_at = some(k)
+            break
+        }
+    }
+    let sid_k = sid_at else fail "system switch id not found"
+    let switch_k = next_call(sy, sid_k) else fail "Switch::new not found"
+    let switch_new = sy[switch_k].target
+    let sw = body(image, switch_new, 1000) else fail "Switch::new body not found"
+    var checked_regs: List<u8> = [RCX]
+    var switch_checked: u64 = 0
+    for s in sw {
+        if s.kind == MOV_REG and checked_regs.contains(s.base) and not checked_regs.contains(s.reg) {
+            checked_regs.push(s.reg)
+        }
+        if s.kind == STORE8 and checked_regs.contains(s.reg) {
+            switch_checked = s.disp
+            break
+        }
+    }
+    if switch_checked == 0 {
+        fail "Switch checked field not found"
+    }
+    let tr_k = next_call(sy, switch_k) else fail "switch label text not found"
+    let translate = sy[tr_k].target
+    var after: List<u64> = []
+    var k = tr_k
+    while after.len() < 4 {
+        let nk = next_call(sy, k) else break
+        k = nk
+        let t = sy[nk].target
+        if t != 0 and t != translate and not after.contains(t) {
+            after.push(t)
+        }
+    }
+    if after.len() < 4 {
+        fail "switch setters not found"
+    }
+    let switch_label = after[0]
+    let switch_desc = after[1]
+    let change = body(image, after[2], 600) else fail "Switch on_change setter not found"
+    let on_change = callback_setter(change) else fail "Switch on_change layout not found"
+    let switch_div = after[3]
+    let sd = body(image, switch_div, 1000) else fail "switch row not found"
+    if calls_to(sd, div_new) == 0 {
+        fail "switch row doesn't build a Div"
+    }
+    var switch_size_ok = false
+    for k2 in calls(sd) {
+        if sd[k2].target == 0 and copied_before(sd, k2 + 1) == on_change.size {
+            switch_size_ok = true
+        }
+    }
+    if not switch_size_ok {
+        fail "switch row doesn't move a {hexs(on_change.size)}-byte Switch"
+    }
+    var switch_base: u64 = 0
+    for t in [switch_label, switch_desc] {
+        let ls = body(image, t, 600) else fail "switch label or description setter has an unknown shape"
+        for k2 in calls(ls) {
+            let size = if ls[k2].target == 0 { copied_before(ls, k2 + 1) } else { 0 }
+            if size >= 0x100 and size < on_change.offset {
+                if switch_base != 0 and switch_base != size {
+                    fail "switch setters move {hexs(switch_base)} and {hexs(size)} bytes"
+                }
+                switch_base = size
+            }
+        }
+    }
+    if switch_base == 0 {
+        fail "switch base size not found"
+    }
+
+    // div.child(AnyElement) and Div::into_any, from the System page: the
+    // child call whose into_any is a leaf, and the stub that jumps to the
+    // Div into_any that child::<Div> uses.
+    var child_any: List<u64> = []
+    var into_any_outer: List<u64> = []
+    for k2 in calls(sy) {
+        let t = sy[k2].target
+        if t == 0 or child_any.contains(t) or into_any_outer.contains(t) {
+            continue
+        }
+        if let shape = child_shape(image, t) {
+            if shape.1 == push_raw and shape.0 != text_any {
+                if let leaf = body(image, shape.0, 64) {
+                    if calls(leaf).is_empty() {
+                        child_any.push(t)
+                    }
+                }
+            }
+        } else if let stub = body(image, t, 16) {
+            if stub.len() == 1 and stub[0].kind == JUMP and stub[0].target == div_shape.0 {
+                into_any_outer.push(t)
+            }
+        }
+    }
+    if child_any.len() != 1 {
+        fail "{child_any.len()} child::<AnyElement> candidates"
+    }
+    if into_any_outer.len() != 1 {
+        fail "{into_any_outer.len()} Div::into_any candidates"
+    }
+
+    // The optional two take a second pass over .text, for the calls to the
+    // name fn (directly or through its GOT slots) and the page stores.
+    var slots: List<u64> = []
+    if let got = image.section(".got") {
+        for s in image.pointers_to(name.start) {
+            if s >= got.addr and s < got.addr + got.size {
+                slots.push(s)
+            }
+        }
+    }
+    slots.sort()
+    let refs = scan_text(image, name.start, slots, page_offset)
+
+    // Setter: the small fn that stores the page from sil at the page
+    // offset, calls page_changed and tail-calls notify through the GOT.
+    var setters: List<u64> = []
+    for at in refs.stores {
+        let f = image.function(at) else continue
+        if at - f.start > 0x20 or f.end - f.start > 200 or setters.contains(f.start) {
+            continue
+        }
+        let fs = steps_wide(image, f)
+        if fs.any(|s| s.kind == CALL and s.target != 0) and fs.any(|s| s.kind == JUMP and s.disp != 0) {
+            setters.push(f.start)
+        }
+    }
+    var notifies: List<u64> = []
+    for at in setters {
+        let f = image.function(at) else continue
+        for s in steps_wide(image, f) {
+            if s.kind == JUMP and s.disp != 0 and s.target != 0 and not notifies.contains(s.target) {
+                notifies.push(s.target)
+            }
+        }
+    }
+    if notifies.len() != 1 {
+        fail "{notifies.len()} notify candidates after the page setter"
+    }
+
+    // How Discord's own pages lay out a section: a heading, a body that
+    // spaces the rows, and a divider between sections. Each one builds a
+    // Div or Text at one source line, so its Location finds it.
+    let styles = try builders_at(image, [("discord-desktop-kit/src/forms.rs", 77u32, 5u32), ("discord-desktop-app-api/src/nav/forms.rs", 14u32, 5u32)])
+    let heading = styles[0]
+    let divider = styles[1]
+    // The rows body is generic over its rows; the copy that takes a
+    // Vec<AnyElement> reads the Vec's third word through its second
+    // argument to move it, where the others pass the argument on.
+    var bodies: List<u64> = []
+    for f in functions_at_line(image, "discord-desktop-app-api/src/nav/settings/user/system.rs", 225, 5) {
+        var held: List<u8> = [RSI]
+        var reads = false
+        for s in steps_wide(image, f) {
+            if s.kind == MOV_REG and held.contains(s.base) and not held.contains(s.reg) {
+                held.push(s.reg)
+            }
+            if s.kind == LOAD and s.disp == 0x10 and held.contains(s.base) {
+                reads = true
+            }
+        }
+        if reads {
+            bodies.push(f.start)
+        }
+    }
+    if bodies.len() != 1 {
+        fail "{bodies.len()} rows bodies taking a Vec"
+    }
+    let rows_body = bodies[0]
+
+    // Title helper: a small fn that calls the parent page fn (a leaf), then
+    // the name fn twice.
+    var titles: List<u64> = []
+    for r in refs.refs {
+        let f = image.function(r.1) else continue
+        if titles.contains(f.start) or f.start == bar.start or f.end - f.start > 400 {
+            continue
+        }
+        let fs = steps_wide(image, f)
+        let cs = calls(fs)
+        if calls_to(fs, name.start) == 2 and cs.len() >= 3 and fs[cs[0]].target != name.start {
+            if let parent = body(image, fs[cs[0]].target, 64) {
+                if calls(parent).is_empty() {
+                    titles.push(f.start)
+                }
+            }
+        }
+    }
+
+    out.lines.push("page = {hexs(page)}")
+    out.lines.push("page_offset = {hexs(page_offset)}")
+    out.lines.push("visible = {hexs(visible[0])}")
+    out.lines.push("name = {hexs(name.start)}")
+    out.lines.push("section = {hexs(section.start)}")
+    if setters.len() == 1 {
+        out.lines.push("setter = {hexs(setters[0])}")
+    } else {
+        out.notes.push("{setters.len()} page setter candidates")
+    }
+    if titles.len() == 1 {
+        out.lines.push("title = {hexs(titles[0])}")
+    } else {
+        out.notes.push("{titles.len()} title helper candidates")
+    }
+    out.lines.push("text_new = {hexs(text_new)}")
+    out.lines.push("text_any = {hexs(text_any)}")
+    out.lines.push("child_text = {hexs(child_text)}")
+    out.lines.push("form_title = {hexs(form_title)}")
+    out.lines.push("desc_text = {hexs(desc_text)}")
+    out.lines.push("text_block = {hexs(text_block)}")
+    out.lines.push("mana_button = {hexs(mana_button)}")
+    out.lines.push("button_click = {hexs(click.offset)}")
+    out.lines.push("action_row = {hexs(action_row)}")
+    out.lines.push("switch_new = {hexs(switch_new)}")
+    out.lines.push("switch_label = {hexs(switch_label)}")
+    out.lines.push("switch_desc = {hexs(switch_desc)}")
+    out.lines.push("switch_div = {hexs(switch_div)}")
+    out.lines.push("switch_change = {hexs(on_change.offset)}")
+    out.lines.push("switch_checked = {hexs(switch_checked)}")
+    out.lines.push("child_div = {hexs(child_div)}")
+    out.lines.push("child_any = {hexs(child_any[0])}")
+    out.lines.push("flex_col = {hexs(flex_col)}")
+    out.lines.push("div_into_any_outer = {hexs(into_any_outer[0])}")
+    out.lines.push("switch_base = {hexs(switch_base)}")
+    out.lines.push("notify = {hexs(notifies[0])}")
+    out.lines.push("section_heading = {hexs(heading)}")
+    out.lines.push("divider = {hexs(divider)}")
+    out.lines.push("rows_body = {hexs(rows_body)}")
+    kit_pieces(image, div_new, mut out)
+    // Without the group table Cinder keeps one page in the last group.
+    match groups(image, page) {
+        ok(g) => {
+            out.lines.push("groups = {hexs(g.table)}")
+            out.lines.push("group_count = {g.count}")
+            out.lines.push("group_other = {g.other}")
+            out.lines.push("group_staff = {g.staff}")
+            out.lines.push("plugins_page = {hexs(g.plugins_page)}")
+            out.lines.push("experiments_page = {hexs(g.experiments_page)}")
+        },
+        err(e) => out.notes.push("sidebar groups: {e}"),
+    }
+    // `Div::child` for a Button and a Switch: the calls that take the moved
+    // Button in ActionRow and the moved Switch in the switch row.
+    for (child_key, ss, size) in [("child_button", rs.copy(), click.size), ("child_switch", sd.copy(), on_change.size)] {
+        var child: u64 = 0
+        for k2 in calls(ss) {
+            if ss[k2].target != 0 and copied_before(ss, k2) == size {
+                child = ss[k2].target
+                break
+            }
+        }
+        if child == 0 {
+            out.notes.push("{child_key} not found")
+        } else {
+            out.lines.push("{child_key} = {hexs(child)}")
+        }
+    }
+
+    let visible_fn = image.function(visible[0]) else fail "is_page_visible has no unwind range"
+    for hook in [("settings_visible", "page_visible", visible_fn), ("settings_name", "page_name", name), ("settings_section", "settings_page", section)] {
+        match hook_site(image, hook.2) {
+            ok(_) => {},
+            err(e) => fail "{hook.0} at {hexs(hook.2.start)}: {e}",
+        }
+        out.hooks.push("[[hook]]\nname = \"{hook.0}\"\nrole = \"{hook.1}\"\noffset = {hexs(hook.2.start)}\nstack_args = 0\n")
+    }
+    return out
+}
+
+/// The plan's `[settings]` entries and the settings hooks: the page enum
+/// value Cinder takes over, where HostState keeps the page, the page fns
+/// to hook, and the Mana form builders a page body is made of.
+pub fn locate_settings(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    let values = match settings(image) {
+        ok(v) => v,
+        err(e) => {
+            found.problems.push("settings: {e}")
+            return false
+        },
+    }
+    for l in values.lines {
+        found.lines.push(l.copy())
+    }
+    for h in values.hooks {
+        hooks.push(h.copy())
+    }
+    for n in values.notes {
+        found.problems.push("settings: {n}")
+    }
+    return true
+}

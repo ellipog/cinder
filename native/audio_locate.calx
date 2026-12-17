@@ -1,0 +1,95 @@
+module native.audio_locate
+
+// Finds what audio hooks in Phoenix:
+// - Phoenix's wrappers for the media engine's device and volume methods,
+//   found by their panic text as video's are (native/video_locate.calx).
+//   Each takes the engine as `&{table, instance}` in rdi; the device ones
+//   take the device id as a `&str` in rsi and rdx, the volume ones an f32
+//   in xmm0.
+// - The per-user volume setter: the first direct call (`e8`) in the user
+//   volume slider's change handler, the function that loads the panic
+//   location user_volume.rs:68:21. The calls before it go through the GOT:
+//   reading the slider, and turning its perceptual position into the
+//   volume. It takes the user's id in rdx and that volume in xmm0, and one
+//   argument on the stack. In Phoenix 2.0.101652 it's 0xe6fe9c4, called
+//   from 0xe4dc23e.
+
+import native.elf.{Image}
+import native.locate.{CALL, Found, hexs, functions_at_line, steps_in}
+import native.video_locate.{engine_methods}
+
+/// The engine methods audio hooks, each with its hook's role.
+pub fn audio_methods() -> List<(String, String)> {
+    return [
+        (String("set_input_device"), String("audio_input_device")),
+        (String("set_output_device"), String("audio_output_device")),
+        (String("set_input_volume"), String("audio_input_volume")),
+        (String("set_output_volume"), String("audio_output_volume")),
+    ]
+}
+
+/// Where the user volume slider's handler names its source.
+const SLIDER_FILE: str = "user_volume.rs"
+const SLIDER_LINE: u32 = 68
+const SLIDER_COL: u32 = 21
+
+/// The per-user volume setter: the first direct call in the slider's
+/// change handler, or 0.
+pub fn user_volume_setter(image: Image) -> u64 {
+    let handlers = functions_at_line(image, String(SLIDER_FILE), SLIDER_LINE, SLIDER_COL)
+    if handlers.len() != 1 {
+        return 0
+    }
+    for s in steps_in(image, handlers[0]) {
+        if s.kind == CALL and s.target != 0 and image.slice_at(s.at, 1) == [0xE8] {
+            return s.target
+        }
+    }
+    return 0
+}
+
+/// The plan's `[audio]` lines and a hook on each method and on the
+/// per-user volume setter.
+pub fn locate_audio(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    var names: List<String> = []
+    for m in audio_methods() {
+        names.push(m.0.copy())
+    }
+    var hooked: usize = 0
+    for m in engine_methods(image, names) {
+        if not m.hookable() {
+            found.problems.push("audio: {m.name} is inlined into its caller; not hooked")
+            continue
+        }
+        var role = String()
+        for a in audio_methods() {
+            if a.0 == m.name {
+                role = a.1.copy()
+            }
+        }
+        found.lines.push("engine_{m.name} = {hexs(m.wrapper)}")
+        hooks.push("[[hook]]\nname = \"audio.{m.name}\"\nrole = \"{role}\"\noffset = {hexs(m.wrapper)}\nstack_args = 0\n")
+        hooked += 1
+    }
+    if hooked < audio_methods().len() {
+        found.problems.push("audio: {audio_methods().len() - hooked} engine methods not hooked")
+    }
+    let setter = user_volume_setter(image)
+    if setter == 0 {
+        found.problems.push("audio: the per-user volume setter wasn't found")
+    } else {
+        found.lines.push("user_volume = {hexs(setter)}")
+        // It takes one argument on the stack.
+        hooks.push("[[hook]]\nname = \"audio.user_volume\"\nrole = \"user_volume\"\noffset = {hexs(setter)}\nstack_args = 1\n")
+        hooked += 1
+    }
+    return hooked > 0
+}
+
+@test
+fn every_method_has_a_role() {
+    for m in audio_methods() {
+        assert(m.1 == "audio_{m.0[4..m.0.len()]}")
+        assert(m.0.starts_with("set_"))
+    }
+}

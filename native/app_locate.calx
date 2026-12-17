@@ -1,0 +1,218 @@
+module native.app_locate
+
+// Locators for the plan's [app] table and the app area's hooks
+// (native/app.calx):
+//
+// - `set_title`: GPUI's `Window::set_window_title(window, ptr, len)`. It
+//   starts by calling the platform window's `set_title`, through the
+//   `Box<dyn PlatformWindow>` the Window keeps, so its first instructions
+//   name the box's offsets and the method's vtable slot, which the other
+//   window methods sit beside.
+// - `input`: the closure GPUI gives the platform window for input events,
+//   the only function that loads the text "dispatching input for window".
+// - `open_link`: Phoenix's "open this discord:// link" function, which every
+//   link from the system, a second launch or the app goes through. It is
+//   the caller of the link opener (the one function that loads "deep link:
+//   nothing in the app") that passes 0 as its fourth argument.
+// - `navigate`: the workspace's "open this channel", at
+//   workspace_nav.rs:37:27, called for clicks in the sidebar and for links.
+// - `init`: a start-up function of the workspace host (workspace/host.rs:45:11),
+//   called once with the App, which gives Cinder the App early.
+
+import native.elf.{Image, Range}
+import native.locate.{Found, functions_at_line, hexs}
+
+/// `mov %rdx,%r14; mov %rsi,%r15; mov %rdi,%rbx; mov disp32(%rdi),%rdi`.
+fn title_start() -> List<u8> {
+    return [0x49, 0x89, 0xD6, 0x49, 0x89, 0xF7, 0x48, 0x89, 0xFB, 0x48, 0x8B, 0xBF]
+}
+
+fn le32(code: List<u8>, at: usize) -> u64 {
+    return u64(code[at]) | (u64(code[at + 1]) << 8) | (u64(code[at + 2]) << 16) | (u64(code[at + 3]) << 24)
+}
+
+/// What the 29 bytes at `title_start()` say: (box data offset, box vtable
+/// offset, set_title slot), when they go on with `mov disp32(%rbx),%rax;
+/// call *disp32(%rax)` through the box's vtable.
+fn title_shape(code: List<u8>) -> (u64, u64, u64)? {
+    let start = title_start()
+    if code.len() < 29 {
+        return none
+    }
+    for i in 0..start.len() {
+        if code[i] != start[i] {
+            return none
+        }
+    }
+    if code[16] != 0x48 or code[17] != 0x8B or code[18] != 0x83 or code[23] != 0xFF or code[24] != 0x90 {
+        return none
+    }
+    let data = le32(code, 12)
+    let vtable = le32(code, 19)
+    let slot = le32(code, 25)
+    if vtable != data + 8 or slot < 0x18 or slot > 0x400 or slot % 8 != 0 {
+        return none
+    }
+    return some((data, vtable, slot))
+}
+
+/// `Window::set_window_title` and the platform window's place in the
+/// Window: (function, box data offset, box vtable offset, set_title slot).
+fn locate_title(image: Image) -> (u64, u64, u64, u64) ! String {
+    var out: List<(u64, u64, u64, u64)> = []
+    for h in image.find_bytes(".text", title_start()) {
+        let f = image.function(h) else continue
+        if h < f.start or h - f.start > 0x20 {
+            continue
+        }
+        let (data, vtable, slot) = title_shape(image.slice_at(h, 29)) else continue
+        out.push((f.start, data, vtable, slot))
+    }
+    if out.len() != 1 {
+        fail "set_window_title: {out.len()} candidates"
+    }
+    return out[0]
+}
+
+/// The first functions that load `text` from .rodata, also as a format
+/// piece whose length byte comes first.
+fn loading(image: Image, text: str) -> List<Range> {
+    var at: List<u64> = []
+    for h in image.find_bytes(".rodata", String(text).to_bytes()) {
+        at.push(h - 1)
+        at.push(h)
+    }
+    at.sort()
+    var out: List<Range> = []
+    if at.is_empty() {
+        return out
+    }
+    for r in image.rip_refs(at) {
+        if let f = image.function(r.1) {
+            if not out.any(|g| g.start == f.start) {
+                out.push(f)
+            }
+        }
+    }
+    return out
+}
+
+fn locate_input(image: Image) -> u64 ! String {
+    let fs = loading(image, "dispatching input for window")
+    if fs.len() != 1 {
+        fail "input closure: {fs.len()} candidates"
+    }
+    if fs[0].end - fs[0].start > 0x400 {
+        fail "input closure is too long to be the closure"
+    }
+    return fs[0].start
+}
+
+fn locate_link(image: Image) -> u64 ! String {
+    let opener = loading(image, "deep link: nothing in the app")
+    if opener.len() != 1 {
+        fail "link opener: {opener.len()} candidates"
+    }
+    var out: List<u64> = []
+    for b in image.branches_to([opener[0].start]) {
+        let f = image.function(b.1) else continue
+        // `xor %ecx,%ecx` shortly before the call: the fourth argument is 0.
+        let before = image.slice_at(b.1 - 8, 8)
+        var zero = false
+        for i in 0usize..7 {
+            if before[i] == 0x31 and before[i + 1] == 0xC9 {
+                zero = true
+            }
+        }
+        if zero and f.end - f.start < 0x200 and not out.contains(f.start) {
+            out.push(f.start)
+        }
+    }
+    if out.len() != 1 {
+        fail "open_link: {out.len()} candidates"
+    }
+    return out[0]
+}
+
+fn one_at(image: Image, file: str, line: u32, col: u32, what: str) -> u64 ! String {
+    let fs = functions_at_line(image, String(file), line, col)
+    if fs.len() != 1 {
+        fail "{what}: {fs.len()} candidates"
+    }
+    return fs[0].start
+}
+
+/// Fills `found` with the [app] table and `hooks` with the app hooks.
+/// Gives whether any of them was found.
+pub fn locate_app(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    var any = false
+    match locate_title(image) {
+        ok((f, data, vtable, slot)) => {
+            found.lines.push("set_title = {hexs(f)}")
+            found.lines.push("platform = {hexs(data)}")
+            found.lines.push("platform_vtable = {hexs(vtable)}")
+            found.lines.push("title_slot = {hexs(slot)}")
+            hooks.push(hook("app.title", "app_title", f, 0))
+            any = true
+        },
+        err(e) => found.problems.push("app: {e}"),
+    }
+    match locate_input(image) {
+        ok(f) => {
+            found.lines.push("input = {hexs(f)}")
+            hooks.push(hook("app.input", "app_input", f, 0))
+            any = true
+        },
+        err(e) => found.problems.push("app: {e}"),
+    }
+    match locate_link(image) {
+        ok(f) => {
+            found.lines.push("open_link = {hexs(f)}")
+            hooks.push(hook("app.link", "app_link", f, 0))
+            any = true
+        },
+        err(e) => found.problems.push("app: {e}"),
+    }
+    match one_at(image, "discord-desktop-workspace/src/nav/workspace_nav.rs", 37, 27, "navigate") {
+        ok(f) => {
+            found.lines.push("navigate = {hexs(f)}")
+            hooks.push(hook("app.navigate", "app_nav", f, 0))
+            any = true
+        },
+        err(e) => found.problems.push("app: {e}"),
+    }
+    match one_at(image, "discord-desktop/src/workspace/host.rs", 45, 11, "start-up") {
+        ok(f) => {
+            found.lines.push("init = {hexs(f)}")
+            hooks.push(hook("app.init", "app_init", f, 8))
+            any = true
+        },
+        err(e) => found.problems.push("app: {e}"),
+    }
+    return any
+}
+
+fn hook(name: str, role: str, at: u64, stack: u64) -> String {
+    return "[[hook]]\nname = \"{name}\"\nrole = \"{role}\"\noffset = {hexs(at)}\nstack_args = {stack}\n"
+}
+
+@test
+fn reads_the_title_call() {
+    // set_window_title in Phoenix 2.0.101652, after its prologue:
+    // mov %rdx,%r14; mov %rsi,%r15; mov %rdi,%rbx; mov 0x37d0(%rdi),%rdi;
+    // mov 0x37d8(%rbx),%rax; call *0xf8(%rax).
+    let code: List<u8> = [
+        0x49, 0x89, 0xD6, 0x49, 0x89, 0xF7, 0x48, 0x89, 0xFB, 0x48, 0x8B, 0xBF, 0xD0, 0x37, 0x00, 0x00,
+        0x48, 0x8B, 0x83, 0xD8, 0x37, 0x00, 0x00, 0xFF, 0x90, 0xF8, 0x00, 0x00, 0x00,
+    ]
+    assert(title_shape(code.copy()) == some((0x37d0, 0x37d8, 0xf8)))
+    // A vtable that isn't the box's second word.
+    var other = code.copy()
+    other[19] = 0xE0
+    assert(title_shape(other) == none)
+    // A call through something else.
+    var jump = code.copy()
+    jump[24] = 0xA0
+    assert(title_shape(jump) == none)
+    assert(title_shape(code[0..20].copy()) == none)
+}

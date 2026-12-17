@@ -1,0 +1,258 @@
+module window.canvas
+
+import std.font.{Font, Mask}
+
+/// Something the user did in the window. Positions are in logical pixels.
+pub enum Input {
+    Move { x: f64, y: f64 }
+    Leave
+    Press { x: f64, y: f64 }
+    Release { x: f64, y: f64 }
+    Key(Key)
+    Close
+    Redraw
+}
+
+pub enum Key {
+    Enter
+    Escape
+    Tab
+    Back
+}
+
+/// The key an X keysym stands for, when the window uses it. X11 and libxkbcommon share keysyms.
+pub fn key_for(sym: u64, shift: bool) -> Key? {
+    if sym == 0xff0d or sym == 0xff8d {
+        return some(Key.Enter)
+    }
+    if sym == 0xff1b {
+        return some(Key.Escape)
+    }
+    // Shift and Tab is ISO_Left_Tab in most keymaps.
+    if sym == 0xfe20 or (sym == 0xff09 and shift) {
+        return some(Key.Back)
+    }
+    if sym == 0xff09 {
+        return some(Key.Tab)
+    }
+    return none
+}
+
+/// A native window that shows a canvas. Each system's backend implements it.
+pub interface Backend {
+    /// Buffer pixels per logical pixel.
+    fn scale(self) -> f64
+    /// Whether the system draws the title bar and the close button.
+    fn decorated(self) -> bool
+    /// Waits up to `timeout_ms` for input and adds it to `out`. False once the window is gone.
+    fn wait(mut self, timeout_ms: i32, out: mut List<Input>) -> bool
+    /// Shows the canvas, which is `scale()` times the logical size. False while it can't yet.
+    fn present(mut self, canvas: Canvas) -> bool
+    /// Starts moving the window with the pointer, for a drawn title bar.
+    fn drag(mut self)
+    /// Shows a hand over something clickable, otherwise the arrow.
+    fn hand(mut self, on: bool)
+    /// Closes the window.
+    fn close(mut self)
+}
+
+/// Pixels as 0xRRGGBB, row by row from the top.
+pub struct Canvas {
+    pub width: usize
+    pub height: usize
+    pub pixels: List<u32>
+}
+
+pub fn rgb(hex: u32) -> u32 {
+    return hex & 0xffffff
+}
+
+/// `a` over `b` by `alpha` (0 to 255).
+pub fn mix(a: u32, b: u32, alpha: u32) -> u32 {
+    if alpha >= 255 {
+        return a
+    }
+    if alpha == 0 {
+        return b
+    }
+    let inv = 255 - alpha
+    let r = (((a >> 16) & 255) * alpha + ((b >> 16) & 255) * inv + 127) / 255
+    let g = (((a >> 8) & 255) * alpha + ((b >> 8) & 255) * inv + 127) / 255
+    let bl = ((a & 255) * alpha + (b & 255) * inv + 127) / 255
+    return (r << 16) | (g << 8) | bl
+}
+
+impl Canvas {
+    pub fn new(width: usize, height: usize, color: u32) -> Canvas {
+        let pixels: List<u32> = [color; width * height]
+        return Canvas { width: width, height: height, pixels: pixels }
+    }
+
+    /// Fills the rectangle from (x0, y0) to (x1, y1), in buffer pixels, cut to the canvas.
+    pub fn fill(mut self, x0: i64, y0: i64, x1: i64, y1: i64, color: u32, alpha: u32 = 255) {
+        let w = i64.wrap(self.width)
+        let h = i64.wrap(self.height)
+        let left = x0.max(0)
+        let top = y0.max(0)
+        let right = x1.min(w)
+        let bottom = y1.min(h)
+        if right <= left or bottom <= top {
+            return
+        }
+        for y in top..bottom {
+            let row = usize.wrap(y) * self.width
+            for x in left..right {
+                let i = row + usize.wrap(x)
+                self.pixels[i] = mix(color, self.pixels[i], alpha)
+            }
+        }
+    }
+
+    /// Draws an outline `t` pixels wide inside the rectangle.
+    pub fn frame(mut self, x0: i64, y0: i64, x1: i64, y1: i64, t: i64, color: u32, alpha: u32 = 255) {
+        self.fill(x0, y0, x1, y0 + t, color, alpha)
+        self.fill(x0, y1 - t, x1, y1, color, alpha)
+        self.fill(x0, y0 + t, x0 + t, y1 - t, color, alpha)
+        self.fill(x1 - t, y0 + t, x1, y1 - t, color, alpha)
+    }
+
+    /// Blends `color` through a coverage mask whose top left is at (x, y).
+    pub fn coverage(mut self, mask: List<u8>, mw: usize, mh: usize, x: i64, y: i64, color: u32, alpha: u32 = 255) {
+        let w = i64.wrap(self.width)
+        let h = i64.wrap(self.height)
+        let x0 = x.max(0)
+        let y0 = y.max(0)
+        let x1 = (x + i64.wrap(mw)).min(w)
+        let y1 = (y + i64.wrap(mh)).min(h)
+        if x1 <= x0 or y1 <= y0 {
+            return
+        }
+        for row in y0..y1 {
+            let src = usize.wrap(row - y) * mw
+            let dst = usize.wrap(row) * self.width
+            for col in x0..x1 {
+                let c = u32(mask[src + usize.wrap(col - x)])
+                if c == 0 {
+                    continue
+                }
+                let a = (c * alpha + 127) / 255
+                let i = dst + usize.wrap(col)
+                self.pixels[i] = mix(color, self.pixels[i], a)
+            }
+        }
+    }
+
+    /// Draws text from `font.mask` with the top of its line at (x, top).
+    pub fn text(mut self, m: Mask, x: i64, top: i64, color: u32, alpha: u32 = 255) {
+        self.coverage(m.coverage, m.width, m.height, x + m.x, top + m.y, color, alpha)
+    }
+
+    /// Draws an antialiased line `width` pixels wide from (x0, y0) to (x1, y1), in buffer pixels.
+    pub fn line(mut self, x0: f64, y0: f64, x1: f64, y1: f64, width: f64, color: u32, alpha: u32 = 255) {
+        let r = width / 2.0
+        let left = i64.saturate((x0.min(x1) - r - 1.0).floor()).max(0)
+        let top = i64.saturate((y0.min(y1) - r - 1.0).floor()).max(0)
+        let right = i64.saturate((x0.max(x1) + r + 1.0).ceil()).min(i64.wrap(self.width))
+        let bottom = i64.saturate((y0.max(y1) + r + 1.0).ceil()).min(i64.wrap(self.height))
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let length = dx * dx + dy * dy
+        for y in top..bottom {
+            let cy = f64(i32.wrap(y)) + 0.5
+            for x in left..right {
+                let cx = f64(i32.wrap(x)) + 0.5
+                let t = if length > 0.0 { (((cx - x0) * dx + (cy - y0) * dy) / length).max(0.0).min(1.0) } else { 0.0 }
+                let ex = x0 + t * dx - cx
+                let ey = y0 + t * dy - cy
+                let cover = (r + 0.5 - (ex * ex + ey * ey).sqrt()).max(0.0).min(1.0)
+                if cover > 0.0 {
+                    let i = usize.wrap(y) * self.width + usize.wrap(x)
+                    let a = u32.wrap(i64.round(cover * f64(alpha)))
+                    self.pixels[i] = mix(color, self.pixels[i], a)
+                }
+            }
+        }
+    }
+}
+
+/// Text drawn once at one size, kept for the frames that show it.
+pub struct Label {
+    pub mask: Mask
+    /// From the top of the mask's origin to the baseline, in buffer pixels.
+    pub ascent: i64
+    /// The advance width, in buffer pixels.
+    pub width: f64
+}
+
+pub fn label(font: Font, text: String, size: f64) -> Label {
+    let metrics = font.line_metrics(size)
+    return Label { mask: font.mask(text, size), ascent: i64.saturate(metrics.ascent.ceil()), width: font.measure(text, size) }
+}
+
+/// The source pixels that one of `to` pixels covers when `from` pixels are scaled to `to`:
+/// `first` to `last`, with the share of the first and the last one that falls inside.
+struct Span {
+    first: usize
+    last: usize
+    head: f64
+    tail: f64
+}
+
+fn spans(from: usize, to: usize) -> List<Span> {
+    let r = f64.nearest(u64(from)) / f64.nearest(u64(to))
+    var out = List<Span>()
+    for i in 0..to {
+        let a = f64.nearest(u64(i)) * r
+        let b = a + r
+        let first = usize.wrap(i64.saturate(a.floor()))
+        let last = usize.wrap(i64.saturate(b.ceil()) - 1).min(from - 1)
+        let head = if first == last { b - a } else { f64.nearest(u64(first + 1)) - a }
+        let tail = if first == last { b - a } else { (b - f64.nearest(u64(last))).min(1.0) }
+        out.push(Span { first: first, last: last, head: head, tail: tail })
+    }
+    return out
+}
+
+/// A square mask of `size` pixels scaled to `n`, each new pixel the average of the area it
+/// covers.
+pub fn shrink(mask: List<u8>, size: usize, n: usize) -> List<u8> {
+    let s = spans(size, n)
+    let area = (f64.nearest(u64(size)) / f64.nearest(u64(n))) * (f64.nearest(u64(size)) / f64.nearest(u64(n)))
+    var out: List<u8> = [0; n * n]
+    for oy in 0..n {
+        let sy = s[oy]
+        for ox in 0..n {
+            let sx = s[ox]
+            var sum = 0.0
+            for y in sy.first..sy.last + 1 {
+                let wy = if y == sy.first { sy.head } else if y == sy.last { sy.tail } else { 1.0 }
+                for x in sx.first..sx.last + 1 {
+                    let wx = if x == sx.first { sx.head } else if x == sx.last { sx.tail } else { 1.0 }
+                    sum += f64(mask[y * size + x]) * wx * wy
+                }
+            }
+            out[oy * n + ox] = u8.wrap(i64.round(sum / area).max(0).min(255))
+        }
+    }
+    return out
+}
+
+@test
+fn maps_keysyms_to_keys() {
+    assert(key_for(0xff0d, false) == some(Key.Enter) and key_for(0xff8d, false) == some(Key.Enter))
+    assert(key_for(0xff1b, false) == some(Key.Escape))
+    assert(key_for(0xff09, false) == some(Key.Tab) and key_for(0xff09, true) == some(Key.Back))
+    assert(key_for(0xfe20, false) == some(Key.Back))
+    assert(key_for(0x61, false) == none)
+}
+
+@test
+fn shrinks_by_area() {
+    let half: List<u8> = [255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0]
+    assert(shrink(half, 4, 2) == [255, 0, 255, 0])
+    // 3 to 2: each new pixel covers a quarter of the middle one, a ninth of its own area.
+    let dot: List<u8> = [0, 0, 0, 0, 255, 0, 0, 0, 0]
+    assert(shrink(dot, 3, 2) == [28, 28, 28, 28])
+    let full: List<u8> = [200; 9]
+    assert(shrink(full, 3, 2) == [200, 200, 200, 200])
+}

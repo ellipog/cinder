@@ -1,0 +1,1425 @@
+module native.experiments
+
+// The experiments Phoenix knows and how each one is set for this account:
+// what Discord assigned, what the user overrode, and which servers a server
+// experiment is on in. Nothing here touches Phoenix's memory, so it is all
+// testable; native/experiments_live.calx feeds it and applies changes.
+
+import std.bytes.{base64_url, from_base64_url}
+import std.json.{Json, parse}
+
+// ---------------------------------------------------------------------------
+// Hashing.
+
+fn rotl(x: u32, r: u32) -> u32 {
+    return (x << r) | (x >> (32 - r))
+}
+
+/// MurmurHash3 x86 32-bit. Discord's experiment ids are this hash of the
+/// experiment's name with seed 0, and a server's place in a rollout is this
+/// hash of "key:server_id" modulo 10000.
+pub fn murmur3(b: List<u8>, seed: u32) -> u32 {
+    let c1: u32 = 0xcc9e2d51
+    let c2: u32 = 0x1b873593
+    var h = seed
+    let blocks = b.len() / 4
+    for i in 0..blocks {
+        var k = u32(b[i * 4]) | (u32(b[i * 4 + 1]) << 8) | (u32(b[i * 4 + 2]) << 16) | (u32(b[i * 4 + 3]) << 24)
+        k = k.wrapping_mul(c1)
+        k = rotl(k, 15)
+        k = k.wrapping_mul(c2)
+        h ^= k
+        h = rotl(h, 13)
+        h = h.wrapping_mul(5).wrapping_add(0xe6546b64)
+    }
+    var k1: u32 = 0
+    let tail = blocks * 4
+    let rem = b.len() & 3
+    if rem >= 3 {
+        k1 ^= u32(b[tail + 2]) << 16
+    }
+    if rem >= 2 {
+        k1 ^= u32(b[tail + 1]) << 8
+    }
+    if rem >= 1 {
+        k1 ^= u32(b[tail])
+        k1 = k1.wrapping_mul(c1)
+        k1 = rotl(k1, 15)
+        k1 = k1.wrapping_mul(c2)
+        h ^= k1
+    }
+    h ^= u32.wrap(b.len())
+    h ^= h >> 16
+    h = h.wrapping_mul(0x85ebca6b)
+    h ^= h >> 13
+    h = h.wrapping_mul(0xc2b2ae35)
+    h ^= h >> 16
+    return h
+}
+
+pub fn name_hash(name: String) -> u32 {
+    return murmur3(name.to_bytes(), 0)
+}
+
+// ---------------------------------------------------------------------------
+// The overrides pref.
+//
+// Phoenix keeps developer overrides in its device prefs under
+// `libdiscord.experiment_overrides`, as "ldxo1:" and URL-safe base64 of a
+// 4-byte check (murmur3 of the text, seed 0x0b5c0e01) and the JSON text,
+// XORed 4 bytes at a time with an xorshift32 stream. It ignores a plain
+// value, so the pref can't be edited by hand; Cinder only reads it.
+
+const PREFIX: str = "ldxo1:"
+const CHECK_SEED: u32 = 0x0b5c0e01
+const STREAM_SEED: u32 = 0x6c64786f
+
+fn xor_stream(b: mut List<u8>) {
+    var s = STREAM_SEED
+    var i: usize = 0
+    while i < b.len() {
+        s ^= s << 13
+        s ^= s >> 17
+        s ^= s << 5
+        var j: usize = 0
+        while j < 4 and i + j < b.len() {
+            b[i + j] ^= u8.wrap(s >> u32.wrap(j * 8))
+            j += 1
+        }
+        i += 4
+    }
+}
+
+/// The JSON text of an overrides pref value, or none when it isn't one or
+/// its check fails.
+pub fn decode_overrides(value: String) -> String? {
+    if not value.starts_with(PREFIX) {
+        return none
+    }
+    var b = from_base64_url(value[PREFIX.len()..].copy()) else return none
+    if b.len() < 4 {
+        return none
+    }
+    xor_stream(mut b)
+    let check = u32(b[0]) | (u32(b[1]) << 8) | (u32(b[2]) << 16) | (u32(b[3]) << 24)
+    let text = b[4..].copy()
+    if murmur3(text.copy(), CHECK_SEED) != check {
+        return none
+    }
+    return String.from_utf8(text)
+}
+
+/// The pref value Phoenix would write for the JSON `text`.
+pub fn encode_overrides(text: String) -> String {
+    let body = text.to_bytes()
+    let check = murmur3(body.copy(), CHECK_SEED)
+    var b: List<u8> = [u8.wrap(check), u8.wrap(check >> 8), u8.wrap(check >> 16), u8.wrap(check >> 24)]
+    b.extend(body)
+    xor_stream(mut b)
+    return "{PREFIX}{base64_url(b)}"
+}
+
+/// An override: the experiment's name and the treatment it is held at.
+pub struct Override {
+    pub name: String
+    pub variant: i64
+}
+
+/// Overrides from the pref's JSON text. Phoenix writes an object of
+/// name to treatment; a treatment written as an object is read from its
+/// `variant` or `bucket` member.
+pub fn parse_overrides(text: String) -> List<Override> {
+    var out: List<Override> = []
+    let j = match parse(text) {
+        ok(v) => v,
+        err(_) => return out,
+    }
+    for k in j.keys() {
+        let v = j.get(k.copy()) ?? Json.Null
+        if let n = number(v) {
+            out.push(Override { name: k.copy(), variant: n })
+        }
+    }
+    return out
+}
+
+fn number(v: Json) -> i64? {
+    if let n = v.as_i64() {
+        return some(n)
+    }
+    for key in ["variant", "bucket", "treatment"] {
+        if let inner = v.get(String(key)) {
+            if let n = inner.as_i64() {
+                return some(n)
+            }
+        }
+    }
+    return none
+}
+
+// ---------------------------------------------------------------------------
+// What Discord assigned, from Phoenix's cache (meta key `experiments`).
+
+/// A server rollout rule: buckets over ranges of a server's position.
+pub struct Population {
+    /// (bucket, start, end): a server at position p with start <= p < end
+    /// gets `bucket`.
+    pub ranges: List<(i64, i64, i64)>
+    pub filters: List<Filter>
+}
+
+pub enum FilterKind {
+    IdRange
+    MemberCount
+    Feature
+    ServerIds
+    Unknown
+}
+
+pub struct Filter {
+    pub kind: FilterKind
+    pub min: i64?
+    pub max: i64?
+    /// Features or server ids, for Feature and ServerIds.
+    pub words: List<String>
+    /// The filter's name in the cache, for the rollout text of one Cinder
+    /// doesn't know.
+    pub name: String
+}
+
+pub struct ServerRule {
+    pub hash: u32
+    /// What a server's position is hashed with: the cache's `hash_key`, or
+    /// the experiment's name when that is null.
+    pub key: String?
+    /// bucket -> server ids, checked first.
+    pub fixed: List<(i64, List<String>)>
+    /// Checked after `fixed`, before `populations`.
+    pub early: List<Population>
+    pub populations: List<Population>
+}
+
+pub struct Assigned {
+    /// Legacy user experiments: hash -> bucket.
+    pub user: List<(u32, i64)>
+    pub server: List<ServerRule>
+    /// Apex user experiments: hash -> variant.
+    pub apex: List<(u32, i64)>
+    /// Apex server experiments: hash -> [(server id, variant)].
+    pub apex_server: List<(u32, List<(String, i64)>)>
+}
+
+fn hash_key(k: String) -> u32? {
+    let n = u64.parse(k) else return none
+    if n > 0xFFFFFFFF {
+        return none
+    }
+    return some(u32.wrap(n))
+}
+
+fn int(v: Json?) -> i64? {
+    let j = v else return none
+    return j.as_i64()
+}
+
+fn read_population(p: Json) -> Population {
+    var ranges: List<(i64, i64, i64)> = []
+    if let Json.Array(buckets) = p.get("buckets") ?? Json.Null {
+        for b in buckets {
+            let bucket = int(b.at(0)) ?? -1
+            if let Json.Array(rs) = b.at(1) ?? Json.Null {
+                for r in rs {
+                    ranges.push((bucket, int(r.at(0)) ?? 0, int(r.at(1)) ?? 0))
+                }
+            }
+        }
+    }
+    var filters: List<Filter> = []
+    if let Json.Array(fs) = p.get("filters") ?? Json.Null {
+        for f in fs {
+            for name in f.keys() {
+                let body = f.get(name.copy()) ?? Json.Null
+                var words: List<String> = []
+                if let Json.Array(items) = body {
+                    for w in items {
+                        if let s = w.as_str() {
+                            words.push(s)
+                        } else {
+                            words.push("{w}")
+                        }
+                    }
+                }
+                let kind = if name == "IdRange" {
+                    FilterKind.IdRange
+                } else if name == "MemberCountRange" {
+                    FilterKind.MemberCount
+                } else if name == "HasFeature" {
+                    FilterKind.Feature
+                } else if name == "GuildIds" {
+                    FilterKind.ServerIds
+                } else {
+                    FilterKind.Unknown
+                }
+                filters.push(Filter { kind: kind, min: int(body.get("min")), max: int(body.get("max")), words: words, name: name.copy() })
+            }
+        }
+    }
+    return Population { ranges: ranges, filters: filters }
+}
+
+/// What the cache says Discord assigned. Gives an empty set for text that
+/// isn't the cache's JSON.
+pub fn parse_assigned(text: String) -> Assigned {
+    var a = Assigned { user: [], server: [], apex: [], apex_server: [] }
+    let j = match parse(text) {
+        ok(v) => v,
+        err(_) => return a,
+    }
+    let user = j.get("user") ?? Json.Null
+    for k in user.keys() {
+        let h = hash_key(k.copy()) else continue
+        let e = user.get(k.copy()) ?? Json.Null
+        a.user.push((h, int(e.get("bucket")) ?? 0))
+    }
+    let guild = j.get("guild") ?? Json.Null
+    for k in guild.keys() {
+        let h = hash_key(k.copy()) else continue
+        let e = guild.get(k.copy()) ?? Json.Null
+        var rule = ServerRule { hash: h, key: (e.get("hash_key") ?? Json.Null).as_str(), fixed: [], early: [], populations: [] }
+        let fixed = e.get("overrides") ?? Json.Null
+        for b in fixed.keys() {
+            let bucket = i64.parse(b.copy()) else continue
+            var ids: List<String> = []
+            if let Json.Array(items) = fixed.get(b.copy()) ?? Json.Null {
+                for w in items {
+                    ids.push(w.as_str() ?? "{w}")
+                }
+            }
+            rule.fixed.push((bucket, ids))
+        }
+        if let Json.Array(lists) = e.get("overrides_formatted") ?? Json.Null {
+            for l in lists {
+                if let Json.Array(pops) = l {
+                    for p in pops {
+                        rule.early.push(read_population(p))
+                    }
+                }
+            }
+        }
+        if let Json.Array(pops) = e.get("populations") ?? Json.Null {
+            for p in pops {
+                rule.populations.push(read_population(p))
+            }
+        }
+        a.server.push(rule)
+    }
+    let apex = j.get("apex") ?? Json.Null
+    for k in apex.keys() {
+        let h = hash_key(k.copy()) else continue
+        let e = apex.get(k.copy()) ?? Json.Null
+        a.apex.push((h, int(e.get("variant")) ?? 0))
+    }
+    let ag = j.get("apex_guild") ?? Json.Null
+    for server in ag.keys() {
+        let m = ag.get(server.copy()) ?? Json.Null
+        for k in m.keys() {
+            let h = hash_key(k.copy()) else continue
+            let e = m.get(k.copy()) ?? Json.Null
+            let v = int(e.get("variant")) ?? 0
+            var at: usize? = none
+            for (i, entry) in a.apex_server.enumerate() {
+                if entry.0 == h {
+                    at = some(i)
+                }
+            }
+            if let i = at {
+                a.apex_server[i].1.push((server.copy(), v))
+            } else {
+                a.apex_server.push((h, [(server.copy(), v)]))
+            }
+        }
+    }
+    return a
+}
+
+// ---------------------------------------------------------------------------
+// The user's servers, from Phoenix's cache (table `guilds`).
+
+pub struct Server {
+    pub id: String
+    pub name: String
+    pub members: i64
+    pub features: List<String>
+}
+
+/// A server from its cache record's JSON, or none.
+pub fn parse_server(text: String) -> Server? {
+    let j = match parse(text) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let p = j.get("properties") ?? Json.Null
+    let id = (p.get("id") ?? Json.Null).as_str() else return none
+    var features: List<String> = []
+    if let Json.Array(fs) = p.get("features") ?? Json.Null {
+        for f in fs {
+            if let s = f.as_str() {
+                features.push(s)
+            }
+        }
+    }
+    return some(Server { id: id, name: (p.get("name") ?? Json.Null).as_str() ?? String(), members: int(j.get("member_count")) ?? 0, features: features })
+}
+
+fn passes(f: Filter, s: Server) -> bool {
+    if f.kind == FilterKind.IdRange {
+        let id = i64.parse(s.id.copy()) else return false
+        if let lo = f.min {
+            if id < lo {
+                return false
+            }
+        }
+        if let hi = f.max {
+            if id > hi {
+                return false
+            }
+        }
+        return true
+    }
+    if f.kind == FilterKind.MemberCount {
+        if let lo = f.min {
+            if s.members < lo {
+                return false
+            }
+        }
+        if let hi = f.max {
+            if s.members > hi {
+                return false
+            }
+        }
+        return true
+    }
+    if f.kind == FilterKind.Feature {
+        for w in f.words {
+            if s.features.contains(w) {
+                return true
+            }
+        }
+        return false
+    }
+    if f.kind == FilterKind.ServerIds {
+        return f.words.contains(s.id)
+    }
+    // A filter Cinder can't check: the server may or may not pass, so it
+    // isn't counted in.
+    return false
+}
+
+fn bucket_in(pops: List<Population>, s: Server, position: i64) -> i64? {
+    for p in pops {
+        var all = true
+        for f in p.filters {
+            if not passes(f, s) {
+                all = false
+                break
+            }
+        }
+        if not all {
+            continue
+        }
+        for r in p.ranges {
+            if position >= r.1 and position < r.2 {
+                return some(r.0)
+            }
+        }
+    }
+    return none
+}
+
+/// The bucket a server is in for a server experiment named `name` (""
+/// when only its hash is known), or none when Discord's rule can't be
+/// worked out. Bucket -1 or 0 means not in it.
+pub fn server_bucket(rule: ServerRule, name: String, s: Server) -> i64? {
+    for f in rule.fixed {
+        if f.1.contains(s.id) {
+            return some(f.0)
+        }
+    }
+    let key = rule.key.copy() ?? name.copy()
+    if key.is_empty() {
+        return none
+    }
+    let position = i64(murmur3("{key}:{s.id}".to_bytes(), 0) % 10000)
+    if let b = bucket_in(rule.early, s, position) {
+        return some(b)
+    }
+    return some(bucket_in(rule.populations, s, position) ?? -1)
+}
+
+// ---------------------------------------------------------------------------
+// The experiments Phoenix knows, from its binary.
+
+/// A definition Phoenix carries: an apex experiment from its registry, or a
+/// legacy one with a title and treatment labels.
+pub struct Known {
+    pub name: String
+    pub title: String
+    pub description: String
+    pub legacy: bool
+    /// A server experiment: its definition's flags say so.
+    pub server: bool
+    /// Treatments other than Control, as (id, label).
+    pub treatments: List<(i64, String)>
+}
+
+/// A legacy definition's flags: the low byte is 2 for a server experiment.
+pub fn legacy_is_server(flags: u64) -> bool {
+    return flags & 0xFF == 2
+}
+
+/// A readable title for an apex name: "2026-09-game-profiles-v3" is
+/// "Game profiles v3".
+pub fn title_of(name: String) -> String {
+    let b = name.to_bytes()
+    var start: usize = 0
+    if b.len() > 8 and b[4] == 0x2d and (b[7] == 0x2d or b[7] == 0x5f) {
+        start = 8
+    }
+    var out: List<u8> = []
+    for i in start..b.len() {
+        var c = b[i]
+        if c == 0x2d or c == 0x5f {
+            c = 0x20
+        }
+        if out.is_empty() and c >= 0x61 and c <= 0x7a {
+            c -= 0x20
+        }
+        out.push(c)
+    }
+    return String.from_utf8(out) ?? name.copy()
+}
+
+/// The description a legacy definition gives: its one treatment's label,
+/// when it says more than the title.
+pub fn legacy_description(title: String, treatments: List<(i64, String)>) -> String {
+    if treatments.len() != 1 {
+        return String()
+    }
+    let label = treatments[0].1.copy()
+    let plain = label.trim().to_lower_root()
+    if plain.is_empty() or plain == "on" or plain == "enabled" or plain == "enabled." or plain == "treatment" or plain == title.trim().to_lower_root() {
+        return String()
+    }
+    return label
+}
+
+// ---------------------------------------------------------------------------
+// The model the page and the bus show.
+
+pub enum Unit {
+    User
+    Server
+}
+
+pub struct Treatment {
+    pub id: i64
+    /// "Control" or "Treatment N".
+    pub name: String
+    /// What it does, when Discord says; "" otherwise.
+    pub label: String
+}
+
+pub struct Experiment {
+    /// The experiment's name, "" when Phoenix only has its hash.
+    pub id: String
+    pub hash: u32
+    pub title: String
+    pub description: String
+    pub unit: Unit
+    /// Whether Phoenix has a definition, so an override changes something.
+    pub known: bool
+    pub legacy: bool
+    /// Control first.
+    pub treatments: List<Treatment>
+    /// What Discord assigned; for a server experiment, the treatment most
+    /// of the servers it is on in have, else 0.
+    pub assigned: i64
+    pub override: i64?
+    /// Names of the servers a server experiment is on in.
+    pub servers: List<String>
+    pub rollout: String
+}
+
+impl Experiment {
+    pub fn effective(self) -> i64 {
+        return self.override ?? self.assigned
+    }
+
+    /// On means the treatment in effect isn't Control.
+    pub fn is_on(self) -> bool {
+        if self.unit == Unit.Server and self.override == none {
+            return not self.servers.is_empty() or self.assigned != 0
+        }
+        return self.effective() != 0
+    }
+
+    pub fn overridden(self) -> bool {
+        return self.override != none
+    }
+
+    /// "Control", "Treatment N", or "Treatment N" for an id with no entry.
+    pub fn treatment_name(self, id: i64) -> String {
+        for t in self.treatments {
+            if t.id == id {
+                return t.name.copy()
+            }
+        }
+        return treatment_name(id)
+    }
+
+    /// The month the experiment's name starts with, "2026-06", or "".
+    pub fn month(self) -> String {
+        if self.id.len() >= 7 and self.id[4..5] == "-" and (i64.parse(self.id[0..4].copy()) ?? 0) > 2000 and (i64.parse(self.id[5..7].copy()) ?? 0) > 0 {
+            return self.id[0..7].copy()
+        }
+        return String()
+    }
+
+    /// The title the list shows: the experiment's title, its name, or its
+    /// hash when Discord gave no name.
+    pub fn shown_title(self) -> String {
+        if not self.title.is_empty() {
+            return self.title.copy()
+        }
+        if not self.id.is_empty() {
+            return self.id.copy()
+        }
+        return "{self.hash}"
+    }
+}
+
+pub fn treatment_name(id: i64) -> String {
+    if id == 0 {
+        return String("Control")
+    }
+    return "Treatment {id}"
+}
+
+/// A change to make: hold an experiment at a treatment, or clear its
+/// override so Discord's assignment counts again.
+pub enum Change {
+    Set(i64)
+    Clear
+}
+
+/// What choosing treatment `id` does: choosing what Discord assigned
+/// clears the override.
+pub fn pick(e: Experiment, id: i64) -> Change {
+    if id == e.assigned {
+        return Change.Clear
+    }
+    return Change.Set(id)
+}
+
+/// What turning the switch on or off does. Off holds it at Control. On
+/// holds it at the assigned treatment when that isn't Control, else at
+/// the first treatment.
+pub fn switch_to(e: Experiment, on: bool) -> Change {
+    if not on {
+        return pick(e, 0)
+    }
+    if e.assigned != 0 {
+        return pick(e, e.assigned)
+    }
+    for t in e.treatments {
+        if t.id != 0 {
+            return pick(e, t.id)
+        }
+    }
+    return pick(e, 1)
+}
+
+/// Whether the change shows without restarting Discord. Phoenix applies an
+/// override and tells its views at once, but a feature that read the
+/// experiment when Discord started keeps that value, and Phoenix's
+/// definitions don't say which features do. Until that is known per
+/// experiment, every override is shown as needing a restart, which is
+/// never wrong.
+pub fn applies_live(e: Experiment) -> bool {
+    _ = e
+    return false
+}
+
+fn percent(n: i64) -> String {
+    if n % 100 == 0 {
+        return "{n / 100}%"
+    }
+    let whole = n / 100
+    let tenth = (n % 100) / 10
+    return "{whole}.{tenth}%"
+}
+
+fn filter_text(f: Filter) -> String {
+    if f.kind == FilterKind.MemberCount {
+        let lo = f.min ?? 0
+        if let hi = f.max {
+            return "{lo} to {hi} members"
+        }
+        return "{lo} members or more"
+    }
+    if f.kind == FilterKind.Feature {
+        return "with {f.words.join(", ")}"
+    }
+    if f.kind == FilterKind.ServerIds {
+        return if f.words.len() == 1 { String("1 chosen server") } else { "{f.words.len()} chosen servers" }
+    }
+    if f.kind == FilterKind.IdRange {
+        var parts: List<String> = []
+        if let lo = f.min {
+            parts.push("made after {snowflake_month(lo)}")
+        }
+        if let hi = f.max {
+            parts.push("made before {snowflake_month(hi)}")
+        }
+        return parts.join(" and ")
+    }
+    if f.name == "HasVanityUrl" {
+        return String("with a custom invite link")
+    }
+    return f.name.copy()
+}
+
+/// The month a Discord id was made in, "June 2025".
+pub fn snowflake_month(id: i64) -> String {
+    let ms = (id >> 22) + 1420070400000
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = ms / 86400000 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    return "{MONTHS[usize.wrap(m - 1)]} {y}"
+}
+
+/// The server rollout in words: each population's treatments and share
+/// of servers, with its filters.
+pub fn rollout_text(rule: ServerRule) -> String {
+    var parts: List<String> = []
+    for p in rule.populations {
+        var shares: List<(i64, i64)> = []
+        for r in p.ranges {
+            if r.0 <= 0 {
+                continue
+            }
+            var at: usize? = none
+            for (i, s) in shares.enumerate() {
+                if s.0 == r.0 {
+                    at = some(i)
+                }
+            }
+            if let i = at {
+                shares[i].1 += r.2 - r.1
+            } else {
+                shares.push((r.0, r.2 - r.1))
+            }
+        }
+        if shares.is_empty() {
+            continue
+        }
+        var words: List<String> = []
+        for s in shares {
+            words.push("{treatment_name(s.0)} in {percent(s.1)}")
+        }
+        var line = words.join(", ")
+        if not p.filters.is_empty() {
+            var fs: List<String> = []
+            for f in p.filters {
+                fs.push(filter_text(f))
+            }
+            line = "{line} of servers {fs.join(", ")}"
+        } else {
+            line = "{line} of servers"
+        }
+        parts.push(line)
+    }
+    if parts.is_empty() {
+        return String("Not rolled out")
+    }
+    return parts.join("; ")
+}
+
+fn override_for(overrides: List<Override>, name: String, hash: u32) -> i64? {
+    for o in overrides {
+        if o.name == name or (name.is_empty() and "{hash}" == o.name) {
+            return some(o.variant)
+        }
+    }
+    return none
+}
+
+fn treatments_of(k: Known?) -> List<Treatment> {
+    var out: List<Treatment> = [Treatment { id: 0, name: String("Control"), label: String() }]
+    if let d = k {
+        for t in d.treatments {
+            if t.0 != 0 {
+                out.push(Treatment { id: t.0, name: treatment_name(t.0), label: t.1.copy() })
+            }
+        }
+    }
+    return out
+}
+
+/// Adds treatment `id` to `ts`, which stay in id order, unless it is there.
+fn add_treatment(ts: mut List<Treatment>, id: i64) {
+    var at = ts.len()
+    for (i, t) in ts.enumerate() {
+        if t.id == id {
+            return
+        }
+        if t.id > id and at == ts.len() {
+            at = i
+        }
+    }
+    ts.insert(at, Treatment { id: id, name: treatment_name(id), label: String() })
+}
+
+fn most(values: List<i64>) -> i64 {
+    var best: i64 = 0
+    var best_n = 0
+    for v in values {
+        var n = 0
+        for w in values {
+            if w == v {
+                n += 1
+            }
+        }
+        if n > best_n or (n == best_n and v < best) {
+            best = v
+            best_n = n
+        }
+    }
+    return best
+}
+
+/// Every experiment: Phoenix's definitions with what Discord assigned and
+/// the overrides, then the ones Discord assigned that Phoenix only knows
+/// by hash.
+pub fn build(known: List<Known>, a: Assigned, servers: List<Server>, overrides: List<Override>) -> List<Experiment> {
+    var out: List<Experiment> = []
+    var seen: List<u32> = []
+    for k in known {
+        let h = name_hash(k.name.copy())
+        if let i = seen.position(|x| x == h) {
+            // Phoenix can define an experiment more than once, each time
+            // with some of its variants.
+            for t in k.treatments {
+                add_treatment(mut out[i].treatments, t.0)
+            }
+            continue
+        }
+        seen.push(h)
+        out.push(one(some(k.copy()), h, a, servers, overrides))
+    }
+    var hashes: List<u32> = []
+    for u in a.user {
+        hashes.push(u.0)
+    }
+    for r in a.server {
+        hashes.push(r.hash)
+    }
+    for x in a.apex {
+        hashes.push(x.0)
+    }
+    for x in a.apex_server {
+        hashes.push(x.0)
+    }
+    for h in hashes {
+        if seen.contains(h) {
+            continue
+        }
+        seen.push(h)
+        out.push(one(none, h, a, servers, overrides))
+    }
+    return out
+}
+
+/// `list` with `overrides` in place of the overrides it was built with.
+pub fn with_overrides(list: List<Experiment>, overrides: List<Override>) -> List<Experiment> {
+    var out: List<Experiment> = []
+    for e in list {
+        var x = e.copy()
+        x.override = override_for(overrides, x.id.copy(), x.hash)
+        if let o = x.override {
+            add_treatment(mut x.treatments, o)
+        }
+        out.push(x)
+    }
+    return out
+}
+
+fn one(k: Known?, h: u32, a: Assigned, servers: List<Server>, overrides: List<Override>) -> Experiment {
+    let name = if let d = k { d.name.copy() } else { String() }
+    var title = if let d = k { d.title.copy() } else { String() }
+    if title.is_empty() and not name.is_empty() {
+        title = title_of(name.copy())
+    }
+    var e = Experiment {
+        id: name.copy(),
+        hash: h,
+        title: title,
+        description: if let d = k { d.description.copy() } else { String() },
+        unit: if let d = k { if d.server { Unit.Server } else { Unit.User } } else { Unit.User },
+        known: k != none,
+        legacy: if let d = k { d.legacy } else { false },
+        treatments: treatments_of(k),
+        assigned: 0,
+        override: override_for(overrides, name.copy(), h),
+        servers: [],
+        rollout: String(),
+    }
+    for u in a.user {
+        if u.0 == h {
+            e.assigned = if u.1 > 0 { u.1 } else { 0 }
+            e.legacy = true
+        }
+    }
+    for x in a.apex {
+        if x.0 == h {
+            e.assigned = if x.1 > 0 { x.1 } else { 0 }
+        }
+    }
+    for r in a.server {
+        if r.hash != h {
+            continue
+        }
+        e.unit = Unit.Server
+        e.legacy = true
+        e.rollout = rollout_text(r)
+        var on: List<i64> = []
+        for s in servers {
+            if let b = server_bucket(r, name.copy(), s) {
+                if b > 0 {
+                    on.push(b)
+                    e.servers.push(s.name.copy())
+                }
+            }
+        }
+        e.assigned = most(on)
+    }
+    for x in a.apex_server {
+        if x.0 != h {
+            continue
+        }
+        e.unit = Unit.Server
+        var on: List<i64> = []
+        for (sid, v) in x.1 {
+            if v > 0 {
+                on.push(v)
+                for s in servers {
+                    if s.id == sid {
+                        e.servers.push(s.name.copy())
+                    }
+                }
+            }
+        }
+        e.assigned = most(on)
+    }
+    if e.assigned != 0 {
+        add_treatment(mut e.treatments, e.assigned)
+    }
+    if let o = e.override {
+        add_treatment(mut e.treatments, o)
+    }
+    return e
+}
+
+// ---------------------------------------------------------------------------
+// Searching, filtering and grouping, as the page shows them.
+
+pub enum Show {
+    All
+    On
+    Overridden
+}
+
+pub enum Kinds {
+    Both
+    Users
+    Servers
+}
+
+/// Whether `e` matches the search `q`: its title, name, hash, description
+/// or a treatment's label, ignoring case. An empty search matches all.
+pub fn matches(e: Experiment, q: String) -> bool {
+    let needle = q.trim().to_lower_root()
+    if needle.is_empty() {
+        return true
+    }
+    if e.title.to_lower_root().contains(needle.copy()) or e.id.to_lower_root().contains(needle.copy()) or "{e.hash}".contains(needle.copy()) or e.description.to_lower_root().contains(needle.copy()) {
+        return true
+    }
+    for t in e.treatments {
+        if t.label.to_lower_root().contains(needle.copy()) or t.name.to_lower_root().contains(needle.copy()) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn kind_matches(e: Experiment, k: Kinds) -> bool {
+    if k == Kinds.Users {
+        return e.unit == Unit.User
+    }
+    if k == Kinds.Servers {
+        return e.unit == Unit.Server
+    }
+    return true
+}
+
+pub fn shown(e: Experiment, s: Show) -> bool {
+    if s == Show.On {
+        return e.is_on()
+    }
+    if s == Show.Overridden {
+        return e.overridden()
+    }
+    return true
+}
+
+/// The counts the All, On and Overridden tabs show, for the experiments
+/// the search and the type filter leave.
+pub fn counts(list: List<Experiment>, q: String, k: Kinds) -> (usize, usize, usize) {
+    var all: usize = 0
+    var on: usize = 0
+    var over: usize = 0
+    for e in list {
+        if not matches(e, q.copy()) or not kind_matches(e, k) {
+            continue
+        }
+        all += 1
+        if e.is_on() {
+            on += 1
+        }
+        if e.overridden() {
+            over += 1
+        }
+    }
+    return (all, on, over)
+}
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// A group's heading: "June 2026", or the last group's for experiments
+/// Discord gave no name.
+pub fn month_title(month: String) -> String {
+    if month.is_empty() {
+        return String("No name from Discord")
+    }
+    let y = month[0..4].copy()
+    let m = usize.wrap(i64.parse(month[5..7].copy()) ?? 1)
+    if m < 1 or m > 12 {
+        return month.copy()
+    }
+    return "{MONTHS[m - 1]} {y}"
+}
+
+/// The experiments to show, grouped by month, newest first, with the
+/// unnamed ones last: (month, indexes into `list`). Each group is in
+/// title order.
+pub fn groups(list: List<Experiment>, q: String, s: Show, k: Kinds) -> List<(String, List<usize>)> {
+    var months: List<String> = []
+    for e in list {
+        if matches(e, q.copy()) and kind_matches(e, k) and shown(e, s) {
+            let m = e.month()
+            if not months.contains(m) {
+                months.push(m)
+            }
+        }
+    }
+    months.sort()
+    months.reverse()
+    // "" sorts first, so after reversing it is last: the unnamed group.
+    var out: List<(String, List<usize>)> = []
+    for m in months {
+        var idx: List<usize> = []
+        var titles: List<String> = []
+        for (i, e) in list.enumerate() {
+            titles.push(e.shown_title().to_lower_root())
+            if e.month() == m and matches(e, q.copy()) and kind_matches(e, k) and shown(e, s) {
+                idx.push(i)
+            }
+        }
+        idx.sort_by(|x, y| titles[x].cmp(titles[y]))
+        out.push((m.copy(), idx))
+    }
+    return out
+}
+
+/// The counts the page's strip shows: overrides, and how many of the
+/// experiments in `changed` (set or cleared since Discord started) show
+/// only after a restart. An override Discord started with is in effect.
+pub fn pending(list: List<Experiment>, changed: List<String>) -> (usize, usize) {
+    var n: usize = 0
+    var later: usize = 0
+    for e in list {
+        if e.overridden() {
+            n += 1
+        }
+        if changed.contains(e.id) and not applies_live(e) {
+            later += 1
+        }
+    }
+    return (n, later)
+}
+
+/// The strip's text, or "" when there is nothing to say.
+pub fn strip_text(n: usize, later: usize) -> String {
+    let overrides = if n == 1 { String("1 override") } else { "{n} overrides" }
+    if n == 0 {
+        if later == 0 {
+            return String()
+        }
+        return if later == 1 { String("1 change applies after a restart") } else { "{later} changes apply after a restart" }
+    }
+    if later == 0 {
+        return overrides
+    }
+    return "{overrides}, {later} apply after a restart"
+}
+
+// ---------------------------------------------------------------------------
+// What the bus gives and takes (docs/plugins/experiments.md).
+
+fn text_json(s: String) -> Json {
+    return Json.Str(s.copy())
+}
+
+/// One experiment as `experiments.list` gives it.
+pub fn to_json(e: Experiment) -> Json {
+    var ts: List<Json> = []
+    for t in e.treatments {
+        var m = LinkedMap<String, Json>()
+        m.insert("id", Json.Int(t.id))
+        m.insert("name", text_json(t.name))
+        m.insert("label", text_json(t.label))
+        ts.push(Json.Object(m))
+    }
+    var servers: List<Json> = []
+    for s in e.servers {
+        servers.push(text_json(s))
+    }
+    var m = LinkedMap<String, Json>()
+    m.insert("id", if e.id.is_empty() { Json.Null } else { text_json(e.id) })
+    m.insert("hash", Json.Int(i64(e.hash)))
+    m.insert("title", text_json(e.shown_title()))
+    m.insert("description", text_json(e.description))
+    m.insert("kind", Json.Str(String(if e.unit == Unit.Server { "server" } else { "user" })))
+    m.insert("known", Json.Bool(e.known))
+    m.insert("assigned", Json.Int(e.assigned))
+    m.insert("override", if let o = e.override { Json.Int(o) } else { Json.Null })
+    m.insert("effective", Json.Int(e.effective()))
+    m.insert("on", Json.Bool(e.is_on()))
+    m.insert("treatments", Json.Array(ts))
+    m.insert("servers", Json.Array(servers))
+    m.insert("rollout", text_json(e.rollout))
+    m.insert("applies", Json.Str(String(if applies_live(e) { "now" } else { "restart" })))
+    return Json.Object(m)
+}
+
+/// What an `experiments.list` call asks for: `{"query": "...", "show":
+/// "all"|"on"|"overridden", "kind": "both"|"user"|"server"}`, each optional.
+pub fn list_json(list: List<Experiment>, params: String) -> String ! String {
+    var q = String()
+    var s = Show.All
+    var k = Kinds.Both
+    if not params.trim().is_empty() {
+        let j = match parse(params) {
+            ok(v) => v,
+            err(e) => fail "the parameters aren't JSON: {e}",
+        }
+        if not j.is_null() and j.kind() != "an object" {
+            fail "the parameters should be an object"
+        }
+        q = (j.get("query") ?? Json.Null).as_str() ?? String()
+        let show = (j.get("show") ?? Json.Null).as_str() ?? String("all")
+        s = match show {
+            "all" => Show.All,
+            "on" => Show.On,
+            "overridden" => Show.Overridden,
+            _ => fail "show is all, on or overridden, not {show}",
+        }
+        let kind = (j.get("kind") ?? Json.Null).as_str() ?? String("both")
+        k = match kind {
+            "both" => Kinds.Both,
+            "user" => Kinds.Users,
+            "server" => Kinds.Servers,
+            _ => fail "kind is both, user or server, not {kind}",
+        }
+    }
+    var out: List<Json> = []
+    for e in list {
+        if matches(e, q.copy()) and kind_matches(e, k) and shown(e, s) {
+            out.push(to_json(e))
+        }
+    }
+    return "{Json.Array(out)}"
+}
+
+/// The experiment and change an `experiments.set` call asks for:
+/// `{"id": "2026-06-name", "treatment": 1}` holds it at Treatment 1,
+/// `"treatment": null` clears its override. `id` may be the hash, as text.
+pub fn read_set(list: List<Experiment>, params: String) -> (Experiment, Change) ! String {
+    let j = match parse(params) {
+        ok(v) => v,
+        err(e) => fail "the parameters aren't JSON: {e}",
+    }
+    let id = (j.get("id") ?? Json.Null).as_str() else fail "id is missing"
+    let t = j.get("treatment") else fail "treatment is missing; null clears the override"
+    var found: Experiment? = none
+    for e in list {
+        if (not e.id.is_empty() and e.id == id) or "{e.hash}" == id {
+            found = some(e.copy())
+        }
+    }
+    let e = found else fail "no experiment {id}"
+    if not e.known {
+        fail "Discord has no definition for {id}, so an override would change nothing"
+    }
+    if t.is_null() {
+        return (e, Change.Clear)
+    }
+    let n = t.as_i64() else fail "treatment is a number or null"
+    var listed = false
+    for x in e.treatments {
+        if x.id == n {
+            listed = true
+        }
+    }
+    if not listed {
+        fail "{id} has no treatment {n}"
+    }
+    return (e, Change.Set(n))
+}
+
+/// What `experiments.changed` says: the experiment and the override it has now.
+pub fn changed_json(id: String, now: i64?) -> String {
+    var m = LinkedMap<String, Json>()
+    m.insert("id", text_json(id))
+    m.insert("override", if let o = now { Json.Int(o) } else { Json.Null })
+    return "{Json.Object(m)}"
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+
+@test
+fn hashes_like_discord() {
+    assert(murmur3("hello".to_bytes(), 0) == 613153351)
+    assert(name_hash(String("2026-06_guild_rooms")) == 3030912869)
+    assert(name_hash(String("2026-08-video-guard")) == 3022613762)
+}
+
+@test
+fn round_trips_the_overrides_pref() {
+    let text = String(#"{"2026-08-video-guard":1}"#)
+    let value = encode_overrides(text.copy())
+    assert(value.starts_with("ldxo1:"))
+    assert(not value.contains("="))
+    assert(decode_overrides(value.copy()) == some(text.copy()))
+    // A changed byte fails the check.
+    var bad = value.copy()
+    bad.push_str("A")
+    assert(decode_overrides(bad) == none)
+    assert(decode_overrides(text.copy()) == none)
+    let os = parse_overrides(text)
+    assert(os.len() == 1 and os[0].name == "2026-08-video-guard" and os[0].variant == 1)
+    let nested = parse_overrides(String(#"{"a":{"variant":2},"b":{"bucket":0},"c":"x"}"#))
+    assert(nested.len() == 2 and nested[0].variant == 2 and nested[1].variant == 0)
+}
+
+/// The cache text the tests read.
+fn cache() -> String {
+    return String(#"{"user":{"3013881204":{"revision":5,"bucket":11,"override":false}},"guild":{"2534870185":{"hash_key":null,"revision":11,"populations":[{"buckets":[[1,[[0,2500],[2500,5000]]]],"filters":[]},{"buckets":[[2,[[0,10000]]]],"filters":[{"MemberCountRange":{"min":0,"max":200}}]}],"overrides":{"2":["42"]},"overrides_formatted":[[{"buckets":[[1,[[0,10000]]]],"filters":[{"GuildIds":["7"]}]}]]}},"apex":{"3022613762":{"variant":1,"flags":0},"13763179":{"variant":0}},"apex_guild":{"7":{"1564205367":{"variant":1}},"8":{"1564205367":{"variant":0}}}}"#)
+}
+
+@test
+fn reads_the_cache() {
+    let a = parse_assigned(cache())
+    assert(a.user.len() == 1 and a.user[0].0 == 3013881204 and a.user[0].1 == 11)
+    assert(a.apex.len() == 2 and a.apex[0].1 == 1)
+    assert(a.server.len() == 1)
+    let r = a.server[0].copy()
+    assert(r.key == none and r.fixed.len() == 1 and r.fixed[0].0 == 2 and r.fixed[0].1[0] == "42")
+    assert(r.early.len() == 1 and r.populations.len() == 2)
+    assert(r.populations[1].filters[0].kind == FilterKind.MemberCount and r.populations[1].filters[0].max == some(200))
+    assert(a.apex_server.len() == 1 and a.apex_server[0].1.len() == 2)
+    assert(parse_assigned(String("not json")).apex.is_empty())
+}
+
+@test
+fn works_out_server_buckets() {
+    let a = parse_assigned(cache())
+    let r = a.server[0].copy()
+    let fixed = Server { id: String("42"), name: String("Fixed"), members: 10, features: [] }
+    assert(server_bucket(r.copy(), String("x"), fixed) == some(2))
+    let chosen = Server { id: String("7"), name: String("Chosen"), members: 10, features: [] }
+    assert(server_bucket(r.copy(), String("x"), chosen) == some(1))
+    // No name and no hash key: the position can't be worked out.
+    let other = Server { id: String("1100000000000000040"), name: String("Other"), members: 5000, features: [] }
+    assert(server_bucket(r.copy(), String(), other.copy()) == none)
+    let p = i64(murmur3("x:1100000000000000040".to_bytes(), 0) % 10000)
+    let want: i64 = if p < 5000 { 1 } else { -1 }
+    assert(server_bucket(r.copy(), String("x"), other) == some(want))
+    let small = Server { id: String("1100000000000000040"), name: String("Small"), members: 20, features: [] }
+    let want_small: i64 = if p < 5000 { 1 } else { 2 }
+    assert(server_bucket(r, String("x"), small) == some(want_small))
+}
+
+fn sample() -> List<Experiment> {
+    let known: List<Known> = [
+        Known { name: String("2026-08-video-guard"), title: String(), description: String(), legacy: false, server: false, treatments: [(1, String()), (2, String())] },
+        Known { name: String("2025-12_voice_channel_hoisting"), title: String("Voice Channel Hoisting"), description: String("Hoists voice channels"), legacy: true, server: false, treatments: [(1, String("Both waveform and highlight")), (2, String("Waveform icon only"))] },
+        Known { name: String("2026-06-quiet"), title: String(), description: String(), legacy: false, server: true, treatments: [(1, String())] },
+    ]
+    let a = parse_assigned(cache())
+    let servers: List<Server> = [Server { id: String("7"), name: String("Seven"), members: 3, features: [] }]
+    let overrides: List<Override> = [Override { name: String("2026-06-quiet"), variant: 1 }]
+    return build(known, a, servers, overrides)
+}
+
+@test
+fn builds_the_list() {
+    let list = sample()
+    // 3 known, then the user, server, apex and apex server hashes it doesn't know.
+    assert(list.len() == 3 + 1 + 1 + 1 + 1)
+    let guard = list[0].copy()
+    assert(guard.id == "2026-08-video-guard" and guard.assigned == 1 and guard.is_on() and not guard.overridden())
+    assert(guard.treatments.len() == 3 and guard.treatments[0].name == "Control" and guard.treatments[2].name == "Treatment 2")
+    assert(guard.month() == "2026-08" and month_title(guard.month()) == "August 2026")
+    let hoist = list[1].copy()
+    assert(hoist.treatments[1].label == "Both waveform and highlight" and hoist.assigned == 0 and not hoist.is_on())
+    let quiet = list[2].copy()
+    assert(quiet.overridden() and quiet.is_on() and quiet.effective() == 1)
+    let unnamed = list[3].copy()
+    assert(unnamed.id.is_empty() and unnamed.shown_title() == "3013881204" and unnamed.assigned == 11 and unnamed.month() == "")
+    assert(month_title(unnamed.month()) == "No name from Discord")
+    let apex_server = list[6].copy()
+    assert(apex_server.unit == Unit.Server and apex_server.servers == [String("Seven")] and apex_server.is_on())
+    let cleared = with_overrides(list.copy(), [])
+    assert(not cleared[2].overridden() and not cleared[2].is_on())
+    let held = with_overrides(list, [Override { name: String("2026-08-video-guard"), variant: 4 }])
+    assert(held[0].effective() == 4 and held[0].treatment_name(4) == "Treatment 4" and held[0].treatments.len() == 4)
+}
+
+@test
+fn merges_a_definition_seen_twice() {
+    let known: List<Known> = [
+        Known { name: String("2026-09-twice"), title: String(), description: String(), legacy: false, server: false, treatments: [(3, String())] },
+        Known { name: String("2026-09-twice"), title: String(), description: String(), legacy: false, server: false, treatments: [(0, String()), (1, String()), (3, String())] },
+    ]
+    let list = build(known, parse_assigned(String()), [], [])
+    assert(list.len() == 1)
+    var ids: List<i64> = []
+    for t in list[0].treatments {
+        ids.push(t.id)
+    }
+    assert(ids == [0i64, 1, 3])
+}
+
+@test
+fn switch_and_radio_follow_the_spec() {
+    let list = sample()
+    let guard = list[0].copy()
+    // Assigned Treatment 1: off holds Control, on is what Discord assigned.
+    assert(switch_to(guard.copy(), false) == Change.Set(0))
+    assert(switch_to(guard.copy(), true) == Change.Clear)
+    assert(pick(guard.copy(), 2) == Change.Set(2))
+    assert(pick(guard.copy(), 1) == Change.Clear)
+    // Assigned Control: on holds the first treatment, off is what Discord assigned.
+    let hoist = list[1].copy()
+    assert(switch_to(hoist.copy(), true) == Change.Set(1))
+    assert(switch_to(hoist.copy(), false) == Change.Clear)
+}
+
+@test
+fn searches_filters_and_groups() {
+    let list = sample()
+    assert(matches(list[1].copy(), String("WAVEFORM")))
+    assert(matches(list[0].copy(), String("3022613762")))
+    assert(matches(list[0].copy(), String("guard")))
+    assert(not matches(list[0].copy(), String("hoisting")))
+    let (all, on, over) = counts(list.copy(), String(), Kinds.Both)
+    assert(all == 7)
+    assert(over == 1)
+    assert(on >= 3)
+    let (sall, _, _) = counts(list.copy(), String(), Kinds.Servers)
+    assert(sall == 3)
+    let g = groups(list.copy(), String(), Show.All, Kinds.Both)
+    assert(g[0].0 == "2026-08" and g[1].0 == "2026-06" and g[2].0 == "2025-12" and g[g.len() - 1].0 == "")
+    let only = groups(list.copy(), String(), Show.Overridden, Kinds.Both)
+    assert(only.len() == 1 and only[0].1 == [2usize])
+    // Discord started with the quiet override: in effect, no restart.
+    assert(pending(list.copy(), []) == (1usize, 0usize))
+    let changed: List<String> = [String("2026-06-quiet"), String("2025-12_voice_channel_hoisting")]
+    assert(pending(list, changed) == (1usize, 2usize))
+    assert(strip_text(1, 0) == "1 override")
+    assert(strip_text(3, 2) == "3 overrides, 2 apply after a restart")
+    assert(strip_text(0, 1) == "1 change applies after a restart")
+    assert(strip_text(0, 0) == "")
+}
+
+@test
+fn speaks_json_on_the_bus() ! String {
+    let list = sample()
+    let all = parse(try list_json(list.copy(), String()))!
+    assert(all.len() == 7)
+    let first = all.at(0) ?? Json.Null
+    assert((first.get("id") ?? Json.Null).as_str() == some(String("2026-08-video-guard")))
+    assert((first.get("override") ?? Json.Bool(true)).is_null())
+    assert((first.get("applies") ?? Json.Null).as_str() == some(String("restart")))
+    let over = parse(try list_json(list.copy(), String(#"{"show":"overridden"}"#)))!
+    assert(over.len() == 1)
+    let unnamed = parse(try list_json(list.copy(), String(#"{"query":"3013881204"}"#)))!
+    assert(((unnamed.at(0) ?? Json.Null).get("id") ?? Json.Bool(true)).is_null())
+    if let ok(_) = list_json(list.copy(), String(#"{"show":"maybe"}"#)) {
+        fail "took a show that isn't one"
+    }
+    let (e, c) = try read_set(list.copy(), String(#"{"id":"2026-08-video-guard","treatment":2}"#))
+    assert(e.id == "2026-08-video-guard" and c == Change.Set(2))
+    let (_, cleared) = try read_set(list.copy(), String(#"{"id":"2026-08-video-guard","treatment":null}"#))
+    assert(cleared == Change.Clear)
+    if let ok(_) = read_set(list.copy(), String(#"{"id":"2026-08-video-guard","treatment":9}"#)) {
+        fail "took a treatment the experiment doesn't have"
+    }
+    if let ok(_) = read_set(list.copy(), String(#"{"id":"3013881204","treatment":1}"#)) {
+        fail "took an experiment Phoenix has no definition for"
+    }
+    if let ok(_) = read_set(list, String(#"{"id":"2026-08-video-guard"}"#)) {
+        fail "took a call without a treatment"
+    }
+    assert(changed_json(String("a"), some(1)) == #"{"id":"a","override":1}"#)
+    assert(changed_json(String("a"), none) == #"{"id":"a","override":null}"#)
+}
+
+@test
+fn describes_rollouts() {
+    let a = parse_assigned(cache())
+    assert(rollout_text(a.server[0].copy()) == "Treatment 1 in 50% of servers; Treatment 2 in 100% of servers 0 to 200 members")
+    assert(percent(25) == "0.2%" and percent(150) == "1.5%")
+}
+
+@test
+fn words_for_people() {
+    assert(title_of(String("2026-09-game-profiles-v3-communities-tab")) == "Game profiles v3 communities tab")
+    assert(title_of(String("2025-12_voice_channel_hoisting")) == "Voice channel hoisting")
+    assert(legacy_is_server(0x10002) and legacy_is_server(0x102) and not legacy_is_server(0x100) and not legacy_is_server(0))
+    assert(legacy_description(String("Display Voice Channel Badge"), [(1, String("Show voice badges"))]) == "Show voice badges")
+    assert(legacy_description(String("Voice in Threads"), [(1, String("On"))]) == "")
+    assert(legacy_description(String("X"), [(1, String("a")), (2, String("b"))]) == "")
+    // 1497272116444135424 is an id made on 24 April 2026.
+    assert(snowflake_month(1497272116444135424) == "April 2026")
+    assert(snowflake_month(0) == "January 2015")
+}

@@ -1,0 +1,34 @@
+module tests.win.run_with_cinder
+
+// Starts any program paused with cinder.dll loaded into it, as `cinder
+// launch` starts Phoenix, and waits for it. For checking cinder.dll in
+// programs built differently from the fake Discord.exe, such as cmd.exe
+// with Control Flow Guard.
+//
+//   run_with_cinder DLL EXE [ARGS...]
+
+import platform.win32.{Kernel32, folder_of}
+import std.env.{args}
+import std.fs
+
+fn main() ! Error {
+    let argv = args()
+    if argv.len() < 2 {
+        fail "usage: run_with_cinder DLL EXE [ARGS...]"
+    }
+    let k = try Kernel32.open()
+    let dll = try fs.absolute(argv[0])
+    let dir = folder_of(argv[1]) ?? String(".")
+    let child = try k.start_paused(argv[1], argv[2..], dir)
+    if let err(reason) = k.inject(child.process, dll) {
+        k.abandon(child)
+        fail "{reason}"
+    }
+    _ = unsafe { (k.resume_thread)(child.thread) }
+    let waited = unsafe { (k.wait)(child.process, 60000) }
+    k.close(child.thread)
+    k.close(child.process)
+    if waited != 0 {
+        fail "{argv[1]} didn't end"
+    }
+}

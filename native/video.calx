@@ -1,0 +1,550 @@
+module native.video
+
+// Video: screen share, camera, codecs and hardware encode and decode.
+//
+// Two sources feed the video points:
+// - The engine hooks (native/video_locate.calx) see each call Phoenix makes
+//   into its media engine, which `engine_call` turns into `video.engine`.
+// - Phoenix writes what its media engine decides (encoder and decoder
+//   order, which decoder a stream got, per-stream stats every 5 s, decode
+//   failures) to its own JSON log. A watcher thread reads the lines as they
+//   are written and turns them into `video.chains`, `video.stream`,
+//   `video.stats` and `video.decode_error`. That needs no knowledge of the
+//   engine's Rust types, so it survives Discord updates that move them.
+//
+// `video.codecs` is a filter on the codecs Phoenix advertises when it
+// joins a call (native/video_codecs.calx), through a hook on the voice
+// gateway send that's in only while a plugin subscribes
+// (native/video_send.calx).
+//
+// Every function here returns quickly and never panics: it runs in
+// Phoenix's constructor, its hooks and its engine threads.
+
+import native.bus
+import native.bus.{Call, Reply}
+import native.video_send.{prepare_send, start_send}
+import std.env.{variable}
+import std.toml.{Toml}
+import std.fs.{append_text, exists, metadata, read_part, read_text}
+import std.json.{Json, parse}
+import std.thread.{Task, sleep, stopping}
+
+/// The points video offers, each with the permission subscribing needs.
+pub fn points() -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    out.push((String("video.engine"), String("video.engine")))
+    out.push((String("video.chains"), String("video.stats")))
+    out.push((String("video.stream"), String("video.stats")))
+    out.push((String("video.stats"), String("video.stats")))
+    out.push((String("video.decode_error"), String("video.stats")))
+    out.push((String("video.codecs"), String("video.codecs")))
+    // The views area replaces the screen share picker while a plugin
+    // subscribes (native/views.calx); video offers the point.
+    out.push((String("video.picker"), String("video.picker")))
+    return out
+}
+
+/// Reads the hooks video installs itself from the plan. Called once from
+/// Cinder's start-up, after the plan's hooks are in and before
+/// `start_video`.
+pub fn prepare_video(plan: Toml, base: u64, log: String) {
+    prepare_send(plan, base, log)
+}
+
+/// How often the watcher reads new log lines.
+const WATCH_NS: u64 = 1000000000
+/// The most log text read in one go, and what `video.probe` looks back over.
+const READ_MAX: u64 = 4 * 1024 * 1024
+
+/// Offers video's points and capabilities and starts the log watcher.
+/// Called once from Cinder's start-up, before Phoenix's main.
+pub fn start_video() {
+    for p in points() {
+        _ = bus.offer(p.0.copy(), p.1.copy())
+    }
+    _ = bus.provide("video.probe", "video.stats", probe)
+    start_send()
+    let path = log_path()
+    let from = match metadata(path.copy()) {
+        ok(m) => m.size,
+        err(_) => 0,
+    }
+    _ = unsafe { Thread.spawn(Watcher { path: path, offset: from, trace: trace_log() }) }
+}
+
+/// A video engine hook saw its `n`th call. `hook` is the hook's name,
+/// `video.<method>`.
+pub fn engine_call(hook: String, n: u64) {
+    let wanted = bus.wants("video.engine")
+    // Tracing writes only the first calls, so a busy method can't fill the log.
+    let trace = if n <= 3 { trace_log() } else { none }
+    if not wanted and trace == none {
+        return
+    }
+    let method = if hook.starts_with("video.") { hook[6..hook.len()] } else { hook.copy() }
+    let payload = "\{\"method\":{Json.Str(method)},\"calls\":{n}\}"
+    if let t = trace {
+        trace_line(t, "video.engine", payload.copy())
+    }
+    if wanted {
+        bus.emit("video.engine", payload)
+    }
+}
+
+/// With CINDER_VIDEO_TRACE=1, video's events also go to Cinder's log
+/// (CINDER_LOG), so they can be checked with no plugin subscribed.
+fn trace_log() -> String? {
+    if (variable("CINDER_VIDEO_TRACE") ?? String()) != "1" {
+        return none
+    }
+    return variable("CINDER_LOG")
+}
+
+fn trace_line(path: String, point: String, payload: String) {
+    if let err(_) = append_text(path, "video event {point} {payload}\n") {
+        return
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Where Phoenix keeps its data and log.
+
+/// Phoenix's data folder: LIBDISCORD_DATA_DIR when set, else the default
+/// for this system.
+pub fn phoenix_data_dir() -> String {
+    if let d = variable("LIBDISCORD_DATA_DIR") {
+        if not d.is_empty() {
+            return d
+        }
+    }
+    // Windows (unverified: only Linux is tested).
+    if let a = variable("APPDATA") {
+        if not a.is_empty() {
+            return "{a}/discord/phoenix"
+        }
+    }
+    let home = variable("HOME") ?? String()
+    // macOS (unverified).
+    let mac = "{home}/Library/Application Support/discord/phoenix"
+    if exists(mac.copy()) {
+        return mac
+    }
+    let xdg = variable("XDG_CONFIG_HOME") ?? String()
+    if xdg.starts_with("/") {
+        return "{xdg}/discord/phoenix"
+    }
+    return "{home}/.config/discord/phoenix"
+}
+
+fn log_path() -> String {
+    return "{phoenix_data_dir()}/logs/discord-desktop.log"
+}
+
+// ---------------------------------------------------------------------------
+// The log watcher.
+
+struct Watcher {
+    path: String
+    offset: u64
+    trace: String?
+}
+
+impl Task for Watcher {
+    fn run(own self) {
+        var offset = self.offset
+        loop {
+            unsafe {
+                sleep(WATCH_NS)
+                if stopping() {
+                    return
+                }
+            }
+            if not any_wanted() and self.trace == none {
+                // Nobody listens: skip what was written meanwhile.
+                offset = match metadata(self.path.copy()) {
+                    ok(m) => m.size,
+                    err(_) => 0,
+                }
+                continue
+            }
+            let size = match metadata(self.path.copy()) {
+                ok(m) => m.size,
+                err(_) => continue,
+            }
+            if size < offset {
+                // The log was rotated.
+                offset = 0
+            }
+            if size == offset {
+                continue
+            }
+            let n = if size - offset > READ_MAX { READ_MAX } else { size - offset }
+            let bytes = match read_part(self.path.copy(), offset, usize.wrap(n)) {
+                ok(b) => b,
+                err(_) => continue,
+            }
+            // Only whole lines; the rest is read next time.
+            var end = bytes.len()
+            while end > 0 and bytes[end - 1] != 10 {
+                end -= 1
+            }
+            if end == 0 {
+                if n == READ_MAX {
+                    offset += n
+                }
+                continue
+            }
+            offset += u64(end)
+            let text = String.from_utf8(bytes[0..end]) ?? String()
+            for line in text.lines() {
+                for e in log_events(line) {
+                    if let t = self.trace {
+                        trace_line(t.copy(), e.0.copy(), e.1.copy())
+                    }
+                    if bus.wants(e.0.copy()) {
+                        bus.emit(e.0.copy(), e.1.copy())
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn any_wanted() -> bool {
+    return bus.wants("video.chains") or bus.wants("video.stream") or bus.wants("video.stats") or bus.wants("video.decode_error")
+}
+
+// ---------------------------------------------------------------------------
+// Turning Phoenix's log lines into events. Pure, so it's tested below.
+
+/// The events one line of Phoenix's log gives, as (point, JSON). User ids
+/// are left out of every payload.
+pub fn log_events(line: String) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    // Cheap checks first: most lines are about something else.
+    if not (line.contains("video") or line.contains("golive_diag") or line.contains("decode")) {
+        return out
+    }
+    let j = match parse(line) {
+        ok(v) => v,
+        err(_) => return out,
+    }
+    let target = str_of(j.get("target"))
+    let message = str_of(j.get("message"))
+    let fields = j.get("fields") ?? Json.Null
+    if target == "golive_diag" and message.starts_with("view-diag:") {
+        let stats = key_values(message[10..message.len()])
+        let errors = (stats.get("decode_errors") ?? Json.Null).as_u64() ?? 0
+        out.push((String("video.stats"), "{stats}"))
+        if errors > 0 {
+            var m = LinkedMap<String, Json>()
+            m.insert("kind", Json.Str("decode_errors"))
+            m.insert("stream", stats.get("stream") ?? Json.Null)
+            m.insert("codec", stats.get("codec") ?? Json.Null)
+            m.insert("decoder", stats.get("decoder") ?? Json.Null)
+            m.insert("count", Json.Int(i64.wrap(errors)))
+            out.push((String("video.decode_error"), "{Json.Object(m)}"))
+        }
+        return out
+    }
+    if message == "video receive: stream opened (first packet for this stream)" {
+        out.push((String("video.stream"), event_with("opened", fields)))
+    } else if message == "video receive: first decoded frame" {
+        out.push((String("video.stream"), event_with("first_frame", fields)))
+    } else if message.starts_with("video decoder: ") {
+        var m = LinkedMap<String, Json>()
+        m.insert("event", Json.Str("decoder"))
+        m.insert("decoder", Json.Str(message[15..message.len()]))
+        if let s = fields.get("ssrc") {
+            m.insert("ssrc", s)
+        }
+        out.push((String("video.stream"), "{Json.Object(m)}"))
+    } else if message == "encoder chain" {
+        var m = LinkedMap<String, Json>()
+        m.insert("codec", fields.get("codec") ?? Json.Null)
+        let chain = match parse(str_of(fields.get("chain"))) {
+            ok(v) => v,
+            err(_) => Json.Array([]),
+        }
+        m.insert("encoders", chain)
+        out.push((String("video.chains"), "{Json.Object(m)}"))
+    } else if message == "video decoders" {
+        var m = LinkedMap<String, Json>()
+        m.insert("decoders", decoder_table(str_of(fields.get("decoders"))))
+        out.push((String("video.chains"), "{Json.Object(m)}"))
+    } else if message.contains("fell back to software") or message.contains("moved to software") {
+        out.push((String("video.decode_error"), error_with("software_fallback", message, fields)))
+    } else if message.starts_with("No working video decoder") or message.starts_with("video: no allowed decoder") {
+        let kind = if target.starts_with("discord_desktop_video") { "player_no_decoder" } else { "no_decoder" }
+        out.push((String("video.decode_error"), error_with(kind, message, fields)))
+    } else if message.starts_with("hardware decode of one stream failed") {
+        out.push((String("video.decode_error"), error_with("hardware_failed", message, fields)))
+    }
+    return out
+}
+
+fn str_of(v: Json?) -> String {
+    let j = v else return String()
+    return j.as_str() ?? String()
+}
+
+/// `{"event": what, ...fields}` without user ids.
+fn event_with(what: str, fields: Json) -> String {
+    var m = LinkedMap<String, Json>()
+    m.insert("event", Json.Str(String(what)))
+    copy_fields(mut m, fields)
+    return "{Json.Object(m)}"
+}
+
+fn error_with(kind: str, message: String, fields: Json) -> String {
+    var m = LinkedMap<String, Json>()
+    m.insert("kind", Json.Str(String(kind)))
+    m.insert("message", Json.Str(message.copy()))
+    copy_fields(mut m, fields)
+    return "{Json.Object(m)}"
+}
+
+fn copy_fields(m: mut LinkedMap<String, Json>, fields: Json) {
+    for k in fields.keys() {
+        if k != "user" {
+            m.insert(k.copy(), fields.get(k.copy()) ?? Json.Null)
+        }
+    }
+}
+
+/// `a=1 b=x c=2.5` as an object, numbers as numbers and `-` as null,
+/// without `user`.
+pub fn key_values(text: String) -> Json {
+    var m = LinkedMap<String, Json>()
+    for word in text.split(" ") {
+        let eq = word.find("=") else continue
+        let key = word[0..eq]
+        let value = word[eq + 1..word.len()]
+        if key.is_empty() or key == "user" {
+            continue
+        }
+        m.insert(key, scalar(value))
+    }
+    return Json.Object(m)
+}
+
+fn scalar(text: String) -> Json {
+    if text == "-" {
+        return Json.Null
+    }
+    if text == "true" {
+        return Json.Bool(true)
+    }
+    if text == "false" {
+        return Json.Bool(false)
+    }
+    if let i = i64.parse(text.copy()) {
+        return Json.Int(i)
+    }
+    if let f = f64.parse(text.copy()) {
+        return Json.Float(f)
+    }
+    return Json.Str(text.copy())
+}
+
+/// `AV1=hw:VulkanVideo sw:Dav1d H265=hw:VulkanVideo sw:-` as
+/// `{"AV1": {"hw": "VulkanVideo", "sw": "Dav1d"}, "H265": {"hw": "VulkanVideo", "sw": null}}`.
+pub fn decoder_table(text: String) -> Json {
+    var out = LinkedMap<String, Json>()
+    var codec = String()
+    var entry = LinkedMap<String, Json>()
+    for word in text.split(" ") {
+        if let eq = word.find("=") {
+            if not codec.is_empty() {
+                out.insert(codec.copy(), Json.Object(entry))
+                entry = LinkedMap<String, Json>()
+            }
+            codec = word[0..eq]
+            add_backend(mut entry, word[eq + 1..word.len()])
+        } else {
+            add_backend(mut entry, word)
+        }
+    }
+    if not codec.is_empty() {
+        out.insert(codec, Json.Object(entry))
+    }
+    return Json.Object(out)
+}
+
+fn add_backend(entry: mut LinkedMap<String, Json>, part: String) {
+    let colon = part.find(":") else return
+    let kind = part[0..colon]
+    let name = part[colon + 1..part.len()]
+    entry.insert(kind, if name == "-" or name.is_empty() { Json.Null } else { Json.Str(name) })
+}
+
+// ---------------------------------------------------------------------------
+// `video.probe`: what this machine can encode and decode, and the order
+// the engine uses, from Phoenix's capability cache and its latest log lines.
+
+fn probe(c: Call) -> Reply {
+    _ = c
+    let dir = phoenix_data_dir()
+    let caps = match read_text("{dir}/hw-caps-v1.json") {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+    var tail = String()
+    let path = log_path()
+    if let ok(m) = metadata(path.copy()) {
+        let from = if m.size > READ_MAX { m.size - READ_MAX } else { 0 }
+        if let ok(b) = read_part(path.copy(), from, usize.wrap(m.size - from)) {
+            tail = String.from_utf8(b) ?? String()
+        }
+    }
+    return Reply.Done(hardware_report(caps, tail))
+}
+
+/// The `video.probe` answer from the capability cache's text and the
+/// log's last lines.
+pub fn hardware_report(caps_text: String, log_tail: String) -> String {
+    var out = LinkedMap<String, Json>()
+    var probed: List<Json> = []
+    var found: List<Json> = []
+    if let ok(caps) = parse(caps_text) {
+        if let answers = caps.get("answers") {
+            var i: usize = 0
+            while i < answers.len() {
+                let a = answers.at(i) ?? Json.Null
+                let cap = a.get("capability") ?? Json.Null
+                var m = LinkedMap<String, Json>()
+                m.insert("direction", cap.get("direction") ?? Json.Null)
+                m.insert("codec", cap.get("codec") ?? Json.Null)
+                m.insert("via", cap.get("via") ?? Json.Null)
+                m.insert("hardware", a.get("hardware") ?? Json.Null)
+                probed.push(Json.Object(m))
+                i += 1
+            }
+        }
+        if let f = caps.pointer("/encoders/found") {
+            var i: usize = 0
+            while i < f.len() {
+                let pair = f.at(i) ?? Json.Null
+                var m = LinkedMap<String, Json>()
+                m.insert("backend", pair.at(0) ?? Json.Null)
+                m.insert("codec", pair.at(1) ?? Json.Null)
+                found.push(Json.Object(m))
+                i += 1
+            }
+        }
+    }
+    out.insert("probed", Json.Array(probed))
+    out.insert("encoders_found", Json.Array(found))
+    var chains = LinkedMap<String, Json>()
+    var decoders = Json.Null
+    for line in log_tail.lines() {
+        for e in log_events(line) {
+            if e.0 != "video.chains" {
+                continue
+            }
+            let v = match parse(e.1.copy()) {
+                ok(x) => x,
+                err(_) => continue,
+            }
+            if let d = v.get("decoders") {
+                decoders = d
+            } else if let codec = v.get("codec") {
+                chains.insert(codec.as_str() ?? String(), v.get("encoders") ?? Json.Null)
+            }
+        }
+    }
+    out.insert("encoder_order", Json.Object(chains))
+    out.insert("decoders", decoders)
+    return "{Json.Object(out)}"
+}
+
+// ---------------------------------------------------------------------------
+
+@test
+fn reads_stream_stats_without_user() {
+    let line = #"{"v":1,"level":"INFO","target":"golive_diag","message":"view-diag: conn=2 kind=stream user=18B:ab ssrc=8928 stream=1-8928 codec=AV1 decoder=nvdec hw=true size=2560x1440 decode_fps=59.0 decode_errors=0 rtt_ms=-"}"#
+    let ev = log_events(line)
+    assert(ev.len() == 1)
+    assert(ev[0].0 == "video.stats")
+    let j = parse(ev[0].1.copy())!
+    assert(j.get("user") == none)
+    assert(j.get("codec") == some(Json.Str("AV1")))
+    assert(j.get("hw") == some(Json.Bool(true)))
+    assert(j.get("ssrc") == some(Json.Int(8928)))
+    assert(j.get("decode_fps") == some(Json.Float(59.0)))
+    assert(j.get("rtt_ms") == some(Json.Null))
+}
+
+@test
+fn decode_errors_in_stats_are_an_error_event() {
+    let line = #"{"target":"golive_diag","message":"view-diag: conn=2 kind=stream stream=1-5 codec=H264 decoder=openh264 hw=false decode_errors=3"}"#
+    let ev = log_events(line)
+    assert(ev.len() == 2)
+    assert(ev[1].0 == "video.decode_error")
+    let j = parse(ev[1].1.copy())!
+    assert(j.get("kind") == some(Json.Str("decode_errors")))
+    assert(j.get("count") == some(Json.Int(3)))
+    assert(j.get("decoder") == some(Json.Str("openh264")))
+}
+
+@test
+fn reads_stream_open_and_decoder() {
+    let open = #"{"target":"media_engine::video::recv","message":"video receive: stream opened (first packet for this stream)","fields":{"user":"1","ssrc":19009,"codec":"H264","payload_type":105}}"#
+    let ev = log_events(open)
+    assert(ev.len() == 1 and ev[0].0 == "video.stream")
+    let j = parse(ev[0].1.copy())!
+    assert(j.get("event") == some(Json.Str("opened")))
+    assert(j.get("user") == none)
+    assert(j.get("codec") == some(Json.Str("H264")))
+    let dec = #"{"target":"media::video","message":"video decoder: nvdec h264 (zero-copy)","fields":{"ssrc":19009}}"#
+    let d = parse(log_events(dec)[0].1.copy())!
+    assert(d.get("decoder") == some(Json.Str("nvdec h264 (zero-copy)")))
+}
+
+@test
+fn reads_encoder_and_decoder_chains() {
+    let enc = #"{"target":"media::video","message":"encoder chain","fields":{"codec":"H264","chain":"[\"nvidia-vulkan\", \"nvidia-cuda\", \"vulkan-video\"]"}}"#
+    let e = parse(log_events(enc)[0].1.copy())!
+    assert(e.get("codec") == some(Json.Str("H264")))
+    assert((e.get("encoders") ?? Json.Null).len() == 3)
+    let dec = #"{"target":"media::pinned","message":"video decoders","fields":{"decoders":"AV1=hw:VulkanVideo sw:Dav1d H265=hw:VulkanVideo sw:- VP8=hw:- sw:LibvpxVp8"}}"#
+    let d = parse(log_events(dec)[0].1.copy())!
+    assert(d.pointer("/decoders/AV1/sw") == some(Json.Str("Dav1d")))
+    assert(d.pointer("/decoders/H265/sw") == some(Json.Null))
+    assert(d.pointer("/decoders/VP8/hw") == some(Json.Null))
+}
+
+@test
+fn reads_decode_failures() {
+    let hw = #"{"target":"media::hw_caps","message":"hardware decode of one stream failed: the capability stays up","fields":{"why":"no picture within 2s"}}"#
+    let e = parse(log_events(hw)[0].1.copy())!
+    assert(e.get("kind") == some(Json.Str("hardware_failed")))
+    assert(e.get("why") == some(Json.Str("no picture within 2s")))
+    let player = #"{"target":"discord_desktop_video::linux","message":"video: no allowed decoder (hardware or software fallback) for a video stream's codec","fields":{"caps":"video/x-h264"}}"#
+    let p = parse(log_events(player)[0].1.copy())!
+    assert(p.get("kind") == some(Json.Str("player_no_decoder")))
+}
+
+@test
+fn ignores_other_lines() {
+    assert(log_events(#"{"target":"gateway","message":"heartbeat"}"#).is_empty())
+    assert(log_events("not json about video").is_empty())
+}
+
+@test
+fn hardware_report_reads_cache_and_chains() {
+    let caps = #"{"schema":4,"answers":[{"adapter":null,"capability":{"direction":"decode","codec":"hevc","via":"vulkan","profile":"main"},"hardware":false}],"encoders":{"found":[["nvidia-cuda","H264"]]}}"#
+    let tail = #"{"target":"media::video","message":"encoder chain","fields":{"codec":"H264","chain":"[\"nvidia-cuda\"]"}}"#
+    let j = parse(hardware_report(caps, tail))!
+    assert(j.pointer("/probed/0/codec") == some(Json.Str("hevc")))
+    assert(j.pointer("/probed/0/hardware") == some(Json.Bool(false)))
+    assert(j.pointer("/encoders_found/0/backend") == some(Json.Str("nvidia-cuda")))
+    assert(j.pointer("/encoder_order/H264/0") == some(Json.Str("nvidia-cuda")))
+}
+
+@test
+fn offers_its_points() {
+    for p in points() {
+        assert(bus.valid_name(p.0.copy()) and bus.valid_name(p.1.copy()))
+    }
+}

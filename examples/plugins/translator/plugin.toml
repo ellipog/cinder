@@ -1,0 +1,155 @@
+name = "translator"
+title = "Translator"
+version = "1.0.0"
+authors = ["Cinder"]
+description = "Translates messages from their menu, and what you send, with Google Translate, DeepL or LibreTranslate."
+abi = 3
+permissions = ["network.fetch", "messages.read", "messages.change", "ui.mount", "ui.toast"]
+points = ["messages.outgoing", "menu.message", "ui.message_accessory", "ui.composer_button"]
+hosts = ["translate.googleapis.com", "api-free.deepl.com", "api.deepl.com", "libretranslate.com", "localhost", "127.0.0.1"]
+
+[[settings]]
+type = "section"
+label = "Reading"
+
+[[settings]]
+key = "receive_language"
+type = "select"
+label = "Translate messages into"
+default = "en"
+options = [
+    { value = "ar", label = "Arabic" },
+    { value = "bg", label = "Bulgarian" },
+    { value = "ca", label = "Catalan" },
+    { value = "zh-CN", label = "Chinese (Simplified)" },
+    { value = "zh-TW", label = "Chinese (Traditional)" },
+    { value = "hr", label = "Croatian" },
+    { value = "cs", label = "Czech" },
+    { value = "da", label = "Danish" },
+    { value = "nl", label = "Dutch" },
+    { value = "en", label = "English" },
+    { value = "et", label = "Estonian" },
+    { value = "fi", label = "Finnish" },
+    { value = "fr", label = "French" },
+    { value = "de", label = "German" },
+    { value = "el", label = "Greek" },
+    { value = "he", label = "Hebrew" },
+    { value = "hi", label = "Hindi" },
+    { value = "hu", label = "Hungarian" },
+    { value = "is", label = "Icelandic" },
+    { value = "id", label = "Indonesian" },
+    { value = "it", label = "Italian" },
+    { value = "ja", label = "Japanese" },
+    { value = "ko", label = "Korean" },
+    { value = "lv", label = "Latvian" },
+    { value = "lt", label = "Lithuanian" },
+    { value = "nb", label = "Norwegian" },
+    { value = "fa", label = "Persian" },
+    { value = "pl", label = "Polish" },
+    { value = "pt", label = "Portuguese" },
+    { value = "ro", label = "Romanian" },
+    { value = "ru", label = "Russian" },
+    { value = "sr", label = "Serbian" },
+    { value = "sk", label = "Slovak" },
+    { value = "sl", label = "Slovenian" },
+    { value = "es", label = "Spanish" },
+    { value = "sv", label = "Swedish" },
+    { value = "th", label = "Thai" },
+    { value = "tr", label = "Turkish" },
+    { value = "uk", label = "Ukrainian" },
+    { value = "vi", label = "Vietnamese" },
+]
+
+[[settings]]
+type = "section"
+label = "Sending"
+
+[[settings]]
+key = "send_all"
+type = "switch"
+label = "Translate what I send"
+default = false
+
+[[settings]]
+key = "send_language"
+type = "select"
+label = "Send in"
+default = "en"
+options = [
+    { value = "ar", label = "Arabic" },
+    { value = "bg", label = "Bulgarian" },
+    { value = "ca", label = "Catalan" },
+    { value = "zh-CN", label = "Chinese (Simplified)" },
+    { value = "zh-TW", label = "Chinese (Traditional)" },
+    { value = "hr", label = "Croatian" },
+    { value = "cs", label = "Czech" },
+    { value = "da", label = "Danish" },
+    { value = "nl", label = "Dutch" },
+    { value = "en", label = "English" },
+    { value = "et", label = "Estonian" },
+    { value = "fi", label = "Finnish" },
+    { value = "fr", label = "French" },
+    { value = "de", label = "German" },
+    { value = "el", label = "Greek" },
+    { value = "he", label = "Hebrew" },
+    { value = "hi", label = "Hindi" },
+    { value = "hu", label = "Hungarian" },
+    { value = "is", label = "Icelandic" },
+    { value = "id", label = "Indonesian" },
+    { value = "it", label = "Italian" },
+    { value = "ja", label = "Japanese" },
+    { value = "ko", label = "Korean" },
+    { value = "lv", label = "Latvian" },
+    { value = "lt", label = "Lithuanian" },
+    { value = "nb", label = "Norwegian" },
+    { value = "fa", label = "Persian" },
+    { value = "pl", label = "Polish" },
+    { value = "pt", label = "Portuguese" },
+    { value = "ro", label = "Romanian" },
+    { value = "ru", label = "Russian" },
+    { value = "sr", label = "Serbian" },
+    { value = "sk", label = "Slovak" },
+    { value = "sl", label = "Slovenian" },
+    { value = "es", label = "Spanish" },
+    { value = "sv", label = "Swedish" },
+    { value = "th", label = "Thai" },
+    { value = "tr", label = "Turkish" },
+    { value = "uk", label = "Ukrainian" },
+    { value = "vi", label = "Vietnamese" },
+]
+
+[[settings]]
+type = "section"
+label = "Service"
+
+[[settings]]
+key = "service"
+type = "select"
+label = "Translate with"
+default = "google"
+options = [
+    { value = "google", label = "Google Translate" },
+    { value = "deepl", label = "DeepL" },
+    { value = "libre", label = "LibreTranslate" },
+]
+
+[[settings]]
+key = "deepl_key"
+type = "text"
+label = "DeepL key"
+max_length = 200
+
+[[settings]]
+key = "libre_url"
+type = "text"
+label = "LibreTranslate server"
+description = "libretranslate.com, or a server on this computer"
+default = "https://libretranslate.com"
+placeholder = "https://libretranslate.com"
+max_length = 200
+
+[[settings]]
+key = "libre_key"
+type = "text"
+label = "LibreTranslate key"
+max_length = 200

@@ -1,0 +1,113 @@
+import std.env.{user_id}
+import std.fs
+import std.fs.{is_file, read_text}
+import std.process.{Command, Process, attach}
+import std.regex.{Regex}
+import std.thread.{sleep}
+import std.toml.{parse}
+
+pub fn active_client(home: String) -> Process? ! Error {
+    let uid = user_id() else fail "Cannot check whether Phoenix is running."
+    let result = try Command.new("pgrep").args(["-u", "{uid}", "-x", "discord-phoenix"]).output()
+    if result.status.code == some(1) {
+        return none
+    }
+    if not result.status.success() or result.text().trim().is_empty() {
+        fail "Cannot check whether Phoenix is running."
+    }
+    var active: Process? = none
+    for line in result.text().lines() {
+        let pid = u32.parse(line) else fail "Invalid Phoenix process ID."
+        let client = attach(pid) else continue
+        let link = try fs.read_link("/proc/{pid}/exe") else continue
+        let managed = "{home}/.local/opt/discord-phoenix/bin/discord-phoenix"
+        let root = "{home}/.config/discord"
+        if link.target != managed {
+            // Not `try` inside the string: calx frees a block it never allocated when it fails there.
+            let version = try installed(root)
+            if link.target != "{root}/phoenix-{version}/bin/discord-phoenix" {
+                fail "A different Phoenix build is open. Quit it from the tray, then retry."
+            }
+        }
+        if active != none {
+            fail "More than one Phoenix client is running. Quit them from the tray, then retry."
+        }
+        active = some(client)
+    }
+    return active
+}
+
+pub fn close_client(home: String, client: Process) ! Error {
+    // Recheck both the executable and the process start time after the prompt.
+    if not client.running() {
+        return
+    }
+    let current = try active_client(home) else return
+    if current.id() != client.id() or current.started() != client.started() {
+        fail "Phoenix restarted. Try again to close the new instance."
+    }
+    try client.signal(15)
+    for i in 0..110 {
+        if not client.running() {
+            return
+        }
+        unsafe { sleep(if i < 10 { 10000000 } else { 100000000 }) }
+    }
+    fail "Phoenix is still running. Quit it from the tray, then retry."
+}
+
+pub fn selected_version(text: String) -> String? {
+    let state = match parse(text) {
+        ok(value) => value,
+        err(_) => return none,
+    }
+    let next = state.get("next") else return none
+    let version = next.as_str() else return none
+    var pattern = match Regex.new(#"[0-9]+\.[0-9]+\.[0-9]+"#) {
+        ok(value) => value,
+        err(_) => return none,
+    }
+    if pattern.full_match(version) == none {
+        return none
+    }
+    return some(version.copy())
+}
+
+pub fn installed(root: String) -> String ! Error {
+    let text = try read_text("{root}/install-state/phoenix.toml")
+    let version = selected_version(text ?? String()) else fail "Invalid Phoenix install state."
+    let dir = "{root}/phoenix-{version}"
+    if not is_file("{dir}/Discord") or not is_file("{dir}/bin/discord-phoenix") {
+        fail "Phoenix {version}: missing launcher or client."
+    }
+    return version
+}
+
+/// Whether the Phoenix process `pid` has Cinder loaded.
+pub fn has_cinder(pid: u32) -> bool {
+    let maps = match read_text("/proc/{pid}/maps") {
+        ok(t) => t ?? String(),
+        err(_) => return false,
+    }
+    return maps.contains("/libcinder.so\n")
+}
+
+@test
+fn reads_next_not_previous() {
+    let state = "previous = '2.0.101321'\nnext = '2.0.101652'\n"
+    assert(selected_version(state) == some(String("2.0.101652")))
+}
+
+@test
+fn rejects_invalid_state() {
+    for text in ["", "next = ", "next = 123", "next = '1.2.3'\nnext = '4.5.6'"] {
+        assert(selected_version(text) == none)
+    }
+}
+
+@test
+fn rejects_non_version_paths() {
+    for version in ["../2.0.1", "2.0.1/other", "2.0", "2x0x1", "2.0.1-beta"] {
+        assert(selected_version("next = '{version}'") == none)
+    }
+}

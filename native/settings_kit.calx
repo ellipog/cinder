@@ -1,0 +1,564 @@
+module native.settings_kit
+
+// What Cinder's settings pages are built from, out of Discord's own GPUI and
+// Mana pieces: boxes styled the way GPUI's style setters style them, Mana
+// text, buttons and switches, images from Cinder's assets, and boxes that
+// take clicks. Each piece ends as an `AnyElement` that its parent takes.
+import native.discord.{Element, Gpui, Scratch, Text, call2, call3, call4, element_name, poke_u8, shared_string}
+import native.hook.{peek, poke, write_bytes}
+import native.settings.{Settings}
+
+/// A colour as GPUI keeps it: hue, saturation, lightness and alpha, each 0 to 1.
+pub struct Hsla {
+    pub h: f32
+    pub s: f32
+    pub l: f32
+    pub a: f32
+}
+
+/// `0xRRGGBB` with alpha `a`.
+pub fn rgb(hex: u32, a: f32) -> Hsla {
+    let r = f32(u8.wrap(hex >> 16)) / 255.0
+    let g = f32(u8.wrap(hex >> 8)) / 255.0
+    let b = f32(u8.wrap(hex)) / 255.0
+    let hi = r.max(g).max(b)
+    let lo = r.min(g).min(b)
+    let l = (hi + lo) / 2.0
+    if hi == lo {
+        return Hsla { h: 0.0, s: 0.0, l: l, a: a }
+    }
+    let d = hi - lo
+    let s = if l > 0.5 { d / (2.0 - hi - lo) } else { d / (hi + lo) }
+    var h: f32 = 0.0
+    if hi == r {
+        h = (g - b) / d
+        if g < b {
+            h += 6.0
+        }
+    } else if hi == g {
+        h = (b - r) / d + 2.0
+    } else {
+        h = (r - g) / d + 4.0
+    }
+    return Hsla { h: h / 6.0, s: s, l: l, a: a }
+}
+
+/// Mana's text styles (`Typography`), by their names in Discord's design system.
+pub const HEADING_SM_SEMIBOLD: u16 = 3
+pub const HEADING_MD_SEMIBOLD: u16 = 5
+pub const HEADING_LG_SEMIBOLD: u16 = 7
+pub const BODY_XS: u16 = 12
+pub const BODY_XS_MEDIUM: u16 = 13
+pub const BODY_XS_SEMIBOLD: u16 = 14
+pub const BODY_SM: u16 = 15
+pub const BODY_SM_MEDIUM: u16 = 16
+pub const BODY_SM_SEMIBOLD: u16 = 17
+pub const BODY_MD: u16 = 18
+pub const BODY_MD_MEDIUM: u16 = 19
+pub const BODY_MD_SEMIBOLD: u16 = 20
+pub const MONO: u16 = 35
+
+/// Mana's text colours.
+pub const TONE_DEFAULT: u32 = 0
+pub const TONE_STRONG: u32 = 1
+pub const TONE_MUTED: u32 = 2
+
+/// Mana's button looks.
+pub const PRIMARY: u8 = 0
+pub const SECONDARY: u8 = 1
+pub const CRITICAL: u8 = 3
+
+/// Mana's button sizes: 24, 32 and 40 pixels tall.
+pub const SMALL: u8 = 0
+pub const MEDIUM: u8 = 1
+pub const LARGE: u8 = 2
+
+/// GPUI's pointing-hand cursor.
+const POINTER: u8 = 5
+
+/// Bytes set aside for each value built: a Div is 0x88, a Text 0x328, a
+/// Button 0x330, a Switch 0x258 and an Img 0x560.
+const DIV: u64 = 0x100
+const PIECE: u64 = 0x600
+const ANY: u64 = 0x20
+/// Where a Text keeps its colour, and where its own style keeps a colour
+/// that overrides it.
+const TEXT_TONE: u64 = 0x2d8
+const TEXT_COLOR: u64 = 0x98
+/// Where a Button keeps its look and its size. Its render picks its height
+/// from the size, 24, 32 or 40 pixels, and Button::new makes it 2.
+const BUTTON_VARIANT: u64 = 0x32c
+const BUTTON_SIZE: u64 = 0x325
+/// Where an Img keeps its style.
+const IMG_STYLE: u64 = 0x410
+
+/// What a control calls when it's used: its payload's state, the number it
+/// gets, and the vtable Discord calls it through.
+pub struct Handler {
+    pub state: u64
+    pub index: u64
+    pub vtable: u64
+}
+
+/// Discord's functions and offsets the pieces need.
+pub struct Kit {
+    pub gpui: Gpui
+    pub st: Settings
+}
+
+/// A GPUI length in pixels, as a style keeps it: tag 0 and the f32 above it.
+fn px(v: f32) -> u64 {
+    return u64(v.to_bits()) << 32
+}
+
+fn poke32(addr: u64, v: u32) {
+    write_bytes(addr, [u8.wrap(v), u8.wrap(v >> 8), u8.wrap(v >> 16), u8.wrap(v >> 24)])
+}
+
+fn poke_hsla(addr: u64, c: Hsla) {
+    poke32(addr, c.h.to_bits())
+    poke32(addr + 4, c.s.to_bits())
+    poke32(addr + 8, c.l.to_bits())
+    poke32(addr + 12, c.a.to_bits())
+}
+
+impl Kit {
+    /// Whether this build has every piece.
+    pub fn ready(self) -> bool {
+        return self.st.text_new != 0 and self.st.img_new != 0 and self.st.img_any != 0 and self.st.div_id != 0 and self.st.clicks != 0 and self.st.child_button != 0 and self.st.child_switch != 0 and self.gpui.style_gap != 0 and self.gpui.style_align_items != 0 and self.gpui.div_children != 0
+    }
+
+    /// A box laid out as a flex column.
+    pub fn col(self) -> Block {
+        return Block.new(self, 1)
+    }
+
+    /// A box laid out as a flex row, its children centred across it.
+    pub fn row(self) -> Block {
+        return Block.new(self, 0).items(4)
+    }
+
+    /// Mana text in typography `variant` and colour `tone`.
+    pub fn text(self, t: Text, variant: u16, tone: u32) -> Element {
+        var mem = Scratch.new(PIECE)
+        var s = Scratch.new(24)
+        shared_string(s.at(), t)
+        let at = mem.at()
+        _ = call4(self.st.text_new, at, u64(variant), s.at(), self.gpui.div_loc)
+        poke32(at + TEXT_TONE, tone)
+        return self.text_any(at)
+    }
+
+    /// Mana text in colour `c`.
+    pub fn text_in(self, t: Text, variant: u16, c: Hsla) -> Element {
+        var mem = Scratch.new(PIECE)
+        var s = Scratch.new(24)
+        shared_string(s.at(), t)
+        let at = mem.at()
+        _ = call4(self.st.text_new, at, u64(variant), s.at(), self.gpui.div_loc)
+        poke32(at + TEXT_COLOR, 1)
+        poke_hsla(at + TEXT_COLOR + 4, c)
+        return self.text_any(at)
+    }
+
+    /// Mana text that shows at most `lines` lines.
+    pub fn text_clamped(self, t: Text, variant: u16, tone: u32, lines: u64) -> Element {
+        var mem = Scratch.new(PIECE)
+        var s = Scratch.new(24)
+        shared_string(s.at(), t)
+        let at = mem.at()
+        _ = call4(self.st.text_new, at, u64(variant), s.at(), self.gpui.div_loc)
+        poke32(at + TEXT_TONE, tone)
+        poke(at + 0x10, 1)
+        poke(at + 0x18, lines)
+        return self.text_any(at)
+    }
+
+    fn text_any(self, at: u64) -> Element {
+        var out = Scratch.new(ANY)
+        _ = call2(self.st.text_any, out.at(), at)
+        return Element.read(out.at())
+    }
+
+    /// Cinder's image at `path` (served by Cinder's asset loader), `w` by `h` pixels.
+    pub fn img(self, path: Text, w: f32, h: f32) -> Element {
+        var mem = Scratch.new(PIECE)
+        let at = mem.at()
+        _ = call4(self.st.img_new, at, path.ptr, path.len, self.gpui.div_loc)
+        let style = peek(at + IMG_STYLE)
+        let size = self.gpui.style_gap + 0x30
+        poke(style + size, px(w))
+        poke(style + size + 8, px(h))
+        // flex_shrink: Some(0.0)
+        poke(style + self.gpui.style_gap - 0xc0, 1)
+        var out = Scratch.new(ANY)
+        _ = call2(self.st.img_any, out.at(), at)
+        return Element.read(out.at())
+    }
+
+    /// A handler's payload, given to Discord, which frees it; 0 when it
+    /// can't be made.
+    fn payload(self, h: Handler) -> u64 {
+        let rc = call2(self.st.alloc, 32, 8)
+        if rc != 0 {
+            poke(rc, 1)
+            poke(rc + 8, 1)
+            poke(rc + 16, h.state)
+            poke(rc + 24, h.index)
+        }
+        return rc
+    }
+
+    /// A Mana button with label `label` and look `variant`, 32 pixels tall,
+    /// or 24 when `small`.
+    pub fn button(self, id: Text, label: Text, variant: u8, small: bool, h: Handler) -> Element {
+        return self.button_sized(id, label, variant, if small { SMALL } else { MEDIUM }, h)
+    }
+
+    /// A Mana button in size `size`: `SMALL` 24 pixels tall, `MEDIUM` 32,
+    /// `LARGE` 40.
+    pub fn button_sized(self, id: Text, label: Text, variant: u8, size: u8, h: Handler) -> Element {
+        var mem = Scratch.new(PIECE)
+        var text = Scratch.new(24)
+        shared_string(text.at(), label)
+        let at = mem.at()
+        _ = call4(self.st.button_new, at, id.ptr, id.len, text.at())
+        let rc = self.payload(h)
+        if rc != 0 {
+            poke(at + self.st.button_click, rc)
+            poke(at + self.st.button_click + 8, h.vtable)
+        }
+        poke_u8(at + BUTTON_VARIANT, variant)
+        poke_u8(at + BUTTON_SIZE, if size > LARGE { LARGE } else { size })
+        return self.wrap(at, self.st.child_button)
+    }
+
+    /// A Mana switch, on or off.
+    pub fn switch(self, id: Text, on: bool, h: Handler) -> Element {
+        var mem = Scratch.new(PIECE)
+        let at = mem.at()
+        _ = call4(self.st.switch_new, at, id.ptr, id.len, if on { 1 } else { 0 })
+        let rc = self.payload(h)
+        if rc != 0 {
+            poke(at + self.st.switch_change, rc)
+            poke(at + self.st.switch_change + 8, h.vtable)
+        }
+        return self.wrap(at, self.st.child_switch)
+    }
+
+    /// The Mana piece at `piece` in a box of its own, by `child`.
+    fn wrap(self, piece: u64, child: u64) -> Element {
+        var a = Scratch.new(DIV)
+        var b = Scratch.new(DIV)
+        var out = Scratch.new(ANY)
+        _ = call2(self.gpui.div_new, a.at(), self.gpui.div_loc)
+        _ = call3(child, b.at(), a.at(), piece)
+        let style = peek(peek(b.at() + self.gpui.interactivity) + self.gpui.style_box)
+        // flex_shrink: Some(0.0), so the piece keeps its size in a row.
+        poke(style + self.gpui.style_gap - 0xc0, 1)
+        _ = call2(self.gpui.div_into_any, out.at(), b.at())
+        return Element.read(out.at())
+    }
+}
+
+/// A GPUI Div being built, in memory of its own until `done`.
+pub struct Block {
+    k: Kit
+    mem: Scratch
+    at: u64
+    spare: u64
+    style: u64
+}
+
+impl Block {
+    /// A flex box: `dir` 0 a row, 1 a column.
+    fn new(k: Kit, dir: u8) -> Block {
+        var mem = Scratch.new(DIV * 2 + 0x40)
+        let at = mem.at()
+        _ = call2(k.gpui.div_new, at, k.gpui.div_loc)
+        let style = peek(peek(at + k.gpui.interactivity) + k.gpui.style_box)
+        let ai = k.gpui.style_align_items
+        // display: Flex, flex_direction
+        poke_u8(style + ai - 2, 1)
+        poke_u8(style + ai - 1, dir)
+        return Block { k: k, mem: mem, at: at, spare: at + DIV, style: style }
+    }
+
+    fn gap_at(self) -> u64 {
+        return self.style + self.k.gpui.style_gap
+    }
+
+    pub fn gap(own self, v: f32) -> Block {
+        poke(self.gap_at(), px(v))
+        poke(self.gap_at() + 8, px(v))
+        return self
+    }
+
+    /// Padding: top, right, bottom, left.
+    pub fn pad4(own self, t: f32, r: f32, b: f32, l: f32) -> Block {
+        let at = self.gap_at() - 0x20
+        poke(at, px(t))
+        poke(at + 8, px(r))
+        poke(at + 16, px(b))
+        poke(at + 24, px(l))
+        return self
+    }
+
+    pub fn pad(own self, v: f32) -> Block {
+        return self.pad4(v, v, v, v)
+    }
+
+    /// Padding: `y` above and below, `x` either side.
+    pub fn pad2(own self, y: f32, x: f32) -> Block {
+        return self.pad4(y, x, y, x)
+    }
+
+    /// Margin: top, right, bottom, left.
+    pub fn margin4(own self, t: f32, r: f32, b: f32, l: f32) -> Block {
+        let at = self.gap_at() + 0x60
+        poke(at, px(t))
+        poke(at + 8, px(r))
+        poke(at + 16, px(b))
+        poke(at + 24, px(l))
+        return self
+    }
+
+    pub fn mt(own self, v: f32) -> Block {
+        poke(self.gap_at() + 0x60, px(v))
+        return self
+    }
+
+    pub fn mb(own self, v: f32) -> Block {
+        poke(self.gap_at() + 0x70, px(v))
+        return self
+    }
+
+    pub fn bg(own self, c: Hsla) -> Block {
+        let at = self.gap_at() - 0x68
+        var i: u64 = 0
+        while i < 0x48 {
+            poke(at + i, 0)
+            i += 8
+        }
+        poke_hsla(at + 8, c)
+        return self
+    }
+
+    /// A border `w` pixels wide on every side, in colour `c`.
+    pub fn border(own self, w: f32, c: Hsla) -> Block {
+        let at = self.gap_at() - 0xa8
+        poke(at, px(w))
+        poke(at + 8, px(w))
+        poke(at + 16, px(w))
+        poke(at + 24, px(w))
+        let color = self.gap_at() + 0x98
+        poke32(color, 1)
+        poke_hsla(color + 4, c)
+        return self
+    }
+
+    /// A border along the top only.
+    pub fn border_top(own self, w: f32, c: Hsla) -> Block {
+        poke(self.gap_at() - 0xa8, px(w))
+        let color = self.gap_at() + 0x98
+        poke32(color, 1)
+        poke_hsla(color + 4, c)
+        return self
+    }
+
+    pub fn radius(own self, v: f32) -> Block {
+        let at = self.gap_at() - 0x88
+        poke(at, px(v))
+        poke(at + 8, px(v))
+        poke(at + 16, px(v))
+        poke(at + 24, px(v))
+        return self
+    }
+
+    pub fn w(own self, v: f32) -> Block {
+        poke(self.gap_at() + 0x30, px(v))
+        return self
+    }
+
+    pub fn h(own self, v: f32) -> Block {
+        poke(self.gap_at() + 0x38, px(v))
+        return self
+    }
+
+    pub fn size(own self, v: f32) -> Block {
+        return self.w(v).h(v)
+    }
+
+    /// The whole width of its parent.
+    pub fn w_full(own self) -> Block {
+        poke(self.gap_at() + 0x30, px(1.0) | 2)
+        return self
+    }
+
+    /// The whole height of its parent.
+    pub fn h_full(own self) -> Block {
+        poke(self.gap_at() + 0x38, px(1.0) | 2)
+        return self
+    }
+
+    /// Narrows below its content: a row's text column needs it, or its
+    /// longest line pushes what's beside it out of the row.
+    pub fn min_w(own self, v: f32) -> Block {
+        poke(self.gap_at() + 0x40, px(v))
+        return self
+    }
+
+    pub fn min_h(own self, v: f32) -> Block {
+        poke(self.gap_at() + 0x48, px(v))
+        return self
+    }
+
+    pub fn max_w(own self, v: f32) -> Block {
+        poke(self.gap_at() + 0x50, px(v))
+        return self
+    }
+
+    /// Takes the room its siblings leave: flex 1 1 0.
+    pub fn grow(own self) -> Block {
+        let g = self.gap_at()
+        poke(g - 0xc8, px(1.0) | 1)
+        poke(g - 0xc0, px(1.0) | 1)
+        poke(g + 0x80, px(0.0))
+        return self
+    }
+
+    /// Keeps its size: flex-shrink 0.
+    pub fn fixed(own self) -> Block {
+        poke(self.gap_at() - 0xc0, 1)
+        return self
+    }
+
+    /// align-items: 2 flex-start, 4 centre, 5 baseline, 6 stretch.
+    pub fn items(own self, v: u8) -> Block {
+        poke_u8(self.style + self.k.gpui.style_align_items, v)
+        return self
+    }
+
+    /// justify-content: 1 end, 4 centre, 6 space-between.
+    pub fn justify(own self, v: u8) -> Block {
+        poke_u8(self.style + self.k.gpui.style_align_items + 3, v)
+        return self
+    }
+
+    /// Clips what doesn't fit.
+    pub fn clip(own self) -> Block {
+        let at = self.style + self.k.gpui.style_align_items - 9
+        poke_u8(at, 2)
+        poke_u8(at + 1, 2)
+        return self
+    }
+
+    pub fn opacity(own self, v: f32) -> Block {
+        poke(self.gap_at() - 0xb8, px(v) | 1)
+        return self
+    }
+
+    /// Placed at `top` and `left` inside its parent, out of the flow.
+    pub fn at_pos(own self, top: f32, left: f32) -> Block {
+        poke_u8(self.style + self.k.gpui.style_align_items - 4, 1)
+        let inset = self.gap_at() + 0x10
+        poke(inset, px(top))
+        poke(inset + 24, px(left))
+        return self
+    }
+
+    /// Drawn `dy` pixels lower (higher when negative) than its place in
+    /// the flow, which doesn't move anything else.
+    pub fn nudge(own self, dy: f32) -> Block {
+        poke(self.gap_at() + 0x10, px(dy))
+        return self
+    }
+
+    /// Placed at `right` and `bottom` inside its parent, out of the flow.
+    pub fn at_corner(own self, right: f32, bottom: f32) -> Block {
+        poke_u8(self.style + self.k.gpui.style_align_items - 4, 1)
+        let inset = self.gap_at() + 0x10
+        poke(inset + 8, px(right))
+        poke(inset + 16, px(bottom))
+        return self
+    }
+
+    /// Covers its parent, out of the flow: placed at every edge.
+    pub fn fill(own self) -> Block {
+        poke_u8(self.style + self.k.gpui.style_align_items - 4, 1)
+        let inset = self.gap_at() + 0x10
+        poke(inset, px(0.0))
+        poke(inset + 8, px(0.0))
+        poke(inset + 16, px(0.0))
+        poke(inset + 24, px(0.0))
+        return self
+    }
+
+    /// Calls `h` when it's clicked, with a pointing hand over it. `id` names
+    /// it among its siblings for the frames to come.
+    pub fn click(own self, id: Text, h: Handler) -> Block {
+        var idm = Scratch.new(0x40)
+        element_name(idm.at(), id)
+        _ = call3(self.k.st.div_id, self.spare, self.at, idm.at())
+        let t = self.at
+        self.at = self.spare
+        self.spare = t
+        let rc = self.k.payload(h)
+        let vec = peek(self.at + self.k.gpui.interactivity) + self.k.st.clicks
+        if rc != 0 and peek(vec + 16) == 0 and peek(vec) == 0 {
+            let buf = call2(self.k.st.alloc, 16, 8)
+            if buf != 0 {
+                poke(buf, rc)
+                poke(buf + 8, h.vtable)
+                poke(vec, 1)
+                poke(vec + 8, buf)
+                poke(vec + 16, 1)
+            }
+        }
+        poke_u8(self.style + self.k.gpui.style_align_items + 4, POINTER)
+        return self
+    }
+
+    /// Scrolls up and down what doesn't fit in it, keeping where it was
+    /// under `id` from one frame to the next. Not with `click`, which names
+    /// it too.
+    pub fn scroll_y(own self, id: Text) -> Block {
+        var idm = Scratch.new(0x40)
+        element_name(idm.at(), id)
+        _ = call3(self.k.st.div_id, self.spare, self.at, idm.at())
+        let t = self.at
+        self.at = self.spare
+        self.spare = t
+        // overflow-y: Scroll.
+        poke_u8(self.style + self.k.gpui.style_align_items - 8, 3)
+        return self
+    }
+
+    /// The plain arrow over it, after `click` gave it a pointing hand.
+    pub fn arrow(own self) -> Block {
+        poke_u8(self.style + self.k.gpui.style_align_items + 4, 0)
+        return self
+    }
+
+    pub fn child(own self, e: Element) -> Block {
+        var tmp = Scratch.new(ANY)
+        e.write(tmp.at())
+        _ = call2(self.k.gpui.push_any, self.at + self.k.gpui.div_children, tmp.at())
+        return self
+    }
+
+    pub fn children(own self, es: List<Element>) -> Block {
+        var tmp = Scratch.new(ANY)
+        for e in es {
+            e.write(tmp.at())
+            _ = call2(self.k.gpui.push_any, self.at + self.k.gpui.div_children, tmp.at())
+        }
+        return self
+    }
+
+    pub fn done(own self) -> Element {
+        var out = Scratch.new(ANY)
+        _ = call2(self.k.gpui.div_into_any, out.at(), self.at)
+        return Element.read(out.at())
+    }
+}

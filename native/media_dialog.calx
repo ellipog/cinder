@@ -1,0 +1,430 @@
+module native.media_dialog
+
+// The desktop's own file dialogs and the Downloads folder. Linux asks the
+// xdg desktop portal's FileChooser over D-Bus, so the dialog is the one the
+// desktop chose (GTK, KDE, Hyprland's). Windows and macOS use their native
+// dialogs through PowerShell and osascript; neither is tested yet. What a
+// dialog shows is passed in environment variables, never in script text,
+// so a file name can't change the script.
+
+import native.media_dbus.{Bus, Value, dict_get, option, session, value_text}
+import std.env.{os, variable}
+import std.fs.{exists, read_text, remove_dir_all, temp_dir, write}
+import std.process.{Command, Output}
+
+/// How long a dialog may stay open before Cinder gives up on it.
+const DIALOG_MS: u64 = 30 * 60 * 1000
+
+/// A file type to offer in a dialog: its name and its patterns (`*.png`).
+pub struct Filter {
+    pub name: String
+    pub patterns: List<String>
+}
+
+/// The folder downloads go to: XDG's download folder on Linux, else
+/// `~/Downloads` (`%USERPROFILE%\Downloads` on Windows).
+pub fn downloads_dir() -> String {
+    if os() == "windows" {
+        let profile = variable("USERPROFILE") ?? String("C:\\")
+        return "{profile}\\Downloads"
+    }
+    let home = variable("HOME") ?? String("/tmp")
+    if os() == "linux" {
+        if let set = variable("XDG_DOWNLOAD_DIR") {
+            if not set.is_empty() {
+                return set
+            }
+        }
+        let config = variable("XDG_CONFIG_HOME") ?? "{home}/.config"
+        let found: String? = match read_text("{config}/user-dirs.dirs") {
+            ok(t) => t,
+            err(_) => none,
+        }
+        if let dirs = found {
+            for line in dirs.lines() {
+                if line.starts_with("XDG_DOWNLOAD_DIR=") {
+                    var v = line[17..].trim().copy()
+                    if v.starts_with("\"") and v.ends_with("\"") and v.len() >= 2 {
+                        v = v[1..v.len() - 1].copy()
+                    }
+                    return v.replace("$HOME", home)
+                }
+            }
+        }
+    }
+    return "{home}/Downloads"
+}
+
+/// `name` made safe as a single file name: no folders, no control
+/// characters, no leading dots, at most 200 bytes.
+pub fn safe_name(name: String) -> String {
+    var out = String("")
+    for r in name.runes() {
+        // Windows' reserved characters too, so a name saves on every system.
+        let bad = r < ' ' or r == '/' or r == '\\' or r == ':' or r == '*' or r == '?' or r == '"' or r == '<' or r == '>' or r == '|'
+        let before = out.len()
+        if bad {
+            out.push('_')
+        } else {
+            out.push(r)
+        }
+        if out.len() > 200 {
+            out.truncate(before)
+            break
+        }
+    }
+    while out.starts_with(".") {
+        out = out[1..].copy()
+    }
+    if out.trim().is_empty() {
+        return String("file")
+    }
+    return out
+}
+
+/// A path in `dir` for `name` that doesn't exist yet: `name`, then
+/// `name (1)` and so on, before the extension.
+pub fn free_path(dir: String, name: String) -> String {
+    let sep = if os() == "windows" { "\\" } else { "/" }
+    let first = "{dir}{sep}{name}"
+    if not exists(first) {
+        return first
+    }
+    let dot = name.find_last(".") ?? name.len()
+    let stem = name[..dot]
+    let ext = name[dot..]
+    var n: u32 = 1
+    loop {
+        let p = "{dir}{sep}{stem} ({n}){ext}"
+        if not exists(p) {
+            return p
+        }
+        n += 1
+    }
+}
+
+/// Asks where to save a file named `name`. Gives the path, or none when
+/// the person cancelled.
+pub fn save_dialog(title: String, name: String, folder: String) -> String? ! String {
+    return match os() {
+        "linux" => try portal_save(title, name, folder),
+        "windows" => try windows_dialog("save", title, name, folder, false, false),
+        "macos" => try mac_save(title, name, folder),
+        _ => fail "no save dialog on {os()}",
+    }
+}
+
+/// Asks for files to open. Gives their paths, empty when cancelled.
+pub fn open_dialog(title: String, multiple: bool, folders: bool, filters: List<Filter>) -> List<String> ! String {
+    return match os() {
+        "linux" => try portal_open(title, multiple, folders, filters),
+        "windows" => {
+            let picked = try windows_dialog(if folders { "folder" } else { "open" }, title, "", "", multiple, folders)
+            match picked {
+                some(lines) => lines.lines().filter(|l| not l.is_empty()).map(|l| l.copy()),
+                none => [],
+            }
+        },
+        "macos" => try mac_open(title, multiple, folders),
+        _ => fail "no open dialog on {os()}",
+    }
+}
+
+// --- Linux: the desktop portal ---------------------------------------------
+
+/// A token for a portal request, unique in this process: letters, digits
+/// and `_` only, as an object path's part must be.
+fn token() -> String {
+    return "cinder_{unsafe { getpid() }}_{clock()}"
+}
+
+extern "C" {
+    fn clock_gettime(id: i32, ts: u64) -> i32
+    fn getpid() -> i32
+}
+
+fn clock() -> u64 {
+    var ts: List<u64> = [0, 0]
+    _ = unsafe { clock_gettime(1, u64(ts.as_mut_ptr().addr())) }
+    return ts[0] * 1000000000 + ts[1]
+}
+
+/// A NUL-terminated byte array, as the portal takes folders.
+fn bytes_value(s: String) -> Value {
+    var items: List<Value> = []
+    for b in s.to_bytes() {
+        items.push(Value.Byte(b))
+    }
+    items.push(Value.Byte(0))
+    return Value.Array(String("y"), items)
+}
+
+fn filters_value(filters: List<Filter>) -> Value {
+    var list: List<Value> = []
+    for f in filters {
+        var pats: List<Value> = []
+        for p in f.patterns {
+            pats.push(Value.Struct([Value.U32(0), Value.Str(p.copy())]))
+        }
+        list.push(Value.Struct([Value.Str(f.name.copy()), Value.Array(String("(us)"), pats)]))
+    }
+    return Value.Array(String("(sa(us))"), list)
+}
+
+/// Calls a FileChooser method and waits for the person to answer. Gives the
+/// chosen URIs, empty when they cancelled.
+fn portal(method: String, title: String, options: List<Value>, handle_token: String) -> List<String> ! String {
+    var bus = try session()
+    let result = match portal_on(mut bus, method, title, options, handle_token) {
+        ok(r) => r,
+        err(e) => {
+            bus.close()
+            fail e
+        },
+    }
+    bus.close()
+    return result
+}
+
+fn portal_on(bus: mut Bus, method: String, title: String, options: List<Value>, handle_token: String) -> List<String> ! String {
+    // The portal answers with a signal on a request object whose path it
+    // makes from our name and the token; subscribe before calling so the
+    // answer can't come first.
+    let sender = bus.name[1..].replace(".", "_")
+    let expected = "/org/freedesktop/portal/desktop/request/{sender}/{handle_token}"
+    let rule = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='{expected}'"
+    _ = try bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", [Value.Str(rule)], 5000)
+    let reply = try bus.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser", method, [Value.Str(String("")), Value.Str(title.copy()), Value.Array(String("\{sv\}"), options.copy())], 10000)
+    var handle = if reply.body.is_empty() { expected.copy() } else { value_text(reply.body[0].copy()) }
+    if handle.is_empty() {
+        handle = expected.copy()
+    }
+    if handle != expected {
+        let other = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='{handle}'"
+        _ = try bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", [Value.Str(other)], 5000)
+    }
+    let answer = try bus.signal(handle, "Response", DIALOG_MS)
+    if answer.body.len() < 2 {
+        fail "the desktop's answer had no results"
+    }
+    let code = match answer.body[0] {
+        Value.U32(n) => n,
+        _ => 2,
+    }
+    if code == 1 {
+        return []
+    }
+    if code != 0 {
+        fail "the desktop couldn't show the dialog"
+    }
+    var out: List<String> = []
+    if let Value.Array(_, uris) = dict_get(answer.body[1].copy(), "uris") ?? Value.Array(String("s"), []) {
+        for u in uris {
+            let path = uri_path(value_text(u.copy())) else continue
+            out.push(path)
+        }
+    }
+    return out
+}
+
+fn portal_save(title: String, name: String, folder: String) -> String? ! String {
+    let handle_token = token()
+    var options: List<Value> = [
+        option("handle_token", Value.Str(handle_token.copy())),
+        option("modal", Value.Bool(true)),
+        option("current_name", Value.Str(name.copy())),
+    ]
+    if not folder.is_empty() {
+        options.push(option("current_folder", bytes_value(folder)))
+    }
+    let picked = try portal("SaveFile", title, options, handle_token)
+    if picked.is_empty() {
+        return none
+    }
+    return some(picked[0].copy())
+}
+
+fn portal_open(title: String, multiple: bool, folders: bool, filters: List<Filter>) -> List<String> ! String {
+    let handle_token = token()
+    var options: List<Value> = [
+        option("handle_token", Value.Str(handle_token.copy())),
+        option("modal", Value.Bool(true)),
+        option("multiple", Value.Bool(multiple)),
+    ]
+    if folders {
+        options.push(option("directory", Value.Bool(true)))
+    }
+    if not filters.is_empty() {
+        options.push(option("filters", filters_value(filters)))
+    }
+    return try portal("OpenFile", title, options, handle_token)
+}
+
+/// The path of a `file://` URI, with its %-escapes undone.
+pub fn uri_path(uri: String) -> String? {
+    if not uri.starts_with("file://") {
+        return none
+    }
+    var rest = uri[7..].copy()
+    // file://host/path: only the local host is a path here.
+    if not rest.starts_with("/") {
+        let slash = rest.find("/") else return none
+        rest = rest[slash..].copy()
+    }
+    var out: List<u8> = []
+    let b = rest.to_bytes()
+    var k: usize = 0
+    while k < b.len() {
+        if b[k] == 0x25 and k + 2 < b.len() + 0 and k + 2 <= b.len() - 1 {
+            let hi = hex_digit(b[k + 1])
+            let lo = hex_digit(b[k + 2])
+            if hi < 16 and lo < 16 {
+                out.push(hi * 16 + lo)
+                k += 3
+                continue
+            }
+        }
+        out.push(b[k])
+        k += 1
+    }
+    return String.from_utf8(out)
+}
+
+fn hex_digit(c: u8) -> u8 {
+    if c >= 0x30 and c <= 0x39 {
+        return c - 0x30
+    }
+    if c >= 0x61 and c <= 0x66 {
+        return c - 0x61 + 10
+    }
+    if c >= 0x41 and c <= 0x46 {
+        return c - 0x41 + 10
+    }
+    return 16
+}
+
+// --- Windows: WinForms dialogs through PowerShell (untested) ---------------
+
+const WINDOWS_DIALOG: str = #"
+    Add-Type -AssemblyName System.Windows.Forms
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    $kind = $env:CINDER_DIALOG_KIND
+    if ($kind -eq 'folder') {
+      $d = New-Object System.Windows.Forms.FolderBrowserDialog
+      $d.Description = $env:CINDER_DIALOG_TITLE
+      if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
+      exit 0
+    }
+    if ($kind -eq 'save') { $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = $env:CINDER_DIALOG_NAME }
+    else { $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = ($env:CINDER_DIALOG_MULTIPLE -eq '1') }
+    $d.Title = $env:CINDER_DIALOG_TITLE
+    if ($env:CINDER_DIALOG_FOLDER) { $d.InitialDirectory = $env:CINDER_DIALOG_FOLDER }
+    if ($d.ShowDialog() -eq 'OK') { if ($kind -eq 'save') { $d.FileName } else { $d.FileNames } }
+    "#
+
+/// Gives what the dialog printed, a path a line, or none when cancelled.
+fn windows_dialog(kind: String, title: String, name: String, folder: String, multiple: bool, _folders: bool) -> String? ! String {
+    let cmd = Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-STA", "-Command", String(WINDOWS_DIALOG)])
+    let out = try run_dialog(cmd, kind, title, name, folder, multiple)
+    if not out.status.success() {
+        fail "the dialog failed: {out.error_text().trim()}"
+    }
+    let printed = out.text().trim().copy()
+    if printed.is_empty() {
+        return none
+    }
+    return some(printed)
+}
+
+// --- macOS: AppleScript's dialogs (untested) -------------------------------
+
+const MAC_SAVE: str = #"
+    set t to system attribute "CINDER_DIALOG_TITLE"
+    set n to system attribute "CINDER_DIALOG_NAME"
+    set f to system attribute "CINDER_DIALOG_FOLDER"
+    if f is "" then
+      return POSIX path of (choose file name with prompt t default name n)
+    end if
+    return POSIX path of (choose file name with prompt t default name n default location (POSIX file f))
+    "#
+
+const MAC_OPEN: str = #"
+    set t to system attribute "CINDER_DIALOG_TITLE"
+    set m to (system attribute "CINDER_DIALOG_MULTIPLE") is "1"
+    if (system attribute "CINDER_DIALOG_KIND") is "folder" then
+      set picked to choose folder with prompt t multiple selections allowed m
+    else
+      set picked to choose file with prompt t multiple selections allowed m
+    end if
+    if class of picked is not list then set picked to {picked}
+    set out to ""
+    repeat with p in picked
+      set out to out & POSIX path of p & linefeed
+    end repeat
+    return out
+    "#
+
+/// Runs a dialog program with what to show in its environment.
+fn run_dialog(cmd: own Command, kind: String, title: String, name: String, folder: String, multiple: bool) -> Output ! String {
+    let full = cmd.env("CINDER_DIALOG_KIND", kind.copy()).env("CINDER_DIALOG_TITLE", title.copy()).env("CINDER_DIALOG_NAME", name.copy()).env("CINDER_DIALOG_FOLDER", folder.copy()).env("CINDER_DIALOG_MULTIPLE", if multiple { String("1") } else { String("0") }).timeout(DIALOG_MS)
+    return match full.output() {
+        ok(o) => o,
+        err(e) => fail "can't start the dialog: {e}",
+    }
+}
+
+fn osascript(script: String, kind: String, title: String, name: String, folder: String, multiple: bool) -> String? ! String {
+    let out = try run_dialog(Command.new("osascript").args(["-e", script.copy()]), kind, title, name, folder, multiple)
+    if not out.status.success() {
+        // -128 is "User canceled."
+        if out.error_text().contains("-128") {
+            return none
+        }
+        fail "the dialog failed: {out.error_text().trim()}"
+    }
+    let printed = out.text().trim().copy()
+    if printed.is_empty() {
+        return none
+    }
+    return some(printed)
+}
+
+fn mac_save(title: String, name: String, folder: String) -> String? ! String {
+    return try osascript(MAC_SAVE, "save", title, name, folder, false)
+}
+
+fn mac_open(title: String, multiple: bool, folders: bool) -> List<String> ! String {
+    let picked = try osascript(MAC_OPEN, if folders { "folder" } else { "open" }, title, "", "", multiple)
+    return match picked {
+        some(lines) => lines.lines().filter(|l| not l.is_empty()).map(|l| l.copy()),
+        none => [],
+    }
+}
+
+@test
+fn names_and_uris() {
+    assert(safe_name("../etc/passwd") == "_etc_passwd")
+    assert(safe_name("IMG_6962.jpg") == "IMG_6962.jpg")
+    assert(safe_name("a:b?.png") == "a_b_.png")
+    assert(safe_name("...") == "file")
+    assert(uri_path("file:///home/x/My%20File.png") == some(String("/home/x/My File.png")))
+    assert(uri_path("file://localhost/tmp/a") == some(String("/tmp/a")))
+    assert(uri_path("https://x") == none)
+}
+
+@test
+fn free_paths() ! String {
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    let first = free_path(dir, "a.png")
+    assert(first == "{dir}/a.png")
+    if let err(e) = write(first, [1u8]) {
+        fail "{e}"
+    }
+    assert(free_path(dir, "a.png") == "{dir}/a (1).png")
+    if let err(e) = remove_dir_all(dir) {
+        fail "{e}"
+    }
+}

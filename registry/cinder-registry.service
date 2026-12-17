@@ -1,0 +1,42 @@
+[Unit]
+Description=Cinder plugin registry
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/storagebox/cinder-registry
+
+[Service]
+User=cinder-registry
+Group=cinder-registry
+# Replace ROOT_PUBLIC_KEY with what `cinder-core admin init` printed.
+ExecStart=/opt/cinder-registry/bin/cinder-registry \
+    --listen 127.0.0.1:8080 \
+    --db /var/lib/cinder-registry/registry.db \
+    --data /mnt/storagebox/cinder-registry \
+    --calx /opt/cinder-registry/calx/bin/calx \
+    --sdk /opt/cinder-registry/sdk.calx \
+    --root ROOT_PUBLIC_KEY \
+    --work /var/lib/cinder-registry/work \
+    --trust-proxy
+StateDirectory=cinder-registry
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# Builds run in bubblewrap, which needs unprivileged user namespaces, so
+# RestrictNamespaces and a seccomp filter on clone/unshare must stay off.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+ReadWritePaths=/mnt/storagebox/cinder-registry
+MemoryMax=8G
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

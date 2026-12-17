@@ -1,0 +1,357 @@
+module native.settings
+
+import native.discord.{Gpui, Scratch, Text, call2, call3, call4, poke_u8, shared_string}
+import native.hook.{copy_mem, peek, poke}
+
+/// Discord's User Settings functions and the Mana components Cinder's page
+/// is made of, by absolute address, from the plan's `[settings]` table.
+pub struct Settings {
+    /// The page Cinder shows its own page as: Discord's hidden developer page.
+    pub page: u64
+    /// The staff page Cinder shows its Plugins page as, or 0 when the
+    /// plugins are on Cinder's page.
+    pub plugins_page: u64
+    /// Discord's own staff Experiments page, listed in Cinder's sidebar
+    /// group, or 0 when it isn't.
+    pub experiments_page: u64
+    /// Where the settings host keeps the page it shows, a byte.
+    pub page_offset: u64
+    pub desc_text: u64
+    pub text_any: u64
+    pub child_text: u64
+    pub child_div: u64
+    pub flex_col: u64
+    /// A section's heading, its rows' body and the line between sections,
+    /// as Discord's own pages draw them.
+    pub section_heading: u64
+    pub rows_body: u64
+    pub divider: u64
+    pub switch_new: u64
+    pub switch_label: u64
+    pub switch_desc: u64
+    pub switch_div: u64
+    /// Offset of a switch's `on_change` handler.
+    pub switch_change: u64
+    /// Bytes of a switch that its label setter works on.
+    pub switch_base: u64
+    pub button_new: u64
+    /// Offset of a button's `on_click` handler.
+    pub button_click: u64
+    /// A row with a title, a description and a button on the right.
+    pub action_row: u64
+    /// `Div::child` for a Button and for a Switch, for rows with more than
+    /// one control; 0 when not found, and then rows show their first button only.
+    pub child_button: u64
+    pub child_switch: u64
+    pub notify: u64
+    pub alloc: u64
+    /// What Cinder's own pages are built from (native/settings_kit.calx):
+    /// Mana's Text, GPUI's `img` and its `AnyElement`, `Div::id`, and where
+    /// an element's click listeners are in its Interactivity. 0 when not found.
+    pub text_new: u64
+    pub img_new: u64
+    pub img_any: u64
+    pub div_id: u64
+    pub clicks: u64
+    /// Cinder's vtables for switch and button handlers, filled in at start.
+    pub vtable: u64
+    pub button_vtable: u64
+}
+
+/// Which of Cinder's pages a settings page is.
+pub const NOT_OURS: u8 = 0
+pub const CINDER_PAGE: u8 = 1
+pub const PLUGINS_PAGE: u8 = 2
+pub const EXPERIMENTS_PAGE: u8 = 3
+
+/// Starts a section; its label is the heading.
+pub const SECTION: u8 = 0
+pub const SWITCH: u8 = 1
+/// Muted text in a section.
+pub const NOTE: u8 = 2
+/// A title and description with a button on the right.
+pub const BUTTON: u8 = 3
+
+/// One row of Cinder's page, top to bottom.
+pub struct Row {
+    pub kind: u8
+    pub label: Text
+    /// A description under the label; none when empty.
+    pub desc: Text
+    /// The switch's or button's element id.
+    pub id: Text
+    /// The number the row's handler gets.
+    pub index: u64
+    pub on: bool
+    /// The button's label.
+    pub button: Text
+    /// The button's look: 0 primary, 1 secondary, 3 critical.
+    pub variant: u8
+    /// Controls after a button row's button, left to right.
+    pub more: List<Control>
+}
+
+/// A button or a switch after the first button of a row.
+pub struct Control {
+    /// BUTTON or SWITCH.
+    pub kind: u8
+    /// The button's label.
+    pub label: Text
+    pub id: Text
+    /// The number the control's handler gets.
+    pub index: u64
+    pub variant: u8
+    pub on: bool
+}
+
+impl Control {
+    pub fn button(label: Text, id: Text, index: u64, variant: u8) -> Control {
+        return Control { kind: BUTTON, label: label, id: id, index: index, variant: variant, on: false }
+    }
+
+    /// A switch without a label.
+    pub fn switch(id: Text, index: u64, on: bool) -> Control {
+        return Control { kind: SWITCH, label: Text { ptr: 0, len: 0 }, id: id, index: index, variant: 0, on: on }
+    }
+}
+
+impl Row {
+    pub fn section(label: Text) -> Row {
+        return Row { kind: SECTION, label: label, desc: Text { ptr: 0, len: 0 }, id: Text { ptr: 0, len: 0 }, index: 0, on: false, button: Text { ptr: 0, len: 0 }, variant: 0, more: [] }
+    }
+
+    pub fn note(label: Text) -> Row {
+        return Row { kind: NOTE, label: label, desc: Text { ptr: 0, len: 0 }, id: Text { ptr: 0, len: 0 }, index: 0, on: false, button: Text { ptr: 0, len: 0 }, variant: 0, more: [] }
+    }
+
+    pub fn switch(label: Text, desc: Text, id: Text, index: u64, on: bool) -> Row {
+        return Row { kind: SWITCH, label: label, desc: desc, id: id, index: index, on: on, button: Text { ptr: 0, len: 0 }, variant: 0, more: [] }
+    }
+
+    pub fn action(label: Text, desc: Text, id: Text, index: u64, button: Text, variant: u8) -> Row {
+        return Row { kind: BUTTON, label: label, desc: desc, id: id, index: index, on: false, button: button, variant: variant, more: [] }
+    }
+
+    /// A button row with `more` controls after its button.
+    pub fn controls(label: Text, desc: Text, id: Text, index: u64, button: Text, variant: u8, more: own List<Control>) -> Row {
+        return Row { kind: BUTTON, label: label, desc: desc, id: id, index: index, on: false, button: button, variant: variant, more: more }
+    }
+}
+
+/// Words in a switch or button handler's payload: the state and the row's index.
+pub const SWITCH_WORDS: u64 = 2
+
+/// Bytes Cinder sets aside for each Discord value it builds: a Div is 0x88,
+/// a Text 0x328, a Switch 0x258 and a Button 0x330.
+const DIV: u64 = 0x100
+const PIECE: u64 = 0x400
+const ANY: u64 = 0x20
+/// Where a Button keeps its look.
+const BUTTON_VARIANT: u64 = 0x32c
+
+impl Settings {
+    /// Which of Cinder's pages the page in the low byte of `page` is.
+    pub fn which(self, page: u64) -> u8 {
+        let p = page & 0xFF
+        if p == self.page {
+            return CINDER_PAGE
+        }
+        if self.plugins_page != 0 and p == self.plugins_page {
+            return PLUGINS_PAGE
+        }
+        if self.experiments_page != 0 and p == self.experiments_page {
+            return EXPERIMENTS_PAGE
+        }
+        return NOT_OURS
+    }
+
+    /// Builds Cinder's page into the `AnyElement` at `out`, laid out as
+    /// Discord's own pages are: each section a heading and a body of rows,
+    /// with a divider between sections. Switches and buttons send changes
+    /// to Cinder's handlers with `state` and their index.
+    pub fn render(self, gpui: Gpui, rows: List<Row>, state: u64, out: u64) -> bool {
+        var root_a = Scratch.new(DIV)
+        var root_b = Scratch.new(DIV)
+        var sec_a = Scratch.new(DIV)
+        var sec_b = Scratch.new(DIV)
+        var holder = Scratch.new(DIV)
+        var piece = Scratch.new(PIECE)
+        var tmp = Scratch.new(PIECE)
+        var vec = Scratch.new(24)
+        var root = root_a.at()
+        var spare = root_b.at()
+        _ = call2(gpui.div_new, root, gpui.div_loc)
+        _ = call2(gpui.flex, spare, root)
+        _ = call2(self.flex_col, root, spare)
+        var built = true
+        var k: usize = 0
+        var first = true
+        while k < rows.len() {
+            var end = k + 1
+            while end < rows.len() and rows[end].kind != SECTION {
+                end += 1
+            }
+            let start = if rows[k].kind == SECTION { k + 1 } else { k }
+            if not first {
+                _ = call2(self.divider, holder.at(), 0)
+                _ = call3(self.child_div, spare, root, holder.at())
+                let t = root
+                root = spare
+                spare = t
+            }
+            first = false
+
+            var sec = sec_a.at()
+            var sec2 = sec_b.at()
+            _ = call2(gpui.div_new, sec, gpui.div_loc)
+            _ = call2(gpui.flex, sec2, sec)
+            _ = call2(self.flex_col, sec, sec2)
+            if rows[k].kind == SECTION {
+                var title = Scratch.new(24)
+                shared_string(title.at(), rows[k].label)
+                _ = call2(self.section_heading, piece.at(), title.at())
+                _ = call3(self.child_text, sec2, sec, piece.at())
+                let t = sec
+                sec = sec2
+                sec2 = t
+            }
+
+            // The body takes a Vec<AnyElement>, in a buffer from Discord's
+            // allocator, which it frees.
+            let n = u64(end - start)
+            let buf = if n == 0 { 8u64 } else { call2(self.alloc, n * ANY, 8) }
+            var filled: u64 = 0
+            if buf != 0 {
+                for r in rows[start..end] {
+                    if self.row(gpui, r, state, buf + filled * ANY, mut piece, mut tmp, mut holder) {
+                        filled += 1
+                    } else {
+                        built = false
+                    }
+                }
+            } else {
+                built = false
+            }
+            poke(vec.at(), if buf == 0 or n == 0 { 0 } else { n })
+            poke(vec.at() + 8, if buf == 0 { 8 } else { buf })
+            poke(vec.at() + 16, filled)
+            _ = call2(self.rows_body, holder.at(), vec.at())
+            _ = call3(self.child_div, sec2, sec, holder.at())
+            _ = call3(self.child_div, spare, root, sec2)
+            let t = root
+            root = spare
+            spare = t
+            k = end
+        }
+        _ = call2(gpui.div_into_any, out, root)
+        return built and peek(out) != 0
+    }
+
+    /// Builds one row into the `AnyElement` at `at`.
+    fn row(self, gpui: Gpui, r: Row, state: u64, at: u64, piece: mut Scratch, tmp: mut Scratch, holder: mut Scratch) -> bool {
+        var name = Scratch.new(24)
+        shared_string(name.at(), r.label)
+        if r.kind == NOTE {
+            _ = call2(self.desc_text, piece.at(), name.at())
+            _ = call2(self.text_any, at, piece.at())
+            return true
+        }
+        let rc = self.handler(state, r.index)
+        if rc == 0 {
+            return false
+        }
+        if r.kind == BUTTON {
+            var desc = Scratch.new(24)
+            shared_string(desc.at(), r.desc)
+            self.button(r.id, r.button, r.variant, rc, piece.at())
+            _ = call4(self.action_row, holder.at(), name.at(), desc.at(), piece.at())
+            if r.more.len() > 0 and self.child_button != 0 and self.child_switch != 0 {
+                var alt = Scratch.new(DIV)
+                let last = self.add_controls(gpui, r.more, state, piece.at(), holder.at(), alt.at())
+                _ = call2(gpui.div_into_any, at, last)
+                return true
+            }
+        } else {
+            _ = call4(self.switch_new, piece.at(), r.id.ptr, r.id.len, if r.on { 1 } else { 0 })
+            copy_mem(tmp.at(), piece.at(), self.switch_base)
+            _ = call3(self.switch_label, piece.at(), tmp.at(), name.at())
+            if r.desc.len > 0 {
+                var desc = Scratch.new(24)
+                shared_string(desc.at(), r.desc)
+                copy_mem(tmp.at(), piece.at(), self.switch_base)
+                _ = call3(self.switch_desc, piece.at(), tmp.at(), desc.at())
+            }
+            poke(piece.at() + self.switch_change, rc)
+            poke(piece.at() + self.switch_change + 8, self.vtable)
+            _ = call2(self.switch_div, holder.at(), piece.at())
+        }
+        _ = call2(gpui.div_into_any, at, holder.at())
+        return true
+    }
+
+    /// A handler's payload, given to Discord, which frees it: the state and
+    /// `index`; 0 when it can't be made.
+    fn handler(self, state: u64, index: u64) -> u64 {
+        let rc = call2(self.alloc, 16 + SWITCH_WORDS * 8, 8)
+        if rc != 0 {
+            poke(rc, 1)
+            poke(rc + 8, 1)
+            poke(rc + 16, state)
+            poke(rc + 24, index)
+        }
+        return rc
+    }
+
+    /// Builds a Button at `at` that calls Cinder's handler with payload `rc`.
+    fn button(self, id: Text, label: Text, variant: u8, rc: u64, at: u64) {
+        var text = Scratch.new(24)
+        shared_string(text.at(), label)
+        _ = call4(self.button_new, at, id.ptr, id.len, text.at())
+        poke(at + self.button_click, rc)
+        poke(at + self.button_click + 8, self.button_vtable)
+        poke_u8(at + BUTTON_VARIANT, variant)
+    }
+
+    /// Adds `more` to the end of the row Div at `row`, built in `piece`, and
+    /// gives where the row then is: `row` or `spare`. The row's gap is halved,
+    /// to the gap Discord leaves between a row's buttons.
+    fn add_controls(self, gpui: Gpui, more: List<Control>, state: u64, piece: u64, row: u64, spare: u64) -> u64 {
+        var cur = row
+        var next = spare
+        if gpui.interactivity != 0 and gpui.style_box != 0 and gpui.style_gap != 0 {
+            let style = peek(peek(cur + gpui.interactivity) + gpui.style_box)
+            let gap = peek(style + gpui.style_gap)
+            // Pixels, as `gap` sets them: the length's tag 0 and the f32 above it.
+            if gap & 0xFFFFFFFF == 0 and gap != 0 {
+                let half = f32.from_bits(u32.wrap(gap >> 32)) / 2.0
+                let word = u64(half.to_bits()) << 32
+                poke(style + gpui.style_gap, word)
+                poke(style + gpui.style_gap + 8, word)
+            }
+        }
+        for c in more {
+            let rc = self.handler(state, c.index)
+            if rc == 0 {
+                continue
+            }
+            if c.kind == BUTTON {
+                self.button(c.id, c.label, c.variant, rc, piece)
+                _ = call3(self.child_button, next, cur, piece)
+            } else {
+                _ = call4(self.switch_new, piece, c.id.ptr, c.id.len, if c.on { 1 } else { 0 })
+                poke(piece + self.switch_change, rc)
+                poke(piece + self.switch_change + 8, self.vtable)
+                _ = call3(self.child_switch, next, cur, piece)
+            }
+            let t = cur
+            cur = next
+            next = t
+        }
+        return cur
+    }
+
+    /// Asks Discord to draw the settings host with entity id `entity` again.
+    pub fn refresh(self, app: u64, entity: u64) {
+        _ = call3(self.notify, app, entity & 0xFFFFFFFF, entity >> 32)
+    }
+}

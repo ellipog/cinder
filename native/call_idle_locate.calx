@@ -1,0 +1,261 @@
+module native.call_idle_locate
+
+// Finds the function Discord's idle-call manager asks whether you're alone
+// in a call (docs/plugins/voice.md).
+//
+// Phoenix's `CallIdleManager` (libdiscord's client/src/ops/calls.rs) arms a
+// 3 minute timer when you're the only one left in a DM or group DM call, and
+// when it fires, leaves the call and posts "It appears you've been by
+// yourself in this call for more than 3 minutes...". Before arming, on
+// joining, and again when the timer fires, it calls one function:
+//
+//     fn alone_in(client, only: &Option<ChannelId>, caller: &Location) -> Option<ChannelId>
+//
+// It gives `Some(channel)` when you're alone in a private call, else none:
+// the tag (1 or 0) in rax and the channel in rdx, or x0 and x1 on arm64.
+// Each caller passes a `Location` in calls.rs as the third argument, tests
+// the answer, then looks up the "CallIdleManager" config by name and length,
+// 15. Nothing else calls it.
+//
+// Builds lay the callers out differently, so this finds the function they
+// share rather than the callers. In Phoenix 2.0.101652 it's:
+//
+//     Linux x86-64     0x15dbb410   through a slot, from one wrapper (0x165b9500)
+//     Windows x86-64   0x14c110ac0  from 0x14c494410, 0x14c735480, 0x14c86d1b0
+//     macOS x86-64     0x10b437d20  from 0x10bc13660, 0x10bc13760, 0x10bcf42e0
+//     macOS arm64      0x10ac6bf04  from 0x10aeda5ec, 0x10b074af0, 0x10b142a28
+//
+// The steps decoder reads x86-64 only, so arm64 builds aren't located yet.
+
+import native.elf.{Image}
+import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, RSP, Step, hexs, is_location, lea_before, steps_in}
+
+/// The config name the callers load, and its length.
+const NAME: str = "CallIdleManager"
+/// Where the callers' `Location` points.
+const SOURCE: str = "client/src/ops/calls.rs"
+/// r8, the third argument register on Windows.
+const R8: u8 = 8
+/// How far before the config lookup the call it tests may be.
+const NEAR: usize = 6
+
+/// The register a call's third argument goes in: rdx, or r8 on Windows.
+pub fn third_arg(abi: str) -> u8 {
+    return if abi == "win64" { R8 } else { RDX }
+}
+
+/// Whether step `k`, the load of the config name, is followed by `mov $15`
+/// into `len`: the exact name, not a longer text starting with it.
+pub fn passes_name(ss: List<Step>, k: usize, len: u8) -> bool {
+    var j = k + 1
+    while j < ss.len() and j <= k + 3 {
+        if ss[j].kind == MOV_IMM and ss[j].reg == len {
+            return ss[j].disp == u64(NAME.len())
+        }
+        j += 1
+    }
+    return false
+}
+
+/// The last call before step `k`, within a few steps.
+pub fn call_before(ss: List<Step>, k: usize) -> usize? {
+    var j = k
+    var seen: usize = 0
+    while j > 0 and seen < NEAR {
+        j -= 1
+        seen += 1
+        if ss[j].kind == CALL {
+            return some(j)
+        }
+    }
+    return none
+}
+
+/// For the config name loaded at step `k`, the call just before it and the
+/// `Location` it was passed in `arg`, the third argument register.
+pub fn asked_before(ss: List<Step>, k: usize, arg: u8) -> (usize, u64)? {
+    if not passes_name(ss.copy(), k, arg) {
+        return none
+    }
+    let c = call_before(ss.copy(), k) else return none
+    let at = lea_before(ss, c, arg, NEAR)
+    if at == 0 {
+        return none
+    }
+    return some((c, at))
+}
+
+/// Whether `slot` is a `Location` in calls.rs. Windows builds write the end
+/// of the path with backslashes.
+fn in_calls_rs(image: Image, slot: u64) -> bool {
+    if not is_location(image, slot) {
+        return false
+    }
+    let path = image.text_at(image.u64_at(slot), usize.wrap(image.u64_at(slot + 8)))
+    return path.replace("\\", "/").ends_with(SOURCE)
+}
+
+/// The function the idle-call manager asks, or 0.
+pub fn idle_check(image: Image) -> u64 {
+    if image.arch != "x86_64" {
+        return 0
+    }
+    let arg = third_arg(if image.abi == "win64" { "win64" } else { "sysv" })
+    var looked: List<u64> = []
+    var found: List<u64> = []
+    for h in image.find_bytes(".rodata", String(NAME).to_bytes()) {
+        for r in image.rip_refs([h]) {
+            let f = image.function(r.1) else continue
+            if looked.contains(f.start) {
+                continue
+            }
+            looked.push(f.start)
+            let ss = steps_in(image, f)
+            for k in 0..ss.len() {
+                if ss[k].kind != LEA_RIP or ss[k].target != h {
+                    continue
+                }
+                let asked = asked_before(ss.copy(), k, arg) else continue
+                let target = ss[asked.0].target
+                if target != 0 and in_calls_rs(image, asked.1) and not found.contains(target) {
+                    found.push(target)
+                }
+            }
+        }
+    }
+    // Two would mean Discord reworked the manager: hook neither.
+    if found.len() != 1 {
+        return 0
+    }
+    return found[0]
+}
+
+/// The plan's `call_idle` line, in `[audio]`, and a hook on that function.
+pub fn locate_call_idle(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    if image.arch != "x86_64" {
+        found.problems.push("calls: the idle-call check isn't located on {image.arch} yet")
+        return false
+    }
+    let check = idle_check(image)
+    if check == 0 {
+        found.problems.push("calls: Discord's idle-call check wasn't found")
+        return false
+    }
+    found.lines.push("call_idle = {hexs(check)}")
+    hooks.push("[[hook]]\nname = \"calls.idle\"\nrole = \"call_idle\"\noffset = {hexs(check)}\nstack_args = 0\n")
+    return true
+}
+
+fn lea_rip(at: u64, reg: u8, target: u64) -> Step {
+    return Step { at: at, kind: LEA_RIP, target: target, reg: reg, base: 0, disp: 0 }
+}
+
+fn lea_stack(at: u64, reg: u8, base: u8, disp: u64) -> Step {
+    return Step { at: at, kind: LEA, target: 0, reg: reg, base: base, disp: disp }
+}
+
+fn call(at: u64, target: u64) -> Step {
+    return Step { at: at, kind: CALL, target: target, reg: 0, base: 0, disp: 0 }
+}
+
+fn mov_imm(at: u64, reg: u8, value: u64) -> Step {
+    return Step { at: at, kind: MOV_IMM, target: 0, reg: reg, base: 0, disp: value }
+}
+
+@test
+fn finds_it_in_linux() {
+    // Phoenix 2.0.101652, 0x165b9518: lea loc(%rip),%rdx; lea 0x10(%rsp),%rsi;
+    // call *slot(%rip); cmp $1,%rax; jne; lea "CallIdleManager"(%rip),%rsi;
+    // lea 0x20(%rsp),%rdi; mov $15,%edx
+    let ss: List<Step> = [
+        lea_rip(0x165b9518, RDX, 0x19af3850),
+        lea_stack(0x165b951f, RSI, RSP, 0x10),
+        call(0x165b9524, 0x15dbb410),
+        lea_rip(0x165b9537, RSI, 0x5ca8760),
+        lea_stack(0x165b953e, 7, RSP, 0x20),
+        mov_imm(0x165b9543, RDX, 15),
+    ]
+    let got = asked_before(ss.copy(), 3, third_arg("sysv")) else {
+        panic("not found")
+    }
+    assert(ss[got.0].target == 0x15dbb410)
+    assert(got.1 == 0x19af3850)
+}
+
+@test
+fn finds_it_in_windows() {
+    // 0x14c735498: lea loc(%rip),%r8; lea 0x20(%rsp),%rdx; call;
+    // test $1,%al; je; lea "CallIdleManager"(%rip),%rdx;
+    // lea 0x30(%rsp),%rdi; mov $15,%r8d
+    let ss: List<Step> = [
+        lea_rip(0x14c735498, R8, 0x156f9f670),
+        lea_stack(0x14c73549f, RDX, RSP, 0x20),
+        call(0x14c7354a4, 0x14c110ac0),
+        lea_rip(0x14c7354ad, RDX, 0x156f9f688),
+        lea_stack(0x14c7354b4, 7, RSP, 0x30),
+        mov_imm(0x14c7354b9, R8, 15),
+    ]
+    let got = asked_before(ss.copy(), 3, third_arg("win64")) else {
+        panic("not found")
+    }
+    assert(ss[got.0].target == 0x14c110ac0)
+    assert(got.1 == 0x156f9f670)
+    // Read with Linux's registers, nothing matches.
+    assert(asked_before(ss, 3, third_arg("sysv")) == none)
+}
+
+@test
+fn finds_it_in_intel_macos() {
+    // The timer firing, 0x10bc1385d: lea loc(%rip),%rdx;
+    // lea -0x1a8(%rbp),%rsi; mov %rbx,%rdi; call; test $1,%al; je;
+    // mov %rdx,%r14; lea "CallIdleManager"(%rip),%rsi;
+    // lea -0xd0(%rbp),%rdi; mov $15,%edx
+    let ss: List<Step> = [
+        lea_rip(0x10bc1385d, RDX, 0x1183bfcb8),
+        lea_stack(0x10bc13864, RSI, 5, 0xfffffffffffffe58),
+        call(0x10bc1386e, 0x10b437d20),
+        lea_rip(0x10bc1387e, RSI, 0x11403d2c3),
+        lea_stack(0x10bc13885, 7, 5, 0xffffffffffffff30),
+        mov_imm(0x10bc1388c, RDX, 15),
+    ]
+    let got = asked_before(ss, 3, third_arg("sysv")) else {
+        panic("not found")
+    }
+    assert(got.0 == 2 and got.1 == 0x1183bfcb8)
+}
+
+@test
+fn takes_only_the_exact_name() {
+    var ss: List<Step> = [
+        lea_rip(0x165b9537, RSI, 0x5ca8760),
+        lea_stack(0x165b953e, 7, RSP, 0x20),
+        mov_imm(0x165b9543, RDX, 15),
+        call(0x165b9548, 0x1923acb3),
+    ]
+    assert(passes_name(ss.copy(), 0, RDX))
+    // A longer text that starts with the name.
+    ss[2].disp = 35
+    assert(not passes_name(ss.copy(), 0, RDX))
+    // No length at all, or one too far away.
+    ss[2].reg = RSI
+    assert(not passes_name(ss.copy(), 0, RDX))
+    assert(not passes_name(ss, 3, RDX))
+}
+
+@test
+fn needs_a_call_with_a_location() {
+    // The name with no call before it, and a call with no Location loaded.
+    let ss: List<Step> = [
+        lea_stack(0x1000, RSI, RSP, 0x10),
+        lea_rip(0x1008, RSI, 0x5ca8760),
+        mov_imm(0x1010, RDX, 15),
+    ]
+    assert(asked_before(ss, 1, RDX) == none)
+    let bare: List<Step> = [
+        lea_stack(0x1000, RSI, RSP, 0x10),
+        call(0x1004, 0x2000),
+        lea_rip(0x1008, RSI, 0x5ca8760),
+        mov_imm(0x1010, RDX, 15),
+    ]
+    assert(asked_before(bare, 2, RDX) == none)
+}

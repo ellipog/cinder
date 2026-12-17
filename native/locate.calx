@@ -1,0 +1,581 @@
+module native.locate
+
+import native.elf.{Image, Range}
+import native.x86.{Branch, decode}
+
+/// One instruction of interest in a function, decoded just far enough for
+/// the locators: calls with their resolved targets, RIP-relative loads of an
+/// address, memory operands with their displacement, and small immediates.
+pub struct Step {
+    pub at: u64
+    pub kind: u8
+    /// Call or jump target, or the address a RIP-relative operand names.
+    pub target: u64
+    /// The register the instruction writes (ModRM reg field, with REX.R).
+    pub reg: u8
+    /// The memory operand's base register and displacement, or the immediate.
+    pub base: u8
+    pub disp: u64
+}
+
+pub const CALL: u8 = 1
+pub const LEA_RIP: u8 = 2
+pub const LEA: u8 = 3
+pub const LOAD: u8 = 4
+pub const STORE: u8 = 5
+pub const STORE_IMM8: u8 = 6
+pub const MOV_IMM: u8 = 7
+pub const JUMP: u8 = 8
+/// Only from `steps_wide`: byte loads (`movzbl`, `mov r8, m8`), byte
+/// stores (`mov m8, r8`) and register moves (`reg` is the destination,
+/// `base` the source).
+pub const LOAD8: u8 = 9
+pub const STORE8: u8 = 10
+pub const MOV_REG: u8 = 11
+
+pub const RCX: u8 = 1
+pub const RDX: u8 = 2
+pub const RSP: u8 = 4
+pub const RSI: u8 = 6
+pub const RDI: u8 = 7
+
+fn sx32(v: u32) -> u64 {
+    return u64.wrap(i64(i32.wrap(v)))
+}
+
+fn sx8(v: u8) -> u64 {
+    return u64.wrap(i64(i8.wrap(v)))
+}
+
+fn rd32(code: List<u8>, at: usize) -> u32 {
+    return u32(code[at]) | (u32(code[at + 1]) << 8) | (u32(code[at + 2]) << 16) | (u32(code[at + 3]) << 24)
+}
+
+/// The steps of the function that contains `addr`.
+pub fn steps(image: Image, addr: u64) -> List<Step> {
+    let range = image.function(addr) else return []
+    return steps_in(image, range)
+}
+
+pub fn steps_in(image: Image, range: Range) -> List<Step> {
+    return decode_steps(image, range, false)
+}
+
+/// `steps_in` plus LOAD8, STORE8 and MOV_REG steps.
+pub fn steps_wide(image: Image, range: Range) -> List<Step> {
+    return decode_steps(image, range, true)
+}
+
+/// The base register (with REX.B) and displacement of the memory operand
+/// whose ModRM byte is at `m`.
+fn mem_operand(code: List<u8>, m: usize, rex: u8) -> (u8, u64) {
+    let mode = u32(code[m]) >> 6
+    var rm = code[m] & 7
+    var p = m + 1
+    if rm == 4 {
+        rm = code[p] & 7
+        p += 1
+    }
+    let base = rm | (if (rex & 1) != 0 { 8 } else { 0 })
+    let disp: u64 = if mode == 1 { sx8(code[p]) } else if mode == 2 { sx32(rd32(code, p)) } else { 0 }
+    return (base, disp)
+}
+
+fn decode_steps(image: Image, range: Range, wide: bool) -> List<Step> {
+    let code = image.slice_at(range.start, usize.wrap(range.end - range.start))
+    var out: List<Step> = []
+    var i: usize = 0
+    while i < code.len() {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            break
+        }
+        let at = range.start + u64(i)
+        let next = at + u64(insn.len)
+        let modrm = u32(insn.modrm)
+        let ext = (modrm >> 3) & 7
+        let mode = modrm >> 6
+        let rex: u8 = if insn.opcode_at > 0 and (code[i + insn.opcode_at - 1] & 0xF0) == 0x40 { code[i + insn.opcode_at - 1] } else { 0 }
+        let reg = u8.wrap(ext) | (if (rex & 4) != 0 { 8 } else { 0 })
+        if insn.branch == Branch.Call {
+            out.push(Step { at: at, kind: CALL, target: next + sx32(rd32(code, i + insn.branch_at)), reg: 0, base: 0, disp: 0 })
+        } else if insn.branch == Branch.Jump {
+            out.push(Step { at: at, kind: JUMP, target: next + sx32(rd32(code, i + insn.branch_at)), reg: 0, base: 0, disp: 0 })
+        } else if insn.map == 0 and insn.opcode == 0xFF and insn.has_modrm and insn.rip_disp_at > 0 and (ext == 2 or ext == 4) {
+            let slot = next + sx32(rd32(code, i + insn.rip_disp_at))
+            let kind = if ext == 2 { CALL } else { JUMP }
+            out.push(Step { at: at, kind: kind, target: image.u64_at(slot), reg: 0, base: 0, disp: slot })
+        } else if insn.map == 0 and insn.opcode == 0x8D and insn.rip_disp_at > 0 {
+            out.push(Step { at: at, kind: LEA_RIP, target: next + sx32(rd32(code, i + insn.rip_disp_at)), reg: reg, base: 0, disp: 0 })
+        } else if insn.map == 0 and insn.opcode >= 0xB8 and insn.opcode <= 0xBF and not insn.rex_w {
+            let r = (insn.opcode - 0xB8) | (if (rex & 1) != 0 { 8 } else { 0 })
+            out.push(Step { at: at, kind: MOV_IMM, target: 0, reg: r, base: 0, disp: u64(rd32(code, i + insn.opcode_at + 1)) })
+        } else if insn.map == 0 and insn.has_modrm and insn.rip_disp_at == 0 and mode != 3 and (insn.opcode == 0x8D or insn.opcode == 0x8B or insn.opcode == 0x89 or insn.opcode == 0xC6) {
+            let m = i + insn.opcode_at + 1
+            var rm = insn.modrm & 7
+            var p = m + 1
+            if rm == 4 {
+                rm = code[p] & 7
+                p += 1
+            }
+            let base = rm | (if (rex & 1) != 0 { 8 } else { 0 })
+            let disp: u64 = if mode == 1 { sx8(code[p]) } else if mode == 2 { sx32(rd32(code, p)) } else { 0 }
+            let kind = if insn.opcode == 0x8D { LEA } else if insn.opcode == 0x8B { LOAD } else if insn.opcode == 0x89 { STORE } else { STORE_IMM8 }
+            let imm: u64 = if kind == STORE_IMM8 { u64(code[i + insn.len - 1]) } else { 0 }
+            out.push(Step { at: at, kind: kind, target: imm, reg: reg, base: base, disp: disp })
+        } else if wide and insn.has_modrm and insn.rip_disp_at == 0 and mode != 3 and insn.map == 0 and (insn.opcode == 0x88 or insn.opcode == 0x8A) {
+            let mem = mem_operand(code, i + insn.opcode_at + 1, rex)
+            let kind = if insn.opcode == 0x88 { STORE8 } else { LOAD8 }
+            out.push(Step { at: at, kind: kind, target: 0, reg: reg, base: mem.0, disp: mem.1 })
+        } else if wide and insn.has_modrm and insn.rip_disp_at == 0 and mode != 3 and insn.map == 1 and insn.opcode == 0xB6 and insn.opcode_at >= 1 and code[i + insn.opcode_at - 1] == 0x0F {
+            // REX sits before the 0F escape.
+            let rex1: u8 = if insn.opcode_at >= 2 and (code[i + insn.opcode_at - 2] & 0xF0) == 0x40 { code[i + insn.opcode_at - 2] } else { 0 }
+            let mem = mem_operand(code, i + insn.opcode_at + 1, rex1)
+            let dst = u8.wrap(ext) | (if (rex1 & 4) != 0 { 8 } else { 0 })
+            out.push(Step { at: at, kind: LOAD8, target: 0, reg: dst, base: mem.0, disp: mem.1 })
+        } else if wide and insn.has_modrm and mode == 3 and insn.map == 0 and (insn.opcode == 0x89 or insn.opcode == 0x8B) {
+            let rm = (insn.modrm & 7) | (if (rex & 1) != 0 { 8 } else { 0 })
+            let dst = if insn.opcode == 0x89 { rm } else { reg }
+            let src = if insn.opcode == 0x89 { reg } else { rm }
+            out.push(Step { at: at, kind: MOV_REG, target: 0, reg: dst, base: src, disp: 0 })
+        }
+        i += insn.len
+    }
+    return out
+}
+
+/// Indexes of the calls among `ss`.
+pub fn calls(ss: List<Step>) -> List<usize> {
+    var out: List<usize> = []
+    for k in 0..ss.len() {
+        if ss[k].kind == CALL {
+            out.push(k)
+        }
+    }
+    return out
+}
+
+/// The address the last `lea reg, [rip+x]` before step `k` loaded, or 0.
+pub fn lea_before(ss: List<Step>, k: usize, reg: u8, window: usize) -> u64 {
+    var j = k
+    var seen: usize = 0
+    while j > 0 and seen < window {
+        j -= 1
+        seen += 1
+        if ss[j].kind == LEA_RIP and ss[j].reg == reg {
+            return ss[j].target
+        }
+        if ss[j].kind == CALL {
+            return 0
+        }
+    }
+    return 0
+}
+
+/// Whether `slot` holds a panic `Location` for a Rust source file.
+pub fn is_location(image: Image, slot: u64) -> bool {
+    let ro = image.section(".rodata") else return false
+    let p = image.u64_at(slot)
+    let len = image.u64_at(slot + 8)
+    if p < ro.addr or p >= ro.addr + ro.size or len == 0 or len > 400 {
+        return false
+    }
+    let line = image.u32_at(slot + 16)
+    return line > 0 and line < 100000 and image.text_at(p, usize.wrap(len)).ends_with(".rs")
+}
+
+/// The first function that loads the address of `text` in .rodata.
+pub fn function_loading(image: Image, text: String) -> Range? {
+    let hits = image.find_bytes(".rodata", text.to_bytes())
+    for h in hits {
+        let refs = image.rip_refs([h])
+        for r in refs {
+            if let f = image.function(r.1) {
+                return some(f)
+            }
+        }
+    }
+    return none
+}
+
+/// Functions with code that loads a `Location` in a file whose path ends
+/// with `path`.
+pub fn functions_at(image: Image, path: String) -> List<Range> {
+    var slots: List<u64> = []
+    let n = u64(path.to_bytes().len())
+    for h in image.find_bytes(".rodata", path.to_bytes()) {
+        let lo = if h > 512 { h - 512 } else { 0 }
+        for pair in image.pointers_into(lo, h + 1) {
+            let ends = image.u64_at(pair.1) + image.u64_at(pair.1 + 8) == h + n
+            if ends and is_location(image, pair.1) {
+                slots.push(pair.1)
+            }
+        }
+    }
+    slots.sort()
+    var out: List<Range> = []
+    for r in image.rip_refs(slots) {
+        if let f = image.function(r.1) {
+            var known = false
+            for g in out {
+                if g.start == f.start {
+                    known = true
+                }
+            }
+            if not known {
+                out.push(f)
+            }
+        }
+    }
+    return out
+}
+
+/// The functions that load the `Location` naming `path:line:col`, where
+/// `path` is the end of the source path.
+pub fn functions_at_line(image: Image, path: String, line: u32, col: u32) -> List<Range> {
+    var slots: List<u64> = []
+    let n = u64(path.to_bytes().len())
+    for h in image.find_bytes(".rodata", path.to_bytes()) {
+        let lo = if h > 512 { h - 512 } else { 0 }
+        for pair in image.pointers_into(lo, h + 1) {
+            let s = pair.1
+            let ends = image.u64_at(s) + image.u64_at(s + 8) == h + n
+            if ends and is_location(image, s) and image.u32_at(s + 16) == line and image.u32_at(s + 20) == col {
+                slots.push(s)
+            }
+        }
+    }
+    slots.sort()
+    var out: List<Range> = []
+    for r in image.rip_refs(slots) {
+        if let f = image.function(r.1) {
+            if not out.any(|g| g.start == f.start) {
+                out.push(f)
+            }
+        }
+    }
+    return out
+}
+
+pub fn loads_text(image: Image, ss: List<Step>, text: String) -> usize? {
+    let want = text.to_bytes()
+    for k in 0..ss.len() {
+        if ss[k].kind == LEA_RIP {
+            let got = image.slice_at(ss[k].target, want.len())
+            if got == want {
+                return some(k)
+            }
+        }
+    }
+    return none
+}
+
+pub fn next_call(ss: List<Step>, k: usize) -> usize? {
+    var j = k + 1
+    while j < ss.len() {
+        if ss[j].kind == CALL {
+            return some(j)
+        }
+        j += 1
+    }
+    return none
+}
+
+/// The plan's `[gpui]` and `[button]` entries, and the composer hook.
+pub struct Found {
+    pub lines: List<String>
+    pub problems: List<String>
+}
+
+pub fn hexs(x: u64) -> String {
+    return "0x{x:x}"
+}
+
+/// Div builders, from the User Settings "Upload logs" row, which builds
+/// `div().flex().flex_col()` twice and moves Divs into Divs with `child`.
+pub fn locate_div(image: Image, found: mut Found) -> bool {
+    let f = function_loading(image, "phoenix-upload-logs") else {
+        found.problems.push("div: upload-logs row not found")
+        return false
+    }
+    let ss = steps_in(image, f)
+    let cs = calls(ss)
+    var div_new: u64 = 0
+    var flex: u64 = 0
+    var div_loc: u64 = 0
+    var k: usize = 0
+    while k + 2 < cs.len() {
+        let a = ss[cs[k]].target
+        let b = ss[cs[k + 1]].target
+        let c = ss[cs[k + 2]].target
+        var repeats = 0
+        var m: usize = 0
+        while m + 2 < cs.len() {
+            if ss[cs[m]].target == a and ss[cs[m + 1]].target == b and ss[cs[m + 2]].target == c {
+                repeats += 1
+            }
+            m += 1
+        }
+        let loc = lea_before(ss, cs[k], RSI, 6)
+        if repeats >= 2 and a != b and b != c and loc != 0 and is_location(image, loc) {
+            div_new = a
+            flex = b
+            div_loc = loc
+            break
+        }
+        k += 1
+    }
+    if div_new == 0 {
+        found.problems.push("div: no div().flex().flex_col() run")
+        return false
+    }
+    // flex(): reads the Interactivity pointer, then its base style box, and
+    // stores Display::Flex.
+    let fs = steps(image, flex)
+    var interactivity: u64 = 0
+    var style_box: u64 = 0
+    var display: u64 = 0
+    for s in fs {
+        if s.kind == LOAD and s.disp > 0 and s.disp < 0x40 and interactivity == 0 {
+            interactivity = s.disp
+        } else if s.kind == LOAD and s.disp >= 0x100 and s.disp < 0x2000 and interactivity != 0 and style_box == 0 {
+            style_box = s.disp
+        } else if s.kind == STORE_IMM8 and s.target == 1 and style_box != 0 {
+            display = s.disp
+        }
+    }
+    // child::<Div>(): into_any the child, push it at self + children, move self.
+    var push_any: u64 = 0
+    var into_any: u64 = 0
+    var children: u64 = 0
+    var div_size: u64 = 0
+    for c in cs {
+        let g = image.function(ss[c].target) else continue
+        if g.end - g.start > 160 or g.start != ss[c].target {
+            continue
+        }
+        let gs = steps_in(image, g)
+        let gc = calls(gs)
+        if gc.len() < 3 {
+            continue
+        }
+        var j = gc[0]
+        var off: u64 = 0
+        while j < gc[1] {
+            if gs[j].kind == LEA and gs[j].reg == RDI and gs[j].base != RSP and gs[j].disp > 0 {
+                off = gs[j].disp
+            }
+            j += 1
+        }
+        var size: u64 = 0
+        var q = gc[1]
+        while q < gc[2] {
+            if gs[q].kind == MOV_IMM and gs[q].reg == RDX {
+                size = gs[q].disp
+            }
+            q += 1
+        }
+        if off > 0 and size > off and gs[gc[0]].target != gs[gc[1]].target {
+            push_any = gs[gc[1]].target
+            into_any = gs[gc[0]].target
+            children = off
+            div_size = size
+            break
+        }
+    }
+    if interactivity == 0 or style_box == 0 or display == 0 or push_any == 0 {
+        found.problems.push("div: style or child layout not found")
+        return false
+    }
+    found.lines.push("div_new = {hexs(div_new)}")
+    found.lines.push("flex = {hexs(flex)}")
+    found.lines.push("div_loc = {hexs(div_loc)}")
+    found.lines.push("div_interactivity = {hexs(interactivity)}")
+    found.lines.push("style_box = {hexs(style_box)}")
+    found.lines.push("style_display = {hexs(display)}")
+    found.lines.push("push_any = {hexs(push_any)}")
+    found.lines.push("div_into_any = {hexs(into_any)}")
+    found.lines.push("div_children = {hexs(children)}")
+    found.lines.push("div_size = {hexs(div_size)}")
+    return true
+}
+
+/// The composer button component, from the Apps button's render, which
+/// is `ComposerButton::new("apps", icon, tooltip)` followed by its setters.
+pub fn locate_composer(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
+    var render: Range? = none
+    for f in functions_at(image, "discord-desktop-apps/src/chat/composer_apps_button.rs") {
+        let ss = steps_in(image, f)
+        if let _k = loads_text(image, ss, "apps-button") {
+            render = some(f)
+        }
+    }
+    let f = render else {
+        found.problems.push("composer: Apps button render not found")
+        return false
+    }
+    let ss = steps_in(image, f)
+    var new_at: usize? = none
+    var icon: u64 = 0
+    for k in 0..ss.len() {
+        if ss[k].kind == LEA_RIP and ss[k].reg == RCX {
+            let p = image.u64_at(ss[k].target)
+            let head = image.slice_at(p, 13)
+            if head == "lottie/icons/".to_bytes() {
+                icon = ss[k].target
+                new_at = next_call(ss, k)
+                break
+            }
+        }
+    }
+    let n = new_at else {
+        found.problems.push("composer: ComposerButton::new not found")
+        return false
+    }
+    let hit = next_call(ss, n) else return false
+    let slot = next_call(ss, hit) else return false
+    let id_text = loads_text(image, ss, "apps-button") else return false
+    let element_id = next_call(ss, id_text) else return false
+    let button_id = next_call(ss, element_id) else return false
+    let into_any = next_call(ss, button_id) else return false
+    let hit_edges = lea_before(ss, hit, RDX, 8)
+    let button_loc = lea_before(ss, into_any, RDX, 8)
+    // on_click is the last call before the id: it boxes the handler into
+    // self + click and then moves self, which gives the struct size.
+    var on_click: u64 = 0
+    var c = id_text
+    while c > n {
+        c -= 1
+        if ss[c].kind == CALL {
+            on_click = ss[c].target
+            break
+        }
+    }
+    let os = steps(image, on_click)
+    var click: u64 = 0
+    var size: u64 = 0
+    for k in 0..os.len() {
+        if os[k].kind == STORE and os[k].disp >= 0x100 and os[k].disp < 0x4000 and k + 2 < os.len() {
+            if os[k + 1].kind == LEA_RIP and os[k + 2].kind == STORE and os[k + 2].disp == os[k].disp + 8 {
+                click = os[k].disp
+            }
+        }
+        if os[k].kind == MOV_IMM and os[k].reg == RDX and os[k].disp > click and click > 0 {
+            size = os[k].disp
+        }
+    }
+    if hit_edges == 0 or button_loc == 0 or click == 0 or size == 0 or not is_location(image, button_loc) {
+        found.problems.push("composer: setters not found")
+        return false
+    }
+    found.lines.push("button_new = {hexs(ss[n].target)}")
+    found.lines.push("button_hit = {hexs(ss[hit].target)}")
+    found.lines.push("button_slot = {hexs(ss[slot].target)}")
+    found.lines.push("element_id = {hexs(ss[element_id].target)}")
+    found.lines.push("button_id = {hexs(ss[button_id].target)}")
+    found.lines.push("button_into_any = {hexs(ss[into_any].target)}")
+    found.lines.push("hit_edges = {hexs(hit_edges)}")
+    found.lines.push("button_loc = {hexs(button_loc)}")
+    found.lines.push("button_click = {hexs(click)}")
+    found.lines.push("button_size = {hexs(size)}")
+    found.lines.push("icon_segments = {hexs(image.u64_at(icon + 16))}")
+    found.lines.push("icon_segment_count = {image.u64_at(icon + 24)}")
+    hooks.push("[[hook]]\nname = \"composer_apps\"\nrole = \"composer_slot\"\noffset = {hexs(f.start)}\nstack_args = 8\n")
+    if not locate_button_gap(image, mut found) {
+        found.problems.push("composer: gap between the composer's buttons not found")
+    }
+    return true
+}
+
+/// The gap between the composer's buttons. The chat pane's render puts
+/// every composer slot's button in one row, `div().flex().items_center()
+/// .gap(spacing(n))`, and its only call of a gap setter (a function that
+/// stores both `gap` fields) follows `mov $n, %edi` and the call of
+/// `spacing`. That one multiplies `n` by a scale Discord keeps per thread,
+/// so Cinder calls it too instead of keeping the pixels.
+fn locate_button_gap(image: Image, found: mut Found) -> bool {
+    let gap = found_value(found, "style_gap") else return false
+    let pane = function_loading(image, "composer-area") else return false
+    let ss = steps_in(image, pane)
+    var hits: List<(u64, u64)> = []
+    for k in 0..ss.len() {
+        if ss[k].kind != MOV_IMM or ss[k].reg != RDI or ss[k].disp == 0 or ss[k].disp > 64 {
+            continue
+        }
+        if k + 1 >= ss.len() or ss[k + 1].kind != CALL {
+            continue
+        }
+        let setter = next_call(ss, k + 1) else continue
+        if setter > k + 5 or not sets_gap(image, ss[setter].target, gap) {
+            continue
+        }
+        let spacing = ss[k + 1].target
+        if calls(steps(image, spacing)).is_empty() {
+            hits.push((spacing, ss[k].disp))
+        }
+    }
+    if hits.len() != 1 {
+        return false
+    }
+    found.lines.push("button_gap_fn = {hexs(hits[0].0)}")
+    found.lines.push("button_gap_units = {hits[0].1}")
+    return true
+}
+
+/// Whether the function at `f` stores both `gap` fields at offset `gap`.
+fn sets_gap(image: Image, f: u64, gap: u64) -> bool {
+    let fs = steps(image, f)
+    return fs.any(|s| s.kind == STORE and s.disp == gap) and fs.any(|s| s.kind == STORE and s.disp == gap + 8)
+}
+
+/// A hex value this plan section already holds, such as `style_gap`.
+fn found_value(found: Found, key: str) -> u64? {
+    let prefix = "{key} = 0x"
+    for l in found.lines {
+        if l.starts_with(prefix.copy()) {
+            return u64.parse_radix(l[prefix.len()..].copy(), 16)
+        }
+    }
+    return none
+}
+
+/// StyleRefinement field offsets from its refineable `Debug::fmt`.
+pub fn locate_style(image: Image, found: mut Found) -> bool {
+    let f = function_loading(image, "StyleRefinement") else {
+        found.problems.push("style: Debug impl not found")
+        return false
+    }
+    let ss = steps_in(image, f)
+    var align_items: u64 = 0
+    var gap: u64 = 0
+    for k in 0..ss.len() {
+        if ss[k].kind != LEA_RIP or ss[k].reg != RSI {
+            continue
+        }
+        var off: u64 = 0
+        var j = k
+        var back: usize = 0
+        while j > 0 and back < 4 {
+            j -= 1
+            back += 1
+            if ss[j].kind == LEA and ss[j].reg == RCX {
+                off = ss[j].disp
+            }
+        }
+        let name11 = image.slice_at(ss[k].target, 11)
+        if name11 == "align_items".to_bytes() {
+            align_items = off
+        }
+        let name3 = image.slice_at(ss[k].target, 4)
+        if name3 == "gapf".to_bytes() or (name3[0] == 0x67 and name3[1] == 0x61 and name3[2] == 0x70 and gap == 0 and off > 0) {
+            gap = off
+        }
+    }
+    if align_items == 0 or gap == 0 {
+        found.problems.push("style: align_items or gap not found")
+        return false
+    }
+    found.lines.push("style_align_items = {hexs(align_items)}")
+    found.lines.push("style_gap = {hexs(gap)}")
+    return true
+}

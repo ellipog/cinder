@@ -1,0 +1,111 @@
+module tests.video_e2e
+
+// The codec fix example end to end: examples/plugins/video_codec_fix,
+// built to build/video_codec_fix.wasm, runs in the plugin host as it does
+// inside Discord, and answers `video.codecs` with op 1's codecs as the hook
+// sends them. Run it with `make test-video`, which gives it an empty
+// CINDER_CONFIG folder and CINDER_WASMTIME.
+
+import std.env.{variable}
+import std.fs
+import std.json.{Json}
+import std.thread
+import native.bus
+import native.config.{config_dir}
+import native.host
+import native.video_codecs.{apply_codecs, codecs_payload, video_names}
+
+const PLUGIN: str = "video_codec_fix"
+
+/// Op 1 as Phoenix 2.0.101652 builds it, shortened.
+const OP1: str = #"{"op":1,"d":{"protocol":"udp","codecs":[{"name":"opus","type":"audio","priority":1000,"payload_type":120},{"name":"AV1","type":"video","priority":1000,"payload_type":101,"rtx_payload_type":102,"encode":true,"decode":true},{"name":"H265","type":"video","priority":2000,"payload_type":103,"rtx_payload_type":104,"encode":true,"decode":true},{"name":"H264","type":"video","priority":3000,"payload_type":105,"rtx_payload_type":106,"encode":true,"decode":true}]}}"#
+
+fn options() -> host.Options {
+    return host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{config_dir()}/logs", persist: false, only: [PLUGIN], dev: false }
+}
+
+fn sleep_ms(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+/// Waits up to `ms` for `video.codecs` to have subscribers, or none.
+fn wanted_within(want: bool, ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if bus.wants("video.codecs") == want {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+fn set(key: str, names: List<String>) -> bool {
+    var list: List<Json> = []
+    for n in names {
+        list.push(Json.Str(n.copy()))
+    }
+    var o = LinkedMap<String, Json>()
+    o.insert("plugin", Json.Str(PLUGIN))
+    o.insert("key", Json.Str(String(key)))
+    o.insert("value", Json.Array(list))
+    return match bus.call("settings.set", "{Json.Object(o)}") {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
+/// What the hook does with op 1: the subscribers' answer, applied.
+fn sent() -> String {
+    let payload = codecs_payload(OP1) ?? String()
+    let answer = bus.filter("video.codecs", payload) else return String(OP1)
+    return apply_codecs(OP1, answer) ?? String(OP1)
+}
+
+fn install() ! String {
+    let plugins = "{config_dir()}/plugins"
+    if let err(e) = fs.make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("examples/plugins/video_codec_fix/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("build/video_codec_fix.wasm", "{plugins}/{PLUGIN}.wasm") {
+        fail "build/video_codec_fix.wasm: {e}"
+    }
+}
+
+@test
+fn codec_fix_subscribes_only_when_a_codec_is_picked() ! String {
+    if variable("CINDER_CONFIG") == none {
+        fail "run it with make test-video, which sets CINDER_CONFIG"
+    }
+    try install()
+    // What video's start offers.
+    assert(bus.offer("video.codecs", "video.codecs"))
+
+    let h = host.start(options())
+    assert(h.started == [PLUGIN] and h.problems.is_empty())
+    // Off by default: nothing picked, so no subscriber and no hook.
+    sleep_ms(300)
+    assert(not bus.wants("video.codecs"))
+    assert(sent() == OP1)
+
+    // Picking H.265 subscribes it, and op 1 goes out without H.265.
+    assert(set("drop", [String("H265")]))
+    assert(wanted_within(true, 10000))
+    assert(video_names(sent()) == "AV1,H264")
+
+    // Don't receive keeps the codec but marks it.
+    assert(set("no_decode", [String("AV1")]))
+    sleep_ms(300)
+    assert(video_names(sent()) == "AV1(no decode),H264")
+
+    // Clearing both unsubscribes it again.
+    assert(set("drop", []))
+    assert(set("no_decode", []))
+    assert(wanted_within(false, 10000))
+    assert(sent() == OP1)
+
+    host.stop(h)
+    bus.reset()
+}

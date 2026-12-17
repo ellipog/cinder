@@ -1,0 +1,2746 @@
+module native.views
+
+// Plugins change any part of Discord's UI (docs/plugins/views.md): a view
+// by its type name at `view.<name>/<place>`, an element by its id at
+// `element.<id>/<place>`.
+//
+// Every hook here swaps one pointer: the GOT slot `AnyView` takes a view's
+// render wrapper from, the vtable slots a render closure is called
+// through, and the GOT slots of Div's request_layout and prepaint. A swap
+// is one aligned atomic store, so hooks go in and come out while Phoenix
+// runs, from any thread, and only while a plugin wants them: a view no
+// plugin targets runs exactly as Discord built it.
+//
+// Two sides share the work:
+// - The manager, behind one C word and a lock, is changed by bus.watch
+//   notices on plugin threads. It installs and removes hooks and queues
+//   each change for the main thread.
+// - `Hooks` belongs to GPUI's main thread, where every hook runs. It
+//   drains the queue when the change counter moved, and does the drawing.
+//
+// Nothing here may panic: it runs in Phoenix's start-up and render path.
+
+import native.bus
+import native.bus.{Call, Reply}
+import native.discord.{Element, Scratch, call2, call4, poke_u8}
+import native.hook.{CTX_STACK, Statics, ctx_get, peek, poke, read_mem, stub, write_bytes}
+import native.inspect
+import native.inspect.{Bounds, Recorder, recorder, recording}
+import native.theme.{begin_view_colors, end_view_colors}
+import native.ui_mount.{draw_mount, draw_mount_column, draw_mount_layers}
+import native.views_spec.{AFTER, BACK, BEFORE, HIDE, INSIDE, PROPS, REPLACE, Props, Target, element_context, names_view, read_point, read_props, view_context}
+import std.env.{variable}
+import std.fs.{append_text, read_text}
+import std.json.{Json, parse}
+import std.toml.{Toml}
+
+@link("cinder_views")
+extern "C" {
+    fn cinder_views_set(addr: u64)
+    fn cinder_views_get() -> u64
+    fn cinder_views_lock()
+    fn cinder_views_unlock()
+    fn cinder_views_bump()
+    fn cinder_views_version() -> u64
+    fn cinder_views_ptr(addr: u64) -> *u8
+    fn cinder_views_load(addr: u64) -> u64
+    fn cinder_views_code(size: u64) -> u64
+    fn cinder_views_seal(addr: u64, size: u64) -> i32
+    fn cinder_views_now_ns() -> u64
+}
+
+// Slots are swapped through libcinder's one patch helper, whose lock the
+// native plugins and the audio tap take too when they patch the same pages.
+@link("cinder_native_rt")
+extern "C" {
+    fn cinder_native_patch_words(words: u64, count: u64, results: u64)
+}
+
+/// Swaps slots, `[slot, expect, value]` three words each, under one hold of
+/// the patch lock, which reads each page's protection and puts it back.
+/// Gives each slot's result: 0 swapped, 1 it held something else, 2 it
+/// can't be written.
+fn swap_slots(words: List<u64>) -> List<i32> {
+    let n = words.len() / 3
+    var out: List<i32> = [0i32; n]
+    if n > 0 {
+        unsafe { cinder_native_patch_words(u64(words.as_ptr().addr()), u64(n), u64(out.as_mut_ptr().addr())) }
+    }
+    return out
+}
+
+/// The permission every `view.` and `element.` point needs.
+pub const PERMISSION: str = "views.change"
+/// What the `colors` prop needs as well.
+const THEME_PERMISSION: str = "theme.change"
+
+/// Hook ids: views by index, closures after `CLOSURE_BASE`, then Div's,
+/// then parts after `PART_BASE`.
+const CLOSURE_BASE: u64 = 100000
+const LAYOUT_ID: u64 = 200000
+const PREPAINT_ID: u64 = 200001
+const PART_BASE: u64 = 300000
+
+/// A part is a function that builds one piece of a view, which Discord
+/// calls through one GOT slot and which writes an AnyElement to its first
+/// argument. Only other areas' points go on parts, mounted at
+/// `part.<name>/before` or `part.<name>/after`: their UI goes beside the
+/// part in a row. A part's arguments say what plugins are told, so views
+/// knows each part by name, with how many stack arguments it takes.
+const PARTS: [(str, u32); 1] = [
+    // The channel header's toolbar: (out, _, kind, id, options, _, cx).
+    ("channel_header", 1),
+]
+
+/// A row is an element Discord draws once for each item of a list, with
+/// the item's id in its element id: `<prefix><snowflake>`. Only other
+/// areas' points go on rows, mounted at `row.<name>/before` or
+/// `row.<name>/after`: their UI goes inside the element, first or last.
+/// Each row has two prefixes, the first preferred once Discord has drawn
+/// it as a Div; the key plugins get the id as; and the view each item
+/// renders in, notified to redraw it.
+const ROWS: [(str, str, str, str, str); 1] = [
+    // A chat message's content, else its whole row, in a RowView.
+    ("message", "message-content-", "message-row-", "message_id", "RowView"),
+]
+
+/// How long a row's element id can be: its prefix, then 17 to 20 digits.
+const ROW_ID_MIN: u64 = 12 + 17
+const ROW_ID_MAX: u64 = 16 + 20
+
+/// `AlignItems::Center` in a StyleRefinement, and the gap beside a part.
+const ALIGN_CENTER: u8 = 4
+const PART_GAP: f32 = 8.0
+
+/// `ElementId::Name`, the tag of an element id that's a string.
+const ELEMENT_NAME: u64 = 2
+/// `Display::None` and `Visibility::Hidden` in a StyleRefinement.
+const DISPLAY_NONE: u8 = 3
+const VISIBILITY_HIDDEN: u8 = 1
+/// `Position::Absolute`, a byte 4 before `align_items` in a
+/// StyleRefinement; the inset follows the gap by 0x10.
+const POSITION_ABSOLUTE: u8 = 1
+
+/// Bytes set aside for a Div, and an AnyElement's size.
+const DIV: u64 = 0x100
+const ANY: u64 = 0x20
+/// The most a hook stub takes, and the page size stubs are mapped in.
+const STUB_MAX: u64 = 512
+const PAGE: u64 = 4096
+
+/// How long an empty props answer is kept before plugins are asked again.
+const RETRY_NS: u64 = 10000000000
+/// The most props answers kept; all go when it's reached.
+const ANSWERS: usize = 1000
+/// The deepest view nesting tracked for render closures.
+const DEPTH: usize = 512
+
+const ON: u8 = 1
+const OFF: u8 = 2
+const REFRESH: u8 = 3
+const MOUNT: u8 = 4
+
+/// Which phase the inspector last saw, to start a new frame's view roots.
+const RENDER: u8 = 1
+const PAINT: u8 = 2
+
+/// One pointer Cinder can swap: where it is, what Phoenix put there, the
+/// hook id its stub reports, and the original's stack arguments.
+struct Slot {
+    addr: u64
+    original: u64
+    id: u64
+    stack_args: u32
+}
+
+/// A change for the main thread.
+struct Change {
+    kind: u8
+    point: String
+    /// For `MOUNT`, the view or element point `point` is drawn at.
+    target: String
+}
+
+/// The manager: what's hooked and why. Changed only under the lock.
+struct Manager {
+    log: String
+    /// The `Hooks` address every stub passes, and the handlers.
+    hooks: u64
+    pre: u64
+    post: u64
+    views: List<String>
+    view_slots: List<Slot>
+    closures: List<String>
+    closure_slots: List<List<Slot>>
+    layout: Slot?
+    prepaint: Slot?
+    parts: List<String>
+    part_slots: List<Slot>
+    /// Each slot's stub, made once and kept.
+    stubs: Map<u64, u64>
+    /// Slots that point at their stub now.
+    hooked: List<u64>
+    /// Points with at least one subscriber.
+    active: List<String>
+    /// Other areas' points drawn at a view or element: point to target.
+    mounts: Map<String, String>
+    inspecting: bool
+    /// A dialog of Cinder's is open over the whole window, which takes
+    /// Div's prepaint hook while it is; and whether this build can draw one.
+    layering: bool
+    can_layer: bool
+    to_main: Sender<Change>
+}
+
+/// A layer `draw_layer` was given: its AnyElement's words, and the Div of
+/// the page it goes with, from whose prepaint it's drawn.
+struct Layer {
+    page_div: u64
+    words: List<u64>
+}
+
+/// A layer to draw now, with what drawing it takes.
+struct Job {
+    words: List<u64>
+    defer_draw: u64
+    viewport: u64
+    occlude: u64
+    interactivity: u64
+    style_box: u64
+    gap: u64
+    div_inner: u64
+    div_vtable: u64
+}
+
+/// The priority of a layer's deferred draw: higher draws later, on top.
+/// Mana's modal layers add small numbers to their host's.
+const LAYER_PRIORITY: u64 = 1048576
+/// Div's prepaint hook goes back to Phoenix when no layer was given for
+/// this long; looked at once every `LAPSE_TICKS` prepaints.
+const LAPSE_NS: u64 = 3000000000
+const LAPSE_TICKS: u64 = 4096
+
+/// What one subscribed point does to a view or element.
+struct Op {
+    place: u8
+    point: String
+}
+
+/// A props answer kept for a point, or `none` when plugins gave none.
+struct Answer {
+    props: Props?
+    at_ns: u64
+}
+
+/// The main thread's side. Only hooks touch it.
+struct Hooks {
+    log: String
+    div_new: u64
+    flex: u64
+    div_loc: u64
+    interactivity: u64
+    style_box: u64
+    push_any: u64
+    div_into_any: u64
+    div_children: u64
+    flex_col: u64
+    display: u64
+    visibility: u64
+    opacity: u64
+    div_vtable: u64
+    div_inner: u64
+    id_offset: u64
+    align_items: u64
+    gap: u64
+    views: List<String>
+    closures: List<String>
+    parts: List<String>
+    seen: u64
+    changes: Receiver<Change>
+    active: List<String>
+    mounts: Map<String, String>
+    view_ops: Map<u64, List<Op>>
+    element_ops: Map<String, List<Op>>
+    element_lens: List<u64>
+    /// Each active row point: its row and op.
+    row_ops: List<(usize, Op)>
+    /// The hook ids of the views row items render in.
+    row_views: List<u64>
+    /// The entity of the last of those views rendered: the one whose
+    /// elements lay out next.
+    row_entity: u64
+    /// For each row, which prefix it draws at: 0 once Discord drew the
+    /// first as a Div, else 1.
+    row_prefix: List<usize>
+    answers: Map<String, Answer>
+    /// Test props answers by point, from CINDER_VIEWS_TEST.
+    fixture: Map<String, String>
+    /// The inspector's feed, made when an inspector first opens.
+    recorder: Recorder?
+    /// The entities of the views being rendered, innermost last, while a
+    /// render closure is targeted: the closure's UI redraws with them.
+    rendering: List<u64>
+    /// Renders past `DEPTH` that `rendering` didn't take, so their posts
+    /// don't pop an outer view's entity.
+    skipped: usize
+    /// Theme colours begun for a render now running: its hook id, its
+    /// depth and what `end_view_colors` puts back.
+    colored: List<(u64, usize, List<(u64, u32, u32)>)>
+    /// Root Divs of views drawn this frame, for the inspector: the Div's
+    /// address to the view's hook id and entity.
+    roots: Map<u64, (u64, u64)>
+    phase: u8
+    said: List<String>
+    /// Drawing over the whole window: GPUI's Window::defer_draw, where a
+    /// Window keeps its viewport's size, and the Interactivity byte that
+    /// makes a Div's hitbox block the mouse for what's under it.
+    defer_draw: u64
+    viewport: u64
+    occlude: u64
+    /// The layer waiting for its page's Div to prepaint.
+    layer: Layer?
+    /// When `draw_layer` last ran, and prepaints since that was looked at.
+    layer_ns: u64
+    layer_ticks: u64
+    /// Layers drawn so far.
+    drawn: u64
+}
+
+fn note(log: String, text: String) {
+    if let err(_) = append_text(log, "{text}\n") {
+        return
+    }
+}
+
+fn hex(text: String) -> u64 {
+    if not text.starts_with("0x") {
+        return 0
+    }
+    return u64.parse_radix(text[2..].copy(), 16) ?? 0
+}
+
+fn word(t: Toml, key: str) -> u64 {
+    let v = t.get(key) else return 0
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+fn table(plan: Toml, name: str) -> Toml {
+    return plan.get(name) ?? Toml.Table(LinkedMap())
+}
+
+/// A `[views]` list entry, `"0xslot 0xwrapper name"` or
+/// `"0xstart 0xslot,0xslot name"`: the two numbers' text and the name.
+fn entry(text: String) -> (String, String, String)? {
+    let a = text.split_once(" ") else return none
+    let b = a.1.split_once(" ") else return none
+    if b.1.is_empty() {
+        return none
+    }
+    return some((a.0.copy(), b.0.copy(), b.1.copy()))
+}
+
+/// The length of the SmolStr-style `SharedString` at `at`: inline up to 23
+/// bytes, tag 0x18 static and 0x19 an `Arc<str>`. None for anything else.
+fn shared_len(at: u64) -> u64? {
+    let tag = peek(at) & 0xff
+    if tag <= 0x17 {
+        return some(tag)
+    }
+    if tag == 0x18 or tag == 0x19 {
+        return some(peek(at + 16))
+    }
+    return none
+}
+
+fn shared_text(at: u64) -> String {
+    let tag = peek(at) & 0xff
+    if tag <= 0x17 {
+        return String.from_utf8(read_mem(at + 1, usize.wrap(tag))) ?? ""
+    }
+    let len = peek(at + 16)
+    let ptr = peek(at + 8)
+    if len > 4096 or ptr == 0 {
+        return String()
+    }
+    // An Arc<str> points at its counts; the text follows them.
+    let data = if tag == 0x19 { ptr + 16 } else { ptr }
+    return String.from_utf8(read_mem(data, usize.wrap(len))) ?? ""
+}
+
+fn f32_lo(w: u64) -> f32 {
+    return f32.from_bits(u32.wrap(w))
+}
+
+fn f32_hi(w: u64) -> f32 {
+    return f32.from_bits(u32.wrap(w >> 32))
+}
+
+/// Gives back the `Rc` count an AnyElement's first word holds, for an
+/// element Cinder overwrites. The frame's arena still drops the element.
+fn discard(at: u64) {
+    let rc = peek(at)
+    if rc == 0 {
+        return
+    }
+    let n = peek(rc)
+    if n > 1 and n < 0x100000000 {
+        poke(rc, n - 1)
+    }
+}
+
+fn add_op(m: mut Map<u64, List<Op>>, id: u64, op: own Op) {
+    if let l = mut m.find(id) {
+        l.push(op)
+        return
+    }
+    m.insert(id, [op])
+}
+
+/// What `point` changes: itself when it's a view or element point, or the
+/// target another area mounted it at.
+fn target_of(mounts: Map<String, String>, point: String) -> Target? {
+    if let t = mounts.find(point) {
+        return read_point(t.copy())
+    }
+    return read_point(point)
+}
+
+/// A part target's name and place: `part.<name>/before` or `/after`.
+fn read_part(target: String) -> (String, u8)? {
+    if not target.starts_with("part.") {
+        return none
+    }
+    let rest = target[5..].copy()
+    let slash = rest.find_last("/") else return none
+    if slash == 0 {
+        return none
+    }
+    let name = rest[slash + 1..].copy()
+    var place: u8 = 0
+    if name == "before" {
+        place = BEFORE
+    } else if name == "after" {
+        place = AFTER
+    }
+    if place == 0 {
+        return none
+    }
+    return some((rest[..slash].copy(), place))
+}
+
+/// The part another area mounted `point` on, if it's a part.
+fn part_of(mounts: Map<String, String>, point: String) -> (String, u8)? {
+    let t = mounts.find(point) else return none
+    return read_part(t.copy())
+}
+
+/// A row target's name and place: `row.<name>/before` or `/after`.
+fn read_row(target: String) -> (String, u8)? {
+    if not target.starts_with("row.") {
+        return none
+    }
+    return read_part("part.{target[4..]}")
+}
+
+/// The row another area mounted `point` on, if it's a row.
+fn row_of(mounts: Map<String, String>, point: String) -> (String, u8)? {
+    let t = mounts.find(point) else return none
+    return read_row(t.copy())
+}
+
+/// Which of `ROWS` is called `name`.
+fn row_index(name: String) -> usize? {
+    for (i, r) in ROWS.enumerate() {
+        if name == r.0 {
+            return some(i)
+        }
+    }
+    return none
+}
+
+/// What an element id says when it's a row's: the row, which of its two
+/// prefixes, and the item's id.
+fn row_item(id: String) -> (usize, usize, u64)? {
+    for (i, r) in ROWS.enumerate() {
+        for (k, prefix) in [r.1, r.2].enumerate() {
+            if not id.starts_with(prefix) {
+                continue
+            }
+            let digits = id[prefix.len()..].copy()
+            if digits.len() < 17 or digits.len() > 20 or digits.starts_with("+") {
+                continue
+            }
+            let n = u64.parse(digits) ?? 0
+            if snowflake(n) {
+                return some((i, k, n))
+            }
+        }
+    }
+    return none
+}
+
+/// A row item's context for plugins: its id as the instance and under the
+/// row's key.
+fn row_context(row: usize, item: u64) -> String {
+    let key = Json.Str(String(ROWS[row].3))
+    return #"{"instance": "#{item}", #{key}: "#{item}"}"#
+}
+
+/// A part's stack arguments, or none for a part views doesn't know.
+fn part_stack(name: String) -> u32? {
+    for p in PARTS {
+        if name == p.0 {
+            return some(p.1)
+        }
+    }
+    return none
+}
+
+/// Whether `id` can be a Discord snowflake: past the epoch's first
+/// milliseconds and a positive i64.
+fn snowflake(id: u64) -> bool {
+    return id >= (1 << 22) and id < (1 << 63)
+}
+
+/// The entity a `Context<V>` at `cx` is for: its second word, a slotmap
+/// key whose version, the high half, is odd while the entity lives. 0 when
+/// it doesn't look like one.
+fn context_entity(cx: u64) -> u64 {
+    if cx == 0 or (cx & 7) != 0 or peek(cx) == 0 {
+        return 0
+    }
+    let e = peek(cx + 8)
+    let version = e >> 32
+    if (version & 1) == 0 or version > 0xFFFFFF or (e & 0xFFFFFFFF) > 0xFFFFFF {
+        return 0
+    }
+    return e
+}
+
+/// What one call of a part says: the instance and context plugins get,
+/// and the `Context` it builds in, for redraws.
+struct Spot {
+    instance: String
+    context: String
+    entity: u64
+    cx: u64
+}
+
+/// The channel header's toolbar, from its arguments: kind 1 means the id
+/// is a channel's. Its seventh argument, the first on the stack, is the
+/// `Context` of the view it builds in.
+fn header_spot(kind: u64, channel: u64, cx: u64) -> Spot? {
+    if kind != 1 or not snowflake(channel) {
+        return none
+    }
+    let entity = context_entity(cx)
+    if entity == 0 {
+        return none
+    }
+    return some(Spot { instance: "{channel}", context: #"{"instance": "#{channel}", "channel_id": "#{channel}"}"#, entity: entity, cx: cx })
+}
+
+/// What the part `name` says from its arguments: the six in registers,
+/// then the first on the stack.
+fn part_spot(name: String, args: List<u64>) -> Spot? {
+    if args.len() < 7 {
+        return none
+    }
+    if name == "channel_header" {
+        return header_spot(args[2], args[3], args[6])
+    }
+    return none
+}
+
+impl Manager {
+    /// Every slot some active point or the inspector needs.
+    fn wanted(self) -> List<Slot> {
+        var out: List<Slot> = []
+        var elements = false
+        var closures = false
+        for p in self.active {
+            if let part = part_of(self.mounts, p.copy()) {
+                for (i, n) in self.parts.enumerate() {
+                    if n == part.0 {
+                        out.push(self.part_slots[i])
+                    }
+                }
+                continue
+            }
+            if let row = row_of(self.mounts, p.copy()) {
+                // A row draws as its element lays out, for the item's view.
+                elements = true
+                if let r = row_index(row.0) {
+                    for (i, v) in self.views.enumerate() {
+                        if names_view(String(ROWS[r].4), v.copy()) {
+                            out.push(self.view_slots[i])
+                        }
+                    }
+                }
+                continue
+            }
+            let t = target_of(self.mounts, p.copy()) else continue
+            if not t.view {
+                elements = true
+                continue
+            }
+            for (i, v) in self.views.enumerate() {
+                if names_view(t.name.copy(), v.copy()) {
+                    out.push(self.view_slots[i])
+                }
+            }
+            for (j, c) in self.closures.enumerate() {
+                if names_view(t.name.copy(), c.copy()) {
+                    closures = true
+                    for s in self.closure_slots[j] {
+                        out.push(s)
+                    }
+                }
+            }
+        }
+        if elements {
+            if let s = self.layout {
+                out.push(s)
+            }
+        }
+        // A closure's UI redraws with the view rendering it, so every view
+        // reports while one is targeted, and so does the inspector.
+        if closures or self.inspecting {
+            for s in self.view_slots {
+                out.push(s)
+            }
+        }
+        if self.inspecting {
+            for list in self.closure_slots {
+                for s in list {
+                    out.push(s)
+                }
+            }
+        }
+        if self.inspecting or self.layering {
+            if let s = self.prepaint {
+                out.push(s)
+            }
+        }
+        var seen = Set<u64>()
+        var unique: List<Slot> = []
+        for s in out {
+            if not seen.contains(s.addr) {
+                seen.insert(s.addr)
+                unique.push(s)
+            }
+        }
+        return unique
+    }
+
+    /// Makes stubs for `slots` that have none yet, in fresh pages made
+    /// executable before any slot points at them.
+    fn make_stubs(mut self, slots: List<Slot>) {
+        var missing: List<Slot> = []
+        for s in slots {
+            if not self.stubs.contains(s.addr) {
+                missing.push(s)
+            }
+        }
+        if missing.is_empty() {
+            return
+        }
+        let size = (u64(missing.len()) * STUB_MAX + PAGE - 1) & ~(PAGE - 1)
+        let mem = unsafe { cinder_views_code(size) }
+        if mem == 0 {
+            note(self.log.copy(), "views: no memory for hook stubs")
+            return
+        }
+        var at = mem
+        var made: List<(u64, u64)> = []
+        for s in missing {
+            let code = stub(s.id, self.hooks, self.pre, self.post, s.original, s.stack_args)
+            if u64(code.len()) > STUB_MAX {
+                continue
+            }
+            write_bytes(at, code)
+            made.push((s.addr, at))
+            at += STUB_MAX
+        }
+        if unsafe { cinder_views_seal(mem, size) } != 0 {
+            note(self.log.copy(), "views: cannot make hook stubs executable")
+            return
+        }
+        for m in made {
+            self.stubs.insert(m.0, m.1)
+        }
+    }
+
+    fn original(self, addr: u64) -> u64 {
+        for s in self.view_slots {
+            if s.addr == addr {
+                return s.original
+            }
+        }
+        for list in self.closure_slots {
+            for s in list {
+                if s.addr == addr {
+                    return s.original
+                }
+            }
+        }
+        if let s = self.layout {
+            if s.addr == addr {
+                return s.original
+            }
+        }
+        if let s = self.prepaint {
+            if s.addr == addr {
+                return s.original
+            }
+        }
+        for s in self.part_slots {
+            if s.addr == addr {
+                return s.original
+            }
+        }
+        return 0
+    }
+
+    /// Hooks what's wanted and unhooks what isn't.
+    fn reconcile(mut self) {
+        let want = self.wanted()
+        self.make_stubs(want.copy())
+        var wanted = Set<u64>()
+        var adding: List<u64> = []
+        var swaps: List<u64> = []
+        for s in want {
+            wanted.insert(s.addr)
+            if self.hooked.contains(s.addr) {
+                continue
+            }
+            let to = self.stubs.get(s.addr) else continue
+            adding.push(s.addr)
+            swaps.extend([s.addr, s.original, to])
+        }
+        let done = swap_slots(swaps)
+        var added = 0
+        var refused = 0
+        for (i, addr) in adding.enumerate() {
+            if done[i] == 0 {
+                self.hooked.push(addr)
+                added += 1
+            } else {
+                refused += 1
+            }
+        }
+        var kept: List<u64> = []
+        var removing: List<u64> = []
+        var back: List<u64> = []
+        for addr in self.hooked {
+            if wanted.contains(addr) {
+                kept.push(addr)
+                continue
+            }
+            removing.push(addr)
+            back.extend([addr, self.stubs.get(addr) ?? 0, self.original(addr)])
+        }
+        let undone = swap_slots(back)
+        var removed = 0
+        for (i, addr) in removing.enumerate() {
+            if undone[i] == 0 {
+                removed += 1
+            } else {
+                kept.push(addr)
+                note(self.log.copy(), "views: cannot unhook slot 0x{addr:x}")
+            }
+        }
+        self.hooked = kept
+        if refused > 0 {
+            note(self.log.copy(), "views: {refused} slots aren't Phoenix's own any more, left alone")
+        }
+        if added > 0 or removed > 0 {
+            note(self.log.copy(), "views: {added} hooked, {removed} unhooked, {self.hooked.len()} in place")
+        }
+    }
+
+    fn tell(mut self, kind: u8, point: own String) {
+        self.to_main.send(Change { kind: kind, point: point, target: String() })
+        unsafe { cinder_views_bump() }
+    }
+
+    fn mount(mut self, point: String, target: String) {
+        self.mounts.insert(point.copy(), target.copy())
+        self.to_main.send(Change { kind: MOUNT, point: point.copy(), target: target.copy() })
+        unsafe { cinder_views_bump() }
+    }
+
+    fn point(mut self, point: String, on: bool) {
+        if target_of(self.mounts, point.copy()) == none and part_of(self.mounts, point.copy()) == none and row_of(self.mounts, point.copy()) == none {
+            note(self.log.copy(), "views: {point} isn't a view or element point with a place, see docs/plugins/views.md")
+            return
+        }
+        if on and not self.active.contains(point) {
+            self.active.push(point.copy())
+        } else if not on {
+            self.active.retain(|p| p != point)
+        }
+        // The main thread learns the change before a hook can fire for it.
+        self.tell(if on { ON } else { OFF }, point.copy())
+        self.reconcile()
+    }
+
+    fn inspect(mut self, on: bool) {
+        if self.inspecting == on {
+            return
+        }
+        self.inspecting = on
+        self.reconcile()
+    }
+
+    fn layer(mut self, on: bool) {
+        let want = on and self.can_layer
+        if self.layering == want {
+            return
+        }
+        self.layering = want
+        self.reconcile()
+    }
+
+    /// Whether Div's prepaint is hooked for a layer now.
+    fn layer_ready(self) -> bool {
+        let s = self.prepaint else return false
+        return self.layering and self.hooked.contains(s.addr)
+    }
+}
+
+const POINT: u8 = 1
+const INSPECTOR: u8 = 2
+const AGAIN: u8 = 3
+const LAYER: u8 = 4
+
+/// Changes the manager, under the lock. Gives false before views start.
+fn manage(what: u8, point: String, on: bool) -> bool {
+    unsafe { cinder_views_lock() }
+    let addr = unsafe { cinder_views_get() }
+    if addr == 0 {
+        unsafe { cinder_views_unlock() }
+        return false
+    }
+    unsafe {
+        var m = cinder_views_ptr(addr).cast<Manager>().to_box()
+        if what == INSPECTOR {
+            m.value.inspect(on)
+        } else if what == LAYER {
+            m.value.layer(on)
+        } else if what == AGAIN {
+            m.value.tell(REFRESH, point.copy())
+        } else {
+            m.value.point(point, on)
+        }
+        _ = m.into_ptr()
+        cinder_views_unlock()
+    }
+    return true
+}
+
+/// bus.watch's notice for `view.` and `element.` points, and for points
+/// other areas mounted.
+fn on_point(point: String, on: bool) {
+    _ = manage(POINT, point, on)
+}
+
+/// Draws another area's `point` at `target`, a view or element point with
+/// a place such as `view.GoLivePicker/replace`, or a part such as
+/// `part.channel_header/after`, or a row such as `row.message/after`:
+/// while a plugin subscribes to `point`, its
+/// UI goes there, drawn and asked for as `point`. The calling area offers
+/// `point` with its own permission. Call it from that area's start-up,
+/// after views started. Gives false when `target` isn't one of those, or
+/// views didn't start.
+pub fn mount(point: String, target: String) -> bool {
+    let known = read_point(target.copy()) != none or read_part(target.copy()) != none or read_row(target.copy()) != none
+    if not known or point.starts_with("view.") or point.starts_with("element.") {
+        return false
+    }
+    unsafe { cinder_views_lock() }
+    let addr = unsafe { cinder_views_get() }
+    if addr == 0 {
+        unsafe { cinder_views_unlock() }
+        return false
+    }
+    unsafe {
+        var m = cinder_views_ptr(addr).cast<Manager>().to_box()
+        m.value.mount(point, target)
+        _ = m.into_ptr()
+        cinder_views_unlock()
+    }
+    return bus.watch(point.copy(), on_point)
+}
+
+/// bus.watch's notice for `devtools.frame`: an inspector opened or closed.
+fn on_inspect(point: String, on: bool) {
+    _ = manage(INSPECTOR, point, on)
+}
+
+/// `views.list`: every view and render closure Cinder can hook.
+fn list_views(c: Call) -> Reply {
+    _ = c
+    return Reply.Done(names_json())
+}
+
+/// `views.refresh`: asks plugins again for a point's props.
+fn refresh(c: Call) -> Reply {
+    let usage = String("give \{\"point\": \"view.<name>/<place>\"\}")
+    let v = match parse(c.json.copy()) {
+        ok(j) => j,
+        err(_) => return Reply.Failed(usage),
+    }
+    let p = v.get("point") else return Reply.Failed(usage)
+    let point = p.as_str() else return Reply.Failed(usage)
+    if read_point(point.copy()) == none {
+        return Reply.Failed("{point} isn't a view or element point")
+    }
+    _ = manage(AGAIN, point, true)
+    return Reply.Done("\{\}")
+}
+
+/// Every view type and render closure Phoenix has that Cinder can hook, as
+/// JSON: `{"views": [...], "closures": [...]}`, full type names.
+pub fn names_json() -> String {
+    var views: List<Json> = []
+    var closures: List<Json> = []
+    unsafe { cinder_views_lock() }
+    let addr = unsafe { cinder_views_get() }
+    if addr != 0 {
+        unsafe {
+            let m = cinder_views_ptr(addr).cast<Manager>().to_box()
+            for v in m.value.views {
+                views.push(Json.Str(v.copy()))
+            }
+            for v in m.value.closures {
+                closures.push(Json.Str(v.copy()))
+            }
+            _ = m.into_ptr()
+        }
+    }
+    unsafe { cinder_views_unlock() }
+    return "\{\"views\":{Json.Array(views)},\"closures\":{Json.Array(closures)}\}"
+}
+
+impl Hooks {
+    fn say_once(mut self, text: String) {
+        if self.said.contains(text) or self.said.len() >= 200 {
+            return
+        }
+        self.said.push(text.copy())
+        note(self.log.copy(), text)
+    }
+
+    /// Takes queued changes when the counter moved.
+    fn drain(mut self) {
+        let v = unsafe { cinder_views_version() }
+        if v == self.seen {
+            return
+        }
+        self.seen = v
+        var changed = false
+        while let c = self.changes.next() {
+            if c.kind == ON {
+                if not self.active.contains(c.point) {
+                    self.active.push(c.point.copy())
+                }
+                changed = true
+            } else if c.kind == OFF {
+                self.active.retain(|p| p != c.point)
+                changed = true
+            } else if c.kind == MOUNT {
+                self.mounts.insert(c.point.copy(), c.target.copy())
+                changed = true
+            }
+            _ = self.answers.remove(c.point)
+        }
+        if changed {
+            self.rebuild()
+        }
+    }
+
+    /// Which ops each view hook and element id has, from the active points.
+    fn rebuild(mut self) {
+        var view_ops = Map<u64, List<Op>>()
+        var element_ops = Map<String, List<Op>>()
+        var lens: List<u64> = []
+        var row_ops: List<(usize, Op)> = []
+        var row_views: List<u64> = []
+        for p in self.active {
+            if let part = part_of(self.mounts, p.copy()) {
+                for (i, n) in self.parts.enumerate() {
+                    if n == part.0 {
+                        add_op(mut view_ops, PART_BASE + u64(i), Op { place: part.1, point: p.copy() })
+                    }
+                }
+                continue
+            }
+            if let row = row_of(self.mounts, p.copy()) {
+                let r = row_index(row.0) else continue
+                row_ops.push((r, Op { place: row.1, point: p.copy() }))
+                for (i, v) in self.views.enumerate() {
+                    if names_view(String(ROWS[r].4), v.copy()) and not row_views.contains(u64(i)) {
+                        row_views.push(u64(i))
+                    }
+                }
+                continue
+            }
+            let t = target_of(self.mounts, p.copy()) else continue
+            let op = Op { place: t.place, point: p.copy() }
+            if t.view {
+                for (i, v) in self.views.enumerate() {
+                    if names_view(t.name.copy(), v.copy()) {
+                        add_op(mut view_ops, u64(i), op.copy())
+                    }
+                }
+                for (j, c) in self.closures.enumerate() {
+                    if names_view(t.name.copy(), c.copy()) {
+                        add_op(mut view_ops, CLOSURE_BASE + u64(j), op.copy())
+                    }
+                }
+                continue
+            }
+            let n = u64(t.name.len())
+            if not lens.contains(n) {
+                lens.push(n)
+            }
+            if let l = mut element_ops.find(t.name) {
+                l.push(op)
+            } else {
+                element_ops.insert(t.name.copy(), [op])
+            }
+        }
+        self.view_ops = view_ops
+        self.element_ops = element_ops
+        self.element_lens = lens
+        self.row_ops = row_ops
+        self.row_views = row_views
+        while self.row_prefix.len() < ROWS.len() {
+            self.row_prefix.push(1)
+        }
+    }
+
+    /// The entity of the innermost view rendering now, or 0.
+    fn top(self) -> u64 {
+        let n = self.rendering.len()
+        return if n == 0 { 0 } else { self.rendering[n - 1] }
+    }
+
+    /// Before a view or closure renders: begins the theme colours its
+    /// `/props` answer gives, so the elements its render builds get them.
+    fn coloring(mut self, id: u64, entity: u64) {
+        var point = String()
+        if let ops = self.view_ops.find(id) {
+            for op in ops {
+                if op.place == PROPS {
+                    point = op.point.copy()
+                    break
+                }
+            }
+        }
+        if point.is_empty() {
+            return
+        }
+        let context = view_context(self.view_name(id), "{entity}")
+        let p = self.props_for(point, context) else return
+        if p.colors.is_empty() {
+            return
+        }
+        let saved = begin_view_colors(p.colors)
+        if saved.is_empty() {
+            return
+        }
+        if self.colored.len() >= DEPTH {
+            end_view_colors(saved)
+            return
+        }
+        self.colored.push((id, self.rendering.len() + self.skipped, saved))
+    }
+
+    /// After a view or closure rendered: puts back the colours `coloring`
+    /// began for it.
+    fn uncolor(mut self, id: u64) {
+        let n = self.colored.len()
+        if n == 0 or self.colored[n - 1].0 != id or self.colored[n - 1].1 != self.rendering.len() + self.skipped {
+            return
+        }
+        let done = self.colored.pop() else return
+        end_view_colors(done.2)
+    }
+
+    fn view_name(self, id: u64) -> String {
+        if id >= PART_BASE {
+            let k = usize.wrap(id - PART_BASE)
+            return if k < self.parts.len() { self.parts[k].copy() } else { String() }
+        }
+        if id < CLOSURE_BASE {
+            let i = usize.wrap(id)
+            return if i < self.views.len() { self.views[i].copy() } else { String() }
+        }
+        let j = usize.wrap(id - CLOSURE_BASE)
+        return if j < self.closures.len() { self.closures[j].copy() } else { String() }
+    }
+
+    fn style(self, div: u64) -> u64 {
+        let inter = peek(div + self.interactivity)
+        if inter == 0 {
+            return 0
+        }
+        return peek(inter + self.style_box)
+    }
+
+    /// The Div inside the AnyElement at `at`, or 0 when it isn't a Div.
+    fn root_div(self, at: u64) -> u64 {
+        if peek(at + 16) != self.div_vtable or peek(at + 8) == 0 {
+            return 0
+        }
+        return peek(at + 8) + self.div_inner
+    }
+
+    fn hide_div(self, div: u64) {
+        let st = self.style(div)
+        if st == 0 {
+            return
+        }
+        poke_u8(st + self.display, DISPLAY_NONE)
+        if self.visibility != 0 {
+            poke_u8(st + self.visibility, VISIBILITY_HIDDEN)
+        }
+    }
+
+    fn props_div(self, div: u64, p: Props) {
+        if p.hidden {
+            self.hide_div(div)
+            return
+        }
+        let st = self.style(div)
+        if st == 0 or self.opacity == 0 {
+            return
+        }
+        if let o = p.opacity {
+            poke(st + self.opacity, 1 | (u64(o.to_bits()) << 32))
+        }
+    }
+
+    /// An empty Div as the AnyElement at `out`.
+    fn empty(self, out: u64) {
+        var a = Scratch.new(DIV)
+        _ = call2(self.div_new, a.at(), self.div_loc)
+        _ = call2(self.div_into_any, out, a.at())
+    }
+
+    /// `first` above `second` in a column, as the AnyElement at `out`.
+    /// Both are moved in.
+    fn stack(self, first: u64, second: u64, out: u64) -> bool {
+        if self.flex_col == 0 {
+            return false
+        }
+        var a = Scratch.new(DIV)
+        var b = Scratch.new(DIV)
+        _ = call2(self.div_new, a.at(), self.div_loc)
+        _ = call2(self.flex, b.at(), a.at())
+        _ = call2(self.flex_col, a.at(), b.at())
+        _ = call2(self.push_any, a.at() + self.div_children, first)
+        _ = call2(self.push_any, a.at() + self.div_children, second)
+        _ = call2(self.div_into_any, out, a.at())
+        return true
+    }
+
+    /// `first` then `second` in a row, centred across it, as the
+    /// AnyElement at `out`. Both are moved in.
+    fn side(self, first: u64, second: u64, out: u64) -> bool {
+        if self.flex == 0 {
+            return false
+        }
+        var a = Scratch.new(DIV)
+        var b = Scratch.new(DIV)
+        _ = call2(self.div_new, a.at(), self.div_loc)
+        _ = call2(self.flex, b.at(), a.at())
+        let st = self.style(b.at())
+        if st != 0 and self.align_items != 0 {
+            poke_u8(st + self.align_items, ALIGN_CENTER)
+        }
+        if st != 0 and self.gap != 0 {
+            let gap = u64(PART_GAP.to_bits()) << 32
+            poke(st + self.gap, gap)
+            poke(st + self.gap + 8, gap)
+        }
+        _ = call2(self.push_any, b.at() + self.div_children, first)
+        _ = call2(self.push_any, b.at() + self.div_children, second)
+        _ = call2(self.div_into_any, out, b.at())
+        return true
+    }
+
+    /// Where a Div's children are and how many.
+    fn children(self, div: u64) -> (u64, u64) {
+        let v = div + self.div_children
+        let cap = peek(v + 0x40)
+        if cap <= 2 {
+            return (v, cap)
+        }
+        return (peek(v), peek(v + 8))
+    }
+
+    fn clear_children(self, div: u64) {
+        let v = div + self.div_children
+        let at = self.children(div)
+        if at.1 > 100000 {
+            return
+        }
+        for i in 0u64..at.1 {
+            discard(at.0 + i * ANY)
+        }
+        if peek(v + 0x40) <= 2 {
+            poke(v + 0x40, 0)
+        } else {
+            poke(v + 8, 0)
+        }
+    }
+
+    /// Puts the AnyElement at `mine`, a Div, behind the children of the Div
+    /// at `div`, covering it: out of the flow at every edge, and drawn
+    /// first. Moved in; dropped when it isn't a Div.
+    fn behind(self, div: u64, mine: u64) {
+        let inner = self.root_div(mine)
+        let st = if inner == 0 { 0u64 } else { self.style(inner) }
+        if st == 0 or self.align_items < 4 or self.gap == 0 {
+            discard(mine)
+            return
+        }
+        poke_u8(st + self.align_items - 4, POSITION_ABSOLUTE)
+        // The inset's four edges, each `Some(px(0.0))`.
+        for i in 0u64..4 {
+            poke(st + self.gap + 0x10 + i * 8, 0)
+        }
+        _ = call2(self.push_any, div + self.div_children, mine)
+        self.last_to_front(div)
+    }
+
+    /// Moves a Div's last child to the front.
+    fn last_to_front(self, div: u64) {
+        let at = self.children(div)
+        let base = at.0
+        let n = at.1
+        if n < 2 or n > 100000 {
+            return
+        }
+        let saved = read_mem(base + (n - 1) * ANY, 32)
+        var i = n - 1
+        while i > 0 {
+            write_bytes(base + i * ANY, read_mem(base + (i - 1) * ANY, 32))
+            i -= 1
+        }
+        write_bytes(base, saved)
+    }
+
+    /// The props plugins gave at `point`, asked for once and kept; an
+    /// empty answer is asked again after `RETRY_NS`.
+    fn props_for(mut self, point: String, context: String) -> Props? {
+        let now = unsafe { cinder_views_now_ns() }
+        if let a = self.answers.find(point) {
+            if a.props != none or now < a.at_ns + RETRY_NS {
+                return a.props.copy()
+            }
+        }
+        // (plugin, answer); the test fixture has no plugin.
+        var texts: List<(String, String)> = []
+        let fixture = self.fixture.contains(point)
+        if let f = self.fixture.find(point) {
+            texts.push((String(), f.copy()))
+        } else {
+            for c in bus.contributions(point.copy(), context) {
+                texts.push((c.plugin.copy(), c.tree.copy()))
+            }
+        }
+        var found: Props? = none
+        for text in texts {
+            match read_props(text.1.copy()) {
+                ok(p) => {
+                    var props = p
+                    // Colours change the theme, so they need its permission
+                    // as well as views.change.
+                    if not props.colors.is_empty() and not fixture and not bus.holds(text.0.copy(), THEME_PERMISSION) {
+                        self.say_once("views: {point}: {text.0} sent colors without {THEME_PERMISSION}; ignored")
+                        props.colors.clear()
+                    }
+                    found = some(props)
+                    break
+                },
+                err(e) => self.say_once("views: {point}: {e}"),
+            }
+        }
+        if self.answers.len() >= ANSWERS {
+            self.answers.clear()
+        }
+        self.answers.insert(point.copy(), Answer { props: found.copy(), at_ns: now })
+        return found
+    }
+
+    /// After a view's render wrapper or a render closure wrote its
+    /// AnyElement to `out`: applies the points that target it.
+    fn rendered(mut self, id: u64, out: u64, entity: u64, window: u64, cx: u64) {
+        if recording() {
+            if self.phase == PAINT {
+                self.roots.clear()
+                self.phase = RENDER
+            }
+            let div = self.root_div(out)
+            if div != 0 and self.roots.len() < 20000 {
+                self.roots.insert(div, (id, entity))
+            }
+        }
+        let ops = ops_for(self.view_ops, id)
+        if ops.is_empty() {
+            return
+        }
+        let name = self.view_name(id)
+        let instance = "{entity}"
+        let context = view_context(name.copy(), instance.copy())
+        self.say_once("views: {name} drawn with {ops.len()} change(s), entity 0x{entity:x}")
+        for place in [HIDE, REPLACE, PROPS, BACK, INSIDE, BEFORE, AFTER] {
+            for op in ops {
+                if op.place != place {
+                    continue
+                }
+                if place == HIDE {
+                    discard(out)
+                    self.empty(out)
+                    return
+                }
+                var mine = Scratch.new(ANY)
+                if place == BACK {
+                    let div = self.root_div(out)
+                    if div == 0 {
+                        self.say_once("views: {op.point}: the view's root isn't a div, so nothing is drawn behind it")
+                        continue
+                    }
+                    if draw_mount_layers(op.point.copy(), instance.copy(), context.copy(), entity, window, cx, mine.at()) {
+                        self.behind(div, mine.at())
+                    }
+                    continue
+                }
+                if place == REPLACE {
+                    let drew = draw_mount(op.point.copy(), instance.copy(), context.copy(), entity, window, cx, mine.at())
+                    discard(out)
+                    if drew {
+                        write_bytes(out, read_mem(mine.at(), 32))
+                    } else {
+                        // Nothing yet: show nothing rather than Discord's own.
+                        self.empty(out)
+                    }
+                    return
+                }
+                if place == PROPS {
+                    let div = self.root_div(out)
+                    if div != 0 {
+                        if let p = self.props_for(op.point.copy(), context.copy()) {
+                            self.props_div(div, p)
+                        }
+                    }
+                    continue
+                }
+                if not draw_mount(op.point.copy(), instance.copy(), context.copy(), entity, window, cx, mine.at()) {
+                    continue
+                }
+                if place == INSIDE {
+                    let div = self.root_div(out)
+                    if div != 0 {
+                        _ = call2(self.push_any, div + self.div_children, mine.at())
+                        continue
+                    }
+                    self.say_once("views: {op.point}: the view's root isn't a div, so its UI goes after it")
+                }
+                var both = Scratch.new(ANY)
+                let stacked = if place == BEFORE { self.stack(mine.at(), out, both.at()) } else { self.stack(out, mine.at(), both.at()) }
+                if stacked {
+                    write_bytes(out, read_mem(both.at(), 32))
+                } else {
+                    discard(mine.at())
+                }
+            }
+        }
+    }
+
+    /// After a part wrote its AnyElement to its first argument: puts the
+    /// UI of the points mounted on it beside it. `args` are the part's six
+    /// register arguments and its first stack argument. There's no window
+    /// here, so a toast an answer brings waits for the next click.
+    fn built(mut self, id: u64, args: List<u64>) {
+        let ops = ops_for(self.view_ops, id)
+        if ops.is_empty() {
+            return
+        }
+        let name = self.view_name(id)
+        let spot = part_spot(name.copy(), args.copy()) else return
+        let out = args[0]
+        if out == 0 {
+            return
+        }
+        self.say_once("views: part {name} drawn with {ops.len()} point(s)")
+        for op in ops {
+            var mine = Scratch.new(ANY)
+            if not draw_mount(op.point.copy(), spot.instance.copy(), spot.context.copy(), spot.entity, 0, spot.cx, mine.at()) {
+                continue
+            }
+            var both = Scratch.new(ANY)
+            let done = if op.place == BEFORE { self.side(mine.at(), out, both.at()) } else { self.side(out, mine.at(), both.at()) }
+            if done {
+                write_bytes(out, read_mem(both.at(), 32))
+            } else {
+                discard(mine.at())
+            }
+        }
+    }
+
+    /// The id of the Div at `div` when it's a string, and with `any` false
+    /// only when it has a length some point targets.
+    fn element_id(self, div: u64, any: bool) -> String? {
+        let inter = peek(div + self.interactivity)
+        if inter == 0 {
+            return none
+        }
+        if (peek(inter + self.id_offset) & 0xff) != ELEMENT_NAME {
+            return none
+        }
+        let at = inter + self.id_offset + 8
+        let len = shared_len(at) else return none
+        if len == 0 or (not any and not self.element_lens.contains(len)) {
+            return none
+        }
+        return some(shared_text(at))
+    }
+
+    /// Before a Div lays out: applies the points that target its id.
+    fn laying_out(mut self, div: u64, window: u64, cx: u64) {
+        if self.element_lens.is_empty() and self.row_ops.is_empty() {
+            return
+        }
+        if not self.row_ops.is_empty() and self.row_laying_out(div, window, cx) {
+            return
+        }
+        let id = self.element_id(div, false) else return
+        var ops: List<Op> = []
+        if let l = self.element_ops.find(id) {
+            ops = l.copy()
+        }
+        if ops.is_empty() {
+            return
+        }
+        let context = element_context(id.copy())
+        self.say_once("views: element {id} laid out with {ops.len()} change(s)")
+        // Layout gets `&mut App`; draw_mount reads the App from the first
+        // word of a `Context`, as for rows.
+        var app = Scratch.new(8)
+        poke(app.at(), cx)
+        for place in [HIDE, PROPS, REPLACE, BACK, INSIDE, BEFORE, AFTER] {
+            for op in ops {
+                if op.place != place {
+                    continue
+                }
+                if place == HIDE {
+                    self.hide_div(div)
+                    return
+                }
+                if place == PROPS {
+                    if let p = self.props_for(op.point.copy(), context.copy()) {
+                        self.props_div(div, p)
+                    }
+                    continue
+                }
+                var mine = Scratch.new(ANY)
+                if place == BACK {
+                    if draw_mount_layers(op.point.copy(), id.copy(), context.copy(), 0, window, if cx == 0 { 0 } else { app.at() }, mine.at()) {
+                        self.behind(div, mine.at())
+                    }
+                    continue
+                }
+                let drew = draw_mount(op.point.copy(), id.copy(), context.copy(), 0, window, if cx == 0 { 0 } else { app.at() }, mine.at())
+                if place == REPLACE {
+                    self.clear_children(div)
+                }
+                if not drew {
+                    continue
+                }
+                _ = call2(self.push_any, div + self.div_children, mine.at())
+                if place == BEFORE {
+                    self.last_to_front(div)
+                }
+            }
+        }
+    }
+
+    /// The id of the Div at `div` when it's long enough to be a row's.
+    fn row_id(self, div: u64) -> String? {
+        let inter = peek(div + self.interactivity)
+        if inter == 0 or (inter & 7) != 0 or (peek(inter + self.id_offset) & 0xff) != ELEMENT_NAME {
+            return none
+        }
+        let at = inter + self.id_offset + 8
+        let len = shared_len(at) else return none
+        if len < ROW_ID_MIN or len > ROW_ID_MAX {
+            return none
+        }
+        return some(shared_text(at))
+    }
+
+    /// Before a Div lays out: when it's a row item's, draws the points on
+    /// that row inside it, for the view it renders in. Gives whether it was
+    /// a row's.
+    fn row_laying_out(mut self, div: u64, window: u64, cx: u64) -> bool {
+        let id = self.row_id(div) else return false
+        let item = row_item(id.copy()) else return false
+        let row = item.0
+        if row >= self.row_prefix.len() {
+            return true
+        }
+        if item.1 < self.row_prefix[row] {
+            self.row_prefix[row] = item.1
+            self.say_once("views: row {ROWS[row].0} draws at its first prefix, as in {id}")
+        } else if item.1 > self.row_prefix[row] {
+            return true
+        }
+        var ops: List<Op> = []
+        for o in self.row_ops {
+            if o.0 == row {
+                ops.push(o.1.copy())
+            }
+        }
+        if ops.is_empty() {
+            return true
+        }
+        self.say_once("views: row {ROWS[row].0} laid out with {ops.len()} point(s)")
+        if self.row_entity == 0 {
+            self.say_once("views: row {ROWS[row].0} has no view to redraw")
+        }
+        let instance = "{item.2}"
+        let context = row_context(row, item.2)
+        // Layout gets `&mut App`; draw_mount reads the App from the first
+        // word of a `Context`.
+        var app = Scratch.new(8)
+        poke(app.at(), cx)
+        for place in [BEFORE, AFTER] {
+            for op in ops {
+                if op.place != place {
+                    continue
+                }
+                var mine = Scratch.new(ANY)
+                if not draw_mount_column(op.point.copy(), instance.copy(), context.copy(), self.row_entity, window, if cx == 0 { 0 } else { app.at() }, mine.at()) {
+                    continue
+                }
+                _ = call2(self.push_any, div + self.div_children, mine.at())
+                if place == BEFORE {
+                    self.last_to_front(div)
+                }
+            }
+        }
+        return true
+    }
+
+    /// The waiting layer, taken, when `div` is its page's Div.
+    fn layer_due(mut self, div: u64) -> Job? {
+        var words: List<u64> = []
+        if let l = self.layer {
+            if l.page_div == div {
+                words = l.words.copy()
+            }
+        }
+        if words.len() != 4 {
+            return none
+        }
+        self.layer = none
+        return some(Job {
+            words: words,
+            defer_draw: self.defer_draw,
+            viewport: self.viewport,
+            occlude: self.occlude,
+            interactivity: self.interactivity,
+            style_box: self.style_box,
+            gap: self.gap,
+            div_inner: self.div_inner,
+            div_vtable: self.div_vtable,
+        })
+    }
+
+    /// Whether Div's prepaint hook has outlived the dialog it was taken
+    /// for: no layer given for `LAPSE_NS`, as when Discord's settings
+    /// closed with the dialog open.
+    fn layer_lapsed(mut self) -> bool {
+        if self.layer_ns == 0 {
+            return false
+        }
+        self.layer_ticks += 1
+        if self.layer_ticks < LAPSE_TICKS {
+            return false
+        }
+        self.layer_ticks = 0
+        let now = unsafe { cinder_views_now_ns() }
+        if now < self.layer_ns + LAPSE_NS {
+            return false
+        }
+        self.layer_ns = 0
+        self.layer = none
+        return true
+    }
+
+    /// Before a Div prepaints, with its bounds: tells the inspector.
+    fn prepainting(mut self, div: u64, bounds: u64) {
+        if not recording() or bounds == 0 {
+            return
+        }
+        self.phase = PAINT
+        let w0 = peek(bounds)
+        let w1 = peek(bounds + 8)
+        let b = Bounds { x: f32_lo(w0), y: f32_hi(w0), w: f32_lo(w1), h: f32_hi(w1) }
+        let root = self.roots.get(div)
+        let id = self.element_id(div, true)
+        if root == none and id == none {
+            return
+        }
+        var name = String()
+        if let r = root {
+            name = self.view_name(r.0)
+        }
+        match self.recorder {
+            none => self.recorder = some(recorder()),
+            some(_) => {},
+        }
+        let rec = mut self.recorder else return
+        var view_entity: u64 = 0
+        if let r = root {
+            view_entity = r.1
+            rec.view(name, r.1, b)
+        }
+        if let e = id {
+            rec.element(e, view_entity, b)
+        }
+    }
+}
+
+fn ops_for(m: Map<u64, List<Op>>, id: u64) -> List<Op> {
+    if let l = m.find(id) {
+        return l.copy()
+    }
+    return []
+}
+
+@export_c("cinder_views_hook_pre", on_panic: 0)
+fn hook_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
+    var jobs: List<Job> = []
+    var lapsed = false
+    unsafe {
+        var h = state.cast<Hooks>().to_box()
+        h.value.drain()
+        if id == LAYOUT_ID {
+            // request_layout(out, &mut Div, global id, inspector id, window, cx)
+            h.value.laying_out(ctx_get(ctx, 1), ctx_get(ctx, 4), ctx_get(ctx, 5))
+        } else if id == PREPAINT_ID {
+            // prepaint(out, &mut Div, global id, inspector id, &bounds,
+            // request_layout state, window, cx)
+            let div = ctx_get(ctx, 1)
+            h.value.prepainting(div, ctx_get(ctx, 4))
+            if let j = h.value.layer_due(div) {
+                jobs.push(j)
+            } else {
+                lapsed = h.value.layer_lapsed()
+            }
+        } else if id >= PART_BASE {
+            // A part draws after it built, in hook_post.
+        } else if id < CLOSURE_BASE {
+            // A view's render wrapper(out, &AnyView, window, cx): AnyView
+            // starts with its entity's id.
+            let view = ctx_get(ctx, 1)
+            let entity: u64 = if view == 0 { 0 } else { peek(view) }
+            if h.value.rendering.len() < DEPTH {
+                h.value.rendering.push(entity)
+            } else {
+                h.value.skipped += 1
+            }
+            h.value.coloring(id, entity)
+        } else {
+            // A render closure(out, captures, window, cx).
+            let entity = h.value.top()
+            h.value.coloring(id, entity)
+        }
+        _ = h.into_ptr()
+    }
+    // With the hooks put back: laying the layer out runs Div hooks too.
+    var drew: u64 = 0
+    for j in jobs {
+        let stack = unsafe { ctx_get(ctx, CTX_STACK) }
+        if stack != 0 and draw_over(j, peek(stack), peek(stack + 8)) {
+            drew += 1
+        }
+    }
+    if drew != 0 {
+        unsafe {
+            var h = state.cast<Hooks>().to_box()
+            h.value.drawn += drew
+            _ = h.into_ptr()
+        }
+    }
+    if lapsed {
+        _ = manage(LAYER, String(), false)
+    }
+    return 0
+}
+
+/// Draws a layer over the whole window, from the prepaint of its page's
+/// Div, with that prepaint's `window` and `cx`: its root sized to the
+/// window's viewport and set to block the mouse for everything under it,
+/// laid out as a root of its own at that size, and handed to
+/// `Window::defer_draw` at the window's origin, which prepaints and paints
+/// it after the rest of the frame. Gives whether it drew.
+fn draw_over(j: Job, window: u64, cx: u64) -> bool {
+    if window == 0 or cx == 0 or j.words.len() != 4 or j.words[0] == 0 or j.words[2] != j.div_vtable {
+        return false
+    }
+    // Built this frame: the arena it's in hasn't been cleared since.
+    if (peek(j.words[0] + 0x10) & 0xFF) == 0 {
+        return false
+    }
+    let size = peek(window + j.viewport)
+    let vw = f32_lo(size)
+    let vh = f32_hi(size)
+    if not (vw >= 1.0 and vh >= 1.0 and vw <= 65536.0 and vh <= 65536.0) {
+        return false
+    }
+    let data = j.words[1]
+    let inter = peek(data + j.div_inner + j.interactivity)
+    if inter == 0 {
+        return false
+    }
+    let style = peek(inter + j.style_box)
+    poke(style + j.gap + 0x30, px(vw))
+    poke(style + j.gap + 0x38, px(vh))
+    poke_u8(inter + j.occlude, 1)
+    // The available space, both definite; the clip, none; the element,
+    // which defer_draw takes over.
+    var mem = Scratch.new(0x80)
+    let at = mem.at()
+    poke(at, px(vw))
+    poke(at + 8, px(vh))
+    for i in 0usize..4 {
+        poke(at + 0x40 + u64(i) * 8, j.words[i])
+    }
+    // The vtable's layout_as_root(data, &available, window, cx).
+    _ = call4(peek(j.div_vtable + 0x38), data, at, window, cx)
+    unsafe {
+        let defer = cinder_views_ptr(j.defer_draw).to_fn<extern "C" fn(u64, u64, f32, f32, u64, u64) -> u64>()
+        _ = defer(window, at + 0x40, 0.0, 0.0, LAYER_PRIORITY, at + 0x20)
+    }
+    return true
+}
+
+/// A GPUI length in pixels, as a style keeps it: tag 0 and the f32 above it.
+fn px(v: f32) -> u64 {
+    return u64(v.to_bits()) << 32
+}
+
+/// Asks for what a dialog drawn over the whole window takes while one is
+/// open, or gives it back. Gives whether `draw_layer` can draw one now:
+/// false before views start, on a build without the pieces, or when Div's
+/// prepaint couldn't be hooked, when the dialog goes in its page instead.
+pub fn want_layer(on: bool) -> bool {
+    unsafe { cinder_views_lock() }
+    let addr = unsafe { cinder_views_get() }
+    if addr == 0 {
+        unsafe { cinder_views_unlock() }
+        return false
+    }
+    var ready = false
+    unsafe {
+        var m = cinder_views_ptr(addr).cast<Manager>().to_box()
+        m.value.layer(on)
+        ready = m.value.layer_ready()
+        _ = m.into_ptr()
+        cinder_views_unlock()
+    }
+    return ready
+}
+
+/// Draws `layer` over the whole window in the frame `page` is drawn in.
+/// Both are built this frame; `page` goes to Discord as the page and
+/// `layer` to nothing else. When the page's Div prepaints, `layer` is laid
+/// out at the window's size and drawn after everything else, its root
+/// blocking the mouse for what's under it. Main thread only, after
+/// `want_layer(true)` gave true.
+pub fn draw_layer(page: Element, layer: Element) {
+    if page.words.len() != 4 or layer.words.len() != 4 or page.words[1] == 0 {
+        return
+    }
+    unsafe { cinder_views_lock() }
+    let addr = unsafe { cinder_views_get() }
+    var hooks: u64 = 0
+    if addr != 0 {
+        unsafe {
+            let m = cinder_views_ptr(addr).cast<Manager>().to_box()
+            hooks = m.value.hooks
+            _ = m.into_ptr()
+        }
+    }
+    unsafe { cinder_views_unlock() }
+    if hooks == 0 {
+        return
+    }
+    unsafe {
+        var h = cinder_views_ptr(hooks).cast<Hooks>().to_box()
+        h.value.layer = some(Layer { page_div: page.words[1] + h.value.div_inner, words: layer.words.copy() })
+        h.value.layer_ns = cinder_views_now_ns()
+        h.value.layer_ticks = 0
+        _ = h.into_ptr()
+    }
+}
+
+/// How many layers `draw_layer` gave have been drawn since views started.
+pub fn layers_drawn() -> u64 {
+    unsafe { cinder_views_lock() }
+    let addr = unsafe { cinder_views_get() }
+    var hooks: u64 = 0
+    if addr != 0 {
+        unsafe {
+            let m = cinder_views_ptr(addr).cast<Manager>().to_box()
+            hooks = m.value.hooks
+            _ = m.into_ptr()
+        }
+    }
+    unsafe { cinder_views_unlock() }
+    if hooks == 0 {
+        return 0
+    }
+    var n: u64 = 0
+    unsafe {
+        let h = cinder_views_ptr(hooks).cast<Hooks>().to_box()
+        n = h.value.drawn
+        _ = h.into_ptr()
+    }
+    return n
+}
+
+@export_c("cinder_views_hook_post", on_panic: 0)
+fn hook_post(id: u64, ctx: *u64, state: *u8) -> i32 {
+    if id == LAYOUT_ID or id == PREPAINT_ID {
+        return 0
+    }
+    if id >= PART_BASE {
+        unsafe {
+            let stack = ctx_get(ctx, CTX_STACK)
+            let args: List<u64> = [ctx_get(ctx, 0), ctx_get(ctx, 1), ctx_get(ctx, 2), ctx_get(ctx, 3), ctx_get(ctx, 4), ctx_get(ctx, 5), if stack == 0 { 0 } else { peek(stack) }]
+            var h = state.cast<Hooks>().to_box()
+            h.value.built(id, args)
+            _ = h.into_ptr()
+        }
+        return 0
+    }
+    unsafe {
+        var h = state.cast<Hooks>().to_box()
+        // Right after the render, so only what it built has the colours.
+        h.value.uncolor(id)
+        // A closure draws for the view that renders it.
+        var entity: u64 = 0
+        if id < CLOSURE_BASE {
+            if h.value.skipped > 0 {
+                h.value.skipped -= 1
+            } else {
+                entity = h.value.rendering.pop() ?? 0
+            }
+            // GPUI lays out what a view built right after it renders, so a
+            // row item's element lays out in the view rendered last.
+            if entity != 0 and h.value.row_views.contains(id) {
+                h.value.row_entity = entity
+            }
+        } else {
+            entity = h.value.top()
+        }
+        // (out, &AnyView or the closure's captures, window, cx)
+        h.value.rendered(id, ctx_get(ctx, 0), entity, ctx_get(ctx, 2), ctx_get(ctx, 3))
+        _ = h.into_ptr()
+    }
+    return 0
+}
+
+/// CINDER_VIEWS_TEST: a JSON file `{"points": [...], "props": {POINT:
+/// {...}}}`. Its points count as subscribed from the start, and `props`
+/// answers props points. For checking views in the test harness only;
+/// plugin UI for tests comes from ui's CINDER_UI_FIXTURE.
+fn read_fixture(log: String) -> (List<String>, Map<String, String>) {
+    var points: List<String> = []
+    var props = Map<String, String>()
+    let path = variable("CINDER_VIEWS_TEST") else return (points, props)
+    let text = match read_text(path.copy()) {
+        ok(t) => t ?? "",
+        err(_) => {
+            note(log, "views: cannot read {path}")
+            return (points, props)
+        },
+    }
+    let v = match parse(text) {
+        ok(j) => j,
+        err(e) => {
+            note(log, "views: {path}: {e}")
+            return (points, props)
+        },
+    }
+    if let Json.Array(items) = v.get("points") ?? Json.Null {
+        for i in items {
+            if let s = i.as_str() {
+                points.push(s)
+            }
+        }
+    }
+    if let Json.Object(members) = v.get("props") ?? Json.Null {
+        for (k, a) in members {
+            props.insert(k.copy(), "{a}")
+        }
+    }
+    note(log, "views: test points {points}")
+    return (points, props)
+}
+
+/// The `[views]` lists as slots: each view's GOT slot, which must still
+/// hold its wrapper, and each closure's vtable slots.
+fn read_slots(t: Toml, base: u64) -> (List<String>, List<Slot>, List<String>, List<List<Slot>>) {
+    var views: List<String> = []
+    var view_slots: List<Slot> = []
+    if let Toml.Array(list) = t.get("list") ?? Toml.Array([]) {
+        for row in list {
+            let text = row.as_str() else continue
+            let e = entry(text) else continue
+            if hex(e.0.copy()) == 0 or hex(e.1.copy()) == 0 {
+                continue
+            }
+            let slot = base + hex(e.0)
+            let wrapper = base + hex(e.1)
+            if unsafe { cinder_views_load(slot) } != wrapper {
+                continue
+            }
+            view_slots.push(Slot { addr: slot, original: wrapper, id: u64(views.len()), stack_args: 0 })
+            views.push(e.2)
+        }
+    }
+    var closures: List<String> = []
+    var closure_slots: List<List<Slot>> = []
+    if let Toml.Array(list) = t.get("closures") ?? Toml.Array([]) {
+        for row in list {
+            let text = row.as_str() else continue
+            let e = entry(text) else continue
+            let id = CLOSURE_BASE + u64(closures.len())
+            var slots: List<Slot> = []
+            for s in e.1.split(",") {
+                let rva = hex(s.copy())
+                if rva == 0 {
+                    continue
+                }
+                let now = unsafe { cinder_views_load(base + rva) }
+                if now < base {
+                    continue
+                }
+                slots.push(Slot { addr: base + rva, original: now, id: id, stack_args: 0 })
+            }
+            if slots.is_empty() {
+                continue
+            }
+            closures.push(e.2)
+            closure_slots.push(slots)
+        }
+    }
+    return (views, view_slots, closures, closure_slots)
+}
+
+/// The plan's parts, `"0xslot 0xfunction name"`, that views knows and
+/// whose slot still holds Discord's function.
+fn read_parts(t: Toml, base: u64) -> (List<String>, List<Slot>) {
+    var names: List<String> = []
+    var slots: List<Slot> = []
+    if let Toml.Array(list) = t.get("parts") ?? Toml.Array([]) {
+        for row in list {
+            let text = row.as_str() else continue
+            let e = entry(text) else continue
+            let stack = part_stack(e.2.copy()) else continue
+            let slot = hex(e.0.copy())
+            let f = hex(e.1.copy())
+            if slot == 0 or f == 0 or unsafe { cinder_views_load(base + slot) } != base + f {
+                continue
+            }
+            slots.push(Slot { addr: base + slot, original: base + f, id: PART_BASE + u64(names.len()), stack_args: stack })
+            names.push(e.2)
+        }
+    }
+    return (names, slots)
+}
+
+/// Div's request_layout or prepaint slot, when it still holds Discord's.
+fn div_slot(t: Toml, base: u64, slot_key: str, fn_key: str, id: u64, stack_args: u32) -> Slot? {
+    let slot = word(t, slot_key)
+    let f = word(t, fn_key)
+    if slot == 0 or f == 0 or unsafe { cinder_views_load(base + slot) } != base + f {
+        return none
+    }
+    return some(Slot { addr: base + slot, original: base + f, id: id, stack_args: stack_args })
+}
+
+fn abs(base: u64, rva: u64) -> u64 {
+    return if rva == 0 { 0 } else { base + rva }
+}
+
+/// Views' start-up, from native/inject.calx with the plan, before
+/// Phoenix's main. Offers the points and waits for plugins: nothing is
+/// hooked until one subscribes.
+pub fn start_views(plan: Toml, base: u64, log: String) {
+    let t = plan.get("views") else {
+        note(log, "views: the plan has no [views] table")
+        return
+    }
+    let gpui = table(plan, "gpui")
+    let settings = table(plan, "settings")
+    let found = read_slots(t, base)
+    let parts = read_parts(t, base)
+    let fixture = read_fixture(log.copy())
+    let changes = Receiver<Change>()
+    let to_main = changes.sender()
+    let hooks = Hooks {
+        log: log.copy(),
+        div_new: abs(base, word(gpui, "div_new")),
+        flex: abs(base, word(gpui, "flex")),
+        div_loc: abs(base, word(gpui, "div_loc")),
+        interactivity: word(gpui, "div_interactivity"),
+        style_box: word(gpui, "style_box"),
+        push_any: abs(base, word(gpui, "push_any")),
+        div_into_any: abs(base, word(gpui, "div_into_any")),
+        div_children: word(gpui, "div_children"),
+        flex_col: abs(base, word(settings, "flex_col")),
+        display: word(gpui, "style_display"),
+        visibility: word(t, "style_visibility"),
+        opacity: word(t, "style_opacity"),
+        div_vtable: abs(base, word(t, "div_vtable")),
+        div_inner: word(t, "div_inner"),
+        id_offset: word(t, "id_offset"),
+        align_items: word(gpui, "style_align_items"),
+        gap: word(gpui, "style_gap"),
+        views: found.0.copy(),
+        closures: found.2.copy(),
+        parts: parts.0.copy(),
+        seen: 0,
+        changes: changes,
+        active: [],
+        mounts: Map(),
+        view_ops: Map(),
+        element_ops: Map(),
+        element_lens: [],
+        row_ops: [],
+        row_views: [],
+        row_entity: 0,
+        row_prefix: [],
+        answers: Map(),
+        fixture: fixture.1,
+        recorder: none,
+        rendering: [],
+        skipped: 0,
+        colored: [],
+        roots: Map(),
+        phase: RENDER,
+        said: [],
+        defer_draw: abs(base, word(t, "defer_draw")),
+        viewport: word(t, "viewport"),
+        occlude: word(t, "occlude"),
+        layer: none,
+        layer_ns: 0,
+        layer_ticks: 0,
+        drawn: 0,
+    }
+    if hooks.div_new == 0 or hooks.div_into_any == 0 or hooks.push_any == 0 or hooks.interactivity == 0 or hooks.style_box == 0 or hooks.display == 0 or hooks.div_vtable == 0 or hooks.id_offset == 0 {
+        note(log, "views: the plan lacks Div's functions or offsets")
+        return
+    }
+    let can_layer = hooks.defer_draw != 0 and hooks.viewport != 0 and hooks.occlude != 0
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_post
+    let layout = div_slot(t, base, "layout_slot", "div_layout", LAYOUT_ID, 0)
+    let prepaint = div_slot(t, base, "prepaint_slot", "div_prepaint", PREPAINT_ID, 2)
+    let manager = Manager {
+        log: log.copy(),
+        hooks: unsafe { u64(Box(hooks).into_ptr().addr()) },
+        pre: unsafe { u64(pre_fn.addr()) },
+        post: unsafe { u64(post_fn.addr()) },
+        views: found.0,
+        view_slots: found.1,
+        closures: found.2,
+        closure_slots: found.3,
+        layout: layout,
+        prepaint: prepaint,
+        parts: parts.0,
+        part_slots: parts.1,
+        stubs: Map(),
+        hooked: [],
+        active: [],
+        mounts: Map(),
+        inspecting: false,
+        layering: false,
+        can_layer: can_layer,
+        to_main: to_main,
+    }
+    let elements = if manager.layout == none { "off" } else { "on" }
+    let layers = if manager.can_layer and manager.prepaint != none { "on" } else { "off" }
+    note(log.copy(), "views: {manager.views.len()} views, {manager.closures.len()} render closures and {manager.parts.len()} parts hookable, elements {elements}, dialogs over the window {layers}")
+    unsafe { cinder_views_set(u64(Box(manager).into_ptr().addr())) }
+    _ = bus.offer("view.*", PERMISSION)
+    _ = bus.offer("element.*", PERMISSION)
+    _ = bus.provide("views.list", "", list_views)
+    _ = bus.provide("views.refresh", PERMISSION, refresh)
+    _ = bus.watch("view.", on_point)
+    _ = bus.watch("element.", on_point)
+    _ = bus.watch(inspect.POINT, on_inspect)
+    // docs/plugins/video.md: `video.picker` takes over the screen share
+    // picker. Video offers it, with its own permission.
+    _ = mount(String("video.picker"), String("view.GoLivePicker/replace"))
+    for p in fixture.0 {
+        on_point(p, true)
+    }
+}
+
+@test
+fn reads_entries() {
+    let e = entry("0x19fb7e18 0x13e7e2a0 mana_gpui::components::layers::ModalBody") else {
+        panic("no entry")
+    }
+    assert(hex(e.0) == 0x19fb7e18 and hex(e.1) == 0x13e7e2a0 and e.2 == "mana_gpui::components::layers::ModalBody")
+    let g = entry("0x1 0x2,0x3 a::B<c::D, e::F>") else {
+        panic("no entry")
+    }
+    assert(g.1 == "0x2,0x3" and g.2 == "a::B<c::D, e::F>")
+    assert(entry("0x1 0x2") == none)
+    assert(hex("12") == 0)
+}
+
+// ---------------------------------------------------------------------------
+// Tests. The functions below stand in for Discord's in this module's tests.
+
+/// A view's render wrapper whose view calls a closure through the slot
+/// at the view's second word, and writes 0xAAAA as its element.
+@export_c("cinder_views_fake_render", on_panic: 0)
+fn fake_render(out: u64, view: u64, window: u64, cx: u64) -> u64 {
+    poke(out + 8, 0xAAAA)
+    _ = call4(peek(peek(view + 8)), out + ANY, 0, window, cx)
+    return out
+}
+
+@export_c("cinder_views_fake_closure", on_panic: 0)
+fn fake_closure(out: u64, captures: u64, window: u64, cx: u64) -> u64 {
+    _ = captures
+    _ = window
+    _ = cx
+    poke(out + 8, 0xBBBB)
+    return out
+}
+
+@export_c("cinder_views_fake_div_new", on_panic: 0)
+fn fake_div_new(a: u64, loc: u64) -> u64 {
+    _ = loc
+    poke(a, 0xD1F)
+    return a
+}
+
+@export_c("cinder_views_fake_into_any", on_panic: 0)
+fn fake_into_any(out: u64, a: u64) -> u64 {
+    poke(out, 0)
+    poke(out + 8, peek(a))
+    poke(out + 16, 0)
+    poke(out + 24, 0)
+    return out
+}
+
+fn fake_hooks(changes: own Receiver<Change>, views: own List<String>, closures: own List<String>) -> Hooks {
+    let div_new_fn: extern "C" fn(u64, u64) -> u64 = fake_div_new
+    let into_any_fn: extern "C" fn(u64, u64) -> u64 = fake_into_any
+    return Hooks {
+        log: String(),
+        div_new: unsafe { u64(div_new_fn.addr()) },
+        flex: 0,
+        div_loc: 0,
+        interactivity: 8,
+        style_box: 0x410,
+        push_any: 0,
+        div_into_any: unsafe { u64(into_any_fn.addr()) },
+        div_children: 0x40,
+        flex_col: 0,
+        display: 0x277,
+        visibility: 0x272,
+        opacity: 0x100,
+        div_vtable: 1,
+        div_inner: 0x88,
+        id_offset: 0x390,
+        align_items: 0,
+        gap: 0,
+        views: views,
+        closures: closures,
+        parts: [String("channel_header")],
+        seen: 0,
+        changes: changes,
+        active: [],
+        mounts: Map(),
+        view_ops: Map(),
+        element_ops: Map(),
+        element_lens: [],
+        row_ops: [],
+        row_views: [],
+        row_entity: 0,
+        row_prefix: [],
+        answers: Map(),
+        fixture: Map(),
+        recorder: none,
+        rendering: [],
+        skipped: 0,
+        colored: [],
+        roots: Map(),
+        phase: RENDER,
+        said: [],
+        defer_draw: 0,
+        viewport: 0,
+        occlude: 0,
+        layer: none,
+        layer_ns: 0,
+        layer_ticks: 0,
+        drawn: 0,
+    }
+}
+
+@test
+fn hooks_a_closure_inside_a_view() {
+    let render_fn: extern "C" fn(u64, u64, u64, u64) -> u64 = fake_render
+    let closure_fn: extern "C" fn(u64, u64, u64, u64) -> u64 = fake_closure
+    let render = unsafe { u64(render_fn.addr()) }
+    let closure = unsafe { u64(closure_fn.addr()) }
+    // Two words standing in for a GOT slot and a closure's vtable slot.
+    var got = match Statics.new(4096) {
+        ok(s) => s,
+        err(e) => panic(e),
+    }
+    let slots = match got.words([render, closure]) {
+        ok(a) => a,
+        err(e) => panic(e),
+    }
+    let changes = Receiver<Change>()
+    let to_main = changes.sender()
+    let hooks = fake_hooks(changes, [String("a::Outer")], [String("b::Inner")])
+    let hooks_at = unsafe { u64(Box(hooks).into_ptr().addr()) }
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_post
+    var m = Manager {
+        log: String(),
+        hooks: hooks_at,
+        pre: unsafe { u64(pre_fn.addr()) },
+        post: unsafe { u64(post_fn.addr()) },
+        views: [String("a::Outer")],
+        view_slots: [Slot { addr: slots, original: render, id: 0, stack_args: 0 }],
+        closures: [String("b::Inner")],
+        closure_slots: [[Slot { addr: slots + 8, original: closure, id: CLOSURE_BASE, stack_args: 0 }]],
+        layout: none,
+        prepaint: none,
+        parts: [],
+        part_slots: [],
+        stubs: Map(),
+        hooked: [],
+        active: [],
+        mounts: Map(),
+        inspecting: false,
+        layering: false,
+        can_layer: false,
+        to_main: to_main,
+    }
+    // Nothing is hooked until a point is subscribed.
+    assert(peek(slots) == render and peek(slots + 8) == closure)
+    m.point(String("view.Inner/replace"), true)
+    // The closure and, for its redraws, every view.
+    assert(m.hooked.len() == 2)
+    assert(peek(slots) != render and peek(slots + 8) != closure)
+    // An AnyView: its entity, then (here) where the closure's slot is.
+    var view = Scratch.new(16)
+    poke(view.at(), 0x0000000700000003)
+    poke(view.at() + 8, slots + 8)
+    var out = Scratch.new(2 * ANY)
+    _ = call4(peek(slots), out.at(), view.at(), 0, 0)
+    // The view drew itself; the closure's element became an empty div,
+    // since no plugin answered.
+    assert(peek(out.at() + 8) == 0xAAAA)
+    assert(peek(out.at() + ANY + 8) == 0xD1F)
+    unsafe {
+        let h = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+        assert(h.value.rendering.is_empty())
+        assert(h.value.active == [String("view.Inner/replace")])
+        assert(h.value.said.len() == 1 and h.value.said[0].contains("entity 0x700000003"))
+        _ = h.into_ptr()
+    }
+    m.point(String("view.Inner/replace"), false)
+    assert(m.hooked.is_empty())
+    assert(peek(slots) == render and peek(slots + 8) == closure)
+    // Called through the original again: Discord's own element.
+    var again = Scratch.new(2 * ANY)
+    _ = call4(peek(slots), again.at(), view.at(), 0, 0)
+    assert(peek(again.at() + ANY + 8) == 0xBBBB)
+    // Another area's point, mounted on the closure, works the same way.
+    m.mount(String("video.picker"), String("view.Inner/replace"))
+    m.point(String("video.picker"), true)
+    assert(m.hooked.len() == 2)
+    var mounted = Scratch.new(2 * ANY)
+    _ = call4(peek(slots), mounted.at(), view.at(), 0, 0)
+    assert(peek(mounted.at() + ANY + 8) == 0xD1F)
+    unsafe {
+        let h = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+        assert(h.value.active == [String("video.picker")])
+        assert(h.value.mounts.contains("video.picker"))
+        _ = h.into_ptr()
+    }
+    m.point(String("video.picker"), false)
+    assert(m.hooked.is_empty())
+    // A point that's neither a view's nor mounted changes nothing.
+    m.point(String("video.other"), true)
+    assert(m.hooked.is_empty() and m.active.is_empty())
+    // The inspector hooks every view and closure, and only while open.
+    m.inspect(true)
+    assert(m.hooked.len() == 2)
+    m.inspect(false)
+    assert(m.hooked.is_empty())
+    unsafe {
+        _ = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+    }
+}
+
+/// A part's builder, (out, _, kind, id, options, _, cx): writes its kind,
+/// id and seventh argument as its element, to show they came through.
+@export_c("cinder_views_fake_part", on_panic: 0)
+fn fake_part(out: u64, a: u64, kind: u64, id: u64, options: u64, b: u64, cx: u64) -> u64 {
+    _ = a
+    _ = options
+    _ = b
+    poke(out, kind)
+    poke(out + 8, id)
+    poke(out + 16, cx)
+    poke(out + 24, 0)
+    return out
+}
+
+@test
+fn reads_parts() {
+    assert(read_part(String("part.channel_header/after")) == some((String("channel_header"), AFTER)))
+    assert(read_part(String("part.channel_header/before")) == some((String("channel_header"), BEFORE)))
+    assert(read_part(String("part.channel_header/replace")) == none)
+    assert(read_part(String("part./after")) == none)
+    assert(read_part(String("view.ProfileView/after")) == none)
+    assert(part_stack(String("channel_header")) == some(1u32) and part_stack(String("other")) == none)
+    assert(snowflake(1300000000000000000) and not snowflake(5) and not snowflake(1 << 63))
+    // A Context: the app, then its entity, version 5 and index 2.
+    var cx = Scratch.new(16)
+    poke(cx.at(), 0x1000)
+    poke(cx.at() + 8, 0x0000000500000002)
+    assert(context_entity(cx.at()) == 0x500000002)
+    let spot = header_spot(1, 1300000000000000000, cx.at()) else panic("no spot")
+    assert(spot.instance == "1300000000000000000" and spot.entity == 0x500000002 and spot.cx == cx.at())
+    let j = match parse(spot.context.copy()) {
+        ok(v) => v,
+        err(e) => panic("{e}"),
+    }
+    assert(((j.get("channel_id") ?? Json.Null).as_str() ?? String()) == "1300000000000000000")
+    assert(((j.get("instance") ?? Json.Null).as_str() ?? String()) == "1300000000000000000")
+    // Another kind's id, an id too small, or no Context: nothing.
+    if let _ = header_spot(2, 1300000000000000000, cx.at()) {
+        panic("drew for another kind")
+    }
+    if let _ = header_spot(1, 5, cx.at()) {
+        panic("drew for a small id")
+    }
+    poke(cx.at() + 8, 0x0000000400000002)
+    assert(context_entity(cx.at()) == 0 and context_entity(0) == 0)
+}
+
+/// Stands in for `Drawable<Div>::layout_as_root`: notes in the fake window
+/// what it was given.
+@export_c("cinder_views_fake_layout", on_panic: 0)
+fn fake_layout(data: u64, avail: u64, window: u64, cx: u64) -> u64 {
+    poke(window + 0x100, peek(avail))
+    poke(window + 0x108, peek(avail + 8))
+    poke(window + 0x110, data)
+    poke(window + 0x118, cx)
+    return 0
+}
+
+/// Stands in for `Window::defer_draw`: notes what it was handed.
+@export_c("cinder_views_fake_defer", on_panic: 0)
+fn fake_defer(window: u64, elem: u64, x: f32, y: f32, priority: u64, clip: u64) -> u64 {
+    poke(window + 0x120, peek(elem + 8))
+    poke(window + 0x128, priority)
+    poke(window + 0x130, peek(clip) | peek(clip + 8) | (peek(clip + 16) & 0xFFFFFFFF))
+    poke(window + 0x138, u64(x.to_bits()) | (u64(y.to_bits()) << 32))
+    return 0
+}
+
+@test
+fn draws_a_layer() {
+    let layout_fn: extern "C" fn(u64, u64, u64, u64) -> u64 = fake_layout
+    let defer_fn: extern "C" fn(u64, u64, f32, f32, u64, u64) -> u64 = fake_defer
+    // A window with its viewport at 0x40, the layer's vtable, the arena's
+    // flag, and the layer's Drawable with its Div at 0x88, whose
+    // Interactivity keeps its style at 0x410.
+    var window = Scratch.new(0x200)
+    let w = window.at()
+    poke(w + 0x40, (px(1280.0) >> 32) | px(800.0))
+    var vt = Scratch.new(0x40)
+    poke(vt.at() + 0x38, unsafe { u64(layout_fn.addr()) })
+    var valid = Scratch.new(0x18)
+    poke(valid.at() + 0x10, 1)
+    var style = Scratch.new(0x300)
+    var inter = Scratch.new(0x600)
+    poke(inter.at() + 0x410, style.at())
+    var drawable = Scratch.new(0x110)
+    poke(drawable.at() + 0x88 + 8, inter.at())
+    var cx = Scratch.new(8)
+    let changes = Receiver<Change>()
+    var h = fake_hooks(changes, [], [])
+    h.defer_draw = unsafe { u64(defer_fn.addr()) }
+    h.viewport = 0x40
+    h.occlude = 0x4e7
+    h.div_vtable = vt.at()
+    h.gap = 0x1b8
+    let words: List<u64> = [valid.at(), drawable.at(), vt.at(), 0]
+    h.layer = some(Layer { page_div: 0x5000 + 0x88, words: words.copy() })
+    // Another Div's prepaint leaves it waiting.
+    match h.layer_due(0x6000) {
+        some(_) => panic("drawn for another Div"),
+        none => {},
+    }
+    let j = h.layer_due(0x5000 + 0x88) else {
+        panic("not drawn for its page")
+    }
+    match h.layer_due(0x5000 + 0x88) {
+        some(_) => panic("drawn twice"),
+        none => {},
+    }
+    assert(draw_over(j, w, cx.at()))
+    // Its root fills the viewport and blocks the mouse.
+    assert(peek(style.at() + 0x1b8 + 0x30) == px(1280.0) and peek(style.at() + 0x1b8 + 0x38) == px(800.0))
+    assert((peek(inter.at() + 0x4e7) & 0xFF) == 1)
+    // Laid out at the viewport's size, then deferred at the origin, above
+    // everything, with no clip.
+    assert(peek(w + 0x100) == px(1280.0) and peek(w + 0x108) == px(800.0))
+    assert(peek(w + 0x110) == drawable.at() and peek(w + 0x118) == cx.at())
+    assert(peek(w + 0x120) == drawable.at() and peek(w + 0x128) == LAYER_PRIORITY)
+    assert(peek(w + 0x130) == 0 and peek(w + 0x138) == 0)
+    // From a frame whose arena was cleared, nothing is drawn.
+    poke(valid.at() + 0x10, 0)
+    poke(w + 0x128, 0)
+    h.layer = some(Layer { page_div: 0x5000 + 0x88, words: words.copy() })
+    let stale = h.layer_due(0x5000 + 0x88) else {
+        panic("not taken")
+    }
+    assert(not draw_over(stale, w, cx.at()))
+    assert(peek(w + 0x128) == 0)
+}
+
+@test
+fn hooks_prepaint_for_a_layer() {
+    let layout_fn: extern "C" fn(u64, u64, u64, u64) -> u64 = fake_layout
+    let prepaint = unsafe { u64(layout_fn.addr()) }
+    var got = match Statics.new(4096) {
+        ok(s) => s,
+        err(e) => panic(e),
+    }
+    let slot = match got.words([prepaint]) {
+        ok(a) => a,
+        err(e) => panic(e),
+    }
+    let changes = Receiver<Change>()
+    let to_main = changes.sender()
+    let hooks_at = unsafe { u64(Box(fake_hooks(changes, [], [])).into_ptr().addr()) }
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_post
+    var m = Manager {
+        log: String(),
+        hooks: hooks_at,
+        pre: unsafe { u64(pre_fn.addr()) },
+        post: unsafe { u64(post_fn.addr()) },
+        views: [],
+        view_slots: [],
+        closures: [],
+        closure_slots: [],
+        layout: none,
+        prepaint: some(Slot { addr: slot, original: prepaint, id: PREPAINT_ID, stack_args: 2 }),
+        parts: [],
+        part_slots: [],
+        stubs: Map(),
+        hooked: [],
+        active: [],
+        mounts: Map(),
+        inspecting: false,
+        layering: false,
+        can_layer: false,
+        to_main: to_main,
+    }
+    // A build without the pieces never hooks it.
+    m.layer(true)
+    assert(not m.layer_ready() and m.hooked.is_empty() and peek(slot) == prepaint)
+    m.can_layer = true
+    m.layer(true)
+    assert(m.layer_ready() and m.hooked == [slot] and peek(slot) != prepaint)
+    // The inspector shares it: it stays while either wants it.
+    m.inspect(true)
+    m.layer(false)
+    assert(not m.layer_ready() and m.hooked == [slot])
+    m.inspect(false)
+    assert(m.hooked.is_empty() and peek(slot) == prepaint)
+    unsafe {
+        _ = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+    }
+}
+
+@test
+fn hooks_a_part() {
+    let part_fn: extern "C" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 = fake_part
+    let part = unsafe { u64(part_fn.addr()) }
+    var got = match Statics.new(4096) {
+        ok(s) => s,
+        err(e) => panic(e),
+    }
+    let slot = match got.words([part]) {
+        ok(a) => a,
+        err(e) => panic(e),
+    }
+    let changes = Receiver<Change>()
+    let to_main = changes.sender()
+    let hooks_at = unsafe { u64(Box(fake_hooks(changes, [], [])).into_ptr().addr()) }
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_post
+    var m = Manager {
+        log: String(),
+        hooks: hooks_at,
+        pre: unsafe { u64(pre_fn.addr()) },
+        post: unsafe { u64(post_fn.addr()) },
+        views: [],
+        view_slots: [],
+        closures: [],
+        closure_slots: [],
+        layout: none,
+        prepaint: none,
+        parts: [String("channel_header")],
+        part_slots: [Slot { addr: slot, original: part, id: PART_BASE, stack_args: 1 }],
+        stubs: Map(),
+        hooked: [],
+        active: [],
+        mounts: Map(),
+        inspecting: false,
+        layering: false,
+        can_layer: false,
+        to_main: to_main,
+    }
+    m.mount(String("ui.channel_header"), String("part.channel_header/after"))
+    assert(m.hooked.is_empty() and peek(slot) == part)
+    m.point(String("ui.channel_header"), true)
+    assert(m.hooked == [slot] and peek(slot) != part)
+    var cx = Scratch.new(16)
+    poke(cx.at(), 0x1000)
+    poke(cx.at() + 8, 0x0000000500000002)
+    var out = Scratch.new(ANY)
+    unsafe {
+        let f = cinder_views_ptr(peek(slot)).to_fn<extern "C" fn(u64, u64, u64, u64, u64, u64, u64) -> u64>()
+        _ = f(out.at(), 0, 1, 1300000000000000000, 0, 0, cx.at())
+    }
+    // Discord's element came through with its stack argument. No plugin
+    // answered, so nothing went beside it.
+    assert(peek(out.at()) == 1 and peek(out.at() + 8) == 1300000000000000000 and peek(out.at() + 16) == cx.at())
+    unsafe {
+        let h = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+        assert(h.value.view_ops.contains(PART_BASE))
+        assert(h.value.said.len() == 1 and h.value.said[0].contains("part channel_header"))
+        _ = h.into_ptr()
+    }
+    m.point(String("ui.channel_header"), false)
+    assert(m.hooked.is_empty() and peek(slot) == part)
+    unsafe {
+        _ = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+    }
+}
+
+@test
+fn colours_and_depth_stay_balanced() {
+    let changes = Receiver<Change>()
+    var hooks = fake_hooks(changes, [String("a::Outer")], [])
+    let point = String("view.Outer/props")
+    hooks.view_ops.insert(0, [Op { place: PROPS, point: point.copy() }])
+    hooks.fixture.insert(point.copy(), String(##"{"colors": {"background-base-low": "#102030ff"}}"##))
+    // Past DEPTH: the outer views' entities stay where they are.
+    for i in 0..DEPTH {
+        hooks.rendering.push(u64(i))
+    }
+    let addr = unsafe { u64(Box(hooks).into_ptr().addr()) }
+    var view = Scratch.new(8)
+    poke(view.at(), 0x0000000900000001)
+    // (out, &AnyView, window, cx). `out` isn't a Div, so props leave it.
+    var out = Scratch.new(ANY)
+    write_bytes(out.at(), [0u8; 32])
+    var ctx = Scratch.new(32)
+    poke(ctx.at(), out.at())
+    poke(ctx.at() + 8, view.at())
+    unsafe {
+        let args = cinder_views_ptr(ctx.at()).cast<u64>()
+        let state = cinder_views_ptr(addr)
+        _ = hook_pre(0, args, state)
+        let mid = cinder_views_ptr(addr).cast<Hooks>().to_box()
+        assert(mid.value.skipped == 1 and mid.value.rendering.len() == DEPTH)
+        _ = mid.into_ptr()
+        _ = hook_post(0, args, state)
+        let h = cinder_views_ptr(addr).cast<Hooks>().to_box()
+        assert(h.value.skipped == 0 and h.value.rendering.len() == DEPTH)
+        assert(h.value.rendering[DEPTH - 1] == u64(DEPTH - 1))
+        // No theme is loaded here, so nothing was begun or left to end,
+        // but the fixture's colours were read.
+        assert(h.value.colored.is_empty())
+        let a = h.value.answers.find(point) else panic("no answer kept")
+        let p = a.props.copy() else panic("no props")
+        assert(p.colors.len() == 1 and p.colors[0].1 == 0x102030FFu32)
+    }
+}
+
+@test
+fn reads_rows() {
+    assert(read_row(String("row.message/after")) == some((String("message"), AFTER)))
+    assert(read_row(String("row.message/replace")) == none and read_row(String("part.message/after")) == none)
+    assert(row_index(String("message")) == some(0usize) and row_index(String("other")) == none)
+    assert(row_item(String("message-content-1300000000000000000")) == some((0usize, 0usize, 1300000000000000000u64)))
+    assert(row_item(String("message-row-1300000000000000000")) == some((0usize, 1usize, 1300000000000000000u64)))
+    assert(row_item(String("message-row-12")) == none and row_item(String("message-row-13000000000000000x0")) == none)
+    assert(row_context(0, 1300000000000000000) == #"{"instance": "1300000000000000000", "message_id": "1300000000000000000"}"#)
+}
+
+/// Points the fake Div at `div` (interactivity at 8) at the element id
+/// `text`.
+fn fake_div_id(div: u64, inter: u64, text: List<u8>) {
+    poke(div + 8, inter)
+    poke(inter + 0x390, ELEMENT_NAME)
+    poke(inter + 0x398, 0x18)
+    poke(inter + 0x3a0, unsafe { u64(text.as_ptr().addr()) })
+    poke(inter + 0x3a8, u64(text.len()))
+}
+
+@test
+fn draws_in_rows() {
+    let changes = Receiver<Change>()
+    var h = fake_hooks(changes, [String("discord_desktop_chat::chat::row_view::RowView"), String("a::Other")], [])
+    h.mounts.insert(String("ui.message_accessory"), String("row.message/after"))
+    h.active.push(String("ui.message_accessory"))
+    h.rebuild()
+    assert(h.row_ops.len() == 1 and h.row_views == [0u64] and h.row_prefix == [1usize])
+    var inter = Scratch.new(0x3b0)
+    var div = Scratch.new(0x100)
+    // A message's whole row draws until its content shows as a Div.
+    let row = "message-row-1300000000000000000".to_bytes()
+    fake_div_id(div.at(), inter.at(), row.copy())
+    h.laying_out(div.at(), 0, 0)
+    assert(h.row_prefix == [1usize] and h.said.len() == 2 and h.said[0].contains("laid out"))
+    let content = "message-content-1300000000000000000".to_bytes()
+    fake_div_id(div.at(), inter.at(), content.copy())
+    h.laying_out(div.at(), 0, 0)
+    assert(h.row_prefix == [0usize] and h.said.len() == 3 and h.said[2].contains("first prefix"))
+    // Then the whole row is passed by, and ids of other lengths too.
+    let said = h.said.len()
+    fake_div_id(div.at(), inter.at(), row.copy())
+    assert(h.row_laying_out(div.at(), 0, 0))
+    let other = "message-row-12".to_bytes()
+    fake_div_id(div.at(), inter.at(), other.copy())
+    assert(not h.row_laying_out(div.at(), 0, 0) and h.said.len() == said)
+}
+
+@test
+fn reads_shared_strings() {
+    var s = Scratch.new(24)
+    write_bytes(s.at(), [5, 104, 101, 108, 108, 111])
+    assert(shared_len(s.at()) == some(5u64) and shared_text(s.at()) == "hello")
+    let text = "modal.brand:root/2".to_bytes()
+    poke(s.at(), 0x18)
+    poke(s.at() + 8, unsafe { u64(text.as_ptr().addr()) })
+    poke(s.at() + 16, u64(text.len()))
+    assert(shared_text(s.at()) == "modal.brand:root/2")
+    poke(s.at(), 0x30)
+    assert(shared_len(s.at()) == none)
+}
+
+@test
+fn moves_children() {
+    let changes = Receiver<Change>()
+    let h = fake_hooks(changes, [], [])
+    // Two children inline.
+    var div = Scratch.new(0x100)
+    let v = div.at() + 0x40
+    poke(v, 11)
+    poke(v + ANY, 22)
+    poke(v + 0x40, 2)
+    h.last_to_front(div.at())
+    assert(peek(v) == 22 and peek(v + ANY) == 11)
+    // Three on the heap.
+    var heap = Scratch.new(4 * ANY)
+    for i in 0u64..3 {
+        poke(heap.at() + i * ANY, 100 + i)
+    }
+    poke(v, heap.at())
+    poke(v + 8, 3)
+    poke(v + 0x40, 4)
+    assert(h.children(div.at()) == (heap.at(), 3u64))
+    h.last_to_front(div.at())
+    assert(peek(heap.at()) == 102 and peek(heap.at() + ANY) == 100 and peek(heap.at() + 2 * ANY) == 101)
+    // Each child's Rc count goes back as they're cleared.
+    var rc = Scratch.new(8)
+    poke(rc.at(), 5)
+    for i in 0u64..3 {
+        poke(heap.at() + i * ANY, rc.at())
+    }
+    h.clear_children(div.at())
+    assert(peek(rc.at()) == 2 and peek(v + 8) == 0)
+}
+
+extern "C" fn mprotect(addr: u64, len: usize, prot: i32) -> i32
+
+/// The permissions /proc/self/maps gives the page at `addr`, as "r--p".
+fn test_perms(addr: u64) -> String {
+    let maps = match read_text("/proc/self/maps") {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    for l in maps.split("\n") {
+        let range = l.split_once(" ") else continue
+        let ends = range.0.split_once("-") else continue
+        let lo = u64.parse_radix(ends.0.copy(), 16) ?? 0
+        let hi = u64.parse_radix(ends.1.copy(), 16) ?? 0
+        if addr >= lo and addr < hi {
+            let perms = range.1.split_once(" ") else return String()
+            return perms.0.copy()
+        }
+    }
+    return String()
+}
+
+@test
+fn swaps_on_read_only_pages() {
+    var page = match Statics.new(4096) {
+        ok(s) => s,
+        err(e) => panic(e),
+    }
+    let slot = match page.words([0x1111, 0x4444]) {
+        ok(a) => a,
+        err(e) => panic(e),
+    }
+    var data = match Statics.new(4096) {
+        ok(s) => s,
+        err(e) => panic(e),
+    }
+    let other = match data.words([0x5555]) {
+        ok(a) => a,
+        err(e) => panic(e),
+    }
+    // Read-only, as RELRO's GOT and vtables are.
+    assert(unsafe { mprotect(slot, 4096, 1) } == 0)
+    // One batch: a slot that holds something else (another patcher's hook)
+    // is left alone, a bad address is refused, and each page keeps the
+    // protection it had.
+    assert(swap_slots([slot, 0x2222, 0x3333, slot + 8, 0x4444, 0x6666, slot + 4, 0x3333, 0x1111, other, 0x5555, 0x7777]) == [1, 0, 2, 0])
+    assert(peek(slot) == 0x1111 and peek(slot + 8) == 0x6666 and peek(other) == 0x7777)
+    assert(test_perms(slot) == "r--p" and test_perms(other) == "rw-p")
+    assert(swap_slots([slot + 8, 0x6666, 0x4444]) == [0] and peek(slot + 8) == 0x4444)
+    assert(test_perms(slot) == "r--p")
+}
