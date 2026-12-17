@@ -1,6 +1,6 @@
 module tests.hide_blocked_e2e
 
-// The Hide Blocked Users example end to end: examples/plugins/hide_blocked,
+// Hide Blocked Users end to end: plugins/hide_blocked,
 // built to build/hide_blocked.wasm, runs in the plugin host as it does
 // inside Discord, beside the network area's real state cache. Gateway
 // dispatches go through the plugins' filters and then into the cache, as
@@ -81,7 +81,7 @@ fn install() ! String {
     if let err(e) = fs.make_dir_all(plugins.copy()) {
         fail "{e}"
     }
-    if let err(e) = fs.copy("examples/plugins/hide_blocked/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+    if let err(e) = fs.copy("plugins/hide_blocked/plugin.toml", "{plugins}/{PLUGIN}.toml") {
         fail "{e}"
     }
     if let err(e) = fs.copy("build/hide_blocked.wasm", "{plugins}/{PLUGIN}.wasm") {
@@ -433,6 +433,10 @@ fn hides_blocked_users() ! String {
     let around = ids(respond(mut slow, "GET", "{history}?around=7050&limit=100", 200, page_body(7099, 100)))
     assert(around.len() == 50 and clean(around.copy()) and around.contains(7050))
     assert(newer_than(around, 7050) == 25)
+    // A raised page's answer named `OTHER`, as Cinder builds that know a
+    // request's method only by its URL give it: still a page of history.
+    assert(request(mut slow, "GET", "{history}?before=8500&limit=50") == "{history}?before=8500&limit=100")
+    assert(ids(respond(mut slow, "OTHER", "{history}?before=8500&limit=100", 200, page_body(8499, 100))) == friends_from(8499, 50))
     // The newest page, with no limit given: Discord's 50.
     assert(request(mut slow, "GET", history.copy()) == "{history}?limit=100")
     assert(ids(respond(mut slow, "GET", "{history}?limit=100", 200, page_body(6099, 100))) == friends_from(6099, 50))

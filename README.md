@@ -128,6 +128,19 @@ Before turning on an ABI 3 plugin, `cinder --enable` lists each permission it as
 
 From a checkout, `./cinder` takes the same commands. Switches are saved under `[plugins]` in `native.toml` in the config directory. WebAssembly plugins start with Discord, so turning one on or off takes effect when Discord restarts.
 
+### Official plugins
+
+[plugins/](plugins/) has Cinder's own plugins. Each has a README.
+
+| Plugin | Kind | Does |
+| --- | --- | --- |
+| [message_logger](plugins/message_logger) | WebAssembly | Keeps deleted messages on screen, every earlier version of edited ones and their attachments, with a log you can search, saved on this computer |
+| [keep_calls](plugins/keep_calls) | WebAssembly | Stops Discord leaving a DM or group DM call for you after 3 minutes alone in it |
+| [media_codecs](plugins/media_codecs) | Native | Plays the AAC audio and H.265 video in videos with the system's FFmpeg when GStreamer can't |
+| [hide_blocked](plugins/hide_blocked) | WebAssembly | Removes blocked users' messages instead of showing Discord's "Blocked message" rows |
+
+`make build/message_logger.wasm`, `build/keep_calls.wasm`, `build/plugins/media_codecs.so` and `build/hide_blocked.wasm` build them. `make test-message-logger`, `test-keep-calls`, `test-media-codecs` and `test-hide-blocked` test them outside Discord.
+
 ### Examples
 
 [examples/plugins/](examples/plugins/) has these. Most have a README that says how to install them.
@@ -136,8 +149,6 @@ From a checkout, `./cinder` takes the same commands. Switches are saved under `[
 | --- | --- | --- |
 | [translate](examples/plugins/translate) | WebAssembly | Translates messages with a LibreTranslate server, per conversation, both what you receive and what you send |
 | [translator](examples/plugins/translator) | WebAssembly | Translates a message from its menu, and what you send, with Google Translate, DeepL or LibreTranslate |
-| [message_logger](examples/plugins/message_logger) | WebAssembly | Keeps deleted messages on screen and the earlier text of edited ones, saved on this computer |
-| [hide_blocked](examples/plugins/hide_blocked) | WebAssembly | Removes blocked users' messages instead of showing Discord's "Blocked message" rows |
 | [save_image](examples/plugins/save_image) | WebAssembly | Adds Save image to the menu of an image in a message |
 | [voice_messages](examples/plugins/voice_messages) | WebAssembly | Adds a microphone button to the message box that records a voice message and sends it as Discord's own |
 | [video_codec_fix](examples/plugins/video_codec_fix) | WebAssembly | Stops Discord offering the video codecs you pick in calls, so others send you one your computer decodes well |
@@ -147,7 +158,7 @@ From a checkout, `./cinder` takes the same commands. Switches are saved under `[
 | [engine_probe](examples/plugins/engine_probe) | Native | Logs Discord's calls into its media engine |
 | [relative_time](examples/plugins/relative_time) | ABI 2 menu | Adds Copy relative time to the message, user, channel and server menus |
 
-`make build/<name>.wasm` builds a WebAssembly example, and `make build/plugins/engine_probe.so` the native one. `make test-translate`, `test-message-logger`, `test-media` (save_image), `test-voice`, `test-video`, `test-theme`, `test-ui`, `test-host` and `test-plugins` (relative_time) test them outside Discord.
+`make build/<name>.wasm` builds a WebAssembly example, and `make build/plugins/engine_probe.so` the native one. `make test-translate`, `test-media` (save_image), `test-voice`, `test-video`, `test-theme`, `test-ui`, `test-host` and `test-plugins` (relative_time) test them outside Discord.
 
 ### Writing a plugin
 

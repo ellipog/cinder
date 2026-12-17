@@ -1,10 +1,10 @@
-module examples.plugins.message_logger.plugin
+module plugins.message_logger.plugin
 
 // Keeps messages that get deleted, every earlier version of edited ones and
 // the attachments of deleted ones on this computer, shows them in Discord,
 // and has a log to search on its settings page. Build it from the
 // repository root with
-// `calx build --target wasm32 -o message_logger.wasm examples/plugins/message_logger/plugin.calx`.
+// `calx build --target wasm32 -o message_logger.wasm plugins/message_logger/plugin.calx`.
 //
 // - The whole log lives in memory, in a `Global` the handlers take and put
 //   back, so a filter never reads a file. Discord waits for the delete
@@ -46,7 +46,7 @@ const SETTINGS_PAGE: str = "ui.settings"
 /// Earlier versions kept for one message. Past it the oldest go.
 const VERSIONS_MAX: usize = 50
 /// A segment past this many bytes takes no more records.
-const SEG_MAX: usize = 262144
+const SEG_MAX: usize = 65536
 /// How long after a change the log is written, and the UI's work done.
 const FLUSH_MS: i64 = 500
 const SOON_MS: i64 = 5
@@ -54,7 +54,7 @@ const SOON_MS: i64 = 5
 const TRIM_BATCH: usize = 5000
 const FLUSH_BATCH: usize = 16
 const SWEEP_BATCH: usize = 300
-const LOAD_BATCH: usize = 200
+const LOAD_BATCH: usize = 100
 const GONE_BATCH: usize = 100
 const MARK_BATCH: usize = 200
 /// New messages kept in memory, for deletes the state cache can't answer.
@@ -582,7 +582,7 @@ fn options_of(values: Json) -> Options {
         users: texts(values.get("ignore_users") ?? Json.Null),
         channels: texts(values.get("ignore_channels") ?? Json.Null),
         servers: texts(values.get("ignore_servers") ?? Json.Null),
-        limit: usize.wrap(i64.round(mib(values, "limit", 32.0, 4.0, 128.0) * 1048576.0)),
+        limit: usize.wrap(i64.round(mib(values, "limit", 32.0, 4.0, 64.0) * 1048576.0)),
         keep_ms: if days > 0 { days * DAY_MS } else { 0 },
         media: flag(values, "attachments", true),
         media_limit: i64.round(mib(values, "attachments_limit", 512.0, 64.0, 4096.0) * 1048576.0),
@@ -717,6 +717,7 @@ struct Store {
     soon: i64
     flush: i64
     sweep: i64
+    hourly: i64
     /// Segments not read yet, oldest first, and the timer reading them.
     loading: List<i64>
     load: i64
@@ -747,6 +748,7 @@ fn new_store(o: own Options, generation: i64) -> Store {
         soon: 0,
         flush: 0,
         sweep: 0,
+        hourly: 0,
         loading: [],
         load: 0,
         reading: 0,
@@ -951,7 +953,7 @@ fn init() -> i32 {
         flush_soon(mut s)
     }
     sweep_soon(mut s)
-    _ = after(HOUR_MS)
+    s.hourly = after(HOUR_MS)
     unsafe { Global.put(s) }
     return 0
 }
@@ -1002,8 +1004,16 @@ fn load(s: mut Store) {
         return
     }
     s.log.head = numbers[numbers.len() - 1] + 1
+    let segments = numbers.len()
     s.loading = numbers
-    s.load = after(1)
+    s.load = after(0)
+    // Room for about as many records as the newest segment has in each, so
+    // the reading doesn't stop to grow them.
+    if load_some(mut s) {
+        let each = s.lines.len() + s.log.count
+        s.log.ids.reserve(each * segments)
+        s.log.slots.reserve(each * segments)
+    }
 }
 
 /// Reads up to LOAD_BATCH lines of the newest segment not read yet, from
@@ -1413,7 +1423,8 @@ fn handle_event(s: mut Store, e: Event) {
         } else if id == s.load {
             s.load = 0
             if load_some(mut s) {
-                s.load = after(1)
+                // At once: the host runs the jobs waiting before a timer.
+                s.load = after(0)
             } else {
                 // Read whole: now the limits apply.
                 if trim(mut s) {
@@ -1421,12 +1432,12 @@ fn handle_event(s: mut Store, e: Event) {
                 }
                 soon(mut s)
             }
-        } else if trim(mut s) {
-            // The hourly check, which goes on.
-            _ = after(HOUR_MS)
-            flush_soon(mut s)
-        } else {
-            _ = after(HOUR_MS)
+        } else if id == s.hourly {
+            // How old the oldest record is, which goes on.
+            s.hourly = after(HOUR_MS)
+            if trim(mut s) {
+                flush_soon(mut s)
+            }
         }
         return
     }
@@ -1502,7 +1513,9 @@ fn do_flush(s: mut Store) {
     for n in dirty {
         if budget == 0 {
             // More to write: soon, but after what's waiting.
-            s.flush = after(SOON_MS * 10)
+            if s.flush == 0 {
+                s.flush = after(SOON_MS * 10)
+            }
             return
         }
         budget -= 1
@@ -2658,7 +2671,7 @@ fn settings_read_with_defaults() {
     let o = options_of(Json.Null)
     assert(o.deleted and o.edits and o.ghosts and o.ignore_bots and not o.ignore_self and o.limit == 32 * 1048576 and o.keep_ms == 0 and o.media and o.media_limit == 512 * 1048576)
     let set = options_of(parse(#"{"deleted":false,"ignore_channels":[" 200 ","300"],"ignore_servers":["1"],"ignore_users":["5"],"limit":400,"keep":"7","attachments_limit":1}"#))
-    assert(not set.deleted and set.channels == ["200", "300"] and set.servers == ["1"] and set.users == ["5"] and set.limit == 128 * 1048576)
+    assert(not set.deleted and set.channels == ["200", "300"] and set.servers == ["1"] and set.users == ["5"] and set.limit == 64 * 1048576)
     assert(set.keep_ms == 7 * DAY_MS and set.media_limit == 64 * 1048576)
     assert(snowflake("1100000000000000002") and not snowflake("1/2") and not snowflake("") and not snowflake("..") and not snowflake("1".repeat(21)))
 }

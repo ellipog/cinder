@@ -1072,8 +1072,10 @@ fn offer_request(b: u64, req: u64, url: String, method: u32) {
         err(_) => return,
     }
     if let next = (j.get("url") ?? Json.Null).as_str() {
-        if next != url and allowed_url(url, next) {
-            _ = put_vec(b, req + peek(b + B_URL), next.to_bytes())
+        if next != url and allowed_url(url, next) and put_vec(b, req + peek(b + B_URL), next.to_bytes()) {
+            // The answer comes back for the new URL, so that's where
+            // `http.response` finds the method.
+            unsafe { cinder_net_set_method(u64(next.as_ptr().addr()), next.len(), method) }
         }
     }
     if let old = body {
@@ -1824,6 +1826,46 @@ fn translated_history() ! String {
         Reply.Failed(e) => e,
     }
     assert(kept == #"{"complete":false,"items":[{"id":"1","channel_id":"300","content":"hello world"},{"id":"2","channel_id":"300","content":"good morning"}]}"#)
+    free_vec(out + 0x60)
+    fake_free(out, 0x80)
+    free_vec(reader + 0x1a0)
+    fake_free(reader, T_READER_STATE + 8)
+    bus.detach(slot)
+    thread.join()
+    teardown()
+    assert(unsafe { cinder_net_fake_live() } == 0)
+}
+
+const RAISED_URL: str = "https://discord.com/api/v9/channels/300/messages?limit=100"
+
+/// A plugin that changes a request's URL, as one raising a history page's
+/// limit does, still sees the answer with the request's method.
+@test
+fn changed_url_keeps_its_method() ! String {
+    setup()
+    var seen = Receiver<String>()
+    let handled: List<(String, String, String)> = [(String("http.request"), String("limit=50"), String("limit=100"))]
+    let (slot, thread) = try plugin("Raise", [String("http.intercept")], [String("http.request"), String("http.response")], handled, seen.sender())
+    var requests = test_block(R_REQUEST, T_SEAM_STATE)
+    var ctx: List<u64> = [0u64; 32]
+    let req = fake_request(String(HISTORY_URL), 1, none, [])
+    ctx[1] = req
+    _ = call_pre(mut requests, mut ctx)
+    _ = next_seen(mut seen)
+    assert(vec_text(req + 0xb0, URL_MAX) == some(String(RAISED_URL)))
+    free_request(req)
+
+    var answers = test_block(R_RESPONSE, T_READER_STATE)
+    var actx: List<u64> = [0u64; 32]
+    let reader = fake_reader(RAISED_URL)
+    let out = fake_answer(200, HISTORY)
+    actx[0] = out
+    actx[1] = reader
+    _ = call_pre(mut answers, mut actx)
+    write_bytes(reader + T_READER_STATE, [3u8])
+    poke(out, 0)
+    _ = call_post(mut answers, mut actx)
+    assert(next_seen(mut seen).starts_with(#"http.response {"url":"https://discord.com/api/v9/channels/300/messages?limit=100","method":"GET","#))
     free_vec(out + 0x60)
     fake_free(out, 0x80)
     free_vec(reader + 0x1a0)
