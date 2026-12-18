@@ -9,6 +9,7 @@ module native.media
 import manifest.{bounded_read}
 import native.bus
 import native.bus.{Call, Reply}
+import native.hook.{os_pid}
 import native.config.{config_dir}
 import native.media_clip.{clip_image, clip_text, clip_types, set_clip_image, set_clip_text}
 import native.media_dialog.{Filter, downloads_dir, free_path, open_dialog, safe_name, save_dialog}
@@ -790,14 +791,10 @@ fn parse_ok(text: String) -> Json {
     }
 }
 
-extern "C" {
-    fn getpid() -> i32
-}
-
 /// The fake Discord's port: fixed per test process, so `fake_api`, which
 /// can't be handed it, finds it too.
 fn fake_port() -> u16 {
-    return u16.wrap(20000 + unsafe { getpid() } % 20000)
+    return u16.wrap(20000 + os_pid() % 20000)
 }
 
 /// `discord.request` as the network area gives it, but to a local fake

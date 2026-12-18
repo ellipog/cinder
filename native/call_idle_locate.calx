@@ -28,7 +28,7 @@ module native.call_idle_locate
 // The steps decoder reads x86-64 only, so arm64 builds aren't located yet.
 
 import native.elf.{Image}
-import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, RSP, Step, hexs, is_location, lea_before, steps_in}
+import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, RSP, Step, arg_reg, hexs, is_location, lea_before, steps_in}
 
 /// The config name the callers load, and its length.
 const NAME: str = "CallIdleManager"
@@ -39,9 +39,15 @@ const R8: u8 = 8
 /// How far before the config lookup the call it tests may be.
 const NEAR: usize = 6
 
-/// The register a call's third argument goes in: rdx, or r8 on Windows.
+/// The register a call's third argument goes in: rdx on SysV, r8 on Win64, x2 on ARM64.
 pub fn third_arg(abi: str) -> u8 {
-    return if abi == "win64" { R8 } else { RDX }
+    if abi == "win64" {
+        return R8
+    }
+    if abi == "linux-arm64" or abi == "win-arm64" or abi == "apple-arm64" {
+        return 2
+    }
+    return RDX
 }
 
 /// Whether step `k`, the load of the config name, is followed by `mov $15`
@@ -97,10 +103,7 @@ fn in_calls_rs(image: Image, slot: u64) -> bool {
 
 /// The function the idle-call manager asks, or 0.
 pub fn idle_check(image: Image) -> u64 {
-    if image.arch != "x86_64" {
-        return 0
-    }
-    let arg = third_arg(if image.abi == "win64" { "win64" } else { "sysv" })
+    let arg = arg_reg(image, 2)
     var looked: List<u64> = []
     var found: List<u64> = []
     for h in image.find_bytes(".rodata", String(NAME).to_bytes()) {
@@ -132,10 +135,6 @@ pub fn idle_check(image: Image) -> u64 {
 
 /// The plan's `call_idle` line, in `[audio]`, and a hook on that function.
 pub fn locate_call_idle(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
-    if image.arch != "x86_64" {
-        found.problems.push("calls: the idle-call check isn't located on {image.arch} yet")
-        return false
-    }
     let check = idle_check(image)
     if check == 0 {
         found.problems.push("calls: Discord's idle-call check wasn't found")

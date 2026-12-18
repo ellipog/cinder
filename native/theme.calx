@@ -24,7 +24,7 @@ import native.bus.{Call, Reply}
 import native.config.{config_dir, plugin_on}
 import native.discord.{call2, call3}
 import native.dispatch.{CALL, MainJob, MainPoster, main_poster}
-import native.hook.{CodeArena, copy_mem, ctx_get, ctx_set, install_hook, peek, poke, read_mem, write_bytes}
+import native.hook.{CodeArena, copy_mem, ctx_get, ctx_set, install_hook, os_safe_read, peek, poke, read_mem, write_bytes}
 import native.theme_file.{Layer, color_text, mix, mix_fonts, plugin_theme, read_font, theme_from_json, theme_from_toml, theme_plugins, shown, unknown_scopes}
 import std.env.{os}
 import std.fs
@@ -47,8 +47,6 @@ extern "C" {
     fn calloc(n: u64, size: u64) -> u64
     fn malloc(n: u64) -> u64
     fn free(p: u64)
-    fn getpid() -> i32
-    fn process_vm_readv(pid: i32, local: u64, liovcnt: u64, remote: u64, riovcnt: u64, flags: u64) -> i64
 }
 
 // The hooks, by id.
@@ -151,20 +149,7 @@ fn peek32(addr: u64) -> u32 {
 /// `n` bytes at `addr`, or none when any can't be read. Linux only, like
 /// the window scan that needs it.
 fn safe_read(addr: u64, n: usize) -> List<u8>? {
-    if addr < 0x10000 or addr >= 0x800000000000 or n == 0 {
-        return none
-    }
-    var out: List<u8> = [0u8; n]
-    var local: List<u64> = [0, u64(n)]
-    let remote: List<u64> = [addr, u64(n)]
-    unsafe {
-        local[0] = u64(out.as_mut_ptr().addr())
-        let got = process_vm_readv(getpid(), u64(local.as_ptr().addr()), 1, u64(remote.as_ptr().addr()), 1, 0)
-        if got != i64.wrap(n) {
-            return none
-        }
-    }
-    return some(out)
+    return os_safe_read(addr, n)
 }
 
 fn word_at(bytes: List<u8>, at: usize) -> u64 {

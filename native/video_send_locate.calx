@@ -16,7 +16,7 @@ module native.video_send_locate
 // and both load the allocator's state.
 
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, RSP, Step, function_loading, hexs, steps, steps_in}
+import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, Step, arg_reg, function_loading, hexs, sp_reg, sret_arg_reg, steps, steps_in}
 
 /// The driver's log text for a message it sends.
 const SENT: str = "voice gateway ->"
@@ -65,6 +65,10 @@ pub fn is_text_message(head: List<u8>) -> bool {
 /// would be: the size and a power-of-two alignment loaded as immediates
 /// just before it.
 pub fn dealloc_shape(ss: List<Step>, k: usize) -> bool {
+    return dealloc_shape_regs(ss, k, RSI, RDX)
+}
+
+fn dealloc_shape_regs(ss: List<Step>, k: usize, size_reg: u8, align_reg: u8) -> bool {
     if ss[k].kind != CALL or ss[k].disp == 0 {
         return false
     }
@@ -77,10 +81,10 @@ pub fn dealloc_shape(ss: List<Step>, k: usize) -> bool {
             break
         }
         let v = ss[j].disp
-        if ss[j].kind == MOV_IMM and ss[j].reg == RSI and v > 0 {
+        if ss[j].kind == MOV_IMM and ss[j].reg == size_reg and v > 0 {
             size = true
         }
-        if ss[j].kind == MOV_IMM and ss[j].reg == RDX and v > 0 and v <= 4096 and (v & (v - 1)) == 0 {
+        if ss[j].kind == MOV_IMM and ss[j].reg == align_reg and v > 0 and v <= 4096 and (v & (v - 1)) == 0 {
             align = true
         }
     }
@@ -89,7 +93,7 @@ pub fn dealloc_shape(ss: List<Step>, k: usize) -> bool {
 
 /// The hook site from the driver's steps: the first GOT call after the
 /// Formatter flags at `flags` must be `Display`, and the next must be
-/// `Message::Text` with rsi pointing at a String on the stack.
+/// `Message::Text` with arg0 (after sret) pointing at a String on the stack.
 fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
     var k: usize = 0
     while k < ss.len() and (ss[k].at <= flags or ss[k].kind != CALL) {
@@ -98,19 +102,21 @@ fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
     if k >= ss.len() or ss[k].disp == 0 or not is_display(image.slice_at(ss[k].target, 16)) {
         return none
     }
-    var string_in_rsi = false
+    let str_reg = sret_arg_reg(image, 0)
+    let sp = sp_reg(image)
+    var string_on_stack = false
     var j = k + 1
     while j < ss.len() and ss[j].kind != CALL {
-        if ss[j].kind == LEA and ss[j].reg == RSI and ss[j].base == RSP {
-            string_in_rsi = true
+        if ss[j].kind == LEA and ss[j].reg == str_reg and ss[j].base == sp {
+            string_on_stack = true
         }
         j += 1
     }
-    if j >= ss.len() or not string_in_rsi or ss[j].disp == 0 {
+    if j >= ss.len() or not string_on_stack or ss[j].disp == 0 {
         return none
     }
     let site = ss[j].at
-    if image.slice_at(site, 2) != [0xFF, 0x15] or not is_text_message(image.slice_at(ss[j].target, 21)) {
+    if image.arch == "x86_64" and (image.slice_at(site, 2) != [0xFF, 0x15] or not is_text_message(image.slice_at(ss[j].target, 21))) {
         return none
     }
     return some(site)
@@ -118,11 +124,13 @@ fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
 
 /// `__rust_dealloc`: the GOT call target the driver calls most often in
 /// the dealloc shape.
-fn find_dealloc(ss: List<Step>) -> u64? {
+fn find_dealloc(image: Image, ss: List<Step>) -> u64? {
+    let a1 = arg_reg(image, 1)
+    let a2 = arg_reg(image, 2)
     var targets: List<u64> = []
     var counts: List<u64> = []
     for k in 0..ss.len() {
-        if not dealloc_shape(ss, k) {
+        if not dealloc_shape_regs(ss, k, a1, a2) {
             continue
         }
         var known = false
@@ -198,7 +206,7 @@ pub fn locate_voice_send(image: Image, found: mut Found) -> bool {
         found.problems.push("video: {sites.len()} voice gateway send sites, want 1")
         return false
     }
-    let dealloc = find_dealloc(ss) else {
+    let dealloc = find_dealloc(image, ss) else {
         found.problems.push("video: Discord's dealloc isn't found")
         return false
     }

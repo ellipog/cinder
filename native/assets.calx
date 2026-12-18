@@ -1,19 +1,16 @@
 module native.assets
 
-import native.hook.{CTX_RAX, Statics, ctx_get, ctx_set, peek, poke, read_mem, write_bytes}
+import native.hook.{CTX_RAX, PROT_READ, PROT_WRITE, Statics, ctx_get, ctx_set, os_flush_icache, os_page_size, os_protect, peek, poke, read_mem, write_bytes}
 import native.settings_art.{page_art}
 import native.tile_art.{tile_art}
+import std.env.{os}
 import std.fs.{append_text, read_text}
 import std.toml.{Toml}
 
 extern "C" {
-    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
     @link_name("memcmp")
     fn compare_asset_bytes(a: u64, b: u64, n: usize) -> i32
 }
-
-const PAGE: u64 = 4096
-const PROT_WRITE: i32 = 2
 
 /// Cinder's logo as a 24-unit icon, and the path box Discord keeps for it.
 const ICON_SVG: [u8; 610] = embed("assets/cinder-icon.svg")
@@ -305,15 +302,16 @@ impl Assets {
 /// Runs `change` with `[at, at + n)` writable, then gives the pages back
 /// the protection they had.
 pub fn writable(at: u64, n: usize, change: Fn()) ! String {
-    let page = at & ~(PAGE - 1)
-    let span = usize.wrap(((at + u64(n) + PAGE - 1) & ~(PAGE - 1)) - page)
-    let prot = try protection(page)
-    let rc = unsafe { mprotect(page, span, prot | PROT_WRITE) }
-    if rc != 0 {
+    let page_sz = os_page_size()
+    let page = at & ~(page_sz - 1)
+    let span = usize.wrap(((at + u64(n) + page_sz - 1) & ~(page_sz - 1)) - page)
+    let prot = if os() == "linux" { try protection(page) } else { PROT_READ }
+    if not os_protect(page, span, prot | PROT_WRITE) {
         fail "cannot make 0x{at:x} writable"
     }
     change()
-    if unsafe { mprotect(page, span, prot) } != 0 {
+    os_flush_icache(at, n)
+    if not os_protect(page, span, prot) {
         fail "cannot protect 0x{at:x} again"
     }
 }

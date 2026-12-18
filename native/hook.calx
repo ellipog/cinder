@@ -1,36 +1,421 @@
 module native.hook
 
+import native.arm64
+import native.arm64.{Kind}
 import native.x86.{Branch, decode}
-import std.fs.{read_text}
+import std.c.{CLibrary}
+import std.env.{arch, os}
+import std.fs.{read_link, read_text}
 
-// Addresses go to libc as integers: Calx can't make a pointer from one.
+// Standard C memcpy works on Linux, macOS and Windows (avoiding Linux-only mempcpy).
 extern "C" {
-    fn mmap(addr: u64, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64
-    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
-    fn getauxval(kind: u64) -> u64
-    fn mempcpy(dst: u64, src: u64, n: usize) -> u64
+    @link_name("memcpy")
+    fn hook_memcpy(dst: u64, src: u64, n: usize) -> u64
 }
 
-const PROT_READ: i32 = 1
-const PROT_WRITE: i32 = 2
-const PROT_EXEC: i32 = 4
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+pub const PROT_EXEC: i32 = 4
 const MAP_PRIVATE: i32 = 0x02
-const MAP_ANONYMOUS: i32 = 0x20
+const MAP_ANONYMOUS_LINUX: i32 = 0x20
+const MAP_ANONYMOUS_MACOS: i32 = 0x1000
 const MAP_FIXED_NOREPLACE: i32 = 0x100000
 const AT_PHDR: u64 = 3
-const PAGE: u64 = 4096
+const MEM_COMMIT_RESERVE: u32 = 0x3000
+const MEM_RELEASE: u32 = 0x8000
+const PAGE_READWRITE: u32 = 0x04
+const PAGE_EXECUTE_READ: u32 = 0x20
+const PAGE_EXECUTE_READWRITE: u32 = 0x40
 
 /// Saved registers a pre or post handler sees, as u64 words:
-/// 0..6 rdi rsi rdx rcx r8 r9, 6..22 xmm0..xmm7 (two words each),
-/// 22 rax, 23 rdx, 24..26 xmm0, 26..28 xmm1 (return values), 28 stack args.
+/// 0..6 integer args (SysV: rdi..r9, Win64: rcx, rdx, r8, r9, ARM64: x0..x5),
+/// 6..22 float args (xmm0..xmm7 or q0..q7, two words each),
+/// 22 ret0 (rax / x0), 23 ret1 (rdx / x1), 24..28 float ret (xmm0..1 / q0..1),
+/// 28 stack args pointer, 29..32 ARM64 x6, x7, x8 (sret).
 pub const CTX_RAX: usize = 22
 pub const CTX_RDX: usize = 23
 pub const CTX_XMM0_RET: usize = 24
 pub const CTX_STACK: usize = 28
+pub const CTX_ARM64_X6: usize = 29
+pub const CTX_ARM64_X7: usize = 30
+pub const CTX_ARM64_X8: usize = 31
 
-/// The executable's load address, from the program headers' address.
+fn open_sys_lib() -> CLibrary? {
+    let name = if os() == "windows" {
+        "kernel32.dll"
+    } else if os() == "macos" {
+        "libSystem.B.dylib"
+    } else {
+        "libc.so.6"
+    }
+    return match unsafe { CLibrary.open(name) } {
+        ok(l) => some(l),
+        err(_) => none,
+    }
+}
+
+pub fn os_page_size() -> u64 {
+    if os() == "macos" and arch() == "aarch64" {
+        return 16384
+    }
+    return 4096
+}
+
+pub fn os_alloc_rw(hint: u64, size: usize, fixed_no_replace: bool) -> u64 {
+    let lib = open_sys_lib() else return 0
+    if os() == "windows" {
+        unsafe {
+            let f = lib.symbol("VirtualAlloc").to_fn<extern "C" fn(u64, usize, u32, u32) -> u64>()
+            return f(hint, size, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+        }
+    }
+    let anon = if os() == "macos" { MAP_ANONYMOUS_MACOS } else { MAP_ANONYMOUS_LINUX }
+    let flags = MAP_PRIVATE | anon | (if fixed_no_replace and os() == "linux" { MAP_FIXED_NOREPLACE } else { 0 })
+    unsafe {
+        let f = lib.symbol("mmap").to_fn<extern "C" fn(u64, usize, i32, i32, i32, i64) -> u64>()
+        let got = f(hint, size, PROT_READ | PROT_WRITE, flags, -1, 0)
+        return if got == u64.MAX { 0 } else { got }
+    }
+}
+
+pub fn os_protect(addr: u64, size: usize, prot: i32) -> bool {
+    let lib = open_sys_lib() else return false
+    if os() == "windows" {
+        let win_prot = if (prot & PROT_WRITE) != 0 and (prot & PROT_EXEC) != 0 {
+            PAGE_EXECUTE_READWRITE
+        } else if (prot & PROT_EXEC) != 0 {
+            PAGE_EXECUTE_READ
+        } else {
+            PAGE_READWRITE
+        }
+        var old: u32 = 0
+        unsafe {
+            let f = lib.symbol("VirtualProtect").to_fn<extern "C" fn(u64, usize, u32, *u32) -> i32>()
+            return f(addr, size, win_prot, addr_of(mut old)) != 0
+        }
+    }
+    unsafe {
+        let f = lib.symbol("mprotect").to_fn<extern "C" fn(u64, usize, i32) -> i32>()
+        return f(addr, size, prot) == 0
+    }
+}
+
+pub fn os_free(addr: u64, size: usize) -> bool {
+    let lib = open_sys_lib() else return false
+    if os() == "windows" {
+        unsafe {
+            let f = lib.symbol("VirtualFree").to_fn<extern "C" fn(u64, usize, u32) -> i32>()
+            return f(addr, 0, MEM_RELEASE) != 0
+        }
+    }
+    unsafe {
+        let f = lib.symbol("munmap").to_fn<extern "C" fn(u64, usize) -> i32>()
+        return f(addr, size) == 0
+    }
+}
+
+pub fn os_flush_icache(addr: u64, size: usize) {
+    let lib = open_sys_lib() else return
+    if os() == "windows" {
+        unsafe {
+            let cur = lib.symbol("GetCurrentProcess").to_fn<extern "C" fn() -> u64>()()
+            let f = lib.symbol("FlushInstructionCache").to_fn<extern "C" fn(u64, u64, usize) -> i32>()
+            _ = f(cur, addr, size)
+        }
+    } else if os() == "macos" {
+        unsafe {
+            if lib.has("sys_icache_invalidate") {
+                let f = lib.symbol("sys_icache_invalidate").to_fn<extern "C" fn(u64, usize)>()
+                f(addr, size)
+            }
+        }
+    } else if os() == "linux" and arch() == "aarch64" {
+        match unsafe { CLibrary.open("libgcc_s.so.1") } {
+            ok(gcc) => {
+                unsafe {
+                    if gcc.has("__clear_cache") {
+                        let f = gcc.symbol("__clear_cache").to_fn<extern "C" fn(u64, u64)>()
+                        f(addr, addr + u64(size))
+                    }
+                }
+            },
+            err(_) => {},
+        }
+    }
+}
+
+/// The current process id.
+pub fn os_pid() -> u32 {
+    let lib = open_sys_lib() else return 0
+    if os() == "windows" {
+        unsafe {
+            return lib.symbol("GetCurrentProcessId").to_fn<extern "C" fn() -> u32>()()
+        }
+    }
+    unsafe {
+        return u32.wrap(lib.symbol("getpid").to_fn<extern "C" fn() -> i32>()())
+    }
+}
+
+/// The current user id on Unix, or 0 on Windows.
+pub fn os_uid() -> u32 {
+    if os() == "windows" {
+        return 0
+    }
+    let lib = open_sys_lib() else return 0
+    unsafe {
+        return lib.symbol("getuid").to_fn<extern "C" fn() -> u32>()()
+    }
+}
+
+/// Yields the current thread's time slice.
+pub fn os_yield() {
+    let lib = open_sys_lib() else return
+    if os() == "windows" {
+        unsafe {
+            _ = lib.symbol("SwitchToThread").to_fn<extern "C" fn() -> i32>()()
+        }
+        return
+    }
+    unsafe {
+        _ = lib.symbol("sched_yield").to_fn<extern "C" fn() -> i32>()()
+    }
+}
+
+/// Monotonic time as `(seconds, nanoseconds)` for Rust `Instant` and timers.
+pub fn os_mono_time() -> (u64, u32) {
+    let lib = open_sys_lib() else return (0, 0)
+    if os() == "windows" {
+        var freq: i64 = 0
+        var now: i64 = 0
+        unsafe {
+            _ = lib.symbol("QueryPerformanceFrequency").to_fn<extern "C" fn(*i64) -> i32>()(addr_of(mut freq))
+            _ = lib.symbol("QueryPerformanceCounter").to_fn<extern "C" fn(*i64) -> i32>()(addr_of(mut now))
+        }
+        if freq <= 0 or now <= 0 {
+            return (0, 0)
+        }
+        let ufreq = u64.wrap(freq)
+        let unow = u64.wrap(now)
+        let secs = unow / ufreq
+        let rem = unow % ufreq
+        let nanos = u32.wrap((rem * 1000000000) / ufreq)
+        return (secs, nanos)
+    }
+    // CLOCK_MONOTONIC is 1 on Linux and 6 on macOS.
+    let clk: i32 = if os() == "macos" { 6 } else { 1 }
+    var ts: List<u64> = [0, 0]
+    unsafe {
+        let f = lib.symbol("clock_gettime").to_fn<extern "C" fn(i32, u64) -> i32>()
+        _ = f(clk, u64(ts.as_mut_ptr().addr()))
+    }
+    return (ts[0], u32.wrap(ts[1]))
+}
+
+/// Monotonic nanoseconds.
+pub fn os_mono_ns() -> u64 {
+    let (s, ns) = os_mono_time()
+    return s * 1000000000 + u64(ns)
+}
+
+fn utf16_to_string(units: List<u16>, n: usize) -> String {
+    var bytes: List<u8> = []
+    var i: usize = 0
+    while i < n and i < units.len() {
+        let u = u32(units[i])
+        var cp: u32 = u
+        if u >= 0xD800 and u <= 0xDBFF and i + 1 < n {
+            let lo = u32(units[i + 1])
+            if lo >= 0xDC00 and lo <= 0xDFFF {
+                cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                i += 1
+            }
+        }
+        if cp < 0x80 {
+            bytes.push(u8.wrap(cp))
+        } else if cp < 0x800 {
+            bytes.push(u8.wrap(0xC0 | (cp >> 6)))
+            bytes.push(u8.wrap(0x80 | (cp & 0x3F)))
+        } else if cp < 0x10000 {
+            bytes.push(u8.wrap(0xE0 | (cp >> 12)))
+            bytes.push(u8.wrap(0x80 | ((cp >> 6) & 0x3F)))
+            bytes.push(u8.wrap(0x80 | (cp & 0x3F)))
+        } else {
+            bytes.push(u8.wrap(0xF0 | (cp >> 18)))
+            bytes.push(u8.wrap(0x80 | ((cp >> 12) & 0x3F)))
+            bytes.push(u8.wrap(0x80 | ((cp >> 6) & 0x3F)))
+            bytes.push(u8.wrap(0x80 | (cp & 0x3F)))
+        }
+        i += 1
+    }
+    return String.from_utf8(bytes) ?? String()
+}
+
+/// The current executable's path on Linux, macOS and Windows.
+pub fn os_current_exe() -> String ! String {
+    if os() == "windows" {
+        let lib = open_sys_lib() else fail "cannot open kernel32.dll"
+        var buf: List<u16> = [0u16; 32768]
+        let got = unsafe {
+            let f = lib.symbol("GetModuleFileNameW").to_fn<extern "C" fn(u64, *u16, u32) -> u32>()
+            f(0, buf.as_mut_ptr(), 32768)
+        }
+        if got == 0 {
+            fail "GetModuleFileNameW failed"
+        }
+        return utf16_to_string(buf, usize(got))
+    }
+    if os() == "macos" {
+        let lib = open_sys_lib() else fail "cannot open libSystem"
+        var size: u32 = 4096
+        var buf: List<u8> = [0u8; 4096]
+        var rc = unsafe {
+            let f = lib.symbol("_NSGetExecutablePath").to_fn<extern "C" fn(*u8, *u32) -> i32>()
+            f(buf.as_mut_ptr(), addr_of(mut size))
+        }
+        if rc != 0 and size > 0 and size < 65536 {
+            buf = [0u8; usize(size)]
+            rc = unsafe {
+                let f = lib.symbol("_NSGetExecutablePath").to_fn<extern "C" fn(*u8, *u32) -> i32>()
+                f(buf.as_mut_ptr(), addr_of(mut size))
+            }
+        }
+        if rc != 0 {
+            fail "_NSGetExecutablePath failed"
+        }
+        var end: usize = 0
+        while end < buf.len() and buf[end] != 0 {
+            end += 1
+        }
+        return String.from_utf8(buf[0..end]) ?? String()
+    }
+    let link = match read_link("/proc/self/exe") {
+        ok(l) => l,
+        err(_) => fail "cannot read /proc/self/exe",
+    }
+    let exe = link else fail "cannot read /proc/self/exe"
+    return exe.target
+}
+
+/// Safely reads `n` bytes from `addr` in this process without faulting.
+pub fn os_safe_read(addr: u64, n: usize) -> List<u8>? {
+    if addr < 0x10000 or addr >= 0x800000000000 or n == 0 {
+        return none
+    }
+    let lib = open_sys_lib() else return none
+    var out: List<u8> = [0u8; n]
+    if os() == "windows" {
+        var got: usize = 0
+        unsafe {
+            let cur = lib.symbol("GetCurrentProcess").to_fn<extern "C" fn() -> u64>()()
+            let f = lib.symbol("ReadProcessMemory").to_fn<extern "C" fn(u64, u64, *u8, usize, *usize) -> i32>()
+            if f(cur, addr, out.as_mut_ptr(), n, addr_of(mut got)) == 0 or got != n {
+                return none
+            }
+        }
+        return some(out)
+    }
+    if os() == "macos" {
+        var got: u64 = 0
+        unsafe {
+            if not lib.has("mach_vm_read_overwrite") or not lib.has("mach_task_self_") {
+                return none
+            }
+            let task = u32.wrap(peek(u64(lib.symbol("mach_task_self_").addr())))
+            let f = lib.symbol("mach_vm_read_overwrite").to_fn<extern "C" fn(u32, u64, u64, u64, *u64) -> i32>()
+            if f(task, addr, u64(n), u64(out.as_mut_ptr().addr()), addr_of(mut got)) != 0 or got != u64(n) {
+                return none
+            }
+        }
+        return some(out)
+    }
+    var local: List<u64> = [0, u64(n)]
+    let remote: List<u64> = [addr, u64(n)]
+    unsafe {
+        local[0] = u64(out.as_mut_ptr().addr())
+        let pid = i32.wrap(os_pid())
+        let f = lib.symbol("process_vm_readv").to_fn<extern "C" fn(i32, u64, u64, u64, u64, u64) -> i64>()
+        if f(pid, u64(local.as_ptr().addr()), 1, u64(remote.as_ptr().addr()), 1, 0) != i64.wrap(n) {
+            return none
+        }
+    }
+    return some(out)
+}
+
+/// Looks up a C symbol in the current process (`dlsym(RTLD_DEFAULT, name)` / `GetProcAddress`).
+pub fn os_dlsym_self(name: String) -> u64 {
+    let lib = open_sys_lib() else return 0
+    var c = name.to_bytes()
+    c.push(0)
+    if os() == "windows" {
+        unsafe {
+            let h = lib.symbol("GetModuleHandleW").to_fn<extern "C" fn(u64) -> u64>()(0)
+            let f = lib.symbol("GetProcAddress").to_fn<extern "C" fn(u64, *const u8) -> u64>()
+            return f(h, c.as_ptr())
+        }
+    }
+    // RTLD_DEFAULT is 0 on glibc Linux and -2 on macOS.
+    let handle: u64 = if os() == "macos" { u64.wrap(-2) } else { 0 }
+    unsafe {
+        let f = lib.symbol("dlsym").to_fn<extern "C" fn(u64, *const u8) -> u64>()
+        return f(handle, c.as_ptr())
+    }
+}
+
+/// Sets or unsets an environment variable in the current process (for tests).
+pub fn os_set_env(name: String, value: String) {
+    var k = name.to_bytes()
+    k.push(0)
+    var v = value.to_bytes()
+    v.push(0)
+    if os() == "windows" {
+        if let ok(crt) = unsafe { CLibrary.open("ucrtbase.dll") } {
+            unsafe {
+                if crt.has("_putenv_s") {
+                    _ = crt.symbol("_putenv_s").to_fn<extern "C" fn(*const u8, *const u8) -> i32>()(k.as_ptr(), v.as_ptr())
+                }
+            }
+        }
+        return
+    }
+    let lib = open_sys_lib() else return
+    unsafe {
+        _ = lib.symbol("setenv").to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>()(k.as_ptr(), v.as_ptr(), 1)
+    }
+}
+
+pub fn os_unset_env(name: String) {
+    if os() == "windows" {
+        os_set_env(name, String())
+        return
+    }
+    let lib = open_sys_lib() else return
+    var k = name.to_bytes()
+    k.push(0)
+    unsafe {
+        _ = lib.symbol("unsetenv").to_fn<extern "C" fn(*const u8) -> i32>()(k.as_ptr())
+    }
+}
+
+/// The main executable's runtime load address.
 pub fn image_base() -> u64 {
-    return unsafe { getauxval(AT_PHDR) } - 64
+    let lib = open_sys_lib() else return 0
+    if os() == "windows" {
+        unsafe {
+            let f = lib.symbol("GetModuleHandleW").to_fn<extern "C" fn(u64) -> u64>()
+            return f(0)
+        }
+    }
+    if os() == "macos" {
+        unsafe {
+            let f = lib.symbol("_dyld_get_image_header").to_fn<extern "C" fn(u32) -> u64>()
+            return f(0)
+        }
+    }
+    unsafe {
+        let f = lib.symbol("getauxval").to_fn<extern "C" fn(u64) -> u64>()
+        return f(AT_PHDR) - 64
+    }
 }
 
 /// A copy of `n` bytes of this process's memory at `addr`.
@@ -38,7 +423,7 @@ pub fn read_mem(addr: u64, n: usize) -> List<u8> {
     var out: List<u8> = []
     out.reserve(n)
     unsafe {
-        _ = mempcpy(u64(out.as_mut_ptr().addr()), addr, n)
+        _ = hook_memcpy(u64(out.as_mut_ptr().addr()), addr, n)
         out.set_len(n)
     }
     return out
@@ -51,21 +436,21 @@ pub fn read_code(addr: u64, n: usize) -> List<u8> {
 /// Writes `bytes` over this process's memory at `addr`.
 pub fn write_bytes(addr: u64, bytes: List<u8>) {
     unsafe {
-        _ = mempcpy(addr, u64(bytes.as_ptr().addr()), bytes.len())
+        _ = hook_memcpy(addr, u64(bytes.as_ptr().addr()), bytes.len())
     }
 }
 
 /// Copies `n` bytes of this process's memory from `src` to `dst`.
 pub fn copy_mem(dst: u64, src: u64, n: u64) {
     unsafe {
-        _ = mempcpy(dst, src, usize.wrap(n))
+        _ = hook_memcpy(dst, src, usize.wrap(n))
     }
 }
 
 pub fn peek(addr: u64) -> u64 {
     var v: u64 = 0
     unsafe {
-        _ = mempcpy(u64(addr_of(mut v).addr()), addr, 8)
+        _ = hook_memcpy(u64(addr_of(mut v).addr()), addr, 8)
     }
     return v
 }
@@ -73,7 +458,7 @@ pub fn peek(addr: u64) -> u64 {
 pub fn poke(addr: u64, v: u64) {
     var x = v
     unsafe {
-        _ = mempcpy(addr, u64(addr_of(mut x).addr()), 8)
+        _ = hook_memcpy(addr, u64(addr_of(mut x).addr()), 8)
     }
 }
 
@@ -83,7 +468,7 @@ struct Overwritten {
     was: List<u8>
 }
 
-/// Executable memory within 2 GiB of the image for stubs and trampolines.
+/// Executable memory near the image for stubs and trampolines.
 pub struct CodeArena {
     pub start: u64
     pub size: u64
@@ -94,15 +479,28 @@ pub struct CodeArena {
 
 impl CodeArena {
     pub fn near(base: u64, image_size: u64, size: u64) -> CodeArena ! String {
+        let step: u64 = if arch() == "aarch64" { 0x100000 } else { 0x1000000 }
+        let max_dist: u64 = if arch() == "aarch64" { 0x7000000 } else { 0x70000000 }
         var hint = (base + image_size + 0x100000) & ~(0xFFFF)
         var tries = 0
         while tries < 256 {
-            let got = unsafe { mmap(hint, usize.wrap(size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) }
-            if got == hint {
-                return CodeArena { start: hint, size: size, used: 0, sites: [] }
+            let got = os_alloc_rw(hint, usize.wrap(size), true)
+            if got != 0 {
+                let dist = if got >= base { got - base } else { base - got }
+                if dist <= max_dist or arch() == "aarch64" {
+                    return CodeArena { start: got, size: size, used: 0, sites: [] }
+                }
+                _ = os_free(got, usize.wrap(size))
             }
-            hint += 0x1000000
+            hint += step
             tries += 1
+        }
+        // On ARM64, absolute 16-byte trampolines work at any distance.
+        if arch() == "aarch64" {
+            let any = os_alloc_rw(0, usize.wrap(size), false)
+            if any != 0 {
+                return CodeArena { start: any, size: size, used: 0, sites: [] }
+            }
         }
         fail "no free memory near the image"
     }
@@ -121,8 +519,7 @@ impl CodeArena {
     /// get their sites' own code back first, last one first, so nothing
     /// jumps into memory that can't run.
     pub fn seal(self) ! String {
-        let rc = unsafe { mprotect(self.start, usize.wrap(self.size), PROT_READ | PROT_EXEC) }
-        if rc != 0 {
+        if not os_protect(self.start, usize.wrap(self.size), PROT_READ | PROT_EXEC) {
             var stuck = 0
             var i = self.sites.len()
             while i > 0 {
@@ -136,36 +533,39 @@ impl CodeArena {
             }
             fail "cannot make hook arena executable; its hooks were taken out"
         }
+        os_flush_icache(self.start, usize.wrap(self.size))
     }
 }
 
 /// Writes `bytes` over code at `at`, which is read and execute again after.
 fn write_code(at: u64, bytes: List<u8>) -> bool {
-    let page = at & ~(PAGE - 1)
-    let span = usize.wrap(((at + u64(bytes.len()) + PAGE - 1) & ~(PAGE - 1)) - page)
-    unsafe {
-        if mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
-            return false
-        }
-        write_bytes(at, bytes)
-        return mprotect(page, span, PROT_READ | PROT_EXEC) == 0
+    let pg = os_page_size()
+    let page = at & ~(pg - 1)
+    let span = usize.wrap(((at + u64(bytes.len()) + pg - 1) & ~(pg - 1)) - page)
+    if not os_protect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) {
+        return false
     }
+    let len = bytes.len()
+    write_bytes(at, bytes)
+    os_flush_icache(at, len)
+    return os_protect(page, span, PROT_READ | PROT_EXEC)
 }
 
 /// Writes a hook's jump or call over the code at `at`, keeping what was
 /// there for `seal`.
 fn write_site(arena: mut CodeArena, at: u64, patch: List<u8>) ! String {
-    let page = at & ~(PAGE - 1)
-    let span = usize.wrap(((at + u64(patch.len()) + PAGE - 1) & ~(PAGE - 1)) - page)
-    unsafe {
-        if mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
-            fail "cannot unprotect the hook site"
-        }
-        arena.sites.push(Overwritten { at: at, was: read_mem(at, patch.len()) })
-        write_bytes(at, patch)
-        if mprotect(page, span, PROT_READ | PROT_EXEC) != 0 {
-            fail "cannot protect the hook site"
-        }
+    let pg = os_page_size()
+    let page = at & ~(pg - 1)
+    let span = usize.wrap(((at + u64(patch.len()) + pg - 1) & ~(pg - 1)) - page)
+    if not os_protect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) {
+        fail "cannot unprotect the hook site"
+    }
+    let len = patch.len()
+    arena.sites.push(Overwritten { at: at, was: read_mem(at, len) })
+    write_bytes(at, patch)
+    os_flush_icache(at, len)
+    if not os_protect(page, span, PROT_READ | PROT_EXEC) {
+        fail "cannot protect the hook site"
     }
 }
 
@@ -188,7 +588,7 @@ fn put_all(out: mut List<u8>, bytes: List<u8>) {
 }
 
 fn rel32(from_end: u64, to: u64) -> u32 ! String {
-    let d = i64.wrap(to - from_end)
+    let d = i64.wrap(to.wrapping_sub(from_end))
     if d < -0x80000000 or d > 0x7FFFFFFF {
         fail "branch out of range"
     }
@@ -199,7 +599,13 @@ fn rel32(from_end: u64, to: u64) -> u32 ! String {
 /// trampoline at `at`, fixing relative operands, and jumps back after them.
 /// Gives the trampoline's bytes and how many bytes were taken.
 pub fn relocate(target: u64, at: u64) -> (List<u8>, usize) ! String {
-    let code = read_code(target, 32)
+    if arch() == "aarch64" {
+        return try relocate_arm64(read_code(target, 16), target, at, 4)
+    }
+    return try relocate_x86(read_code(target, 32), target, at)
+}
+
+pub fn relocate_x86(code: List<u8>, target: u64, at: u64) -> (List<u8>, usize) ! String {
     var out: List<u8> = []
     var i: usize = 0
     while i < 5 {
@@ -244,11 +650,94 @@ pub fn relocate(target: u64, at: u64) -> (List<u8>, usize) ! String {
     return (out, i)
 }
 
+/// Emits ARM64 `LDR Xreg, #8; B #12; .quad val` (16 bytes) to load an
+/// arbitrary 64-bit constant into `reg` without clobbering any other register.
+fn arm64_emit_const(out: mut List<u8>, reg: u8, val: u64) {
+    put_u32(mut out, 0x58000040u32 | u32(reg & 31))
+    put_u32(mut out, 0x14000003u32)
+    put_u64(mut out, val)
+}
+
+/// Emits ARM64 absolute jump `LDR X16, #8; BR X16; .quad dest` (16 bytes).
+fn arm64_emit_jump(out: mut List<u8>, dest: u64) {
+    put_u32(mut out, 0x58000050u32)
+    put_u32(mut out, 0xD61F0200u32)
+    put_u64(mut out, dest)
+}
+
+/// Relocates `take` bytes (4 or 16) of ARM64 instructions from `target` into
+/// a trampoline at `at`, then jumps back to `target + take`.
+pub fn relocate_arm64(code: List<u8>, target: u64, at: u64, take: usize) -> (List<u8>, usize) ! String {
+    if take == 0 or (take & 3) != 0 or take > code.len() {
+        fail "invalid ARM64 hook site size"
+    }
+    var out: List<u8> = []
+    var i: usize = 0
+    while i < take {
+        let pc = target + u64(i)
+        let insn = arm64.decode(code, i, pc)
+        let cur = at + u64(out.len())
+        if not arm64.is_pc_relative(insn.raw) {
+            put_u32(mut out, insn.raw)
+        } else {
+            match insn.kind {
+                Kind.Adrp => arm64_emit_const(mut out, insn.rd, insn.target),
+                Kind.Adr => arm64_emit_const(mut out, insn.rd, insn.target),
+                Kind.B => {
+                    let b = arm64.encode_b(cur, insn.target, false)
+                    if b != 0 {
+                        put_u32(mut out, b)
+                    } else {
+                        arm64_emit_jump(mut out, insn.target)
+                    }
+                },
+                Kind.Bl => {
+                    let bl = arm64.encode_b(cur, insn.target, true)
+                    if bl != 0 {
+                        put_u32(mut out, bl)
+                    } else {
+                        // LDR x16, #12; BLR x16; B #12; .quad target
+                        put_u32(mut out, 0x58000070u32)
+                        put_u32(mut out, 0xD63F0200u32)
+                        put_u32(mut out, 0x14000003u32)
+                        put_u64(mut out, insn.target)
+                    }
+                },
+                Kind.LdrLit => {
+                    arm64_emit_const(mut out, insn.rd, insn.target)
+                    // LDR Xt/Wt, [Xt, #0]
+                    let op: u32 = if insn.wide { 0xF9400000u32 } else { 0xB9400000u32 }
+                    put_u32(mut out, op | (u32(insn.rd & 31) << 5) | u32(insn.rd & 31))
+                },
+                _ => fail "unsupported PC-relative ARM64 instruction in hook site",
+            }
+        }
+        i += 4
+    }
+    let back = arm64.encode_b(at + u64(out.len()), target + u64(take), false)
+    if back != 0 {
+        put_u32(mut out, back)
+    } else {
+        arm64_emit_jump(mut out, target + u64(take))
+    }
+    return (out, take)
+}
+
 /// A stub that saves the argument registers, calls `pre(id, ctx, state)`,
 /// then, unless it gave nonzero, calls the original through `tramp` with
 /// `stack_args` stack arguments copied, saves its results, and calls
 /// `post(id, ctx, state)`.
 pub fn stub(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u32) -> List<u8> {
+    if arch() == "aarch64" {
+        return stub_arm64(id, state, pre, post, tramp, stack_args)
+    }
+    if os() == "windows" {
+        return stub_x86_win64(id, state, pre, post, tramp, stack_args)
+    }
+    return stub_x86_sysv(id, state, pre, post, tramp, stack_args)
+}
+
+pub fn stub_x86_sysv(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u32) -> List<u8> {
     var c: List<u8> = []
     put_all(mut c, [0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00])
     // Save rdi, rsi, rdx, rcx, r8, r9.
@@ -256,7 +745,7 @@ pub fn stub(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u3
     xmm_block(mut c, 0x7F)
     // ctx[28] = rbp + 16, the first stack argument.
     put_all(mut c, [0x48, 0x8D, 0x45, 0x10, 0x48, 0x89, 0x84, 0x24, 0xE0, 0x00, 0x00, 0x00])
-    call_handler(mut c, id, state, pre)
+    call_handler_sysv(mut c, id, state, pre)
     put_all(mut c, [0x85, 0xC0, 0x0F, 0x85])
     let skip_at = c.len()
     put_u32(mut c, 0)
@@ -282,7 +771,7 @@ pub fn stub(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u3
     }
     put_all(mut c, [0x48, 0x89, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24, 0xB8, 0x00, 0x00, 0x00])
     put_all(mut c, [0xF3, 0x0F, 0x7F, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x7F, 0x8C, 0x24, 0xD0, 0x00, 0x00, 0x00])
-    call_handler(mut c, id, state, post)
+    call_handler_sysv(mut c, id, state, post)
     let skip = u32.wrap(c.len() - (skip_at + 4))
     c[skip_at] = u8.wrap(skip)
     c[skip_at + 1] = u8.wrap(skip >> 8)
@@ -294,13 +783,189 @@ pub fn stub(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u3
     return c
 }
 
+/// Win64 x86-64 stub: saves rcx, rdx, r8, r9 -> ctx[0..3], xmm0..3 -> ctx[6..13],
+/// stack args pointer (rbp + 0x30) -> ctx[28], allocates 32-byte shadow space
+/// around every call, and restores rax, rdx, xmm0, xmm1 from ctx[22..27].
+pub fn stub_x86_win64(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u32) -> List<u8> {
+    var c: List<u8> = []
+    // push rbp; mov rbp, rsp; sub rsp, 0x100 (16-byte aligned; ctx at [rsp])
+    put_all(mut c, [0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00])
+    // Save rcx, rdx, r8, r9 -> [rsp+0x00..0x18]
+    put_all(mut c, [0x48, 0x89, 0x0C, 0x24, 0x48, 0x89, 0x54, 0x24, 0x08, 0x4C, 0x89, 0x44, 0x24, 0x10, 0x4C, 0x89, 0x4C, 0x24, 0x18])
+    // Save xmm0..xmm3 -> [rsp+0x30..0x60]
+    put_all(mut c, [0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x30, 0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x40, 0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x50, 0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x60])
+    // ctx[28] = rbp + 0x30 (5th argument slot above Win64 32-byte shadow space)
+    put_all(mut c, [0x48, 0x8D, 0x45, 0x30, 0x48, 0x89, 0x84, 0x24, 0xE0, 0x00, 0x00, 0x00])
+    call_handler_win64(mut c, id, state, pre)
+    put_all(mut c, [0x85, 0xC0, 0x0F, 0x85])
+    let skip_at = c.len()
+    put_u32(mut c, 0)
+    // Reload rcx, rdx, r8, r9 and xmm0..xmm3
+    put_all(mut c, [0x48, 0x8B, 0x0C, 0x24, 0x48, 0x8B, 0x54, 0x24, 0x08, 0x4C, 0x8B, 0x44, 0x24, 0x10, 0x4C, 0x8B, 0x4C, 0x24, 0x18])
+    put_all(mut c, [0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x30, 0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x40, 0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x50, 0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x60])
+    let pad = (stack_args & 1) == 1
+    if pad {
+        put_all(mut c, [0x48, 0x83, 0xEC, 0x08])
+    }
+    var k = stack_args
+    while k > 0 {
+        k -= 1
+        put_all(mut c, [0xFF, 0xB5])
+        put_u32(mut c, 0x30 + k * 8)
+    }
+    // 32-byte Win64 shadow space for tramp
+    put_all(mut c, [0x48, 0x83, 0xEC, 0x20])
+    put_all(mut c, [0x49, 0xBB])
+    put_u64(mut c, tramp)
+    put_all(mut c, [0x41, 0xFF, 0xD3])
+    let pop = 0x20u32 + stack_args * 8 + if pad { 8 } else { 0 }
+    put_all(mut c, [0x48, 0x81, 0xC4])
+    put_u32(mut c, pop)
+    // Save rax, rdx, xmm0, xmm1 -> ctx[22..27]
+    put_all(mut c, [0x48, 0x89, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24, 0xB8, 0x00, 0x00, 0x00])
+    put_all(mut c, [0xF3, 0x0F, 0x7F, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x7F, 0x8C, 0x24, 0xD0, 0x00, 0x00, 0x00])
+    call_handler_win64(mut c, id, state, post)
+    let skip = u32.wrap(c.len() - (skip_at + 4))
+    c[skip_at] = u8.wrap(skip)
+    c[skip_at + 1] = u8.wrap(skip >> 8)
+    c[skip_at + 2] = u8.wrap(skip >> 16)
+    c[skip_at + 3] = u8.wrap(skip >> 24)
+    put_all(mut c, [0x48, 0x8B, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x94, 0x24, 0xB8, 0x00, 0x00, 0x00])
+    put_all(mut c, [0xF3, 0x0F, 0x6F, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x6F, 0x8C, 0x24, 0xD0, 0x00, 0x00, 0x00])
+    put_all(mut c, [0xC9, 0xC3])
+    return c
+}
+
+/// ARM64 stub (shared across Linux arm64, macOS arm64 and Windows arm64):
+/// saves x0..x5 -> ctx[0..5], q0..q7 -> ctx[6..21], stack args ptr -> ctx[28],
+/// x6, x7, x8 -> ctx[29..31], calls pre(id, ctx, state), calls tramp with
+/// copied stack args, saves x0, x1, q0, q1 -> ctx[22..27], calls post.
+pub fn stub_arm64(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u32) -> List<u8> {
+    var words: List<u32> = []
+    // stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp, #0x100
+    words.push(0xA9BF7BFDu32)
+    words.push(0x910003FDu32)
+    words.push(0xD10403FFu32)
+    // stp x0,x1,[sp,#0x00]; stp x2,x3,[sp,#0x10]; stp x4,x5,[sp,#0x20]
+    words.push(0xA90007E0u32)
+    words.push(0xA9010FE2u32)
+    words.push(0xA90217E4u32)
+    // stp x6,x7,[sp,#0xE8]; str x8,[sp,#0xF8]
+    words.push(0xA90E9FE6u32)
+    words.push(0xF9007FE8u32)
+    // stp q0,q1,[sp,#0x30]; stp q2,q3,[sp,#0x50]; stp q4,q5,[sp,#0x70]; stp q6,q7,[sp,#0x90]
+    words.push(0xAD0187E0u32)
+    words.push(0xAD028FE2u32)
+    words.push(0xAD0397E4u32)
+    words.push(0xAD049FE6u32)
+    // add x9, x29, #16; str x9, [sp, #0xE0]  (ctx[28] = CTX_STACK)
+    words.push(0x910043A9u32)
+    words.push(0xF90073E9u32)
+    // Call pre(id, sp, state): placeholders for literal loads (patched once pool offset is known).
+    let pre_id_idx = words.len()
+    words.push(0x58000000u32) // ldr x0, lit_id
+    words.push(0x910003E1u32) // mov x1, sp
+    let pre_st_idx = words.len()
+    words.push(0x58000002u32) // ldr x2, lit_state
+    let pre_fn_idx = words.len()
+    words.push(0x58000010u32) // ldr x16, lit_pre
+    words.push(0xD63F0200u32) // blr x16
+    // cbnz w0, skip
+    let skip_idx = words.len()
+    words.push(0x35000000u32)
+    // Reload x0..x8, q0..q7
+    words.push(0xA94007E0u32)
+    words.push(0xA9410FE2u32)
+    words.push(0xA94217E4u32)
+    words.push(0xA94E9FE6u32)
+    words.push(0xF9407FE8u32)
+    words.push(0xAD4187E0u32)
+    words.push(0xAD428FE2u32)
+    words.push(0xAD4397E4u32)
+    words.push(0xAD449FE6u32)
+    // Copy stack args (rounded up to 16-byte multiple)
+    let slots = (stack_args + 1) & ~1u32
+    if slots > 0 {
+        let bytes = slots * 8
+        // sub sp, sp, #bytes (max 4080 bytes)
+        words.push(0xD10003FFu32 | ((bytes & 0xFFF) << 10))
+        var k: u32 = 0
+        while k < stack_args {
+            let src_off = (16 + k * 8) / 8
+            let dst_off = k
+            // ldr x9, [x29, #(16 + k*8)]; str x9, [sp, #(k*8)]
+            words.push(0xF94003A9u32 | ((src_off & 0xFFF) << 10))
+            words.push(0xF90003E9u32 | ((dst_off & 0xFFF) << 10))
+            k += 1
+        }
+    }
+    let tramp_idx = words.len()
+    words.push(0x58000010u32) // ldr x16, lit_tramp
+    words.push(0xD63F0200u32) // blr x16
+    if slots > 0 {
+        // sub sp, x29, #0x100
+        words.push(0xD10403BFu32)
+    }
+    // Save return values: stp x0,x1,[sp,#0xB0]; stp q0,q1,[sp,#0xC0]
+    words.push(0xA90B07E0u32)
+    words.push(0xAD0607E0u32)
+    // Call post(id, sp, state)
+    let post_id_idx = words.len()
+    words.push(0x58000000u32)
+    words.push(0x910003E1u32)
+    let post_st_idx = words.len()
+    words.push(0x58000002u32)
+    let post_fn_idx = words.len()
+    words.push(0x58000010u32)
+    words.push(0xD63F0200u32)
+    // skip:
+    let skip_target = words.len()
+    let skip_delta = u32.wrap(skip_target - skip_idx)
+    words[skip_idx] = 0x35000000u32 | ((skip_delta & 0x7FFFF) << 5)
+    // Reload return values: ldp x0,x1,[sp,#0xB0]; ldp q0,q1,[sp,#0xC0]
+    words.push(0xA94B07E0u32)
+    words.push(0xAD4607E0u32)
+    // mov sp, x29; ldp x29, x30, [sp], #16; ret
+    words.push(0x910003BFu32)
+    words.push(0xA8C17BFDu32)
+    words.push(0xD65F03C0u32)
+    // Align literal pool to 8 bytes.
+    if (words.len() & 1) != 0 {
+        words.push(0xD503201Fu32) // nop
+    }
+    let pool_word = words.len()
+    let lit_id = pool_word
+    let lit_state = pool_word + 2
+    let lit_pre = pool_word + 4
+    let lit_post = pool_word + 6
+    let lit_tramp = pool_word + 8
+    // Patch LDR literal offsets (in 4-byte words).
+    words[pre_id_idx] = 0x58000000u32 | (u32.wrap(lit_id - pre_id_idx) << 5)
+    words[pre_st_idx] = 0x58000002u32 | (u32.wrap(lit_state - pre_st_idx) << 5)
+    words[pre_fn_idx] = 0x58000010u32 | (u32.wrap(lit_pre - pre_fn_idx) << 5)
+    words[tramp_idx] = 0x58000010u32 | (u32.wrap(lit_tramp - tramp_idx) << 5)
+    words[post_id_idx] = 0x58000000u32 | (u32.wrap(lit_id - post_id_idx) << 5)
+    words[post_st_idx] = 0x58000002u32 | (u32.wrap(lit_state - post_st_idx) << 5)
+    words[post_fn_idx] = 0x58000010u32 | (u32.wrap(lit_post - post_fn_idx) << 5)
+    var out: List<u8> = []
+    for w in words {
+        put_u32(mut out, w)
+    }
+    put_u64(mut out, id)
+    put_u64(mut out, state)
+    put_u64(mut out, pre)
+    put_u64(mut out, post)
+    put_u64(mut out, tramp)
+    return out
+}
+
 /// movdqu between xmm0..xmm7 and ctx words 6..22; `op` 0x7F stores, 0x6F loads.
 fn xmm_block(c: mut List<u8>, op: u8) {
     put_all(mut c, [0xF3, 0x0F, op, 0x44, 0x24, 0x30, 0xF3, 0x0F, op, 0x4C, 0x24, 0x40, 0xF3, 0x0F, op, 0x54, 0x24, 0x50, 0xF3, 0x0F, op, 0x5C, 0x24, 0x60, 0xF3, 0x0F, op, 0x64, 0x24, 0x70])
     put_all(mut c, [0xF3, 0x0F, op, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00, 0xF3, 0x0F, op, 0xB4, 0x24, 0x90, 0x00, 0x00, 0x00, 0xF3, 0x0F, op, 0xBC, 0x24, 0xA0, 0x00, 0x00, 0x00])
 }
 
-fn call_handler(c: mut List<u8>, id: u64, state: u64, handler: u64) {
+fn call_handler_sysv(c: mut List<u8>, id: u64, state: u64, handler: u64) {
     put_all(mut c, [0x48, 0xBF])
     put_u64(mut c, id)
     put_all(mut c, [0x48, 0x89, 0xE6, 0x48, 0xBA])
@@ -310,10 +975,43 @@ fn call_handler(c: mut List<u8>, id: u64, state: u64, handler: u64) {
     put_all(mut c, [0xFF, 0xD0])
 }
 
+fn call_handler_win64(c: mut List<u8>, id: u64, state: u64, handler: u64) {
+    // rcx = id, rdx = rsp (ctx), r8 = state; allocate 32-byte shadow space.
+    put_all(mut c, [0x48, 0xB9])
+    put_u64(mut c, id)
+    put_all(mut c, [0x48, 0x89, 0xE2, 0x49, 0xB8])
+    put_u64(mut c, state)
+    put_all(mut c, [0x48, 0x83, 0xEC, 0x20, 0x48, 0xB8])
+    put_u64(mut c, handler)
+    put_all(mut c, [0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20])
+}
+
 /// Hooks the function at `target`: builds its trampoline and stub in
 /// `arena` and writes a jump to the stub over the function's first bytes.
 /// Gives the trampoline's address, which calls the original.
 pub fn install(arena: mut CodeArena, target: u64, id: u64, state: u64, pre: u64, post: u64, stack_args: u32) -> u64 ! String {
+    if arch() == "aarch64" {
+        let near_ok = arm64.encode_b(target, arena.start + arena.used, false) != 0
+        let take: usize = if near_ok { 4 } else { 16 }
+        let tramp_at = (arena.start + arena.used + 15) & ~(15)
+        let relocated = try relocate_arm64(read_code(target, take), target, tramp_at, take)
+        let tramp = try arena.put(relocated.0)
+        if tramp != tramp_at {
+            fail "trampoline moved while building it"
+        }
+        let entry = try arena.put(stub_arm64(id, state, pre, post, tramp, stack_args))
+        var patch: List<u8> = []
+        let b = arm64.encode_b(target, entry, false)
+        if take == 4 and b != 0 {
+            put_u32(mut patch, b)
+        } else if take == 16 {
+            arm64_emit_jump(mut patch, entry)
+        } else {
+            fail "ARM64 hook branch out of range"
+        }
+        try write_site(mut arena, target, patch)
+        return tramp
+    }
     let tramp_at = (arena.start + arena.used + 15) & ~(15)
     let relocated = try relocate(target, tramp_at)
     let tramp = try arena.put(relocated.0)
@@ -334,6 +1032,9 @@ pub fn install(arena: mut CodeArena, target: u64, id: u64, state: u64, pre: u64,
 /// calls the function the slot holds. Other callers aren't affected. Gives
 /// the called function's address.
 pub fn install_call(arena: mut CodeArena, site: u64, id: u64, state: u64, pre: u64, post: u64, stack_args: u32) -> u64 ! String {
+    if arch() == "aarch64" {
+        fail "call-site hooks aren't used on ARM64"
+    }
     let code = read_code(site, 6)
     if code[0] != 0xFF or code[1] != 0x15 {
         fail "the hook site isn't an indirect call"
@@ -378,8 +1079,8 @@ pub struct Statics {
 
 impl Statics {
     pub fn new(size: u64) -> Statics ! String {
-        let got = unsafe { mmap(0, usize.wrap(size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
-        if got == u64.MAX or got == 0 {
+        let got = os_alloc_rw(0, usize.wrap(size), false)
+        if got == 0 {
             fail "cannot map static memory"
         }
         return Statics { start: got, size: size, used: 0 }
@@ -406,8 +1107,6 @@ impl Statics {
     }
 }
 
-extern "C" fn munmap(addr: u64, len: usize) -> i32
-
 /// The permissions /proc/self/maps gives the page at `addr`, as "r-xp".
 fn test_perms(addr: u64) -> String {
     let maps = match read_text("/proc/self/maps") {
@@ -433,22 +1132,46 @@ fn test_perms(addr: u64) -> String {
 }
 
 @test
+fn builds_win64_and_arm64_stubs_and_relocations() {
+    let w64 = stub_x86_win64(7, 0x1122334455667788, 0x1000, 0x2000, 0x3000, 2)
+    assert(w64.len() > 100 and w64[0] == 0x55 and w64[w64.len() - 2] == 0xC9 and w64[w64.len() - 1] == 0xC3)
+
+    let a64 = stub_arm64(7, 0x1122334455667788, 0x1000, 0x2000, 0x3000, 2)
+    assert((a64.len() & 7) == 0 and a64.len() > 160)
+    // First instruction is stp x29, x30, [sp, #-16]! (0xA9BF7BFD).
+    assert(a64[0] == 0xFD and a64[1] == 0x7B and a64[2] == 0xBF and a64[3] == 0xA9)
+
+    // Relocate an ARM64 ADRP x1, 0x3000 from 0x1000 into trampoline at 0x200000000 (far away).
+    let adrp_bytes: List<u8> = [0x01, 0x00, 0x00, 0xD0]
+    let rel = relocate_arm64(adrp_bytes, 0x1000, 0x200000000, 4)!
+    assert(rel.1 == 4 and rel.0.len() == 32)
+    // First 16 bytes materialize 0x3000 into x1; last 16 bytes jump back to 0x1004.
+    let loaded = u64(rel.0[8]) | (u64(rel.0[9]) << 8) | (u64(rel.0[10]) << 16) | (u64(rel.0[11]) << 24)
+    let back = u64(rel.0[24]) | (u64(rel.0[25]) << 8) | (u64(rel.0[26]) << 16) | (u64(rel.0[27]) << 24)
+    assert(loaded == 0x3000 and back == 0x1004)
+}
+
+@test
 fn failed_seal_puts_hook_sites_back() {
+    if os() != "linux" or arch() != "x86_64" {
+        return
+    }
     // A function that gives 42, and a `call *slot(%rip)` to it with the slot
     // after it, read and execute as Phoenix's code is.
-    let page = unsafe { mmap(0, usize.wrap(PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+    let pg = os_page_size()
+    let page = os_alloc_rw(0, usize.wrap(pg), false)
     let function: List<u8> = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]
     let call: List<u8> = [0xFF, 0x15, 0x2A, 0x00, 0x00, 0x00, 0xC3]
     write_bytes(page, function.copy())
     write_bytes(page + 16, call.copy())
     poke(page + 64, page)
-    assert(unsafe { mprotect(page, usize.wrap(PAGE), PROT_READ | PROT_EXEC) } == 0)
+    assert(os_protect(page, usize.wrap(pg), PROT_READ | PROT_EXEC))
     var arena = CodeArena.near(page & ~(0xFFFF), 0x10000, 0x10000)!
     _ = install(mut arena, page, 0, 0, 0, 0, 0)!
     assert(install_call(mut arena, page + 16, 1, 0, 0, 0, 0)! == page)
     assert(read_mem(page, 1) == [0xE9] and read_mem(page + 16, 1) == [0xE8])
     // Gone, so it can't be made executable.
-    assert(unsafe { munmap(arena.start, usize.wrap(arena.size)) } == 0)
+    assert(os_free(arena.start, usize.wrap(arena.size)))
     match arena.seal() {
         ok => panic("sealed an unmapped arena"),
         err(e) => assert(e.contains("taken out")),

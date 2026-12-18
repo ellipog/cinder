@@ -16,7 +16,7 @@ import manifest.{plugins_v3}
 import native.bus
 import native.bus.{Call, Reply}
 import native.config.{config_dir, plugin_on}
-import native.hook.{CTX_RAX, Statics, copy_mem, ctx_get, ctx_set, peek, poke, read_mem, write_bytes}
+import native.hook.{CTX_RAX, Statics, copy_mem, ctx_get, ctx_set, os_pid, peek, poke, read_mem, write_bytes}
 import native.net_outgoing
 import native.net_request
 import native.net_state
@@ -2029,12 +2029,8 @@ fn credentials_masked_for_plugins() ! String {
     assert(unsafe { cinder_net_fake_live() } == 0)
 }
 
-extern "C" {
-    fn getpid() -> i32
-}
-
 fn api_port() -> u16 {
-    return u16.wrap(40000 + unsafe { getpid() } % 20000)
+    return u16.wrap(40000 + os_pid() % 20000)
 }
 
 /// Calls discord.request on its own thread, as a plugin's worker would.

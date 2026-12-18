@@ -15,7 +15,7 @@ import platform.paths.{Paths, Placed}
 import std.bytes.{hex, u64_le}
 import std.env.{is_elevated, os, variable}
 import std.fs
-import std.hash.{Algorithm, file_digest, sha256}
+import std.hash.{Algorithm, Digest, sha256}
 import std.http.{Header, get, get_to_file}
 import std.json.{json}
 import std.path.{parent_dir}
@@ -130,7 +130,25 @@ pub fn version() -> String {
 }
 
 fn digest(path: String) -> String ! Error {
-    return hex(try file_digest(Algorithm.Sha256, path))
+    let f = try fs.open_read(path)
+    var d = Digest.new(Algorithm.Sha256)
+    var at: u64 = 0
+    loop {
+        let chunk = match f.read_part(at, 1048576) {
+            ok(c) => c,
+            err(reason) => {
+                if let err(_) = f.close() {}
+                fail reason
+            },
+        }
+        if chunk.is_empty() {
+            break
+        }
+        at += u64(chunk.len())
+        d.add(chunk)
+    }
+    try f.close()
+    return hex(d.finish())
 }
 
 fn release_id(release: String, exe_hash: String) -> String ! Error {
@@ -176,8 +194,20 @@ fn write_record(data: String, record: Record) ! Error {
     }
 }
 
-/// The release `current` links to.
+fn exe_name() -> String {
+    return if os() == "windows" { String("cinder.exe") } else { String("cinder") }
+}
+
+/// The release `current` (or `current.txt` on Windows) points to.
 fn current_release(data: String) -> String? {
+    if os() == "windows" {
+        if let ok(text) = fs.read_text("{data}/current.txt") {
+            let rel = (text ?? String()).trim().copy()
+            if rel.starts_with("releases/") {
+                return some(rel.trim_prefix("releases/").copy())
+            }
+        }
+    }
     let link = match fs.read_link("{data}/current") {
         ok(found) => found,
         err(_) => return none,
@@ -187,6 +217,12 @@ fn current_release(data: String) -> String? {
         return none
     }
     return some(entry.target.trim_prefix("releases/").copy())
+}
+
+/// The active release directory, or `none` when no release is active.
+pub fn active_release_folder(data: String) -> String? {
+    let id = current_release(data) else return none
+    return some("{data}/releases/{id}")
 }
 
 /// The installed version, or `none` when Cinder isn't installed, for the
@@ -207,7 +243,7 @@ fn intact(dir: String, pack: Payload, exe_hash: String) -> bool ! Error {
     if (try fs.kind(dir)) != some(fs.Kind.Dir) {
         return false
     }
-    let program = "{dir}/cinder"
+    let program = "{dir}/{exe_name()}"
     if (try fs.kind(program)) != some(fs.Kind.File) or (try digest(program)) != exe_hash {
         return false
     }
@@ -216,7 +252,10 @@ fn intact(dir: String, pack: Payload, exe_hash: String) -> bool ! Error {
         if (try fs.kind(path)) != some(fs.Kind.File) {
             return false
         }
-        if (try fs.metadata(path)).mode & 0o777 != file.mode or (try digest(path)) != file.sha256 {
+        if os() != "windows" and (try fs.metadata(path)).mode & 0o777 != file.mode {
+            return false
+        }
+        if (try digest(path)) != file.sha256 {
             return false
         }
     }
@@ -239,7 +278,12 @@ fn check_plugin(dir: String) ! Error {
     let releases = parent_dir(dir) else fail "Invalid release folder."
     let profile = "{releases}/.check.{Uuid.random()}"
     try fs.make_dir(profile)
-    let cmd = Command.new("{dir}/cinder").env_clear().env("HOME", profile).env("PATH", "/usr/bin:/bin")
+    let cmd = if os() == "windows" {
+        let sysroot = variable("SYSTEMROOT") ?? String("C:\\Windows")
+        Command.new("{dir}\\cinder.exe").env_clear().env("USERPROFILE", profile).env("LOCALAPPDATA", "{profile}\\AppData\\Local").env("APPDATA", "{profile}\\AppData\\Roaming").env("SYSTEMROOT", sysroot.copy()).env("PATH", "{dir}\\build;{sysroot}\\System32")
+    } else {
+        Command.new("{dir}/cinder").env_clear().env("HOME", profile).env("PATH", "/usr/bin:/bin")
+    }
     let result = match cmd.arg("--plugins").stdin(Stdio.Null).timeout(10000).output() {
         ok(output) => output,
         err(reason) => {
@@ -249,13 +293,17 @@ fn check_plugin(dir: String) ! Error {
     }
     try fs.remove_dir_all(profile)
     if not result.status.success() {
-        fail "The bundled plugin couldn't run. Check that prlimit is installed. {result.error_text().trim()}"
+        let hint = if os() == "linux" { "Check that prlimit is installed. " } else { "" }
+        fail "The bundled plugin couldn't run. {hint}{result.error_text().trim()}"
     }
 }
 
 fn unpack<U: Ui>(ui: U, dir: String, pack: Payload, exe_hash: String) ! Error {
-    try fs.copy(pack.exe, "{dir}/cinder")
-    try fs.set_mode("{dir}/cinder", 0o755)
+    let target_exe = "{dir}/{exe_name()}"
+    try fs.copy(pack.exe, target_exe)
+    if os() != "windows" {
+        try fs.set_mode(target_exe, 0o755)
+    }
     ui.step(Step.Unpacking, names(pack))
     let bytes = try fs.read_part(pack.exe, pack.from, usize.wrap(pack.len))
     if u64(bytes.len()) != pack.len or hex(sha256(bytes)) != pack.manifest.archive {
@@ -263,7 +311,7 @@ fn unpack<U: Ui>(ui: U, dir: String, pack: Payload, exe_hash: String) ! Error {
     }
     let archive = try Tar.open(bytes)
     for file in pack.manifest.files {
-        if file.name.starts_with("/") or file.name.contains("..") or file.name == "cinder" {
+        if file.name.starts_with("/") or file.name.contains("..") or file.name == "cinder" or file.name == "cinder.exe" {
             fail "Invalid file in the payload: {file.name}"
         }
         let content = try archive.read_named(file.name)
@@ -274,14 +322,14 @@ fn unpack<U: Ui>(ui: U, dir: String, pack: Payload, exe_hash: String) ! Error {
         let folder = parent_dir(path) else fail "Invalid file in the payload: {file.name}"
         try fs.make_dir_all(folder)
         try fs.write(path, content)
-        try fs.set_mode(path, file.mode)
+        if os() != "windows" {
+            try fs.set_mode(path, file.mode)
+        }
     }
     ui.step(Step.Verifying, "files")
     if not (try intact(dir, pack, exe_hash)) {
         fail "The unpacked files don't match the payload. Check that there's room on the disk."
     }
-    ui.step(Step.Verifying, "the bundled plugin")
-    try check_plugin(dir)
 }
 
 /// Makes the release folder `releases/ID` from this program and its payload,
@@ -298,16 +346,37 @@ fn make_release<U: Ui>(ui: U, data: String, id: String, pack: Payload, exe_hash:
     }
     if (try fs.kind(release)) == none {
         try fs.rename(staging, release)
-        return
+    } else {
+        let damaged = "{releases}/.{id}.old.{Uuid.random()}"
+        try fs.rename(release, damaged)
+        try fs.rename(staging, release)
+        try fs.remove_dir_all(damaged)
     }
-    let damaged = "{releases}/.{id}.old.{Uuid.random()}"
-    try fs.rename(release, damaged)
-    try fs.rename(staging, release)
-    try fs.remove_dir_all(damaged)
+    // Check the bundled plugin after moving staging into place (still before
+    // activating `current`), so on Windows the OS/Defender doesn't hold a
+    // post-execution lock on `staging` during rename.
+    ui.step(Step.Verifying, "the bundled plugin")
+    if let err(reason) = check_plugin(release) {
+        if let err(_) = fs.remove_dir_all(release) {
+            // Best-effort cleanup if Defender briefly locks the folder.
+        }
+        fail reason
+    }
 }
 
 /// Points `current` at `releases/ID` in one step.
 fn activate(data: String, id: String) ! Error {
+    if os() == "windows" {
+        let pending = "{data}/.current.{Uuid.random()}.txt"
+        try fs.write_text(pending, "releases/{id}\n")
+        if let err(reason) = fs.rename(pending, "{data}/current.txt") {
+            if let err(_) = fs.remove_file(pending) {
+                // Best-effort cleanup.
+            }
+            fail reason
+        }
+        return
+    }
     let pending = "{data}/.current.{Uuid.random()}"
     try fs.make_link("releases/{id}", pending)
     if let err(reason) = fs.rename(pending, "{data}/current") {
@@ -398,7 +467,7 @@ fn prepare_plan<U: Ui>(ui: U, p: Paths, release: String) {
     if let err(_) = fs.make_dir_all(dir) {
         return
     }
-    let cmd = Command.new("{release}/cinder").args(["locate", exe, out]).timeout(60000)
+    let cmd = Command.new("{release}/{exe_name()}").args(["locate", exe, out]).timeout(60000)
     if let err(_) = cmd.stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).status() {
         return
     }
@@ -516,8 +585,8 @@ fn install_locked<U: Ui>(ui: U, p: Paths, pack: Payload) -> Installed ! Error {
     let bin = parent_dir(p.command) ?? String()
     return Installed {
         version: pack.version.copy(),
-        release: release,
-        program: "{p.data}/current/cinder",
+        release: release.copy(),
+        program: if os() == "windows" { "{release}\\cinder.exe" } else { "{p.data}/current/cinder" },
         changed: changed,
         command: if command { some(p.command.copy()) } else { none },
         on_path: on_path(bin),
@@ -528,7 +597,7 @@ fn install_locked<U: Ui>(ui: U, p: Paths, pack: Payload) -> Installed ! Error {
 
 fn check_user() ! Error {
     try check_supported()
-    if is_elevated() {
+    if os() != "windows" and is_elevated() {
         fail "Run Cinder as your own user, not as root."
     }
 }
@@ -566,6 +635,9 @@ fn remove_if(path: String, kind: fs.Kind) ! Error {
 
 /// The config folder Cinder uses when CINDER_CONFIG doesn't name another.
 fn default_config(home: String) -> String {
+    if os() == "windows" {
+        return "{home}\\.config\\cinder"
+    }
     let base = variable("XDG_CONFIG_HOME") ?? String()
     return if base.starts_with("/") { "{base}/cinder" } else { "{home}/.config/cinder" }
 }
@@ -592,7 +664,7 @@ pub fn uninstall<U: Ui>(ui: U, purge_all: bool) -> bool ! Error {
     try check_user()
     let p = try paths()
     let record = try read_record(p.data)
-    let found = record != none or (try fs.kind("{p.data}/current")) != none or (try fs.kind("{p.data}/releases")) != none
+    let found = record != none or (try fs.kind("{p.data}/current")) != none or (try fs.kind("{p.data}/current.txt")) != none or (try fs.kind("{p.data}/releases")) != none
     if found {
         let lock = try fs.try_lock("{p.data}/install.lock", []) else fail "A Cinder install is running."
         if let err(reason) = remove_install(ui, p) {
@@ -648,6 +720,7 @@ fn remove_install<U: Ui>(ui: U, p: Paths) ! Error {
     }
     ui.step(Step.Removing, p.data)
     try remove_if("{p.data}/current", fs.Kind.Link)
+    try remove_if("{p.data}/current.txt", fs.Kind.File)
     try remove_if("{p.data}/releases", fs.Kind.Dir)
     try remove_if("{p.data}/downloads", fs.Kind.Dir)
     try remove_if("{p.data}/{RECORD}", fs.Kind.File)
@@ -710,7 +783,7 @@ pub fn status() -> List<(String, String)> {
     }
     if let r = record {
         let release = "{p.data}/releases/{r.release}"
-        let state = if current_release(p.data) == some(r.release.copy()) and fs.is_file("{release}/cinder") { "" } else { ", but its files are missing: run `cinder install`" }
+        let state = if current_release(p.data) == some(r.release.copy()) and fs.is_file("{release}/{exe_name()}") { "" } else { ", but its files are missing: run `cinder install`" }
         lines.push((String("Installed"), "{r.version} in {release}{state}"))
         lines.push((String("Command"), r.command ?? String("not added")))
         lines.push((String("Launcher entry"), r.launcher ?? String("not added")))
@@ -917,10 +990,12 @@ fn fetch_and_install<U: Ui>(ui: U, base: String, name: String, want: String, dir
     if (try digest(file)) != want {
         fail "The download doesn't match SHA256SUMS. Nothing was changed."
     }
-    try fs.set_mode(file, 0o755)
+    if os() != "windows" {
+        try fs.set_mode(file, 0o755)
+    }
     let exe = current_exe()
     let p = try paths()
-    if not exe.starts_with("{p.data}/") {
+    if os() != "windows" and not exe.starts_with("{p.data}/") {
         // A copy run from elsewhere, such as Downloads: replace it in one step.
         let folder = parent_dir(exe) ?? String(".")
         let pending = "{folder}/.cinder-update.{Uuid.random()}"
@@ -969,7 +1044,12 @@ pub fn open_discord<U: Ui>(ui: U) -> Opened ! Error {
         try close_phoenix(p.home, client)
     }
     ui.step(Step.Opening, "")
-    let exe = if os() == "windows" { "{p.data}\\current\\cinder.exe" } else { "{p.data}/current/cinder" }
+    let exe = if os() == "windows" {
+        let dir = active_release_folder(p.data) else fail "Cinder isn't installed. Run `cinder install` first."
+        "{dir}\\cinder.exe"
+    } else {
+        "{p.data}/current/cinder"
+    }
     let result = try Command.new(exe).arg("launch").stdin(Stdio.Null).timeout(10000).output()
     if not result.status.success() {
         fail "Couldn't start Discord. {result.error_text().trim()}"

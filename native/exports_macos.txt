@@ -1,0 +1,8 @@
+_cinder_native_ptr
+_cinder_native_patch
+_cinder_ptr
+_cinder_audio_add_filter
+_cinder_audio_remove_filter
+_cinder_audio_set_gain
+_cinder_audio_gain
+_cinder_audio_level

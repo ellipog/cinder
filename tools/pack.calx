@@ -9,7 +9,7 @@ module tools.pack
 // trailer: "cinder-payload-1", the archive's length and the manifest's, each a
 // little-endian u64.
 import std.bytes.{hex, put_u64_le}
-import std.env.{args}
+import std.env.{args, os}
 import std.fs
 import std.hash.{sha256}
 import std.json.{json}
@@ -59,12 +59,16 @@ fn main() ! Error {
     var files = List<Packed>()
     var plain: usize = 0
     for name in argv[5..] {
-        if name.starts_with("/") or name.contains("..") or name == "cinder" {
+        if name.starts_with("/") or name.contains("..") or name == "cinder" or name == "cinder.exe" {
             fail "Invalid payload name: {name}"
         }
         let path = "{dir}/{name}"
         let bytes = try fs.read(path)
-        let mode = (try fs.metadata(path)).mode & 0o777
+        let mode: u32 = if os() == "windows" {
+            if name.ends_with(".exe") or name.ends_with(".dll") { 0o755 } else { 0o644 }
+        } else {
+            (try fs.metadata(path)).mode & 0o777
+        }
         plain += bytes.len()
         files.push(Packed { name: name.copy(), sha256: hex(sha256(bytes)), mode: mode })
         w.add(name.copy(), bytes, mode: mode)
@@ -81,7 +85,9 @@ fn main() ! Error {
     try fs.make_dir_all(folder)
     let pending = "{folder}/.pack.{Uuid.random()}"
     try fs.write(pending, image)
-    try fs.set_mode(pending, 0o755)
+    if os() != "windows" {
+        try fs.set_mode(pending, 0o755)
+    }
     if let err(reason) = fs.rename(pending, out) {
         try fs.remove_file(pending)
         fail reason

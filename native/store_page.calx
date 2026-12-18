@@ -14,7 +14,7 @@ import native.config.{config_dir, plugin_on, set_switch, switch_value}
 import native.discord.{Element, Scratch, Text, poke_u8}
 import native.experiments_page.{experiments_summary}
 import native.dispatch.{MainPoster, main_poster}
-import native.hook.{peek}
+import native.hook.{os_current_exe, os_pid, peek}
 import native.host_perms
 import native.native_plugins.{RESTART_TO_START, RESTART_TO_UNLOAD, native_list}
 import native.settings.{Control, Row}
@@ -26,7 +26,7 @@ import native.theme_file.{theme_only, with_themes}
 import native.ui_mount.{draw_settings_page}
 import native.views.{draw_layer, layers_drawn, want_layer}
 import std.env.{variable}
-import std.fs.{append_text, exists, make_dir_all, read_link, read_text, remove_file, write_text}
+import std.fs.{append_text, exists, make_dir_all, read_text, remove_file, write_text}
 import std.json.{Json, parse as json_parse}
 import std.process.{Command, Stdio, attach}
 import std.thread.{Task, sleep}
@@ -41,7 +41,6 @@ import native.settings_model.{with_update_ask}
 import native.settings_pages.{SORT_DOWNLOADS, sort_choices}
 
 extern "C" fn cinder_ptr(addr: u64) -> *u8
-extern "C" fn getpid() -> i32
 
 /// Button indices from here up are the pages' commands.
 pub const STORE_BUTTONS: u64 = ACTIONS
@@ -250,8 +249,8 @@ fn experiments_counts() -> (u64, u64)? {
 pub fn make_store_page(log: own String, layer_marker: own String) -> u64 ! String {
     let reports = Receiver<Report>()
     let to_page = reports.sender()
-    let exe = match read_link("/proc/self/exe") {
-        ok(l) => if let link = l { link.target } else { String() },
+    let exe = match os_current_exe() {
+        ok(p) => p,
         err(_) => String(),
     }
     var page = StorePage {
@@ -1232,13 +1231,13 @@ fn restart(log: String, by_hand: str) -> String {
     if current.is_empty() or not exists(current.copy()) {
         return String(by_hand)
     }
-    let pid = unsafe { getpid() }
+    let pid = os_pid()
     let cmd = Command.new(current.copy()).args(["launch", "--after", "{pid}"]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
     match cmd.spawn() {
         ok(_) => {
             note(log, "settings: restarting Discord with {current}")
             // SIGTERM, as Cinder's installer closes Phoenix.
-            if let p = attach(u32.wrap(pid)) {
+            if let p = attach(pid) {
                 if let err(e) = p.signal(15) {
                     return "Couldn't close Discord: {e}"
                 }

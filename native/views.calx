@@ -23,7 +23,7 @@ module native.views
 import native.bus
 import native.bus.{Call, Reply}
 import native.discord.{Element, Scratch, call2, call4, poke_u8}
-import native.hook.{CTX_STACK, Statics, ctx_get, peek, poke, read_mem, stub, write_bytes}
+import native.hook.{CTX_STACK, PROT_READ, Statics, ctx_get, os_protect, peek, poke, read_mem, stub, write_bytes}
 import native.inspect
 import native.inspect.{Bounds, Recorder, recorder, recording}
 import native.inspect_files.{cache_root}
@@ -4542,8 +4542,6 @@ fn puts_ui_behind() {
     assert(peek(v + 0x40) == 2)
 }
 
-extern "C" fn mprotect(addr: u64, len: usize, prot: i32) -> i32
-
 /// The permissions /proc/self/maps gives the page at `addr`, as "r--p".
 fn test_perms(addr: u64) -> String {
     let maps = match read_text("/proc/self/maps") {
@@ -4582,7 +4580,7 @@ fn swaps_on_read_only_pages() {
         err(e) => panic(e),
     }
     // Read-only, as RELRO's GOT and vtables are.
-    assert(unsafe { mprotect(slot, 4096, 1) } == 0)
+    assert(os_protect(slot, 4096, PROT_READ))
     // One batch: a slot that holds something else (another patcher's hook)
     // is left alone, a bad address is refused, and each page keeps the
     // protection it had.

@@ -3,15 +3,47 @@ import desktop.{ACTION_REFUSED, menu_action, plugins}
 import native.elf.{Image}
 import native.plan.{plan}
 import platform
+import platform.win32.{Kernel32}
+import setup.{active_release_folder}
 import std.env.{args, os, variable}
 import std.fs
 import std.fs.{set_current_dir}
 import std.io.{is_terminal}
 import std.path.{parent_dir}
-import std.process.{current_exe, exit}
+import std.process.{attach, current_exe, exit}
 import std.thread.{sleep}
 import std.uuid.{Uuid}
 import store.{is_store_command, store_command}
+
+fn is_abs_home(home: String) -> bool {
+    if home.starts_with("/") {
+        return true
+    }
+    if os() == "windows" {
+        if home.starts_with("\\\\") {
+            return true
+        }
+        if home.len() >= 3 and home.byte_at(1) == 0x3a {
+            let sep = home.byte_at(2)
+            return sep == 0x5c or sep == 0x2f
+        }
+    }
+    return false
+}
+
+fn resolve_bundle_root() -> String? {
+    let exe_dir = parent_dir(current_exe()) else return none
+    let runner = if os() == "windows" { "{exe_dir}\\build\\runner.exe" } else { "{exe_dir}/build/runner" }
+    if fs.is_file(runner) {
+        return some(exe_dir)
+    }
+    if let ok(p) = platform.paths() {
+        if let active = active_release_folder(p.data) {
+            return some(active)
+        }
+    }
+    return some(exe_dir)
+}
 
 /// Writes the plan for the Phoenix executable at `exe` to `out`.
 fn locate(exe: String, out: String) ! Error {
@@ -28,10 +60,25 @@ fn locate(exe: String, out: String) ! Error {
     try fs.rename(pending, out)
 }
 
-/// Waits up to 30 seconds for process `pid` to end, where /proc says so.
+/// Waits up to 30 seconds for process `pid` to end.
 fn await_exit(pid: String) {
-    let n = u64.parse(pid) ?? 0
+    let n = u32.parse(pid) ?? 0
     if n == 0 {
+        return
+    }
+    if os() == "windows" {
+        if let ok(k) = Kernel32.open() {
+            _ = k.wait_pid(n, 30000)
+        }
+        return
+    }
+    if os() == "macos" {
+        for _ in 0..150 {
+            if attach(n) == none {
+                return
+            }
+            unsafe { sleep(200000000) }
+        }
         return
     }
     for _ in 0..150 {
@@ -53,13 +100,17 @@ fn start_discord(home: String, url: String) ! Error {
 
 fn main() ! Error {
     let argv = args()
-    let home = variable("HOME") ?? String()
+    let home = if os() == "windows" {
+        variable("USERPROFILE") ?? variable("HOME") ?? String()
+    } else {
+        variable("HOME") ?? String()
+    }
     if argv.len() == 3 and argv[0] == "locate" {
         try locate(argv[1], argv[2])
         return
     }
     if not argv.is_empty() and argv[0] == "action" {
-        let root = parent_dir(current_exe()) ?? exit(ACTION_REFUSED)
+        let root = resolve_bundle_root() ?? exit(ACTION_REFUSED)
         exit(menu_action(root, home, argv))
     }
     if is_store_command(argv) {
@@ -94,10 +145,10 @@ fn main() ! Error {
             fail reason
         }
     } else if argv == ["--list"] or argv == ["--plugins"] or (argv.len() == 2 and (argv[0] == "--enable" or argv[0] == "--disable")) or (argv.len() == 3 and argv[0] == "--enable" and (argv[2] == "--trust-native" or argv[2] == "--grant-permissions")) {
-        if not home.starts_with("/") {
+        if not is_abs_home(home) {
             fail "Cinder needs an absolute home folder."
         }
-        let root = parent_dir(current_exe()) else fail "Cannot locate bundled plugin worker."
+        let root = resolve_bundle_root() else fail "Cannot locate bundled plugin worker."
         try set_current_dir(root)
         try plugins(home, argv)
     } else {

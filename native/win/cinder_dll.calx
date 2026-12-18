@@ -228,6 +228,11 @@ fn describe(kind: Program) -> String {
     }
 }
 
+/// Marker so the full Windows bundle can link `native.win.cinder_dll` alongside `native.inject`.
+pub fn win_dll_ready() -> i32 {
+    return 1
+}
+
 /// Starts Cinder in this process. The launcher runs it on a thread of its own
 /// once calx_init ran. Gives 0, or what went wrong: 1 without kernel32, 2
 /// without this process's path. Failing to follow restarts is only logged,
@@ -249,10 +254,24 @@ fn start(_arg: u64) -> u32 {
             return 2
         },
     }
-    let kind = describe(program_kind(image))
+    let prog = program_kind(image.copy())
+    let kind = describe(prog)
     match hook_starts(k) {
         ok(n) => log_line("start: pid {pid}, {kind}, {image}: hooked {n} imports of CreateProcessW"),
         err(reason) => log_line("start: pid {pid}, {kind}, {image}: can't follow restarts: {reason}"),
+    }
+    if let Program.Phoenix = prog {
+        if let ok(dll_path) = own_path(k) {
+            if let ok(self_lib) = unsafe { CLibrary.open(dll_path) } {
+                if self_lib.has("cinder_win_install_panic_hook") {
+                    unsafe { self_lib.symbol("cinder_win_install_panic_hook").to_fn<extern "C" fn()>()() }
+                }
+                if self_lib.has("cinder_native_start") {
+                    let n = unsafe { self_lib.symbol("cinder_native_start").to_fn<extern "C" fn() -> i32>()() }
+                    log_line("native: pid {pid}, hooks: {n}")
+                }
+            }
+        }
     }
     return 0
 }

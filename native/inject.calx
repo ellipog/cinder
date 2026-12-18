@@ -10,7 +10,8 @@ import native.sidebar.{add_group, read_groups}
 import native.dispatch.{MainPoster, main_poster, make_dispatch}
 import native.ui_mount.{PanelDrag, composer_buttons, composer_first_buttons, dismiss_panel, make_ui, menu_built, menu_input, panel_motion, panel_press, panel_search, start_ui}
 import native.ui_views.{start_ui_views}
-import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, image_base, install_hook, peek, read_mem}
+import native.elf.{file_build_id}
+import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, image_base, install_hook, os_current_exe, os_pid, os_uid, peek, read_mem}
 import native.settings.{EXPERIMENTS_PAGE, NOT_OURS, PLUGINS_PAGE, Row, SWITCH_WORDS, Settings}
 import native.store_page.{PluginOn, STORE_BUTTONS, make_store_page, store_click, store_draw, store_rows, store_shows, store_text, store_update}
 import native.settings_kit.{Kit}
@@ -32,14 +33,12 @@ import native.theme.{start_theme, theme_switched}
 import native.theme_file.{with_themes}
 import native.host
 import std.bytes.{hex}
-import std.env.{variable}
-import std.fs.{append_text, exists, make_dir_all, metadata, read_link, read_text, write_text}
+import std.env.{os, variable}
+import std.fs.{append_text, exists, make_dir_all, metadata, read_text, write_text}
 import std.process.{Command}
 import std.thread.{Task, sleep}
 import std.toml.{Toml, parse}
 
-extern "C" fn getpid() -> i32
-extern "C" fn getuid() -> u32
 extern "C" fn cinder_ptr(addr: u64) -> *u8
 
 // What runs once Calx has panicked can't be Calx (native/panic_rt.c): the
@@ -255,27 +254,36 @@ fn string(t: Toml, key: String, fallback: own String) -> String {
 /// The GNU build ID of the running executable, read from its note in memory.
 fn running_build_id(base: u64) -> String {
     let head = read_mem(base, 64)
-    let phoff = usize.wrap(le64(head, 32))
-    let phnum = usize(head[56]) | (usize(head[57]) << 8)
-    let table = read_mem(base + u64(phoff), phnum * 56)
-    for i in 0..phnum {
-        let at = i * 56
-        if le32(table, at) != 4 {
-            continue
-        }
-        let vaddr = le64(table, at + 16)
-        let size = usize.wrap(le64(table, at + 40))
-        let note = read_mem(base + vaddr, size)
-        var p: usize = 0
-        while p + 12 <= note.len() {
-            let namesz = usize(le32(note, p))
-            let descsz = usize(le32(note, p + 4))
-            let kind = le32(note, p + 8)
-            let desc = p + 12 + ((namesz + 3) / 4) * 4
-            if kind == 3 and desc + descsz <= note.len() {
-                return hex(note[desc..desc + descsz])
+    if head.len() >= 4 and head[0] == 0x7F and head[1] == 0x45 and head[2] == 0x4C and head[3] == 0x46 {
+        let phoff = usize.wrap(le64(head, 32))
+        let phnum = usize(head[56]) | (usize(head[57]) << 8)
+        let table = read_mem(base + u64(phoff), phnum * 56)
+        for i in 0..phnum {
+            let at = i * 56
+            if le32(table, at) != 4 {
+                continue
             }
-            p = desc + ((descsz + 3) / 4) * 4
+            let vaddr = le64(table, at + 16)
+            let size = usize.wrap(le64(table, at + 40))
+            let note = read_mem(base + vaddr, size)
+            var p: usize = 0
+            while p + 12 <= note.len() {
+                let namesz = usize(le32(note, p))
+                let descsz = usize(le32(note, p + 4))
+                let kind = le32(note, p + 8)
+                let desc = p + 12 + ((namesz + 3) / 4) * 4
+                if kind == 3 and desc + descsz <= note.len() {
+                    return hex(note[desc..desc + descsz])
+                }
+                p = desc + ((descsz + 3) / 4) * 4
+            }
+        }
+        return ""
+    }
+    if let ok(exe) = os_current_exe() {
+        return match file_build_id(exe) {
+            ok(id) => id,
+            err(_) => String(),
         }
     }
     return ""
@@ -1010,6 +1018,20 @@ pub fn cache_dir() -> String {
     if let d = variable("CINDER_CACHE") {
         return d
     }
+    if os() == "windows" {
+        let local = variable("LOCALAPPDATA") ?? String()
+        if not local.is_empty() {
+            return "{local}\\Cinder\\cache"
+        }
+        return "C:\\Temp\\cinder"
+    }
+    if os() == "macos" {
+        let home = variable("HOME") ?? String()
+        if home.starts_with("/") {
+            return "{home}/Library/Caches/Cinder"
+        }
+        return "/tmp/cinder-{os_uid()}"
+    }
     let cache = variable("XDG_CACHE_HOME") ?? String()
     if cache.starts_with("/") {
         return "{cache}/cinder"
@@ -1018,7 +1040,7 @@ pub fn cache_dir() -> String {
     if home.starts_with("/") {
         return "{home}/.cache/cinder"
     }
-    return "/tmp/cinder-{unsafe { getuid() }}"
+    return "/tmp/cinder-{os_uid()}"
 }
 
 /// The plan for `build`: CINDER_PLAN when set, else the cached one, which
@@ -1039,13 +1061,9 @@ fn load_plan(log: String, build: String) -> Toml ! String {
         if before.trim() == key {
             fail "locating failed before for build {build}; Cinder stays off until it updates"
         }
-        let link = match read_link("/proc/self/exe") {
-            ok(l) => l,
-            err(_) => fail "cannot read /proc/self/exe",
-        }
-        let exe = link else fail "cannot read /proc/self/exe"
+        let exe = try os_current_exe()
         log_line(log.copy(), "locating Discord's UI in build {build}")
-        let problem = match Command.new(tool.copy()).args(["locate", exe.target.copy(), path.copy()]).timeout(60000).output() {
+        let problem = match Command.new(tool.copy()).args(["locate", exe.copy(), path.copy()]).timeout(60000).output() {
             ok(o) => if o.status.success() { String() } else { o.error_text().trim() },
             err(_) => "cannot run {tool} or it timed out",
         }
@@ -1124,8 +1142,8 @@ impl Task for Settled {
 }
 
 fn start_hooks(log: String) -> i32 ! String {
-    let base = image_base()
-    let have = running_build_id(base)
+    let runtime_base = image_base()
+    let have = running_build_id(runtime_base)
     if have.is_empty() {
         fail "Phoenix has no build ID"
     }
@@ -1141,8 +1159,10 @@ fn start_hooks(log: String) -> i32 ! String {
     // guard counts the crash against Cinder.
     native_guard(cache_dir(), have.copy(), log.copy())
     let guard_path = try guard(have.copy())
+    let plan_base = word(plan, "image_base", 0)
+    let base = runtime_base.wrapping_sub(plan_base)
     let image_size = try number(plan, "image_size")
-    var arena = try CodeArena.near(base, image_size, 1024 * 1024)
+    var arena = try CodeArena.near(runtime_base, image_size, 1024 * 1024)
     var statics = try Statics.new(1024 * 1024)
     // Cinder's icon and the files Discord's asset loader gets from Cinder.
     let assets = prepare_assets(plan, mut statics, log.copy())
@@ -1340,7 +1360,7 @@ fn start() -> i32 {
     let log = variable("CINDER_LOG") ?? "{cache_dir()}/native.log"
     let log_c = c_text(log.copy())
     unsafe { cinder_panic_log(log_c.as_ptr()) }
-    let pid = unsafe { getpid() }
+    let pid = os_pid()
     if let err(_) = make_dir_all(cache_dir()) {
         return -1
     }

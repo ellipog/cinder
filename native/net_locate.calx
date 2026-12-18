@@ -19,7 +19,7 @@ module native.net_locate
 //   vtable it belongs to.
 
 import native.elf.{Image, Range}
-import native.locate.{CALL, JUMP, LEA_RIP, LOAD, LOAD8, MOV_IMM, RDX, RSI, Found, Step, function_loading, functions_at, hexs, steps_in, steps_wide}
+import native.locate.{CALL, JUMP, LEA_RIP, LOAD, LOAD8, MOV_IMM, Found, Step, arg_reg, function_loading, functions_at, hexs, steps_in, steps_wide}
 
 const ZSTD_TEXT: str = "gateway: zstd-stream failed; reconnecting with zlib-stream"
 const SEAM_TEXT: str = "a host file body needs the host"
@@ -115,9 +115,11 @@ pub fn locate_memory(image: Image) -> (u64, u64, u64) ! String {
         drop = first[0].target
     }
     let ss = steps(image, drop)
+    let a1 = arg_reg(image, 1)
+    let a2 = arg_reg(image, 2)
     var dealloc: u64 = 0
     for k in 0..ss.len() {
-        if (ss[k].kind == CALL or ss[k].kind == JUMP) and k >= 2 and imm(ss, k, RSI) == some(0x18u64) and imm(ss, k, RDX) == some(8u64) {
+        if (ss[k].kind == CALL or ss[k].kind == JUMP) and k >= 2 and imm(ss, k, a1) == some(0x18u64) and imm(ss, k, a2) == some(8u64) {
             dealloc = ss[k].target
             break
         }
@@ -207,15 +209,16 @@ pub fn gateway_send(image: Image) -> u64 ! String {
             if found.contains(f.start) {
                 continue
             }
-            // The encoder reads the String it was given (rdx) right away.
+            // The encoder reads the String it was given (arg2) right away.
             let ss = steps_wide(image, f)
+            let a2 = arg_reg(image, 2)
             var ptr = false
             var len = false
             for s in ss[..ss.len().min(16)] {
-                if s.kind == LOAD and s.base == RDX and s.disp == 8 {
+                if s.kind == LOAD and s.base == a2 and s.disp == 8 {
                     ptr = true
                 }
-                if s.kind == LOAD and s.base == RDX and s.disp == 16 {
+                if s.kind == LOAD and s.base == a2 and s.disp == 16 {
                     len = true
                 }
             }
@@ -233,13 +236,14 @@ pub fn gateway_send(image: Image) -> u64 ! String {
 /// The future's state byte, the first byte load in a poll function, and
 /// whether the poll reaches the future through the box `self` points to.
 fn state_offset(image: Image, f: Range) -> (u64, bool)? {
+    let self_reg = arg_reg(image, 1)
     var boxed_in: u8 = 255
     for s in steps_wide(image, f) {
-        if s.kind == LOAD and s.base == RSI and s.disp == 0 {
+        if s.kind == LOAD and s.base == self_reg and s.disp == 0 {
             boxed_in = s.reg
         }
         if s.kind == LOAD8 {
-            if s.base == RSI {
+            if s.base == self_reg {
                 return some((s.disp, false))
             }
             if s.base == boxed_in {

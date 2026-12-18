@@ -2,17 +2,13 @@ module platform.windows
 
 import desktop.{config_dir}
 import phoenix.{selected_version}
-import platform.paths.{Paths}
-import platform.win32.{Kernel32}
+import platform.paths.{Paths, Placed}
+import platform.win32.{Kernel32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, Program, program_kind}
 import std.env.{variable}
 import std.fs
 import std.path.{parent_dir}
-import std.process.{current_exe}
-
-// Launching works: `launch` starts Phoenix paused and loads cinder.dll into
-// it (platform/win32.calx). Installing doesn't yet: a port implements here
-// what platform/linux.calx does, with the program copied to the command path
-// and a Start Menu shortcut as the launcher entry.
+import std.process.{Command, Process, Stdio, attach, current_exe}
+import std.uuid.{Uuid}
 
 fn folder(name: String) -> String ! Error {
     let value = variable(name) ?? String()
@@ -38,9 +34,29 @@ pub fn paths() -> Paths ! Error {
     }
 }
 
+/// The active release folder inside `data` (`current.txt`, or `current` if linked).
+pub fn active_release_dir(data: String) -> String? {
+    let marker = "{data}\\current.txt"
+    if let ok(text) = fs.read_text(marker) {
+        let rel = (text ?? String()).trim().copy()
+        if rel.starts_with("releases/") or rel.starts_with("releases\\") {
+            let dir = "{data}\\{rel.replace("/", "\\")}"
+            if fs.is_file("{dir}\\cinder.exe") {
+                return some(dir)
+            }
+        }
+    }
+    let linked = "{data}\\current"
+    if fs.is_file("{linked}\\cinder.exe") {
+        return match fs.real_path(linked) {
+            ok(real) => some(real),
+            err(_) => some("{data}\\current"),
+        }
+    }
+    return none
+}
+
 /// Discord's data folder, which holds `phoenix-2.0.N` and the install state.
-/// It's where Squirrel puts the Electron client, and inferred, not yet seen,
-/// for Phoenix.
 fn discord_root() -> String ! Error {
     let local = try folder("LOCALAPPDATA")
     return "{local}\\Discord"
@@ -66,6 +82,153 @@ pub fn phoenix_version() -> String ! Error {
     return try installed(root)
 }
 
+/// The executable of the Phoenix version that starts next.
+pub fn phoenix_exe() -> String ! Error {
+    let root = try discord_root()
+    let version = try installed(root)
+    return "{root}\\phoenix-{version}\\Discord.exe"
+}
+
+/// Copies the active release's `cinder.exe` into `p.command` and ensures its
+/// folder is on the user's PATH.
+pub fn add_command(p: Paths) -> Placed ! Error {
+    let bin = parent_dir(p.command) else fail "Invalid command path."
+    try fs.make_dir_all(bin)
+    let release = active_release_dir(p.data) else fail "No active Cinder release."
+    let src = "{release}\\cinder.exe"
+    let pending = "{p.command}.{Uuid.random()}.tmp"
+    try fs.copy(src, pending)
+    if let err(reason) = fs.rename(pending, p.command) {
+        if let err(_) = fs.remove_file(pending) {
+            // Best-effort cleanup.
+        }
+        fail reason
+    }
+    // Best-effort: add `%LOCALAPPDATA%\Cinder\bin` to HKCU\Environment\Path.
+    let ps = "powershell.exe"
+    let script = #"$d=$env:CINDER_BIN; $cur=[Environment]::GetEnvironmentVariable('Path','User'); $parts=@(); if($cur){$parts=$cur -split ';' | Where-Object {$_ -ne ''}}; if(-not ($parts | Where-Object {$_.TrimEnd('\') -ieq $d.TrimEnd('\')})){$parts+=$d; [Environment]::SetEnvironmentVariable('Path',($parts -join ';'),'User')}"#
+    if let err(_) = Command.new(ps).args(["-NoProfile", "-NonInteractive", "-Command", String(script)]).env("CINDER_BIN", bin).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).timeout(15000).status() {
+        // Best-effort PATH update.
+    }
+    return Placed.Added
+}
+
+/// Removes `p.command` if it lives in Cinder's bin folder.
+pub fn remove_command(p: Paths) -> bool ! Error {
+    if (try fs.kind(p.command)) == none {
+        return false
+    }
+    try fs.remove_file(p.command)
+    if let bin = parent_dir(p.command) {
+        if let ok(items) = fs.list(bin) {
+            if items.is_empty() {
+                if let err(_) = fs.remove_dir(bin) {
+                    // Best-effort cleanup.
+                }
+            }
+        }
+    }
+    return true
+}
+
+/// Creates a Start Menu shortcut for Cinder.
+pub fn add_launcher(p: Paths) -> Placed ! Error {
+    let dir = parent_dir(p.launcher) else fail "Invalid launcher path."
+    try fs.make_dir_all(dir)
+    let target = if fs.is_file(p.command) {
+        p.command.copy()
+    } else if let rel = active_release_dir(p.data) {
+        "{rel}\\cinder.exe"
+    } else {
+        current_exe()
+    }
+    let script = "$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:CINDER_LNK); $s.TargetPath=$env:CINDER_EXE; $s.Arguments='launch'; $s.Description='Cinder'; $s.Save()"
+    let result = try Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", String(script)]).env("CINDER_LNK", p.launcher).env("CINDER_EXE", target).stdin(Stdio.Null).timeout(15000).output()
+    if not result.status.success() {
+        fail "Couldn't create Start Menu shortcut: {result.error_text().trim()}"
+    }
+    return Placed.Added
+}
+
+/// Removes Cinder's Start Menu shortcut.
+pub fn remove_launcher(p: Paths) -> bool ! Error {
+    if (try fs.kind(p.launcher)) == none {
+        return false
+    }
+    try fs.remove_file(p.launcher)
+    return true
+}
+
+/// The Phoenix client that's running, if one is.
+pub fn running_phoenix() -> Process? ! Error {
+    let k = try Kernel32.open()
+    var active: Process? = none
+    for pid in try k.list_processes() {
+        if pid == 0 {
+            continue
+        }
+        let h = k.open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)
+        if h == 0 {
+            continue
+        }
+        let exe = match k.image_of(h) {
+            ok(path) => path,
+            err(_) => String(),
+        }
+        k.close(h)
+        if exe.is_empty() {
+            continue
+        }
+        match program_kind(exe) {
+            Program.Phoenix => {
+                let client = attach(pid) else continue
+                if active != none {
+                    fail "More than one Phoenix client is running. Quit them, then retry."
+                }
+                active = some(client)
+            },
+            _ => {},
+        }
+    }
+    return active
+}
+
+/// The folder of the Cinder release loaded into `pid`, if any.
+pub fn loaded_release(pid: u32) -> String? {
+    let k = match Kernel32.open() {
+        ok(found) => found,
+        err(_) => return none,
+    }
+    let h = k.open_process(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, pid)
+    if h == 0 {
+        return none
+    }
+    let dll = k.module_path_named(h, String("cinder.dll"))
+    k.close(h)
+    let path = dll else return none
+    return parent_dir(path)
+}
+
+/// Asks Phoenix to close cleanly (WM_CLOSE via taskkill without /F) and waits.
+pub fn close_phoenix(client: Process) ! Error {
+    let pid = client.id()
+    if let err(_) = Command.new("taskkill.exe").args(["/PID", "{pid}"]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).timeout(10000).status() {
+        // Check process exit below.
+    }
+    let k = try Kernel32.open()
+    if not k.wait_pid(pid, 10000) {
+        fail "Phoenix didn't close in time. Quit Discord and retry."
+    }
+}
+
+/// Shows a non-blocking Windows notification when there's no terminal.
+pub fn notify(text: String) {
+    let script = #"(New-Object -ComObject WScript.Shell).Popup($env:CINDER_MSG, 8, 'Cinder', 64) | Out-Null"#
+    if let err(_) = Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", String(script)]).env("CINDER_MSG", text).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn() {
+        // Best-effort desktop notice.
+    }
+}
+
 /// Starts the selected Phoenix with the Cinder release this program is in
 /// loaded into it, before any of Phoenix runs.
 pub fn launch() ! Error {
@@ -79,12 +242,13 @@ pub fn launch_args(args: List<String>) ! Error {
     var tool = current_exe()
     var dir = parent_dir(tool) else fail "Cannot locate Cinder."
     if not fs.is_file("{dir}\\cinder.dll") {
-        // A copy outside the install, such as the download: use the installed release.
+        // A copy outside the install, such as the download or bin\cinder.exe: use the installed release.
         let p = try paths()
-        if not fs.is_file("{p.data}\\current\\cinder.dll") {
+        let active = active_release_dir(p.data) else fail "Cinder isn't installed. Run `cinder install` first."
+        if not fs.is_file("{active}\\cinder.dll") {
             fail "Cinder isn't installed. Run `cinder install` first."
         }
-        dir = try fs.real_path("{p.data}\\current")
+        dir = active
         tool = "{dir}\\cinder.exe"
     }
     let dll = "{dir}\\cinder.dll"

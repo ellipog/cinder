@@ -1,0 +1,321 @@
+module native.arm64
+
+import std.bytes.{u32_le}
+
+// AArch64 (ARM64) fixed-width 32-bit instruction decoder for the locators
+// (native/elf.calx, native/locate.calx) and the inline hooker (native/hook.calx).
+// Register numbers follow the architectural encoding: 0..30 = X0..X30,
+// 31 = SP or XZR depending on the instruction.
+
+pub const SP: u8 = 31
+pub const XZR: u8 = 31
+pub const X0: u8 = 0
+pub const X1: u8 = 1
+pub const X2: u8 = 2
+pub const X3: u8 = 3
+pub const X8: u8 = 8
+pub const X16: u8 = 16
+pub const X17: u8 = 17
+pub const X29: u8 = 29
+pub const X30: u8 = 30
+
+pub enum Kind {
+    Other
+    /// `BL target`
+    Bl
+    /// `B target`
+    B
+    /// `B.cond target`
+    BCond
+    /// `CBZ` / `CBNZ Rt, target`
+    Cbz
+    /// `TBZ` / `TBNZ Rt, #bit, target`
+    Tbz
+    /// `ADR Xd, target`
+    Adr
+    /// `ADRP Xd, page`
+    Adrp
+    /// `LDR Xt/Wt, literal` (PC-relative)
+    LdrLit
+    /// `ADD Xd, Xn, #imm` (64-bit)
+    AddImm
+    /// `SUB Xd, Xn, #imm` (64-bit)
+    SubImm
+    /// `LDR Xt/Wt, [Xn, #disp]` (64-bit or 32-bit)
+    Ldr
+    /// `STR Xt/Wt, [Xn, #disp]` (64-bit or 32-bit)
+    Str
+    /// `LDRB Wt, [Xn, #disp]`
+    Ldrb
+    /// `STRB Wt, [Xn, #disp]`
+    Strb
+    /// `LDP Xt1, Xt2, [Xn, #disp]` (64-bit pair)
+    Ldp
+    /// `STP Xt1, Xt2, [Xn, #disp]` (64-bit pair)
+    Stp
+    /// `MOVZ Xd/Wd, #imm16, LSL #shift`
+    Movz
+    /// `MOVN Xd/Wd, #imm16, LSL #shift`
+    Movn
+    /// `MOVK Xd/Wd, #imm16, LSL #shift`
+    Movk
+    /// `MOV Xd/Wd, Xm/Wm` (`ORR Rd, XZR, Rm`)
+    MovReg
+    /// `BLR Xn`
+    Blr
+    /// `BR Xn`
+    Br
+    /// `RET {Xn}`
+    Ret
+}
+
+pub struct Insn {
+    pub raw: u32
+    pub kind: Kind
+    /// Destination / first transfer register (`Rd` / `Rt`).
+    pub rd: u8
+    /// Second transfer register for `LDP` / `STP` (`Rt2`), else 0.
+    pub rt2: u8
+    /// Base / source register (`Rn` or `Rm`).
+    pub rn: u8
+    /// Resolved PC-relative target address (for branches, `ADR`, `ADRP`, `LDR literal`).
+    pub target: u64
+    /// Immediate or signed/unsigned byte displacement.
+    pub imm: u64
+    /// Shift in bits for `MOVZ`/`MOVN`/`MOVK` (0, 16, 32, 48).
+    pub shift: u8
+    /// True for 64-bit variant where both 32- and 64-bit exist.
+    pub wide: bool
+}
+
+fn sx(v: u64, bits: u32) -> u64 {
+    let shift = 64 - bits
+    return u64.wrap(i64.wrap(v << shift) >> shift)
+}
+
+/// Decodes the 32-bit AArch64 instruction `w` located at virtual address `pc`.
+pub fn decode_word(w: u32, pc: u64) -> Insn {
+    let rd = u8.wrap(w & 31)
+    let rn = u8.wrap((w >> 5) & 31)
+    let rt2 = u8.wrap((w >> 10) & 31)
+
+    // B / BL: op[31:26] = 000101 (B) or 100101 (BL)
+    let op26 = w >> 26
+    if op26 == 0x05 or op26 == 0x25 {
+        let delta = sx(u64(w & 0x03FFFFFF), 26) << 2
+        let kind = if op26 == 0x25 { Kind.Bl } else { Kind.B }
+        return Insn { raw: w, kind: kind, rd: 0, rt2: 0, rn: 0, target: pc.wrapping_add(delta), imm: 0, shift: 0, wide: true }
+    }
+
+    // B.cond: 01010100 imm19 0 cond
+    if (w & 0xFF000010) == 0x54000000 {
+        let delta = sx(u64((w >> 5) & 0x7FFFF), 19) << 2
+        return Insn { raw: w, kind: Kind.BCond, rd: rd, rt2: 0, rn: 0, target: pc.wrapping_add(delta), imm: u64(w & 15), shift: 0, wide: true }
+    }
+
+    // CBZ / CBNZ: sf 011010 op imm19 Rt
+    if (w & 0x7E000000) == 0x34000000 {
+        let delta = sx(u64((w >> 5) & 0x7FFFF), 19) << 2
+        return Insn { raw: w, kind: Kind.Cbz, rd: rd, rt2: 0, rn: 0, target: pc.wrapping_add(delta), imm: u64((w >> 24) & 1), shift: 0, wide: (w >> 31) != 0 }
+    }
+
+    // TBZ / TBNZ: b5 011011 op b40 imm14 Rt
+    if (w & 0x7E000000) == 0x36000000 {
+        let delta = sx(u64((w >> 5) & 0x3FFF), 14) << 2
+        return Insn { raw: w, kind: Kind.Tbz, rd: rd, rt2: 0, rn: 0, target: pc.wrapping_add(delta), imm: u64((w >> 24) & 1), shift: 0, wide: true }
+    }
+
+    // ADR / ADRP: op immlo[30:29] 10000 immhi[23:5] Rd
+    if (w & 0x1F000000) == 0x10000000 {
+        let imm21 = (u64((w >> 5) & 0x7FFFF) << 2) | u64((w >> 29) & 3)
+        let s = sx(imm21, 21)
+        if (w >> 31) != 0 {
+            let page = (pc & ~0xFFFu64).wrapping_add(s << 12)
+            return Insn { raw: w, kind: Kind.Adrp, rd: rd, rt2: 0, rn: 0, target: page, imm: 0, shift: 0, wide: true }
+        }
+        return Insn { raw: w, kind: Kind.Adr, rd: rd, rt2: 0, rn: 0, target: pc.wrapping_add(s), imm: 0, shift: 0, wide: true }
+    }
+
+    // LDR literal (32-bit 0x18... or 64-bit 0x58...)
+    if (w & 0xBF000000) == 0x18000000 {
+        let delta = sx(u64((w >> 5) & 0x7FFFF), 19) << 2
+        return Insn { raw: w, kind: Kind.LdrLit, rd: rd, rt2: 0, rn: 0, target: pc.wrapping_add(delta), imm: 0, shift: 0, wide: (w & 0x40000000) != 0 }
+    }
+
+    // BR / BLR / RET
+    if (w & 0xFFFFFC1F) == 0xD63F0000 {
+        return Insn { raw: w, kind: Kind.Blr, rd: 0, rt2: 0, rn: rn, target: 0, imm: 0, shift: 0, wide: true }
+    }
+    if (w & 0xFFFFFC1F) == 0xD61F0000 {
+        return Insn { raw: w, kind: Kind.Br, rd: 0, rt2: 0, rn: rn, target: 0, imm: 0, shift: 0, wide: true }
+    }
+    if (w & 0xFFFFFC1F) == 0xD65F0000 {
+        return Insn { raw: w, kind: Kind.Ret, rd: 0, rt2: 0, rn: rn, target: 0, imm: 0, shift: 0, wide: true }
+    }
+
+    // ADD / SUB immediate (64-bit, non-flag-setting): 10010001 / 11010001
+    if (w & 0xFF800000) == 0x91000000 or (w & 0xFF800000) == 0xD1000000 {
+        var imm = u64((w >> 10) & 0xFFF)
+        if ((w >> 22) & 1) != 0 {
+            imm = imm << 12
+        }
+        let kind = if (w & 0x40000000) != 0 { Kind.SubImm } else { Kind.AddImm }
+        return Insn { raw: w, kind: kind, rd: rd, rt2: 0, rn: rn, target: 0, imm: imm, shift: 0, wide: true }
+    }
+
+    // Unsigned-offset LDR / STR (64-bit, 32-bit, 8-bit)
+    let top10 = w & 0xFFC00000
+    let uimm12 = u64((w >> 10) & 0xFFF)
+    if top10 == 0xF9400000 {
+        return Insn { raw: w, kind: Kind.Ldr, rd: rd, rt2: 0, rn: rn, target: 0, imm: uimm12 * 8, shift: 0, wide: true }
+    }
+    if top10 == 0xF9000000 {
+        return Insn { raw: w, kind: Kind.Str, rd: rd, rt2: 0, rn: rn, target: 0, imm: uimm12 * 8, shift: 0, wide: true }
+    }
+    if top10 == 0xB9400000 {
+        return Insn { raw: w, kind: Kind.Ldr, rd: rd, rt2: 0, rn: rn, target: 0, imm: uimm12 * 4, shift: 0, wide: false }
+    }
+    if top10 == 0xB9000000 {
+        return Insn { raw: w, kind: Kind.Str, rd: rd, rt2: 0, rn: rn, target: 0, imm: uimm12 * 4, shift: 0, wide: false }
+    }
+    if top10 == 0x39400000 {
+        return Insn { raw: w, kind: Kind.Ldrb, rd: rd, rt2: 0, rn: rn, target: 0, imm: uimm12, shift: 0, wide: false }
+    }
+    if top10 == 0x39000000 {
+        return Insn { raw: w, kind: Kind.Strb, rd: rd, rt2: 0, rn: rn, target: 0, imm: uimm12, shift: 0, wide: false }
+    }
+
+    // Unscaled signed-offset LDUR / STUR / LDURB / STURB
+    let unscaled = w & 0xFFE00C00
+    if unscaled == 0xF8400000 or unscaled == 0xF8000000 or unscaled == 0xB8400000 or unscaled == 0xB8000000 or unscaled == 0x38400000 or unscaled == 0x38000000 {
+        let disp = sx(u64((w >> 12) & 0x1FF), 9)
+        let kind = if unscaled == 0xF8400000 or unscaled == 0xB8400000 {
+            Kind.Ldr
+        } else if unscaled == 0xF8000000 or unscaled == 0xB8000000 {
+            Kind.Str
+        } else if unscaled == 0x38400000 {
+            Kind.Ldrb
+        } else {
+            Kind.Strb
+        }
+        return Insn { raw: w, kind: kind, rd: rd, rt2: 0, rn: rn, target: 0, imm: disp, shift: 0, wide: (w & 0xC0000000) == 0xC0000000 }
+    }
+
+    // 64-bit LDP / STP (signed offset & pre-index): 10101001 0/1 L
+    if top10 == 0xA9400000 or top10 == 0xA9000000 or top10 == 0xA9C00000 or top10 == 0xA9800000 {
+        let disp = sx(u64((w >> 15) & 0x7F), 7) << 3
+        let kind = if (w & 0x00400000) != 0 { Kind.Ldp } else { Kind.Stp }
+        return Insn { raw: w, kind: kind, rd: rd, rt2: rt2, rn: rn, target: 0, imm: disp, shift: 0, wide: true }
+    }
+
+    // MOVZ / MOVN / MOVK: sf op[30:29] 100101 hw[22:21] imm16[20:5] Rd
+    if (w & 0x1F800000) == 0x12800000 {
+        let opc = (w >> 29) & 3
+        let hw = u8.wrap(((w >> 21) & 3) * 16)
+        let imm16 = u64((w >> 5) & 0xFFFF)
+        let wide = (w >> 31) != 0
+        if opc == 2 {
+            return Insn { raw: w, kind: Kind.Movz, rd: rd, rt2: 0, rn: 0, target: 0, imm: imm16 << u64(hw), shift: hw, wide: wide }
+        }
+        if opc == 0 {
+            let val = ~(imm16 << u64(hw))
+            let masked = if wide { val } else { val & 0xFFFFFFFF }
+            return Insn { raw: w, kind: Kind.Movn, rd: rd, rt2: 0, rn: 0, target: 0, imm: masked, shift: hw, wide: wide }
+        }
+        if opc == 3 {
+            return Insn { raw: w, kind: Kind.Movk, rd: rd, rt2: 0, rn: 0, target: 0, imm: imm16, shift: hw, wide: wide }
+        }
+    }
+
+    // MOV Rd, Rm -> ORR Rd, XZR, Rm (shift = 0): sf 0101010 00 0 Rm 000000 11111 Rd
+    if (w & 0x7FE0FFE0) == 0x2A0003E0 {
+        let rm = u8.wrap((w >> 16) & 31)
+        return Insn { raw: w, kind: Kind.MovReg, rd: rd, rt2: 0, rn: rm, target: 0, imm: 0, shift: 0, wide: (w >> 31) != 0 }
+    }
+
+    return Insn { raw: w, kind: Kind.Other, rd: 0, rt2: 0, rn: 0, target: 0, imm: 0, shift: 0, wide: false }
+}
+
+/// Decodes the instruction at byte offset `at` in `code`, where `at` has virtual address `pc`.
+pub fn decode(code: List<u8>, at: usize, pc: u64) -> Insn {
+    if at + 4 > code.len() {
+        return Insn { raw: 0, kind: Kind.Other, rd: 0, rt2: 0, rn: 0, target: 0, imm: 0, shift: 0, wide: false }
+    }
+    return decode_word(u32_le(code, at), pc)
+}
+
+/// Encodes `B target` from `pc`, or 0 when `target` is outside +/-128 MiB.
+pub fn encode_b(pc: u64, target: u64, link: bool) -> u32 {
+    let diff = i64.wrap(target.wrapping_sub(pc))
+    if (diff & 3) != 0 or diff < -0x8000000 or diff >= 0x8000000 {
+        return 0
+    }
+    let imm26 = u32.wrap(u64.wrap(diff >> 2) & 0x03FFFFFF)
+    return (if link { 0x94000000u32 } else { 0x14000000u32 }) | imm26
+}
+
+/// Whether `w` depends on `pc`, so copying it into a trampoline requires relocation.
+pub fn is_pc_relative(w: u32) -> bool {
+    let op26 = w >> 26
+    if op26 == 0x05 or op26 == 0x25 {
+        return true
+    }
+    if (w & 0xFF000010) == 0x54000000 {
+        return true
+    }
+    if (w & 0x7E000000) == 0x34000000 or (w & 0x7E000000) == 0x36000000 {
+        return true
+    }
+    if (w & 0x1F000000) == 0x10000000 {
+        return true
+    }
+    // LDR / LDRSW / PRFM literal
+    if (w & 0x3B000000) == 0x18000000 {
+        return true
+    }
+    return false
+}
+
+@test
+fn decodes_arm64_instructions() {
+    // BL +0x100 from 0x1000 -> 0x1100
+    let bl = encode_b(0x1000, 0x1100, true)
+    assert(bl != 0)
+    let d_bl = decode_word(bl, 0x1000)
+    assert(d_bl.kind == Kind.Bl and d_bl.target == 0x1100)
+
+    // B -0x20 from 0x1000 -> 0x0FE0
+    let b = encode_b(0x1000, 0x0FE0, false)
+    let d_b = decode_word(b, 0x1000)
+    assert(d_b.kind == Kind.B and d_b.target == 0x0FE0)
+
+    // ADRP x1, +0x2000 from 0x1004 (page 0x1000 -> 0x3000): immlo=2 (bits 30:29), immhi=0
+    let adrp = decode_word(0xD0000001, 0x1004)
+    assert(adrp.kind == Kind.Adrp and adrp.rd == 1 and adrp.target == 0x3000)
+
+    // ADD x1, x1, #0x123
+    let add = decode_word(0x91048C21, 0x1008)
+    assert(add.kind == Kind.AddImm and add.rd == 1 and add.rn == 1 and add.imm == 0x123)
+
+    // LDR x0, [x1, #0x40] (uimm12 = 8 -> bits 21:10 = 8)
+    let ldr = decode_word(0xF9402020, 0x100C)
+    assert(ldr.kind == Kind.Ldr and ldr.rd == 0 and ldr.rn == 1 and ldr.imm == 0x40 and ldr.wide)
+
+    // STRB w2, [x0, #0x277]
+    let strb = decode_word(0x3909DC02, 0x1010)
+    assert(strb.kind == Kind.Strb and strb.rd == 2 and strb.rn == 0 and strb.imm == 0x277)
+
+    // MOVZ w2, #1 -> 0x52800022
+    let movz = decode_word(0x52800022, 0x1014)
+    assert(movz.kind == Kind.Movz and movz.rd == 2 and movz.imm == 1 and not movz.wide)
+
+    // MOV x0, x19 -> ORR x0, xzr, x19 -> 0xAA1303E0
+    let mov = decode_word(0xAA1303E0, 0x1018)
+    assert(mov.kind == Kind.MovReg and mov.rd == 0 and mov.rn == 19 and mov.wide)
+
+    // BLR x16 -> 0xD63F0200
+    let blr = decode_word(0xD63F0200, 0x101C)
+    assert(blr.kind == Kind.Blr and blr.rn == 16)
+
+    assert(is_pc_relative(bl) and is_pc_relative(0xD0000001) and not is_pc_relative(0xAA1303E0))
+}

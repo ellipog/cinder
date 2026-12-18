@@ -7,6 +7,21 @@
  * starting its own executable, its `Discord` script or Discord's launcher.
  * Those starts get Cinder back in LD_PRELOAD, so a restarted Discord still
  * has Cinder. */
+#include <stdint.h>
+#ifdef _WIN32
+
+typedef struct calx_panic calx_panic;
+void calx_on_panic(void (*hook)(void *ctx, const calx_panic *panic), void *ctx);
+void cinder_panic_hook(void *ctx, const calx_panic *panic); /* native/panic_rt.c */
+
+__declspec(dllexport) void cinder_win_install_panic_hook(void) {
+    calx_on_panic(cinder_panic_hook, 0);
+}
+
+/* Calx can't turn an integer address into a pointer, so it asks C. */
+void *cinder_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
+
+#else
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <spawn.h>
@@ -14,6 +29,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 void calx_init(void);
 int cinder_native_start(void);
@@ -151,6 +169,17 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
 }
 
 __attribute__((constructor)) static void cinder_preload(void) {
+#ifdef __APPLE__
+    char exe[4096];
+    uint32_t size = sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) != 0) return;
+    const char *base = strrchr(exe, '/');
+    base = base ? base + 1 : exe;
+    if (strcmp(base, "Discord") != 0 && strcmp(base, "discord-phoenix") != 0) return;
+    calx_on_panic(cinder_panic_hook, 0);
+    calx_init();
+    cinder_native_start();
+#else
     real_execvpe = (execvpe_fn)dlsym(RTLD_NEXT, "execvpe");
     real_execve = (execve_fn)dlsym(RTLD_NEXT, "execve");
     char exe[4096];
@@ -164,7 +193,9 @@ __attribute__((constructor)) static void cinder_preload(void) {
     calx_on_panic(cinder_panic_hook, 0);
     calx_init();
     cinder_native_start();
+#endif
 }
 
 /* Calx can't turn an integer address into a pointer, so it asks C. */
-void *cinder_ptr(unsigned long addr) { return (void *)addr; }
+void *cinder_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
+#endif

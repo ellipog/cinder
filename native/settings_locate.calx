@@ -1,7 +1,7 @@
 module native.settings_locate
 
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, STORE8, Step, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, location_slots_at_line, next_call, steps_wide}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, STORE8, Step, arg_reg, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, location_slots_at_line, next_call, sp_reg, sret_arg_reg, sret_reg, steps_wide}
 import native.x86.{Branch, decode}
 
 /// Bytes the hook engine may overwrite at a function's entry: it copies the
@@ -308,7 +308,7 @@ struct Setter {
     size: u64
 }
 
-fn callback_setter(ss: List<Step>) -> Setter? {
+fn callback_setter(image: Image, ss: List<Step>) -> Setter? {
     for k in 0..ss.len() {
         let s = ss[k]
         if s.kind != STORE or s.disp < 0x100 or s.disp > 0x4000 {
@@ -319,8 +319,9 @@ fn callback_setter(ss: List<Step>) -> Setter? {
             if ss[j].kind == LEA_RIP and j + 1 < ss.len() {
                 let t = ss[j + 1]
                 if t.kind == STORE and t.reg == ss[j].reg and t.base == s.base and t.disp == s.disp + 8 {
+                    let a2 = arg_reg(image, 2)
                     for m in j + 2..ss.len() {
-                        if ss[m].kind == MOV_IMM and ss[m].reg == RDX and ss[m].disp > s.disp + 8 {
+                        if ss[m].kind == MOV_IMM and ss[m].reg == a2 and ss[m].disp > s.disp + 8 {
                             return some(Setter { offset: s.disp, size: ss[m].disp })
                         }
                     }
@@ -335,7 +336,8 @@ fn callback_setter(ss: List<Step>) -> Setter? {
 /// The size a `memcpy(dst, src, size)` before step `k` copied, if the last
 /// call before `k` was one: Discord calls memcpy through an unrelocated GOT
 /// slot, which reads as target 0.
-fn copied_before(ss: List<Step>, k: usize) -> u64 {
+fn copied_before(image: Image, ss: List<Step>, k: usize) -> u64 {
+    let a2 = arg_reg(image, 2)
     var j = k
     var copy: usize? = none
     while j > 0 {
@@ -354,7 +356,7 @@ fn copied_before(ss: List<Step>, k: usize) -> u64 {
         if ss[j].kind == CALL {
             return 0
         }
-        if ss[j].kind == MOV_IMM and ss[j].reg == RDX {
+        if ss[j].kind == MOV_IMM and ss[j].reg == a2 {
             return ss[j].disp
         }
     }
@@ -500,13 +502,14 @@ fn moved_before(ss: List<Step>, k: usize, reg: u8, window: usize) -> bool {
 
 /// The displacement of the `lea disp(%rsp), reg` within the `window`
 /// steps before step `k`, or none.
-fn stack_lea_before(ss: List<Step>, k: usize, reg: u8, window: usize) -> u64? {
+fn stack_lea_before(image: Image, ss: List<Step>, k: usize, reg: u8, window: usize) -> u64? {
+    let sp = sp_reg(image)
     var j = k
     var seen: usize = 0
     while j > 0 and seen < window {
         j -= 1
         seen += 1
-        if ss[j].kind == LEA and ss[j].reg == reg and ss[j].base == RSP {
+        if ss[j].kind == LEA and ss[j].reg == reg and ss[j].base == sp {
             return some(ss[j].disp)
         }
         if ss[j].kind == CALL {
@@ -522,8 +525,9 @@ fn stack_lea_before(ss: List<Step>, k: usize, reg: u8, window: usize) -> u64? {
 fn interactivity(image: Image, div_new: u64) -> (u64, u64)? {
     let f = image.function(div_new) else return none
     let ss = steps_wide(image, f)
+    let a2 = arg_reg(image, 2)
     for k in 0..ss.len() {
-        if ss[k].kind != MOV_IMM or ss[k].reg != RDX or ss[k].disp < 0x100 or ss[k].disp >= 0x1000 {
+        if ss[k].kind != MOV_IMM or ss[k].reg != a2 or ss[k].disp < 0x100 or ss[k].disp >= 0x1000 {
             continue
         }
         var j = k
@@ -541,10 +545,13 @@ fn interactivity(image: Image, div_new: u64) -> (u64, u64)? {
 }
 
 /// GPUI's `img(&str)`: it calls a small wrapper of `Interactivity::new`,
-/// then turns the path (in rsi and rdx) into an ImageSource, then copies
+/// then turns the path into an ImageSource, then copies
 /// the Interactivity in with a memcpy of its size.
 fn find_img_new(image: Image, size: u64, inew: u64) -> List<u64> {
     var out: List<u64> = []
+    let p0 = sret_arg_reg(image, 0)
+    let p1 = sret_arg_reg(image, 1)
+    let a2 = arg_reg(image, 2)
     for w in callers_of(image, inew) {
         if w.end - w.start > 0x40 {
             continue
@@ -558,8 +565,8 @@ fn find_img_new(image: Image, size: u64, inew: u64) -> List<u64> {
             if cs.len() < 3 or ss[cs[0]].target != w.start {
                 continue
             }
-            let path = moved_before(ss, cs[1], RSI, 4) and moved_before(ss, cs[1], RDX, 4)
-            let copy = ss[cs[2]].target == 0 and ss[cs[1] + 1..cs[2]].any(|s| s.kind == MOV_IMM and s.reg == RDX and s.disp == size)
+            let path = moved_before(ss, cs[1], p0, 4) and moved_before(ss, cs[1], p1, 4)
+            let copy = ss[cs[2]].target == 0 and ss[cs[1] + 1..cs[2]].any(|s| s.kind == MOV_IMM and s.reg == a2 and s.disp == size)
             if path and copy {
                 out.push(f.start)
             }
@@ -573,9 +580,10 @@ fn find_img_new(image: Image, size: u64, inew: u64) -> List<u64> {
 /// a vtable whose size is at least the element's and whose alignment is 8.
 fn into_any(image: Image, addr: u64, size: u64) -> bool {
     let ss = body(image, addr, 0x400) else return false
+    let a2 = arg_reg(image, 2)
     var copied: u64 = 0
     for k in 0..ss.len() {
-        if ss[k].kind == MOV_IMM and ss[k].reg == RDX and ss[k].disp > size and ss[k].disp < size + 0x200 {
+        if ss[k].kind == MOV_IMM and ss[k].reg == a2 and ss[k].disp > size and ss[k].disp < size + 0x200 {
             if let n = next_call(ss, k) {
                 if ss[n].target == 0 {
                     copied = ss[k].disp
@@ -654,17 +662,19 @@ fn find_img_any(image: Image, img_new: u64, size: u64) -> u64 {
 /// `Div::id`: ButtonBase::new builds its box with `div()` and then gives
 /// it its id, passing the box it built.
 fn find_div_id(image: Image, button_fns: List<Range>, div_new: u64) -> u64 {
+    let out_reg = sret_reg(image)
+    let self_reg = sret_arg_reg(image, 0)
     for f in button_fns {
         let ss = steps_wide(image, f)
         for k in 0..ss.len() {
             if ss[k].kind != CALL or ss[k].target != div_new {
                 continue
             }
-            let built = stack_lea_before(ss, k, RDI, 4) else continue
+            let built = stack_lea_before(image, ss, k, out_reg, 4) else continue
             var j = k + 1
             while j < ss.len() {
                 if ss[j].kind == CALL and ss[j].target != 0 and ss[j].target != div_new {
-                    if stack_lea_before(ss, j, RSI, 4) == some(built) {
+                    if stack_lea_before(image, ss, j, self_reg, 4) == some(built) {
                         return ss[j].target
                     }
                 }
@@ -900,8 +910,9 @@ fn settings(image: Image) -> Values ! String {
     let button_k = next_call(us, id_k) else fail "Button::new not found"
     let mana_button = us[button_k].target
     var text_new: u64 = 0
+    let loc_text = sret_arg_reg(image, 2)
     for k in ucs {
-        let loc = lea_before(us, k, RCX, 6)
+        let loc = lea_before(us, k, loc_text, 6)
         if loc != 0 and is_location(image, loc) {
             text_new = us[k].target
             break
@@ -912,6 +923,7 @@ fn settings(image: Image) -> Values ! String {
     }
     var flex_col: u64 = 0
     var div_new: u64 = 0
+    let loc_div = sret_arg_reg(image, 0)
     for n in 0..ucs.len() {
         if n + 2 >= ucs.len() {
             break
@@ -925,7 +937,7 @@ fn settings(image: Image) -> Values ! String {
                 repeats += 1
             }
         }
-        let loc = lea_before(us, ucs[n], RSI, 6)
+        let loc = lea_before(us, ucs[n], loc_div, 6)
         if repeats >= 2 and a != b and b != c and a != c and loc != 0 and is_location(image, loc) {
             div_new = a
             flex_col = c
@@ -968,7 +980,7 @@ fn settings(image: Image) -> Values ! String {
             continue
         }
         let cs = body(image, us[k].target, 600) else continue
-        if let s = callback_setter(cs) {
+        if let s = callback_setter(image, cs) {
             button = some(s)
             click_k = k
             break
@@ -978,7 +990,7 @@ fn settings(image: Image) -> Values ! String {
     var action_row: u64 = 0
     var row_k: usize = 0
     for k in ucs {
-        if k > click_k and us[k].target != 0 and copied_before(us, k) == click.size {
+        if k > click_k and us[k].target != 0 and copied_before(image, us, k) == click.size {
             action_row = us[k].target
             row_k = k
             break
@@ -1038,7 +1050,7 @@ fn settings(image: Image) -> Values ! String {
     let switch_k = next_call(sy, sid_k) else fail "Switch::new not found"
     let switch_new = sy[switch_k].target
     let sw = body(image, switch_new, 1000) else fail "Switch::new body not found"
-    var checked_regs: List<u8> = [RCX]
+    var checked_regs: List<u8> = [sret_arg_reg(image, 2)]
     var switch_checked: u64 = 0
     for s in sw {
         if s.kind == MOV_REG and checked_regs.contains(s.base) and not checked_regs.contains(s.reg) {
@@ -1070,7 +1082,7 @@ fn settings(image: Image) -> Values ! String {
     let switch_label = after[0]
     let switch_desc = after[1]
     let change = body(image, after[2], 600) else fail "Switch on_change setter not found"
-    let on_change = callback_setter(change) else fail "Switch on_change layout not found"
+    let on_change = callback_setter(image, change) else fail "Switch on_change layout not found"
     let switch_div = after[3]
     let sd = body(image, switch_div, 1000) else fail "switch row not found"
     if calls_to(sd, div_new) == 0 {
@@ -1078,7 +1090,7 @@ fn settings(image: Image) -> Values ! String {
     }
     var switch_size_ok = false
     for k2 in calls(sd) {
-        if sd[k2].target == 0 and copied_before(sd, k2 + 1) == on_change.size {
+        if sd[k2].target == 0 and copied_before(image, sd, k2 + 1) == on_change.size {
             switch_size_ok = true
         }
     }
@@ -1089,7 +1101,7 @@ fn settings(image: Image) -> Values ! String {
     for t in [switch_label, switch_desc] {
         let ls = body(image, t, 600) else fail "switch label or description setter has an unknown shape"
         for k2 in calls(ls) {
-            let size = if ls[k2].target == 0 { copied_before(ls, k2 + 1) } else { 0 }
+            let size = if ls[k2].target == 0 { copied_before(image, ls, k2 + 1) } else { 0 }
             if size >= 0x100 and size < on_change.offset {
                 if switch_base != 0 and switch_base != size {
                     fail "switch setters move {hexs(switch_base)} and {hexs(size)} bytes"
@@ -1183,7 +1195,7 @@ fn settings(image: Image) -> Values ! String {
     // argument to move it, where the others pass the argument on.
     var bodies: List<u64> = []
     for f in functions_at_line(image, "discord-desktop-app-api/src/nav/settings/user/system.rs", 225, 5) {
-        var held: List<u8> = [RSI]
+        var held: List<u8> = [sret_arg_reg(image, 0)]
         var reads = false
         for s in steps_wide(image, f) {
             if s.kind == MOV_REG and held.contains(s.base) and not held.contains(s.reg) {
@@ -1278,7 +1290,7 @@ fn settings(image: Image) -> Values ! String {
     for (child_key, ss, size) in [("child_button", rs.copy(), click.size), ("child_switch", sd.copy(), on_change.size)] {
         var child: u64 = 0
         for k2 in calls(ss) {
-            if ss[k2].target != 0 and copied_before(ss, k2) == size {
+            if ss[k2].target != 0 and copied_before(image, ss, k2) == size {
                 child = ss[k2].target
                 break
             }

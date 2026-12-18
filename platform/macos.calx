@@ -178,6 +178,12 @@ pub fn phoenix_version(home: String) -> String ! Error {
     return (try installed_app(discord_root(home))).0
 }
 
+/// The main executable of the Phoenix version that starts next.
+pub fn phoenix_exe(home: String) -> String ! Error {
+    let (_, app) = try installed_app(discord_root(home))
+    return "{app}/{MAIN}"
+}
+
 /// The `phoenix-<version>` folder in `base` whose bundle's program is
 /// `path`, if it's one.
 fn version_dir(base: String, path: String) -> String? {
