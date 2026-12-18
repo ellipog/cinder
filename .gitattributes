@@ -1,0 +1,5 @@
+* text=auto eol=lf
+native/assets/* -text
+window/*.ttf -text
+window/*.alpha -text
+brand/*.ttf -text
