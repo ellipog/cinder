@@ -156,10 +156,10 @@ fn install() ! String {
     }
 }
 
-/// Waits up to `ms` for the plugin's init to subscribe.
+/// Waits up to `ms` for the plugin's init to subscribe and provide its capabilities.
 fn subscribed(ms: u64) -> bool {
     for _ in 0..ms / 10 {
-        if bus.wants("test.text") {
+        if bus.wants("test.text") and bus.provided().any(|p| p.0 == "host_demo.start") {
             return true
         }
         sleep_ms(10)

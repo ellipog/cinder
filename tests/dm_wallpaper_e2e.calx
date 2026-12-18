@@ -1,0 +1,1150 @@
+module tests.dm_wallpaper_e2e
+
+// DM Wallpapers end to end: plugins/dm_wallpaper, built to
+// build/dm_wallpaper.wasm, runs in the plugin host as it does inside
+// Discord, beside the network area's real state cache. Gateway dispatches
+// go through the plugins' filters and then into the cache, as the receive
+// hook sends them, and HTTP answers go through `http.response`, so nothing
+// reaches Discord. `discord.request`, `files.open`, `files.upload`,
+// `media.fetch`, `ui.update` and `ui.toast` are fakes
+// that keep what they're asked in files in the config folder. Run it with
+// `make test-dm_wallpaper`, which gives it an empty CINDER_CONFIG folder and
+// CINDER_WASMTIME.
+
+import std.bytes as bin
+import std.env.{variable}
+import std.fs
+import std.image.{Color, Image, Kind as PixelKind}
+import std.json.{Json, parse}
+import std.thread
+import native.bus
+import native.bus.{Call, Reply}
+import native.config.{config_dir}
+import native.host
+import native.media.{thumbnail}
+import native.net
+import native.net_state
+import native.net_state.{FEED_GATEWAY, Feed}
+import native.ui_tree.{Kind, Node, kind_name, read_contribution, read_value}
+
+@link("cinder_net")
+extern "C" {
+    fn cinder_net_reset()
+}
+
+const PLUGIN: str = "dm_wallpaper"
+const CREATE: str = "gateway.receive.MESSAGE_CREATE"
+const DELETE: str = "gateway.receive.MESSAGE_DELETE"
+const RESPONSE: str = "http.response"
+const BACKGROUND: str = "ui.chat_background"
+const PANEL: str = "ui.chat_panel"
+const BODY: str = "ui.message_body"
+const COMPOSER: str = "ui.composer_button"
+
+const API: str = "https://discord.com/api/v9"
+const CDN: str = "https://cdn.discordapp.com/attachments"
+const ME: str = "10"
+const FRIEND: str = "20"
+const THIRD: str = "30"
+/// The DM with 20, the group DM with 20 and 30, and a server's channel.
+const DM: str = "500"
+const GROUP: str = "600"
+const SERVER: str = "100"
+
+const SET_TEXT: str = "-# changed the chat wallpaper with [DM Wallpapers](https://cinder.moe/p/dm_wallpaper)"
+const STATUS_TEXT: str = "-# changed the chat wallpaper"
+const OLD_SET_TEXT: str = "-# set a chat wallpaper"
+const CLEAR_TEXT: str = "-# removed the chat wallpaper"
+/// The look a wallpaper has when nobody changed it.
+const PLAIN: str = "50-50-100-40"
+
+const READY: str = #"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"10","username":"me"},"users":[{"id":"20","username":"friend"},{"id":"30","username":"third"}],"guilds":[{"id":"1","properties":{"name":"Home"},"channels":[{"id":"100","name":"general","type":0}],"threads":[],"roles":[]}],"merged_members":[],"private_channels":[{"id":"500","type":1,"recipient_ids":["20"]},{"id":"600","type":3,"recipient_ids":["20","30"]}],"relationships":[]}}"#
+
+fn text_of(j: Json, key: String) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? ""
+}
+
+fn json_of(source: String) -> Json {
+    return match parse(source) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn sleep_ms(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+fn options() -> host.Options {
+    return host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{config_dir()}/logs", persist: false, only: [PLUGIN], dev: false }
+}
+
+fn install() ! String {
+    let plugins = "{config_dir()}/plugins"
+    if let err(e) = fs.make_dir_all(plugins.copy()) {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("plugins/dm_wallpaper/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+        fail "{e}"
+    }
+    if let err(e) = fs.copy("build/dm_wallpaper.wasm", "{plugins}/{PLUGIN}.wasm") {
+        fail "build/dm_wallpaper.wasm: {e}"
+    }
+    if let err(e) = fs.make_dir_all("{config_dir()}/cdn") {
+        fail "{e}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files the fakes keep: what they were asked, a line each, and the answers
+// the test lines up for them.
+
+fn at(name: str) -> String {
+    return "{config_dir()}/{name}"
+}
+
+fn lines_of(name: str) -> List<String> {
+    return match fs.read_text(at(name)) {
+        ok(some(t)) => t.lines().map(|l| l.copy()),
+        _ => [],
+    }
+}
+
+fn add_line(name: str, line: String) {
+    if let err(e) = fs.append_text(at(name), "{line}\n") {
+        println("{name}: {e}")
+    }
+}
+
+/// Lines up `answer` in `name` for the first ask with `key`.
+fn line_up(name: str, key: String, answer: String) {
+    add_line(name, "{key}\t{answer}")
+}
+
+/// The first answer lined up in `name` for `key`, taken out.
+fn take_answer(name: str, key: String) -> String? {
+    var rest = List<String>()
+    var found: String? = none
+    let head = "{key}\t"
+    for l in lines_of(name) {
+        if found == none and l.starts_with(head.copy()) {
+            found = some(l[head.len()..].copy())
+        } else {
+            rest.push(l.copy())
+        }
+    }
+    if found != none {
+        let text = if rest.is_empty() { String() } else { "{rest.join("\n")}\n" }
+        if let err(e) = fs.write_text(at(name), text) {
+            println("{name}: {e}")
+        }
+    }
+    return found
+}
+
+/// Waits up to 5 s for `name` to have `n` lines.
+fn lines_are(name: str, n: usize) -> bool {
+    for _ in 0..500 {
+        if lines_of(name).len() >= n {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("{name}: {lines_of(name).len()} lines, wanted {n}")
+    return false
+}
+
+fn last(name: str) -> String {
+    let all = lines_of(name)
+    return if all.is_empty() { String() } else { all[all.len() - 1].copy() }
+}
+
+// ---------------------------------------------------------------------------
+// The fakes.
+
+/// `discord.request`: answered from `answers` by method and path, else a
+/// 404.
+fn fake_api(c: Call) -> Reply {
+    add_line("asked", c.json.copy())
+    let j = json_of(c.json.copy())
+    let answer = take_answer("answers", "{text_of(j, "method")} {text_of(j, "path")}") else return Reply.Done(#"{"status":404,"headers":{},"json":{"message":"Unknown Message","code":10008}}"#)
+    return Reply.Done(answer)
+}
+
+/// `files.open`: the next of `picks`, as if the user picked that file, or
+/// nothing picked.
+fn fake_open(c: Call) -> Reply {
+    add_line("opened", c.json.copy())
+    let next = take_answer("picks", String("open")) else return Reply.Done(#"{"paths":[]}"#)
+    if next.starts_with("fail:") {
+        return Reply.Failed(next[5..].copy())
+    }
+    return Reply.Done(next)
+}
+
+fn fake_upload(c: Call) -> Reply {
+    add_line("uploaded", c.json.copy())
+    let next = take_answer("uploads", String("upload")) else return Reply.Failed("upload failed: Discord answered 500 to the upload request")
+    if next.starts_with("fail:") {
+        return Reply.Failed(next[5..].copy())
+    }
+    return Reply.Done(next)
+}
+
+/// A CDN URL as a file name in the config folder's `cdn`.
+fn cdn_name(url: String) -> String {
+    var out = List<u8>()
+    for b in url.to_bytes() {
+        out.push(if (b >= 0x61 and b <= 0x7a) or (b >= 0x30 and b <= 0x39) { b } else { 0x5fu8 })
+    }
+    return String.from_utf8(out) ?? String()
+}
+
+/// `media.fetch`: the file the test put for the URL, written where the
+/// plugin asked as the real one does for a 200, or a 404. A file holding
+/// `status:N` answers N.
+fn fake_fetch(c: Call) -> Reply {
+    add_line("fetched", c.json.copy())
+    let j = json_of(c.json.copy())
+    let bytes = match fs.read("{config_dir()}/cdn/{cdn_name(text_of(j, "url"))}") {
+        ok(b) => b,
+        err(_) => return Reply.Done(#"{"status":404,"content_type":"text/plain","size":0}"#),
+    }
+    let said = String.from_utf8(bytes.copy()) ?? String()
+    if said.starts_with("status:") {
+        return Reply.Done(#"{"status":#{said[7..]},"content_type":"text/plain","size":0}"#)
+    }
+    let target = "{config_dir()}/data/{PLUGIN}/files/{text_of(j, "file")}"
+    if let slash = target.find_last("/") {
+        if let err(e) = fs.make_dir_all(target[..slash].copy()) {
+            return Reply.Failed("can't make the file's folder: {e}")
+        }
+    }
+    if let err(e) = fs.write(target, bytes.copy()) {
+        return Reply.Failed("can't write the file: {e}")
+    }
+    return Reply.Done(#"{"status":200,"content_type":"image/png","size":#{bytes.len()}}"#)
+}
+
+/// `ui.update`: the tree read as Cinder reads it, kept as
+/// `point instance tree`.
+fn fake_update(c: Call) -> Reply {
+    let j = json_of(c.json.copy())
+    let point = text_of(j, "point")
+    let instance = text_of(j, "instance")
+    let tree = j.get("tree") ?? Json.Null
+    if tree != Json.Null {
+        if let err(e) = read_value(point.copy(), tree.copy()) {
+            add_line("updates", "bad {instance}: {e}")
+            return Reply.Failed(e)
+        }
+    }
+    add_line("updates", "{point} {instance} {tree}")
+    return Reply.Done(#"{}"#)
+}
+
+fn fake_toast(c: Call) -> Reply {
+    let j = json_of(c.json.copy())
+    add_line("toasts", "{text_of(j, "kind")} {text_of(j, "text")}")
+    return Reply.Done(#"{}"#)
+}
+
+// ---------------------------------------------------------------------------
+// What the plugin keeps and draws.
+
+fn stored(key: String) -> String {
+    let j = match fs.read_text("{config_dir()}/data/{PLUGIN}/storage.json") {
+        ok(some(t)) => json_of(t),
+        _ => Json.Null,
+    }
+    return text_of(j, key)
+}
+
+/// Waits up to 5 s for the plugin to keep `want` as `key`.
+fn stored_is(key: String, want: String) -> bool {
+    for _ in 0..500 {
+        if stored(key.copy()) == want {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("{key}: \"{stored(key)}\", wanted \"{want}\"")
+    return false
+}
+
+/// Waits up to 5 s for `channel`'s editor to be open.
+fn editing(channel: str) -> bool {
+    for _ in 0..500 {
+        if not stored("edit:{channel}").is_empty() {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("no editor in {channel}")
+    return false
+}
+
+/// `key` of the JSON the plugin keeps as `at`.
+fn stored_field(name: String, key: str) -> String {
+    return text_of(json_of(stored(name)), String(key))
+}
+
+/// The picture drawn in `channel`, as the plugin keeps it.
+fn shown(channel: str) -> String {
+    return stored_field("wall:{channel}", "shown")
+}
+
+/// Waits up to 5 s for `channel` to show a file whose name ends with
+/// `ending`, or nothing for "".
+fn shows(channel: str, ending: str) -> bool {
+    for _ in 0..500 {
+        let now = shown(channel)
+        if (ending.is_empty() and now.is_empty()) or (not ending.is_empty() and now.ends_with(ending)) {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("{channel} shows \"{shown(channel)}\", wanted \"{ending}\"")
+    return false
+}
+
+/// Waits up to 5 s for `channel` to show `file`.
+fn shows_file(channel: str, file: String) -> bool {
+    for _ in 0..500 {
+        if shown(channel) == file {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("{channel} shows \"{shown(channel)}\", wanted \"{file}\"")
+    return false
+}
+
+fn plugin_file(path: String) -> String {
+    return "{config_dir()}/data/{PLUGIN}/files/{path}"
+}
+
+fn has_file(path: String) -> bool {
+    return fs.exists(plugin_file(path))
+}
+
+/// Waits up to 5 s for the plugin to delete `path`.
+fn no_file(path: String) -> bool {
+    for _ in 0..500 {
+        if not has_file(path.copy()) {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("{path} is still there")
+    return false
+}
+
+/// History can update several message bodies after the background.
+fn updated(want: String) -> bool {
+    var latest = String()
+    for _ in 0..500 {
+        for line in lines_of("updates") {
+            if line.starts_with("ui.chat_background 500 ") {
+                latest = line.copy()
+            }
+        }
+        if latest == want {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("last background: {latest}, wanted {want}")
+    return false
+}
+
+fn context(channel: str) -> String {
+    return #"{"instance":"#{channel}","channel_id":"#{channel}"}"#
+}
+
+fn body_context(id: str, channel: str) -> String {
+    return #"{"instance":"#{id}","message_id":"#{id}","channel_id":"#{channel}"}"#
+}
+
+/// A node and its children in a line: an image's source, a text's words,
+/// a row or column's parts in brackets, and any other kind's name.
+fn shape(n: Node) -> String {
+    if n.kind == Kind.Image {
+        return "image {n.src}"
+    }
+    if n.kind == Kind.Text {
+        return n.text.copy()
+    }
+    if n.kind == Kind.Row or n.kind == Kind.Column {
+        return "({n.children.map(|c| shape(c)).join(" ")})"
+    }
+    return String(kind_name(n.kind))
+}
+
+/// The words in `n` and its children: texts, and the labels of buttons and
+/// sliders.
+fn words(n: Node) -> List<String> {
+    var out = List<String>()
+    if n.kind == Kind.Text {
+        out.push(n.text.copy())
+    } else if n.kind == Kind.Button or n.kind == Kind.Slider {
+        out.push(n.label.copy())
+    } else if n.kind == Kind.Segmented {
+        for choice in n.options {
+            out.push(choice.label.copy())
+        }
+    }
+    for c in n.children {
+        out.extend(words(c))
+    }
+    return out
+}
+
+/// The one contribution at `point`, read as Cinder reads it.
+fn contributed(point: str, ctx: String) -> List<Node> ! String {
+    let got = bus.contributions(point, ctx)
+    if got.is_empty() {
+        return List<Node>()
+    }
+    return try read_contribution(point, got[0].tree.copy())
+}
+
+/// What the plugin draws behind `channel`'s messages, or "" for nothing.
+fn background(channel: str) -> String {
+    return match contributed(BACKGROUND, context(channel)) {
+        ok(nodes) => nodes.map(|n| shape(n)).join(", "),
+        err(e) => "bad: {e}",
+    }
+}
+
+/// Waits up to 5 s for `channel`'s background to be `want`.
+fn background_is(channel: str, want: String) -> bool {
+    for _ in 0..500 {
+        if background(channel) == want {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("{channel} draws \"{background(channel)}\", wanted \"{want}\"")
+    return false
+}
+
+/// The tree behind `channel`'s messages as the plugin gives it.
+fn background_tree(channel: str) -> String {
+    let got = bus.contributions(BACKGROUND, context(channel))
+    return if got.is_empty() { String() } else { got[0].tree.copy() }
+}
+
+/// The words of `channel`'s editor, joined with ",", or "-" for none.
+fn panel(channel: str) -> String {
+    let nodes = match contributed(PANEL, context(channel)) {
+        ok(n) => n,
+        err(e) => return "bad: {e}",
+    }
+    if nodes.is_empty() {
+        return String("-")
+    }
+    var out = List<String>()
+    for n in nodes {
+        out.extend(words(n))
+    }
+    return out.join(",")
+}
+
+/// What message `id` in `channel` is drawn as, or "-" when it's left to
+/// Discord.
+fn body(id: str, channel: str) -> String {
+    return match contributed(BODY, body_context(id, channel)) {
+        ok(nodes) => if nodes.is_empty() { String("-") } else { nodes.map(|n| shape(n)).join(", ") },
+        err(e) => "bad: {e}",
+    }
+}
+
+/// Waits up to 5 s for message `id`'s body to be `want`.
+fn body_is(id: str, channel: str, want: String) -> bool {
+    for _ in 0..500 {
+        if body(id, channel) == want {
+            return true
+        }
+        sleep_ms(10)
+    }
+    println("{id} is drawn as \"{body(id, channel)}\", wanted \"{want}\"")
+    return false
+}
+
+/// The labels of the one contribution at `point`, joined with ",", or "-"
+/// for none.
+fn labels(point: str, ctx: String) -> String {
+    let nodes = match contributed(point, ctx) {
+        ok(n) => n,
+        err(e) => return "bad: {e}",
+    }
+    if nodes.is_empty() {
+        return String("-")
+    }
+    return nodes.map(|n| n.label.copy()).join(",")
+}
+
+fn click(point: str, ctx: String, key: str) -> String {
+    return #"{"point":"#{point}","instance":"x","context":#{ctx},"key":"#{key}","event":"click","value":null}"#
+}
+
+fn change(point: str, ctx: String, key: str, value: str) -> String {
+    return #"{"point":"#{point}","instance":"x","context":#{ctx},"key":"#{key}","event":"change","value":#{value}}"#
+}
+
+/// Clicks `handler` in `channel`'s editor.
+fn edit(handler: String, channel: str) {
+    _ = bus.ui_event(PLUGIN, handler.copy(), click(PANEL, context(channel), "x"))
+}
+
+/// Moves the editor's step `handler` in `channel` to `value`.
+fn step(handler: str, channel: str, value: str) {
+    _ = bus.ui_event(PLUGIN, String(handler), change(PANEL, context(channel), "x", value))
+}
+
+/// Picks `handler` from the wallpaper panel in `channel`.
+fn choose(handler: str, channel: str) {
+    edit(String(handler), channel)
+}
+
+fn set(key: str, value: str) ! String {
+    _ = try bus.call("settings.set", #"{"plugin":"dm_wallpaper","key":"#{key}","value":#{value}}"#)
+}
+
+// ---------------------------------------------------------------------------
+// Messages and pictures.
+
+fn dispatch(t: str, d: String) -> String {
+    return #"{"t":"#{t}","s":5,"op":0,"d":#{d}}"#
+}
+
+fn message(id: String, channel: str, author: str, content: str) -> String {
+    return #"{"id":"#{id}","channel_id":"#{channel}","author":{"id":"#{author}","username":"u#{author}"},"content":"#{content}","type":0,"flags":0,"attachments":[],"embeds":[],"timestamp":"2026-12-17T10:00:00+00:00"}"#
+}
+
+/// A marker's file name for look `look`, or without one for "".
+fn wall_name(look: str, ext: str) -> String {
+    return if look.is_empty() { "cinder-wallpaper.{ext}" } else { "cinder-wallpaper.{look}.{ext}" }
+}
+
+/// Where marker `id`'s picture is, with `ex` for how Discord signs it.
+fn link(id: str, channel: str, look: str, ext: str, ex: str) -> String {
+    return "{CDN}/{channel}/8{id}/SPOILER_{wall_name(look, ext)}?ex={ex}&is=1&hm=2"
+}
+
+fn marker_with(id: str, channel: str, author: str, content: str, look: str, ext: str, ex: str) -> String {
+    return #"{"id":"#{id}","channel_id":"#{channel}","author":{"id":"#{author}","username":"u#{author}"},"content":"#{content}","type":0,"flags":4100,"attachments":[{"id":"8#{id}","filename":"SPOILER_#{wall_name(look, ext)}","size":100,"url":"#{link(id, channel, look, ext, ex)}"}],"embeds":[],"timestamp":"2026-12-17T10:00:00+00:00"}"#
+}
+
+fn set_marker(id: str, channel: str, author: str, look: str, ext: str, ex: str) -> String {
+    return marker_with(id, channel, author, SET_TEXT, look, ext, ex)
+}
+
+/// A set marker as the plugin sent them before.
+fn old_marker(id: str, channel: str, author: str, ext: str, ex: str) -> String {
+    return marker_with(id, channel, author, OLD_SET_TEXT, "", ext, ex)
+}
+
+fn clear_marker(id: str, channel: str, author: str) -> String {
+    return message(String(id), channel, author, CLEAR_TEXT)
+}
+
+/// Whether message `m` is a status line: a set marker's text without its
+/// link or picture.
+fn status_line(m: Json) -> bool {
+    return text_of(m, "content") == STATUS_TEXT and "{m.get("attachments") ?? Json.Null}" == "[]" and "{m.get("embeds") ?? Json.Null}" == "[]"
+}
+
+/// Whether gateway dispatch `read`, as Discord reads it, is a status line.
+fn status_dispatch(read: String) -> bool {
+    return status_line(json_of(read).get("d") ?? Json.Null)
+}
+
+/// Puts `bytes` on the fake CDN at `url`.
+fn put_cdn(url: String, bytes: List<u8>) ! String {
+    if let err(e) = fs.write("{config_dir()}/cdn/{cdn_name(url)}", bytes) {
+        fail "{e}"
+    }
+}
+
+fn be(v: u64, n: u64) -> List<u8> {
+    var out = List<u8>()
+    for i in 0u64..n {
+        out.push(u8.wrap(v >> ((n - 1 - i) * 8)))
+    }
+    return out
+}
+
+fn le(v: u64, n: u64) -> List<u8> {
+    var out = List<u8>()
+    for i in 0u64..n {
+        out.push(u8.wrap(v >> (i * 8)))
+    }
+    return out
+}
+
+fn png(w: u64, h: u64) -> List<u8> {
+    var b: List<u8> = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13].to_list()
+    b.extend(String("IHDR").to_bytes())
+    b.extend(be(w, 4))
+    b.extend(be(h, 4))
+    b.extend([8u8, 6, 0, 0, 0, 0, 0, 0, 0])
+    return b
+}
+
+fn gif(w: u64, h: u64, frames: u64) -> List<u8> {
+    var b = String("GIF89a").to_bytes()
+    b.extend(le(w, 2))
+    b.extend(le(h, 2))
+    b.extend([0x80u8, 0, 0, 0, 0, 0, 255, 255, 255])
+    for _ in 0u64..frames {
+        b.extend([0x21u8, 0xf9, 4, 0, 10, 0, 0, 0])
+        b.push(0x2c)
+        b.extend(le(0, 4))
+        b.extend(le(w, 2))
+        b.extend(le(h, 2))
+        b.extend([0u8, 2, 2, 0x4c, 0x01, 0])
+    }
+    b.push(0x3b)
+    return b
+}
+
+/// What `files.open` gives for picking `name` holding `bytes`.
+fn picked(name: str, bytes: List<u8>) -> String {
+    return #"{"paths":["/home/u/#{name}"],"files":[{"path":"/home/u/#{name}","name":"#{name}","size":#{bytes.len()},"data":"#{bin.base64(bytes)}"}]}"#
+}
+
+// ---------------------------------------------------------------------------
+// The gateway and HTTP, as the hooks send them.
+
+/// Runs gateway dispatch `source` through the plugins as the receive hook
+/// does, then gives the cache what Discord reads. Gives that.
+fn send(source: String) -> String {
+    let t = text_of(json_of(source.copy()), "t")
+    let point = "gateway.receive.{t}"
+    var value = source.copy()
+    var dropped = false
+    if bus.wants(point.copy()) {
+        match bus.filter(point, source.copy()) {
+            some(v) => value = v,
+            none => dropped = true,
+        }
+    }
+    let read = if dropped or value != source { net.received(source.copy(), value, dropped) ?? source.copy() } else { value }
+    net_state.update(Feed { kind: FEED_GATEWAY, text: read.copy(), url: String() })
+    return read
+}
+
+/// Runs an answer through `http.response`. Gives the body Discord reads.
+fn respond(method: str, url: String, status: i64, page: String) -> String {
+    var o = LinkedMap<String, Json>()
+    o.insert("url", Json.Str(url.copy()))
+    o.insert("method", Json.Str(String(method)))
+    o.insert("status", Json.Int(status))
+    o.insert("body", Json.Str(page.copy()))
+    let answer = bus.filter(RESPONSE, "{Json.Object(o)}") ?? String()
+    return text_of(json_of(answer), "body")
+}
+
+fn messages_in(page: String) -> List<Json> {
+    if let Json.Array(list) = json_of(page) {
+        return list
+    }
+    return List<Json>()
+}
+
+/// How many asks of `discord.request` named `part` in their path.
+fn asked_for(part: str) -> usize {
+    var n: usize = 0
+    for l in lines_of("asked") {
+        if text_of(json_of(l.copy()), "path").contains(part) {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// Waits up to `ms` for `point` to be wanted.
+fn wanted(point: str, ms: u64) -> bool {
+    for _ in 0..ms / 10 {
+        if bus.wants(String(point)) {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+
+@test
+fn shares_wallpapers() ! String {
+    if variable("CINDER_CONFIG") == none {
+        fail "run it with make test-dm_wallpaper, which sets CINDER_CONFIG"
+    }
+    try install()
+    // What the network area and Cinder's UI offer inside Discord, with
+    // fakes for what would reach Discord, the CDN, the file picker and the
+    // window.
+    unsafe { cinder_net_reset() }
+    for p in net.points() {
+        assert(bus.offer(p.0, p.1))
+    }
+    assert(bus.offer("ui.*", "ui.mount"))
+    assert(bus.provide("state.get", "state.read", net_state.state_get))
+    assert(bus.provide("state.list", "state.read", net_state.state_list))
+    assert(bus.provide("discord.request", "discord.request", fake_api))
+    assert(bus.provide("files.open", "files.open", fake_open))
+    assert(bus.provide("files.upload", "files.upload", fake_upload))
+    assert(bus.provide("media.fetch", "media.fetch", fake_fetch))
+    assert(bus.provide("media.thumbnail", "media.fetch", thumbnail))
+    assert(bus.provide("ui.update", "ui.mount", fake_update))
+    assert(bus.provide("ui.toast", "ui.toast", fake_toast))
+
+    var h = host.start(options())
+    if h.started != [String(PLUGIN)] {
+        fail "not started: {h.problems}"
+    }
+    assert(wanted(CREATE, 10000) and wanted(DELETE, 100) and wanted(RESPONSE, 100))
+    assert(wanted(BACKGROUND, 100) and wanted(PANEL, 100) and wanted(BODY, 100) and wanted(COMPOSER, 100))
+    assert(not bus.wants(String("http.request")))
+    for _ in 0..500 {
+        if net_state.cache_wanted() {
+            break
+        }
+        sleep_ms(10)
+    }
+    assert(net_state.cache_wanted())
+
+    // READY: who you are.
+    assert(send(String(READY)) == READY)
+    assert(stored_is(String("me"), String(ME)))
+
+    // The button is in DMs and group DMs only, and nothing is under the
+    // messages until the editor opens.
+    assert(labels(COMPOSER, context(DM)) == "Chat wallpaper" and labels(COMPOSER, context(GROUP)) == "Chat wallpaper")
+    assert(labels(COMPOSER, context(SERVER)) == "-")
+    assert(panel(DM) == "-")
+    _ = bus.ui_event(PLUGIN, "menu", click(COMPOSER, context(DM), "0"))
+    assert(panel(DM) == "Chat wallpaper,Add image")
+    let picker = try contributed(PANEL, context(DM))
+    assert(picker[0].role == "flyout" and picker[0].on_close == "dismiss")
+    assert(picker[0].width.v == 556.0 and picker[0].children[1].children[0].width.v == 530.0)
+    _ = bus.ui_event(PLUGIN, "menu", click(COMPOSER, context(DM), "0"))
+    assert(panel(DM) == "-")
+
+    // Set while Discord was closed: the DM shows nothing at first and is
+    // searched once. Discord is still indexing it, so it's asked again.
+    try put_cdn(link("1000", DM, PLAIN, "png", "a"), png(1920, 1080))
+    line_up("answers", String("GET /channels/500/messages/search"), String(#"{"status":202,"headers":{},"json":{"message":"Index not yet available. Try again later","code":110000,"documents_indexed":0,"retry_after":1}}"#))
+    line_up("answers", String("GET /channels/500/messages/search"), #"{"status":200,"headers":{},"json":{"total_results":2,"messages":[[#{set_marker("1000", DM, FRIEND, PLAIN, "png", "a")}],[#{clear_marker("900", DM, FRIEND)}]]}}"#)
+    assert(background(DM) == "")
+    assert(shows(DM, "walls/81000.png"))
+    assert(has_file(String("walls/81000.png")))
+    assert(background_is(DM, String("image files:walls/81000.png")))
+    assert(updated(String(#"ui.chat_background 500 [{"type":"image","src":"files:walls/81000.png","fit":"cover","aspect":1.7777777777777777,"opacity":0.4}]"#)))
+    assert("{json_of(lines_of("asked")[0].copy()).get("query") ?? Json.Null}" == #"{"content":"chat wallpaper","sort_by":"timestamp","sort_order":"desc"}"#)
+    assert(asked_for("/messages/search") == 2)
+    _ = background(DM)
+    assert(asked_for("/messages/search") == 2 and lines_of("fetched").len() == 1)
+    // Both markers found are status lines, the newest with its picture.
+    assert(body_is("1000", DM, "(image files:icons/set.png u20 changed the chat wallpaper. image files:walls/81000.png)"))
+    assert(body("900", DM) == "(image files:icons/unset.png u20 removed the chat wallpaper.)")
+    for id in ["900", "1000"] {
+        let row = try contributed(BODY, body_context(id, DM))
+        let icon = row[0].children[0].copy()
+        assert(icon.margin.left + icon.width.v / 2.0 == -27.0)
+        assert(icon.margin.left + icon.width.v + icon.margin.right + row[0].gap == 0.0)
+    }
+    assert(body("901", DM) == "-")
+
+    // Received pictures are not personal recents. Picking a GIF starts a private edit.
+    _ = bus.ui_event(PLUGIN, "menu", click(COMPOSER, context(DM), "0"))
+    assert(panel(DM) == "Chat wallpaper,Add image,Adjust,Remove")
+    let cat = gif(320, 240, 3)
+    line_up("picks", String("open"), picked("cat.gif", cat.copy()))
+    choose("set", DM)
+    assert(editing(DM))
+    let mine = stored_field("edit:500", "file")
+    assert(mine.starts_with("walls/") and mine.ends_with(".gif") and stored_field("edit:500", "look") == PLAIN)
+    let opened = json_of(lines_of("opened")[0].copy())
+    assert((opened.get("read") ?? Json.Null).as_bool() == some(true) and (opened.get("max_bytes") ?? Json.Null).as_i64() == some(10485760))
+    assert(match fs.read(plugin_file(mine.copy())) {
+        ok(b) => b == cat,
+        err(_) => false,
+    })
+    assert(panel(DM) == "Adjust wallpaper,Chat,3:4,4:3,16:9,21:9,Zoom,Opacity,Edge fill,Solid,Gradient,Theme,Message style,No style,Reset,Cancel,Save to chat")
+    assert(lines_of("updates").any(|l| l.starts_with("ui.chat_panel 500 \{")))
+    assert(background_is(DM, "image files:{mine}"))
+    assert(lines_of("uploaded").is_empty() and shown(DM) == "walls/81000.png")
+
+    // The steps: zoom, focus and opacity, drawn as they move.
+    step("ratio", DM, #""3""#)
+    let editor = try contributed(PANEL, context(DM))
+    let editor_row = editor[0].children[1].copy()
+    let pictures = editor_row.children[0].copy()
+    let controls = editor_row.children[1].copy()
+    assert(pictures.width.v + editor_row.gap + controls.width.v == 530.0)
+    assert(pictures.children[1].value == "3" and controls.children[0].suffix == "%")
+    assert(pictures.children[0].width == pictures.width and controls.children[0].width == controls.width)
+    let moving = change(PANEL, #"{"channel_id":"500","dragging":true}"#, "x", "135")
+    _ = bus.ui_event(PLUGIN, "edit.scale", moving)
+    assert(lines_of("updates").any(|l| l.starts_with("ui.chat_background 500 ") and l.contains(#""zoom":1.35"#)))
+    assert(stored_field("edit:500", "look") == PLAIN)
+    step("edit.scale", DM, "45")
+    step("solid", DM, #""1""#)
+    assert(background_tree(DM).contains("#ffffff"))
+    step("solid", DM, #""0""#)
+    step("edge", DM, #""4""#)
+    assert(not background_tree(DM).contains("background"))
+    step("edge", DM, #""2""#)
+    step("start", DM, #""4""#)
+    assert(background_tree(DM).contains("#35758e") and background_tree(DM).contains("#cd5776"))
+    step("start", DM, #""3""#)
+    edit("styles", DM)
+    for (i, mode) in ["grouped", "separate", "sides", "rows", "fade", "glass"].enumerate() {
+        step("style", DM, [#""1""#, #""2""#, #""3""#, #""4""#, #""5""#, #""6""#][i])
+        let wall = try contributed(BACKGROUND, context(DM))
+        let selected = wall[0].message_style else fail "no message style"
+        assert(selected.mode == mode and wall[0].zoom == 0.45)
+    }
+    step("tint", DM, "true")
+    step("edit.strength", DM, "85")
+    assert(stored_field("edit:500", "look") == "50-50-45-40-2-6-85-1")
+    step("names", DM, #""out""#)
+    assert(background_tree(DM).contains(#""names_inside":false"#) and lines_of("uploaded").is_empty())
+    edit("plain", DM)
+    edit("adjust", DM)
+    step("edge", DM, #""0""#)
+    assert(not background_tree(DM).contains("message_style"))
+    step("edit.scale", DM, "150")
+    step("edit.pan", DM, #"{"x":20,"y":50}"#)
+    step("edit.opacity", DM, "70")
+    // Out of range, and not a number: kept within, and nothing.
+    step("edit.y", DM, "140")
+    step("edit.y", DM, "50")
+    step("edit.zoom", DM, #""big""#)
+    assert(stored_field("edit:500", "look") == "20-50-150-70")
+    // Outside clicks hide the editor and its live preview, but keep the draft.
+    edit("dismiss", DM)
+    assert(panel(DM) == "-" and background_is(DM, "image files:walls/81000.png"))
+    assert(lines_of("uploaded").is_empty() and has_file(mine.copy()))
+    _ = bus.ui_event(PLUGIN, "menu", click(COMPOSER, context(DM), "0"))
+    assert(panel(DM).contains("Adjust wallpaper"))
+    assert(background_tree(DM) == #"[{"type":"image","src":"files:#{mine}","fit":"cover","aspect":1.3333333333333333,"focus":[0.2,0.5],"zoom":1.5,"opacity":0.7}]"#)
+
+    // Save: the picture goes to the DM, named for its look, and the editor
+    // closes.
+    line_up("uploads", String("upload"), #"{"message_id":"1100","channel_id":"500","attachments":[{"id":"81100","url":"#{link("1100", DM, "20-50-150-70", "gif", "b")}","filename":"SPOILER_cinder-wallpaper.20-50-150-70.gif"}]}"#)
+    edit("edit.save", DM)
+    assert(shows_file(DM, mine.copy()) and stored_is(String("edit:500"), String()))
+    let up = json_of(lines_of("uploaded")[0].copy())
+    assert(text_of(up, "channel_id") == DM and text_of(up, "content") == SET_TEXT and (up.get("flags") ?? Json.Null).as_i64() == some(4100))
+    let sent = (up.get("files") ?? Json.Null).at(0) ?? Json.Null
+    assert(text_of(sent, "filename") == "cinder-wallpaper.20-50-150-70.gif" and text_of(sent, "content_type") == "image/gif" and (sent.get("spoiler") ?? Json.Null).as_bool() == some(true))
+    assert(text_of(sent, "data") == bin.base64(cat.copy()))
+    assert(stored_field("wall:500", "marker") == "1100" and stored_field("wall:500", "shown_look") == "20-50-150-70")
+    assert(no_file("walls/81000.png"))
+    assert(panel(DM) == "-" and lines_of("updates").any(|l| l == "ui.chat_panel 500 null"))
+    assert(background_tree(DM).contains(#""zoom":1.5"#))
+    // The HTTP answer alone must update an already mounted body.
+    assert(body_is("1100", DM, "(image files:icons/set.png me changed the chat wallpaper. image files:{mine})"))
+    assert(lines_of("updates").any(|l| l.starts_with("ui.message_body 1100 ") and l.contains(#""width":24,"height":16"#) and l.contains("changed the chat wallpaper")))
+    // Its echo from the gateway is a status line, and isn't downloaded.
+    // The marker before loses its picture.
+    assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("1100", DM, ME, "20-50-150-70", "gif", "b")))))
+    assert(lines_of("fetched").len() == 1 and shown(DM) == mine)
+    assert(body_is("1100", DM, "(image files:icons/set.png u10 changed the chat wallpaper. image files:{mine})"))
+    assert(body("1000", DM) == "(image files:icons/set.png u20 changed the chat wallpaper.)")
+    assert(lines_of("updates").any(|l| l.starts_with("ui.message_body 1000 ") and l.contains("changed the chat wallpaper") and not l.contains("files:walls/")))
+    assert(not lines_of("updates").any(|l| l == "ui.message_body 1000 null"))
+
+    // Adjust: the editor opens on the wallpaper there is. Cancel keeps it
+    // as it was, picture and all.
+    _ = bus.ui_event(PLUGIN, "menu", click(COMPOSER, context(DM), "0"))
+    assert(panel(DM) == "Chat wallpaper,Adjust,Remove")
+    let recent_picker = try contributed(PANEL, context(DM))
+    let add_tile = recent_picker[0].children[1].children[0].copy()
+    assert(add_tile.on_click == "set" and add_tile.height.v == 100.0)
+    assert(add_tile.width.v * 3.0 + recent_picker[0].children[1].gap * 2.0 == 530.0)
+    assert(add_tile.role == "add_tile" and add_tile.children[0].width.v == 18.0 and add_tile.children[0].height.v == 18.0)
+    choose("adjust", DM)
+    assert(stored_field("edit:500", "file") == mine and stored_field("edit:500", "look") == "20-50-150-70")
+    step("edit.opacity", DM, "30")
+    assert(background_tree(DM).contains(#""opacity":0.3"#))
+    edit("edit.cancel", DM)
+    assert(stored_is(String("edit:500"), String()) and has_file(mine.copy()))
+    assert(background_tree(DM).contains(#""opacity":0.7"#) and panel(DM) == "-")
+    assert(lines_of("uploaded").len() == 1)
+
+    // A group DM: the third person sets one as the plugin did before, then
+    // the friend a newer one, moved and faded. An older one that comes late
+    // changes nothing. Each comes to Discord as a status line.
+    try put_cdn(link("1200", GROUP, "", "gif", "c"), gif(100, 100, 2))
+    try put_cdn(link("1210", GROUP, "0-100-200-60", "png", "d"), png(640, 480))
+    let old = send(dispatch("MESSAGE_CREATE", old_marker("1200", GROUP, THIRD, "gif", "c")))
+    assert(status_dispatch(old))
+    assert(shows(GROUP, "walls/81200.gif"))
+    assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("1210", GROUP, FRIEND, "0-100-200-60", "png", "d")))))
+    assert(shows(GROUP, "walls/81210.png"))
+    assert(no_file("walls/81200.gif"))
+    assert(status_dispatch(send(dispatch("MESSAGE_UPDATE", old_marker("1200", GROUP, THIRD, "gif", "c")))))
+    assert(background_tree(GROUP) == #"[{"type":"image","src":"files:walls/81210.png","fit":"cover","aspect":1.3333333333333333,"focus":[0.0,1.0],"zoom":2.0,"opacity":0.6}]"#)
+    assert(lines_of("fetched").len() == 3 and shown(DM) == mine)
+    assert(body_is("1210", GROUP, "(image files:icons/set.png u20 changed the chat wallpaper. image files:walls/81210.png)"))
+    assert(body("1200", GROUP) == "(image files:icons/set.png u30 changed the chat wallpaper.)")
+
+    // A server's channel is left alone: its messages, its history and its
+    // background.
+    let in_server = dispatch("MESSAGE_CREATE", #"{"id":"1250","channel_id":"100","guild_id":"1","author":{"id":"20"},"content":"#{SET_TEXT}","type":0,"attachments":[{"id":"81250","filename":"SPOILER_cinder-wallpaper.png","url":"#{link("1250", SERVER, "", "png", "e")}"}]}"#)
+    assert(send(in_server.copy()) == in_server)
+    let server_history = "{API}/channels/100/messages?limit=50"
+    let server_page = "[{message(String("1251"), SERVER, FRIEND, CLEAR_TEXT)}]"
+    assert(respond("GET", server_history, 200, server_page.copy()) == server_page)
+    assert(background(SERVER) == "" and body("1250", SERVER) == "-")
+    assert(asked_for("/channels/100/") == 0 and lines_of("fetched").len() == 3)
+
+    // A DM's page of history: nothing goes, the set marker is a status
+    // line, and the newest of the markers, a removal, is followed.
+    let history = "{API}/channels/500/messages?before=1400&limit=50"
+    var page = List<String>()
+    for i in 0..50 {
+        let id = 1399 - i
+        page.push(if id == 1370 { clear_marker("1370", DM, FRIEND) } else if id == 1360 { set_marker("1360", DM, FRIEND, PLAIN, "png", "f") } else { message("{id}", DM, FRIEND, "hi") })
+    }
+    let kept = messages_in(respond("GET", history, 200, "[{page.join(",")}]"))
+    assert(kept.len() == 50 and text_of(kept[0], "id") == "1399" and text_of(kept[49], "id") == "1350")
+    assert(status_line(kept[39]) and text_of(kept[39], "id") == "1360" and text_of(kept[29], "content") == CLEAR_TEXT)
+    assert(shows(DM, ""))
+    assert(has_file(mine.copy()))
+    assert(background_is(DM, String()))
+    assert(updated(String("ui.chat_background 500 null")))
+    assert(lines_of("fetched").len() == 3)
+    assert(body("1360", DM) == "(image files:icons/set.png u20 changed the chat wallpaper.)")
+    // DM previews: a removal in the group DM.
+    let previews = "[{message(String("1401"), DM, FRIEND, "hi")},{clear_marker("1402", GROUP, FRIEND)}]"
+    assert(messages_in(respond("POST", "{API}/channels/preload-messages", 200, previews)).len() == 2)
+    assert(shows(GROUP, ""))
+    assert(no_file("walls/81210.png"))
+    // Pages without a marker are left as they are.
+    let quiet = "[{message(String("1403"), DM, FRIEND, "hi")}]"
+    assert(respond("GET", "{API}/channels/500/messages?limit=50", 200, quiet.copy()) == quiet)
+
+    // Files that can't be set fail with one short line, and send nothing.
+    // A picture that can, whose upload fails, keeps the editor open.
+    line_up("picks", String("open"), String("fail:the files are over 10485760 bytes; raise max_bytes or read fewer"))
+    line_up("picks", String("open"), picked("notes.txt", String("hello there").to_bytes()))
+    let whole = png(10, 10)
+    line_up("picks", String("open"), picked("cut.png", whole[..20]))
+    line_up("picks", String("open"), picked("huge.png", png(20000, 100)))
+    for n in 1usize..5 {
+        choose("set", DM)
+        assert(lines_are("toasts", n))
+    }
+    line_up("picks", String("open"), picked("ok.png", png(300, 200)))
+    choose("set", DM)
+    assert(lines_are("opened", 6) and editing(DM))
+    let ok_file = stored_field("edit:500", "file")
+    assert(ok_file.ends_with(".png") and stored_field("edit:500", "look") == "50-50-100-40")
+    line_up("uploads", String("upload"), String("fail:upload failed: Discord answered 413 to the upload request"))
+    edit("edit.save", DM)
+    assert(lines_are("toasts", 5))
+    let toasts = lines_of("toasts")
+    assert(toasts[0] == "error Wallpaper not set: the file is over 10 MB")
+    assert(toasts[1] == "error Wallpaper not set: it isn't a PNG, JPEG, GIF or WebP image")
+    assert(toasts[2] == "error Wallpaper not set: the file is damaged")
+    assert(toasts[3] == "error Wallpaper not set: the picture is too large")
+    assert(toasts[4] == "error Wallpaper not saved: Discord answered 413 to the upload request")
+    assert(lines_of("uploaded").len() == 2 and shown(DM) == "")
+    assert(stored_field("edit:500", "file") == ok_file and panel(DM).contains("Adjust wallpaper"))
+    edit("edit.cancel", DM)
+    assert(no_file(ok_file.copy()) and has_file(mine.copy()))
+    assert(background_is(DM, String()))
+
+    // Removing it, once there's one to remove.
+    let real_png = Image.new(800, 600, PixelKind.Rgba, Color.rgb(20, 60, 80)).encode_png()
+    try put_cdn(link("1500", DM, PLAIN, "png", "g"), real_png)
+    assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("1500", DM, FRIEND, PLAIN, "png", "g")))))
+    assert(shows(DM, "walls/81500.png"))
+    assert(stored_is("preview:1500", "1"))
+    _ = bus.ui_event(PLUGIN, "menu", click(COMPOSER, context(DM), "0"))
+    assert(panel(DM) == "Chat wallpaper,Adjust,Remove")
+    choose("confirm", DM)
+    assert(panel(DM).contains("Remove chat wallpaper?"))
+    line_up("answers", String("POST /channels/500/messages"), String(#"{"status":200,"headers":{},"json":{"id":"1600","channel_id":"500","content":"-# removed the chat wallpaper","flags":4096,"type":0,"author":{"id":"10","username":"u10"}}}"#))
+    choose("clear", DM)
+    assert(shows(DM, ""))
+    let cleared = json_of(last("asked"))
+    assert(text_of(cleared, "method") == "POST" and text_of(cleared, "path") == "/channels/500/messages")
+    assert("{cleared.get("json") ?? Json.Null}" == #"{"content":"-# removed the chat wallpaper","flags":4096}"#)
+    assert(no_file("walls/81500.png"))
+    assert(lines_of("updates").any(|l| l.starts_with("ui.message_body 1600 ") and l.contains("removed the chat wallpaper")))
+    let echo = dispatch("MESSAGE_CREATE", clear_marker("1600", DM, ME))
+    assert(send(echo.copy()) == echo)
+    assert(stored_is(String("wall:500"), #"{"marker":"1600","file":"","url":"","ready":false,"look":"#{PLAIN}","shown":"","shown_look":"#{PLAIN}","w":0,"h":0}"#))
+    assert(body_is("1600", DM, "(image files:icons/unset.png u10 removed the chat wallpaper. image files:previews/1600.png)"))
+    assert(body("1500", DM) == "(image files:icons/set.png u20 changed the chat wallpaper. image files:previews/1500.png)")
+    let preview = match Image.open(plugin_file("previews/1600.png")) {
+        ok(pic) => pic,
+        err(e) => fail "{e}",
+    }
+    assert(preview.width() <= 48 and preview.height() <= 32)
+    _ = bus.ui_event(PLUGIN, "menu", click(COMPOSER, context(DM), "0"))
+    assert(panel(DM) == "Chat wallpaper")
+    _ = bus.ui_event(PLUGIN, "pick.{mine.trim_prefix("walls/")}", click(PANEL, context(DM), "0"))
+    assert(stored_field("edit:500", "look") == "20-50-150-70" and panel(DM).contains("Save to chat"))
+    edit("edit.cancel", DM)
+
+    // A link that ran out: the marker is asked for again for a new one.
+    try put_cdn(link("1700", DM, PLAIN, "png", "i"), png(400, 400))
+    line_up("answers", String("GET /channels/500/messages"), #"{"status":200,"headers":{},"json":[#{set_marker("1700", DM, FRIEND, PLAIN, "png", "i")}]}"#)
+    assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("1700", DM, FRIEND, PLAIN, "png", "h")))))
+    assert(shows(DM, "walls/81700.png"))
+    let again = json_of(last("asked"))
+    assert(text_of(again, "path") == "/channels/500/messages" and "{again.get("query") ?? Json.Null}" == #"{"around":"1700","limit":1}"#)
+
+    // A download that fails keeps the wallpaper there was, and is tried
+    // again when the DM is opened.
+    let slow = link("1800", DM, PLAIN, "gif", "j")
+    try put_cdn(slow.copy(), String("status:503").to_bytes())
+    assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("1800", DM, FRIEND, PLAIN, "gif", "j")))))
+    assert(lines_are("fetched", 7))
+    assert(stored_is(String("tries:500"), String("1")) and stored_is(String("fetching:500"), String()))
+    assert(shown(DM) == "walls/81700.png")
+    try put_cdn(slow, gif(64, 64, 1))
+    assert(background_is(DM, String("image files:walls/81800.gif")))
+    assert(no_file("walls/81700.png"))
+    assert(lines_of("fetched").len() == 8)
+
+    // A corrupt replacement must not erase the last validated local file.
+    try put_cdn(link("1900", DM, PLAIN, "png", "k"), String("<html>not a picture</html>").to_bytes())
+    assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("1900", DM, FRIEND, PLAIN, "png", "k")))))
+    assert(stored_is("tries:500", "3") and shows(DM, "walls/81800.gif"))
+    assert(no_file("walls/81900.png") and has_file("walls/81800.gif"))
+    assert(lines_of("toasts").len() == 5)
+
+    // The marker deleted: gone. The delete itself reaches Discord.
+    try put_cdn(link("2000", DM, PLAIN, "png", "l"), png(500, 500))
+    assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("2000", DM, FRIEND, PLAIN, "png", "l")))))
+    assert(shows(DM, "walls/82000.png"))
+    let deleted = dispatch("MESSAGE_DELETE", String(#"{"id":"2000","channel_id":"500"}"#))
+    assert(send(deleted.copy()) == deleted)
+    assert(shows(DM, ""))
+    assert(no_file("walls/82000.png"))
+
+    // Show wallpapers off and on again.
+    try put_cdn(link("2100", DM, PLAIN, "png", "m"), png(500, 500))
+    assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("2100", DM, FRIEND, PLAIN, "png", "m")))))
+    assert(shows(DM, "walls/82100.png"))
+    try set("enabled", "false")
+    assert(background_is(DM, String()))
+    assert(lines_of("updates").any(|l| l == "ui.chat_background * null"))
+    try set("enabled", "true")
+    assert(background_is(DM, String("image files:walls/82100.png")))
+
+    // Restarting keeps the preview private. Cancel restores the saved image.
+    line_up("picks", String("open"), picked("left.png", png(200, 100)))
+    choose("set", DM)
+    assert(lines_are("opened", 7) and editing(DM))
+    let left = stored_field("edit:500", "file")
+    assert(left.ends_with(".png") and has_file(left.copy()))
+    let fetches = lines_of("fetched").len()
+    host.stop(h)
+    h = host.start(options())
+    if h.started != [String(PLUGIN)] {
+        fail "not started again: {h.problems}"
+    }
+    assert(wanted(BACKGROUND, 10000))
+    assert(background_is(DM, "image files:{left}") and panel(DM).contains("Save to chat"))
+    assert(lines_of("uploaded").len() == 2)
+    edit("edit.cancel", DM)
+    assert(stored_is(String("edit:500"), String()) and no_file(left))
+    assert(background_is(DM, String("image files:walls/82100.png")))
+    assert(panel(DM) == "-")
+    assert(lines_of("fetched").len() == fetches)
+
+    // No draft, no marker in the initial page, and no access to search.
+    // The local wallpaper still renders before any chat history is supplied.
+    host.stop(h)
+    h = host.start(options())
+    assert(wanted(BACKGROUND, 10000))
+    assert(background(DM) == "image files:walls/82100.png")
+    let ordinary = "[{message(String("5100"), DM, FRIEND, "later")}]"
+    assert(respond("GET", "{API}/channels/500/messages?limit=50", 200, ordinary.copy()) == ordinary)
+    _ = respond("GET", history, 200, "[{clear_marker("1901", DM, FRIEND)}]")
+    assert(shown(DM) == "walls/82100.png" and lines_of("fetched").len() == fetches)
+
+    // A change missed while offline must win even when an old search
+    // was marked checked and the newest page contains no wallpaper.
+    host.stop(h)
+    let distant = "60-50-45-80-3-2-85-1"
+    try put_cdn(link("4000", DM, distant, "png", "n"), Image.new(640, 480, PixelKind.Rgba, Color.rgb(64, 120, 90)).encode_png())
+    line_up("answers", "GET /channels/500/messages/search", #"{"status":200,"json":{"messages":[[#{set_marker("4000", DM, FRIEND, distant, "png", "n")}]]}}"#)
+    h = host.start(options())
+    assert(wanted(BACKGROUND, 10000))
+    assert(background(DM) == "image files:walls/82100.png")
+    assert(shows(DM, "walls/84000.png"))
+    assert(stored_field("wall:500", "shown_look") == distant)
+    assert(stored_is("blur:walls/84000.png", "ready"))
+    assert(background_tree(DM).contains("files:blur/84000.png.png"))
+    let saved_wall = background_tree(DM)
+    choose("adjust", DM)
+    assert(background_tree(DM) == saved_wall)
+    edit("styles", DM)
+    assert(background_tree(DM) == saved_wall)
+    edit("adjust", DM)
+    assert(background_tree(DM) == saved_wall)
+    step("edit.blur", DM, "80")
+    assert(stored_is("blur:walls/84000.png.80", "ready"))
+    assert(background_tree(DM).contains("files:blur/84000.png.80.png"))
+    edit("edit.cancel", DM)
+    assert(background_tree(DM).contains("files:blur/84000.png.png"))
+    assert(lines_of("fetched").len() == fetches + 1)
+
+    // Simulate losing the downloaded file, not the DM record.
+    host.stop(h)
+    if let err(e) = fs.rename(plugin_file("walls/84000.png"), "{config_dir()}/saved-84000.png") {
+        fail "moving test wallpaper: {e}"
+    }
+    h = host.start(options())
+    assert(wanted(BACKGROUND, 10000))
+    _ = background(DM)
+    assert(shows(DM, "walls/84000.png") and has_file("walls/84000.png"))
+    assert(lines_of("fetched").len() == fetches + 2 and lines_of("uploaded").len() == 2)
+
+    // Use the very same recent image in both channels. The DM already
+    // has Separate and the group starts plain, then saves Glass.
+    let pick = "pick.{mine.trim_prefix("walls/")}"
+    edit(pick, DM)
+    assert(background_tree(DM).contains(#""mode":"separate""#))
+    edit("edit.cancel", DM)
+    edit(pick, GROUP)
+    assert(not background_tree(GROUP).contains("message_style"))
+    step("style", GROUP, #""6""#)
+    step("names", GROUP, #""out""#)
+    step("edit.strength", GROUP, "75")
+    edit(pick, GROUP)
+    assert(stored_field("edit:600", "look") == "20-50-150-70-0-6-75-0-1-0-3-7-50")
+    line_up("uploads", "upload", #"{"message_id":"5100","channel_id":"600","attachments":[{"id":"85100"}]}"#)
+    edit("edit.save", GROUP)
+    assert(shows_file(GROUP, mine.copy()))
+    assert(last("uploaded").contains("20-50-150-70-0-6-75-0-1-0-3-7-50.gif"))
+    host.stop(h)
+    h = host.start(options())
+    assert(wanted(BACKGROUND, 10000))
+    assert(background_tree(GROUP).contains(#""mode":"glass""#))
+    assert(background_tree(DM).contains(#""mode":"separate""#))
+    edit(pick, DM)
+    assert(stored_field("edit:500", "look") == "20-50-150-70-0-2-85-1")
+    edit("plain", DM)
+    assert(not background_tree(DM).contains("message_style"))
+    assert(background_tree(GROUP).contains(#""mode":"glass""#))
+    edit("edit.cancel", DM)
+    assert(background_tree(DM).contains(#""mode":"separate""#))
+
+    host.stop(h)
+    bus.reset()
+    net_state.cache_reset()
+    unsafe { cinder_net_reset() }
+}

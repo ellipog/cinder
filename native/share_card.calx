@@ -1,0 +1,1164 @@
+module native.share_card
+
+// Share links in chat: a part of Cinder that runs on the bus like a plugin.
+// It reads messages as Discord gets them (the gateway and history answers),
+// takes Discord's own preview of a share link out, and draws a card with an
+// Install button under each message that has one (native/share_chat.calx).
+//
+// Until a share link shows up it only looks at payloads that pass by: the
+// store's listing is read, and the card asked for under messages, from the
+// first link on. Store commands run Cinder's tool on threads of their own,
+// which hand back what they found, so the bus thread never waits on them.
+import manifest.{native_plugins, plugins_v3}
+import native.bus
+import native.config.{config_dir}
+import native.settings_model.{Listed, read_listing}
+import native.settings_model.{update_adds}
+import native.share_chat.{Card, Here, IDLE, INSTALLING, Seen, UPDATING, asks_first, card_of, cards_tree, read_handler, scan_gateway, scan_response, tile_file}
+import native.tile_art.{tile_letter, tile_look, tile_svg}
+import native.ui_render.{plugin_file_path}
+import native.share_link.{link_name, share_url}
+import std.env.{variable}
+import std.fs.{append_text, exists, make_dir_all, read_text, rename, write_text}
+import std.json.{Json, parse}
+import std.process.{Command, Stdio}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+
+/// Its name on the bus. A plugin's name can't have a dot, so no plugin
+/// takes it.
+pub const NAME: str = "cinder.share"
+pub const ACCESSORY: str = "ui.message_accessory"
+pub const CREATE: str = "gateway.receive.MESSAGE_CREATE"
+pub const UPDATE: str = "gateway.receive.MESSAGE_UPDATE"
+pub const RESPONSE: str = "http.response"
+
+/// What a sandboxed plugin's card says once it's installed and on.
+const STARTS_ON_RESTART: str = "Starts when Discord restarts"
+
+/// A helper thread finished: what it found waits on the worker's channel.
+const WAKE: u8 = 100
+
+/// How many messages with share links it keeps, and how many drawn cards
+/// it can draw again when something changes.
+const MESSAGES: usize = 4000
+const DRAWN: usize = 400
+/// How many messages with share links are kept between runs (the newest),
+/// and how many of those get their card before Discord first draws them.
+const SAVED: usize = 300
+const PREFILL: usize = 200
+
+/// A card drawn later than this after the listing was read reads it again,
+/// so what the Plugins page installed or removed shows.
+const STALE_NS: u64 = 30000000000
+/// A plugin the cached index lacks fetches the index again, at most this
+/// often.
+const REFRESH_NS: u64 = 600000000000
+/// The longest one store command may run.
+const TOOL_MS: u64 = 180000
+
+pub struct Options {
+    pub log: String
+    /// Runs Cinder's tool with these arguments: `run_tool` inside Discord.
+    pub tool: fn(List<String>) -> Ran
+    /// Turns a plugin on or off, as its switch on the Plugins page does, and
+    /// gives what that said.
+    pub switch: fn(String, bool) -> String
+}
+
+/// What a run of Cinder's tool printed, or why it failed.
+pub struct Ran {
+    pub ok: bool
+    pub text: String
+}
+
+/// Runs Cinder's tool, which the launcher names in CINDER_TOOL, with
+/// nothing on its standard input.
+pub fn run_tool(args: List<String>) -> Ran {
+    return match tool_output(args) {
+        ok(t) => Ran { ok: true, text: t },
+        err(e) => Ran { ok: false, text: e },
+    }
+}
+
+fn tool_output(args: List<String>) -> String ! String {
+    let path = variable("CINDER_TOOL") else fail "Cinder's tool isn't known"
+    let out = match Command.new(path).args(args).stdin(Stdio.Null).timeout(TOOL_MS).output() {
+        ok(o) => o,
+        err(e) => fail "cannot run Cinder's tool: {e}",
+    }
+    if out.status.timed_out {
+        fail "timed out"
+    }
+    if not out.status.success() {
+        fail out.error_text().trim().copy()
+    }
+    return out.text()
+}
+
+fn log_line(log: String, text: String) {
+    if let err(_) = append_text(log, "{text}\n") {
+        return
+    }
+}
+
+/// Starts it: subscribes to the payloads messages come in. Gives the queue
+/// its jobs go to, for a test to stop it with JOB_STOP, or none if the bus
+/// had no room.
+pub fn start_share_card(o: own Options) -> Sender<bus.Job>? {
+    let jobs = Receiver<bus.Job>()
+    let permissions: List<String> = [String("gateway.intercept"), String("http.intercept"), String("ui.mount")]
+    let points: List<String> = [String(CREATE), String(UPDATE), String(RESPONSE), String(ACCESSORY)]
+    let slot = bus.attach(String(NAME), permissions, points, jobs.sender())
+    if slot < 0 {
+        log_line(o.log.copy(), "share links: no room on the bus")
+        return none
+    }
+    for p in [CREATE, UPDATE, RESPONSE] {
+        if let err(e) = bus.subscribe(slot, String(p)) {
+            log_line(o.log.copy(), "share links: {e}")
+        }
+    }
+    let me = jobs.sender()
+    _ = unsafe { Thread.spawn(Worker { jobs: jobs, me: me.copy(), slot: slot, o: o }) }
+    return some(me)
+}
+
+/// What a helper thread found.
+struct Found {
+    /// The store's plugins, when `store list` could be read.
+    listed: List<Listed>?
+    /// The installed plugins' names.
+    here: List<String>
+    /// The plugin installed or updated, or empty when it only read.
+    name: String
+    said: String
+    failed: String
+}
+
+/// What the helper threads need.
+struct Helpers {
+    out: Sender<Found>
+    wake: Sender<bus.Job>
+    tool: fn(List<String>) -> Ran
+    switch: fn(String, bool) -> String
+    log: String
+}
+
+impl Helpers {
+    fn send(self, f: own Found) {
+        var out = self.out.copy()
+        out.send(f)
+        var wake = self.wake.copy()
+        wake.send(bus.Job { kind: WAKE, name: String(), json: String(), caller: String(), reply: none, expires: 0, deadline: 0, id: 0 })
+    }
+
+    /// The store's listing and what's installed, into `f`.
+    fn read(self, f: mut Found) {
+        let tool = self.tool
+        let r = tool([String("store"), String("list")])
+        if not r.ok {
+            log_line(self.log.copy(), "share links: store list: {r.text}")
+        } else {
+            match read_listing(r.text.copy()) {
+                ok(l) => {
+                    write_tiles(self.log.copy(), l.plugins.copy())
+                    f.listed = some(l.plugins)
+                },
+                err(e) => log_line(self.log.copy(), "share links: cannot read the store's listing: {e}"),
+            }
+        }
+        let config = config_dir()
+        for p in plugins_v3(config.copy()) {
+            f.here.push(p.name.copy())
+        }
+        for p in native_plugins(config) {
+            if not f.here.contains(p.name) {
+                f.here.push(p.name.copy())
+            }
+        }
+    }
+}
+
+/// Each listed plugin's tile, into the card's files folder, where the
+/// card's image reads it. Written before the listing is used, so a card
+/// never draws before its tile is there.
+fn write_tiles(log: String, listed: List<Listed>) {
+    let config = config_dir()
+    for p in listed {
+        let path = plugin_file_path(config.copy(), String(NAME), tile_file(p.name.copy()))
+        if exists(path.copy()) {
+            continue
+        }
+        if let err(e) = make_dir_all(plugin_file_path(config.copy(), String(NAME), String("tile"))) {
+            log_line(log.copy(), "share links: cannot make the tile folder: {e}")
+            return
+        }
+        if let err(e) = write_text(path, tile_svg(tile_letter(p.name.copy()), tile_look(p.name.copy()))) {
+            log_line(log.copy(), "share links: cannot write a tile: {e}")
+            return
+        }
+    }
+}
+
+fn found(name: String) -> Found {
+    return Found { listed: none, here: [], name: name.copy(), said: String(), failed: String() }
+}
+
+/// Reads the listing, after fetching the store's index when `refresh`.
+struct Loader {
+    h: Helpers
+    refresh: bool
+}
+
+impl Task for Loader {
+    fn run(own self) {
+        if self.refresh {
+            let tool = self.h.tool
+            let r = tool([String("store"), String("refresh")])
+            if not r.ok {
+                log_line(self.h.log.copy(), "share links: store refresh: {r.text}")
+            }
+        }
+        var f = found(String())
+        self.h.read(mut f)
+        self.h.send(f)
+    }
+}
+
+/// Installs or updates a plugin from the store, as the Plugins page does,
+/// and turns an installed one on.
+struct Installer {
+    h: Helpers
+    name: String
+    update: bool
+    native: bool
+    /// The update asks for more and the card's Update said yes to it.
+    accept: bool = false
+}
+
+impl Task for Installer {
+    fn run(own self) {
+        var f = found(self.name.copy())
+        let tool = self.h.tool
+        let verb = if self.update { "update" } else { "install" }
+        var args: List<String> = [String("store"), String(verb), self.name.copy()]
+        if self.update and self.accept {
+            args.push(String("--accept"))
+        }
+        let r = tool(args)
+        if r.ok {
+            log_line(self.h.log.copy(), "share links: {verb} {self.name} from a card")
+            if not self.update {
+                let switch = self.h.switch
+                let said = switch(self.name.copy(), true)
+                f.said = if said.is_empty() and not self.native { String(STARTS_ON_RESTART) } else { said }
+            }
+        } else {
+            log_line(self.h.log.copy(), "share links: {verb} {self.name}: {r.text}")
+            f.failed = if self.update { String("Couldn't update it") } else { String("Couldn't install it") }
+        }
+        self.h.read(mut f)
+        self.h.send(f)
+    }
+}
+
+/// What the worker knows.
+struct Chat {
+    /// Message id to the plugins its share links name.
+    names: Map<String, List<String>>
+    /// Those ids, oldest first.
+    order: List<String>
+    /// Each instance a card was asked for, to its message id, and the tree
+    /// it has now ("" for none).
+    drawn: Map<String, String>
+    trees: Map<String, String>
+    drawn_order: List<String>
+    listed: List<Listed>
+    here: List<String>
+    loaded: bool
+    loading: bool
+    /// A read was started, and a card drew since the last.
+    tried: bool
+    check: bool
+    read_at: Instant
+    refreshed: bool
+    refreshed_at: Instant
+    /// Plugins being installed or updated, and what the last try said.
+    busy: Map<String, u8>
+    said: Map<String, String>
+    failed: Map<String, String>
+    /// Instance to the plugin its card asks about before installing.
+    confirm: Map<String, String>
+    /// Subscribed to the message accessory.
+    drawing: bool
+    /// Has drawn a card, and said so in the log.
+    shown: bool
+    logged: bool
+    /// Instances to draw again once the job's answer is out.
+    redraw: List<String>
+    /// Lines for the log, written after the job's answer, and how many
+    /// asks and redraws were logged (the first few of each).
+    notes: List<String> = []
+    asks_noted: u64 = 0
+    linked_noted: u64 = 0
+    updates_noted: u64 = 0
+    /// Messages Discord asked about before their links were known, as
+    /// (message id, instance), newest last: drawn once the links come in.
+    asked: List<(String, String)> = []
+    /// Message id to the nonce Discord draws it under, for messages you
+    /// sent that have share links.
+    nonces: Map<String, String> = Map()
+    /// Messages whose links just became known: their cards go to Cinder
+    /// before Discord draws them, so the first draw has the card.
+    fresh: List<String> = []
+    /// The messages with links changed since they were saved.
+    dirty: bool = false
+}
+
+/// How many of each kind of line the log gets: asks for any message, asks
+/// for a message with a link, and redraws.
+const NOTED: u64 = 3
+
+/// How many messages asked about without a known link are kept, and how
+/// many nonces.
+const ASKED: usize = 200
+const NONCES: usize = 400
+
+fn chat() -> Chat {
+    let now = unsafe { Instant.now() }
+    return Chat {
+        names: Map(),
+        order: [],
+        drawn: Map(),
+        trees: Map(),
+        drawn_order: [],
+        listed: [],
+        here: [],
+        loaded: false,
+        loading: false,
+        tried: false,
+        check: false,
+        read_at: now,
+        refreshed: false,
+        refreshed_at: now,
+        busy: Map(),
+        said: Map(),
+        failed: Map(),
+        confirm: Map(),
+        drawing: false,
+        shown: false,
+        logged: false,
+        redraw: [],
+    }
+}
+
+struct Worker {
+    jobs: Receiver<bus.Job>
+    me: Sender<bus.Job>
+    slot: i32
+    o: Options
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        var jobs = self.jobs
+        var done = Receiver<Found>()
+        let h = Helpers { out: done.sender(), wake: self.me.copy(), tool: self.o.tool, switch: self.o.switch, log: self.o.log.copy() }
+        let log = self.o.log.copy()
+        let slot = self.slot
+        var c = chat()
+        // On from the start, with the listing read and the messages with
+        // links from earlier runs known, so a card is there the first time
+        // its message draws instead of showing up after.
+        read_messages(mut c, messages_path(), log.copy())
+        c.drawing = true
+        match bus.subscribe(slot, String(ACCESSORY)) {
+            ok => {
+                log_line(log.copy(), "share links: cards on, {c.names.len()} messages with links known")
+                let e = ask_all_again(slot)
+                if not e.is_empty() {
+                    log_line(log.copy(), "share links: cannot have messages asked again: {e}")
+                }
+            },
+            err(e) => log_line(log.copy(), "share links: {e}"),
+        }
+        load(mut c, h)
+        while let job = jobs.wait() {
+            if job.kind == WAKE {
+                while let f = done.next() {
+                    apply(mut c, f)
+                }
+                redraw_all(mut c, slot)
+                push_fresh(mut c, slot)
+                // A plugin the listing still lacks may be new in the store.
+                c.check = true
+            } else {
+                bus.taken(slot)
+                if job.kind == bus.JOB_STOP {
+                    break
+                }
+                var answer = bus.Answer { status: bus.KEEP, json: String() }
+                if job.kind == bus.JOB_FILTER {
+                    answer = filtered(mut c, job.name.copy(), job.json.copy())
+                    // Before Discord gets the payload, so before it draws
+                    // the messages in it.
+                    push_fresh(mut c, slot)
+                } else if job.kind == bus.JOB_RENDER {
+                    answer = render(mut c, job.json.copy())
+                } else if job.kind == bus.JOB_UI {
+                    answer = clicked(mut c, job.name.copy(), job.json.copy(), h)
+                }
+                if let r = job.reply {
+                    var to = r.copy()
+                    to.send(answer)
+                }
+            }
+            if c.dirty {
+                c.dirty = false
+                save_messages(c, messages_path(), log.copy())
+            }
+            if c.shown and not c.logged {
+                // Once a run, so the log says the card reached Discord.
+                c.logged = true
+                log_line(log.copy(), "share links: first card drawn")
+            }
+            load(mut c, h)
+            let again = c.redraw.copy()
+            c.redraw = []
+            for i in again {
+                draw_again(mut c, slot, i)
+            }
+            for n in c.notes {
+                log_line(log.copy(), n.copy())
+            }
+            c.notes = []
+        }
+    }
+}
+
+/// Starts reading the listing: at start, and when a card draws while the
+/// listing is old or lacks a plugin a drawn message names. A failed read
+/// is tried again after STALE_NS.
+fn load(c: mut Chat, h: Helpers) {
+    if c.loading or (c.loaded and c.names.is_empty()) {
+        return
+    }
+    let now = unsafe { Instant.now() }
+    var refresh = false
+    if not c.loaded {
+        if c.tried and now.nanos_since(c.read_at) < STALE_NS {
+            return
+        }
+    } else {
+        if not c.check {
+            return
+        }
+        c.check = false
+        // Only what was drawn counts: a link nobody scrolled to costs nothing.
+        for (_, id) in c.drawn {
+            if let names = c.names.find(id) {
+                for n in names {
+                    if not c.listed.any(|p| p.name == n) {
+                        refresh = true
+                    }
+                }
+            }
+        }
+        if refresh and c.refreshed and now.nanos_since(c.refreshed_at) < REFRESH_NS {
+            refresh = false
+        }
+        if not refresh and now.nanos_since(c.read_at) < STALE_NS {
+            return
+        }
+    }
+    if refresh {
+        c.refreshed = true
+        c.refreshed_at = now
+    }
+    c.loading = true
+    c.tried = true
+    c.read_at = now
+    _ = unsafe { Thread.spawn(Loader { h: h.copy(), refresh: refresh }) }
+}
+
+fn apply(c: mut Chat, f: own Found) {
+    if let l = f.listed {
+        if not c.loaded {
+            // The first listing: the newest messages known to have links
+            // get their cards before Discord draws them.
+            let from = if c.order.len() > PREFILL { c.order.len() - PREFILL } else { 0 }
+            c.fresh = c.order[from..c.order.len()].copy()
+        }
+        c.listed = l.copy()
+        c.loaded = true
+    }
+    c.here = f.here.copy()
+    if f.name.is_empty() {
+        c.loading = false
+        c.read_at = unsafe { Instant.now() }
+        return
+    }
+    _ = c.busy.remove(f.name.copy())
+    if not f.failed.is_empty() {
+        c.failed.insert(f.name.copy(), f.failed.copy())
+    } else if not f.said.is_empty() {
+        c.said.insert(f.name.copy(), f.said.copy())
+    }
+}
+
+/// Adds or updates one message's plugins.
+fn remember(c: mut Chat, s: Seen) {
+    var had = false
+    var same = false
+    if let names = c.names.find(s.id) {
+        had = true
+        same = names == s.names
+    }
+    if same {
+        return
+    }
+    if not s.names.is_empty() and not c.fresh.contains(s.id) and c.fresh.len() < SAVED {
+        c.fresh.push(s.id.copy())
+    }
+    if s.names.is_empty() {
+        if not had {
+            return
+        }
+        _ = c.names.remove(s.id.copy())
+        c.order = c.order.filter(|i| i != s.id)
+    } else {
+        if not had {
+            c.order.push(s.id.copy())
+            if c.order.len() > MESSAGES {
+                let gone = c.order.remove(0)
+                _ = c.names.remove(gone)
+            }
+        }
+        c.names.insert(s.id.copy(), s.names.copy())
+    }
+    c.dirty = true
+    // Where Discord asked about it before its links were known, it's drawn
+    // now, as a card already drawn for it changes with it.
+    if not s.names.is_empty() {
+        var waiting: List<String> = []
+        for a in c.asked {
+            if a.0 == s.id {
+                waiting.push(a.1.copy())
+            }
+        }
+        if not waiting.is_empty() {
+            c.asked = c.asked.filter(|a| a.0 != s.id)
+            for i in waiting {
+                note_drawn(mut c, i.copy(), s.id.copy(), String())
+            }
+        }
+    }
+    var again: List<String> = []
+    for (instance, id) in c.drawn {
+        if id == s.id and not c.redraw.contains(instance) {
+            again.push(instance.copy())
+        }
+    }
+    c.redraw.extend(again)
+}
+
+fn filtered(c: mut Chat, point: String, json: String) -> bus.Answer {
+    let scan = if point == RESPONSE { scan_response(json) } else { scan_gateway(json, point == UPDATE and not c.names.is_empty()) }
+    for s in scan.seen {
+        // A message you sent is drawn under its nonce, which only its
+        // creation carries: an edit finds it here.
+        var nonce = s.nonce.copy()
+        if nonce.is_empty() {
+            if let n = c.nonces.find(s.id) {
+                nonce = n.copy()
+            }
+        } else if not s.names.is_empty() {
+            if c.nonces.len() >= NONCES {
+                c.nonces = Map()
+            }
+            c.nonces.insert(s.id.copy(), nonce.copy())
+        }
+        if not nonce.is_empty() {
+            remember(mut c, Seen { id: nonce, names: s.names.copy() })
+        }
+        remember(mut c, s)
+    }
+    return match scan.changed {
+        some(t) => bus.Answer { status: bus.REPLACE, json: t.copy() },
+        none => bus.Answer { status: bus.KEEP, json: String() },
+    }
+}
+
+/// What Cinder knows about plugin `name` for the card at `instance`.
+fn here_of(c: Chat, instance: String, name: String) -> Here {
+    var h = Here { installed: c.here.contains(name), busy: IDLE, confirm: false, said: String(), failed: String() }
+    if let b = c.busy.find(name) {
+        h.busy = b
+    }
+    if let n = c.confirm.find(instance) {
+        h.confirm = n == name
+    }
+    if let s = c.said.find(name) {
+        h.said = s.copy()
+    }
+    if let f = c.failed.find(name) {
+        h.failed = f.copy()
+    }
+    return h
+}
+
+/// The tree for `instance`, the message `id`, as text, or "" for none.
+fn tree_text(c: Chat, instance: String, id: String) -> String {
+    let names = c.names.find(id) else return String()
+    var cards: List<Card> = []
+    for n in names {
+        if let card = card_of(n.copy(), c.listed.copy(), here_of(c, instance, n.copy())) {
+            cards.push(card)
+        }
+    }
+    return match cards_tree(cards) {
+        some(t) => "{t}",
+        none => String(),
+    }
+}
+
+/// The message drawn at `instance`, or "".
+fn drawn_id(c: Chat, instance: String) -> String {
+    if let id = c.drawn.find(instance) {
+        return id.copy()
+    }
+    return String()
+}
+
+/// The plugin the card at `instance` asks about, or empty.
+fn asked_about(c: Chat, instance: String) -> String {
+    if let name = c.confirm.find(instance) {
+        return name.copy()
+    }
+    return String()
+}
+
+/// Keeps `instance` as one with a card, the oldest dropped past DRAWN.
+fn note_drawn(c: mut Chat, instance: String, id: String, tree: String) {
+    var known = false
+    if let _ = c.drawn.find(instance) {
+        known = true
+    }
+    if not known {
+        c.drawn_order.push(instance.copy())
+        if c.drawn_order.len() > DRAWN {
+            let gone = c.drawn_order.remove(0)
+            _ = c.drawn.remove(gone.copy())
+            _ = c.trees.remove(gone.copy())
+            _ = c.confirm.remove(gone)
+        }
+    }
+    c.drawn.insert(instance.copy(), id.copy())
+    c.trees.insert(instance.copy(), tree.copy())
+}
+
+fn render(c: mut Chat, context: String) -> bus.Answer {
+    let keep = bus.Answer { status: bus.KEEP, json: String() }
+    let ctx = match parse(context) {
+        ok(j) => j,
+        err(_) => return keep,
+    }
+    let id = (ctx.get("message_id") ?? Json.Null).as_str() ?? String()
+    var linked = false
+    if let ns = c.names.find(id) {
+        linked = not ns.is_empty()
+    }
+    if c.asks_noted < NOTED {
+        c.asks_noted += 1
+        c.notes.push("share links: asked about message {id}")
+    }
+    let instance = (ctx.get("instance") ?? Json.Null).as_str() ?? id.copy()
+    if not linked {
+        // Discord asks once. A message you just sent can be asked about
+        // before the gateway says what it holds, so keep the ask.
+        if not id.is_empty() and not c.asked.any(|a| a.1 == instance) {
+            c.asked.push((id.copy(), instance.copy()))
+            if c.asked.len() > ASKED {
+                _ = c.asked.remove(0)
+            }
+        }
+        return keep
+    }
+    let tree = tree_text(c, instance.copy(), id.copy())
+    if c.linked_noted < NOTED {
+        c.linked_noted += 1
+        c.notes.push("share links: asked about message {id}, which has a link: {if tree.is_empty() { "no card yet" } else { "card" }}, {c.listed.len()} plugins listed")
+    }
+    note_drawn(mut c, instance, id, tree.copy())
+    // Whether the listing is old or lacks one of its plugins: after the answer.
+    c.check = true
+    if tree.is_empty() {
+        return keep
+    }
+    c.shown = true
+    return bus.Answer { status: bus.REPLACE, json: tree }
+}
+
+/// A click on a card: `handler` is the button's.
+fn clicked(c: mut Chat, handler: String, event: String, h: Helpers) -> bus.Answer {
+    let keep = bus.Answer { status: bus.KEEP, json: String() }
+    let (what, name) = read_handler(handler) else return keep
+    let ev = match parse(event) {
+        ok(j) => j,
+        err(_) => return keep,
+    }
+    let instance = (ev.get("instance") ?? Json.Null).as_str() ?? String()
+    let id = drawn_id(c, instance.copy())
+    var names: List<String> = []
+    if let ns = c.names.find(id) {
+        names = ns.copy()
+    }
+    // Only a plugin this card shows, from the store's listing.
+    if not names.contains(name) {
+        return keep
+    }
+    var listed: Listed? = none
+    for p in c.listed {
+        if p.name == name {
+            listed = some(p.copy())
+        }
+    }
+    let s = listed else return keep
+    var busy = false
+    if let _ = c.busy.find(name) {
+        busy = true
+    }
+    if what == "cancel" {
+        _ = c.confirm.remove(instance.copy())
+    } else if busy {
+        // A click while it installs changes nothing.
+    } else if what == "install" and asks_first(s.copy()) {
+        c.confirm.insert(instance.copy(), name.copy())
+    } else if what == "update" and not update_adds(s.copy()).is_empty() {
+        // An update that asks for more says what first.
+        c.confirm.insert(instance.copy(), name.copy())
+    } else if (what == "confirm" or what == "accept") and asked_about(c, instance.copy()) != name {
+        // A yes counts only on the card that asked about this plugin.
+    } else if what == "install" or what == "confirm" or what == "update" or what == "accept" {
+        _ = c.confirm.remove(instance.copy())
+        let update = what == "update" or what == "accept"
+        c.busy.insert(name.copy(), if update { UPDATING } else { INSTALLING })
+        _ = c.failed.remove(name.copy())
+        _ = c.said.remove(name.copy())
+        _ = unsafe { Thread.spawn(Installer { h: h.copy(), name: name.copy(), update: update, native: s.native, accept: what == "accept" }) }
+    }
+    // The other cards for this plugin change with it.
+    var again: List<String> = []
+    for (other, oid) in c.drawn {
+        if other != instance {
+            if let ns = c.names.find(oid) {
+                if ns.contains(name) and not c.redraw.contains(other) {
+                    again.push(other.copy())
+                }
+            }
+        }
+    }
+    c.redraw.extend(again)
+    let tree = tree_text(c, instance.copy(), id.copy())
+    c.trees.insert(instance.copy(), tree.copy())
+    let shown = if tree.is_empty() { String("null") } else { tree }
+    return bus.Answer { status: bus.REPLACE, json: #"{"render": #{shown}}"# }
+}
+
+/// Draws `instance` again if its tree changed, through `ui.update`.
+fn draw_again(c: mut Chat, slot: i32, instance: String) {
+    let id = drawn_id(c, instance.copy())
+    if id.is_empty() {
+        return
+    }
+    let tree = tree_text(c, instance.copy(), id.copy())
+    var before = String()
+    if let t = c.trees.find(instance) {
+        before = t.copy()
+    }
+    if tree == before {
+        return
+    }
+    c.trees.insert(instance.copy(), tree.copy())
+    let reply = push_tree(slot, instance, tree)
+    if c.updates_noted < NOTED {
+        c.updates_noted += 1
+        match reply {
+            Done(_) => c.notes.push("share links: drew message {id} again"),
+            Failed(e) => c.notes.push("share links: cannot draw message {id} again: {e}"),
+        }
+    }
+}
+
+/// Gives Cinder the tree for `instance` ("" for none) through `ui.update`.
+fn push_tree(slot: i32, instance: String, tree: String) -> bus.Reply {
+    var o = LinkedMap<String, Json>()
+    o.insert("point", Json.Str(String(ACCESSORY)))
+    o.insert("instance", Json.Str(instance.copy()))
+    let shown = if tree.is_empty() { String("null") } else { tree.copy() }
+    let text = "{Json.Object(o)}"
+    // The tree goes in as text: it's JSON already.
+    return bus.call_as(slot, String(NAME), String("ui.update"), "{text[0..text.len() - 1]},\"tree\":{shown}\}")
+}
+
+/// Gives Cinder the card for each message whose links just became known,
+/// so it's there when Discord first draws the message. Cards already drawn
+/// change through `draw_again`.
+fn push_fresh(c: mut Chat, slot: i32) {
+    if not c.loaded or c.fresh.is_empty() {
+        return
+    }
+    let ids = c.fresh.copy()
+    c.fresh = []
+    var given = 0u64
+    for id in ids {
+        if let _ = c.drawn.find(id) {
+            continue
+        }
+        let tree = tree_text(c, id.copy(), id.copy())
+        if tree.is_empty() {
+            continue
+        }
+        // Kept as drawn, so it changes with installs before it's seen.
+        note_drawn(mut c, id.copy(), id.copy(), tree.copy())
+        match push_tree(slot, id.copy(), tree) {
+            Done(_) => given += 1,
+            Failed(e) => c.notes.push("share links: cannot give message {id} its card: {e}"),
+        }
+    }
+    if given > 0 and c.updates_noted < NOTED {
+        c.updates_noted += 1
+        c.notes.push("share links: {given} cards ready before their messages draw")
+    }
+}
+
+/// Where the messages with share links are kept between runs.
+fn messages_path() -> String {
+    return "{config_dir()}/data/{NAME}/messages.json"
+}
+
+/// The messages with share links a run before this one saw, from `path`.
+/// Only ids and plugin names a share link can hold are taken.
+fn read_messages(c: mut Chat, path: String, log: String) {
+    if not exists(path.copy()) {
+        return
+    }
+    let text = match read_text(path) {
+        ok(t) => t ?? String(),
+        err(e) => {
+            log_line(log, "share links: cannot read the saved messages: {e}")
+            return
+        },
+    }
+    if text.is_empty() {
+        return
+    }
+    let j = match parse(text) {
+        ok(v) => v,
+        err(_) => return,
+    }
+    let list = match j.get("messages") ?? Json.Null {
+        Array(xs) => xs,
+        _ => return,
+    }
+    for m in list {
+        let id = (m.get("id") ?? Json.Null).as_str() ?? String()
+        if id.is_empty() or id.len() > 20 or not id.to_bytes().all(|b| b >= 0x30 and b <= 0x39) {
+            continue
+        }
+        var names: List<String> = []
+        if let Array(ns) = m.get("plugins") ?? Json.Null {
+            for n in ns {
+                let name = n.as_str() ?? String()
+                if link_name(share_url(name.copy())) == some(name.copy()) and not names.contains(name) {
+                    names.push(name.copy())
+                }
+            }
+        }
+        if names.is_empty() or c.order.len() >= SAVED {
+            continue
+        }
+        if let _ = c.names.find(id) {
+            continue
+        }
+        c.order.push(id.copy())
+        c.names.insert(id, names)
+    }
+}
+
+/// Saves the newest messages with share links to `path`, for the next run.
+fn save_messages(c: Chat, path: String, log: String) {
+    let from = if c.order.len() > SAVED { c.order.len() - SAVED } else { 0 }
+    var list: List<Json> = []
+    for id in c.order[from..c.order.len()] {
+        if let names = c.names.find(id) {
+            var m = LinkedMap<String, Json>()
+            m.insert("id", Json.Str(id.copy()))
+            m.insert("plugins", Json.Array(names.map(|n| Json.Str(n.copy()))))
+            list.push(Json.Object(m))
+        }
+    }
+    var o = LinkedMap<String, Json>()
+    o.insert("messages", Json.Array(list))
+    let dir = path[0..path.find_last("/") ?? 0].copy()
+    let spare = "{path}.new"
+    if let err(e) = make_dir_all(dir) {
+        log_line(log, "share links: cannot save the messages: {e}")
+        return
+    }
+    if let err(e) = write_text(spare.copy(), "{Json.Object(o)}\n") {
+        log_line(log, "share links: cannot save the messages: {e}")
+        return
+    }
+    if let err(e) = rename(spare, path) {
+        log_line(log, "share links: cannot save the messages: {e}")
+    }
+}
+
+/// Has Cinder ask again about every message it drew under, when cards come
+/// on: other plugins at the same point were asked about them without this
+/// one. Gives why it couldn't, or "".
+fn ask_all_again(slot: i32) -> String {
+    var o = LinkedMap<String, Json>()
+    o.insert("point", Json.Str(String(ACCESSORY)))
+    o.insert("instance", Json.Str(String("*")))
+    o.insert("tree", Json.Null)
+    return match bus.call_as(slot, String(NAME), String("ui.update"), "{Json.Object(o)}") {
+        Done(_) => String(),
+        Failed(e) => e,
+    }
+}
+
+/// Draws every card again whose tree changed: the listing was read, or a
+/// plugin installed.
+fn redraw_all(c: mut Chat, slot: i32) {
+    var all: List<String> = []
+    for (instance, _) in c.drawn {
+        all.push(instance.copy())
+    }
+    for i in all {
+        draw_again(mut c, slot, i)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the whole path on the bus, with a fake tool. Run with make
+// test-share, which gives it an empty CINDER_CONFIG.
+
+/// The test's folder.
+fn test_dir() -> String {
+    return variable("CINDER_CONFIG") ?? String("/nonexistent")
+}
+
+/// The store's listing as `store list` prints it: Translate, a sandboxed
+/// plugin installed once its file is there, and Codec, a native one.
+fn fake_listing() -> String {
+    let installed = if exists("{test_dir()}/installed-translate") { "1.0.0" } else { "" }
+    var out = String("seq = 1\ngenerated = 1\nurl = \"https://registry.cinder.moe\"\nadmin = false\n")
+    out.push_str("\n[[plugin]]\nname = \"translate\"\ntitle = \"Translate\"\nversion = \"1.0.0\"\ndescription = \"Translates messages.\"\nauthors = [\"Cinder\"]\ninstalled = \"{installed}\"\nupdate = false\navailable = true\nnative = false\noffered = true\npermissions = [\"ui.mount\"]\nhosts = []\nplatforms = []\n")
+    out.push_str("\n[[plugin]]\nname = \"codec\"\ntitle = \"Codec\"\nversion = \"2.0.0\"\ndescription = \"Plays more videos.\"\nauthors = [\"Cinder\"]\ninstalled = \"\"\nupdate = false\navailable = true\nnative = true\noffered = true\npermissions = []\nhosts = []\nplatforms = [\"linux-x86_64\"]\n")
+    return out
+}
+
+fn fake_tool(args: List<String>) -> Ran {
+    let line = args.join(" ")
+    append_text("{test_dir()}/tool", "{line}\n")!
+    if line == "store list" {
+        return Ran { ok: true, text: fake_listing() }
+    }
+    if line == "store install translate" {
+        write_text("{test_dir()}/installed-translate", String())!
+        return Ran { ok: true, text: String() }
+    }
+    if line == "store refresh" {
+        return Ran { ok: true, text: String() }
+    }
+    return Ran { ok: false, text: "unexpected: {line}" }
+}
+
+fn fake_switch(name: String, on: bool) -> String {
+    append_text("{test_dir()}/switch", "{name} {on}\n")!
+    return String()
+}
+
+/// `ui.update` as Cinder's UI provides it: here it notes each call.
+fn fake_update(c: bus.Call) -> bus.Reply {
+    append_text("{test_dir()}/updates", "{c.plugin} {c.json}\n")!
+    return bus.Reply.Done(String("\{\}"))
+}
+
+fn file_text(file: str) -> String {
+    return match read_text("{test_dir()}/{file}") {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+}
+
+/// Waits up to two seconds for file `file` to have `text`.
+fn wait_for(file: str, text: str) -> bool {
+    for _ in 0..200 {
+        if file_text(file).contains(text) {
+            return true
+        }
+        unsafe { sleep(10000000) }
+    }
+    return false
+}
+
+/// The message accessory's trees for message `id`, as one text, asking
+/// until `text` is in it or two seconds have gone by.
+fn card_for(id: str, text: str) -> String {
+    var last = String()
+    for _ in 0..200 {
+        last = String()
+        for c in bus.contributions(String(ACCESSORY), #"{"instance": "#{id}", "message_id": "#{id}", "channel_id": "1"}"#) {
+            last.push_str(c.tree.copy())
+        }
+        if last.contains(text) {
+            return last
+        }
+        unsafe { sleep(10000000) }
+    }
+    return last
+}
+
+fn click(id: str, handler: str) -> String {
+    let ev = #"{"point": "ui.message_accessory", "instance": "#{id}", "context": {"message_id": "#{id}"}, "key": "0/0/2", "event": "click", "value": null}"#
+    return bus.ui_event(String(NAME), String(handler), ev) ?? String()
+}
+
+@test
+fn cards_on_the_bus() ! String {
+    let dir = test_dir()
+    if not exists(dir.copy()) {
+        fail "run it with make test-share, which makes an empty CINDER_CONFIG"
+    }
+    _ = bus.offer("gateway.receive.*", "gateway.intercept")
+    _ = bus.offer("http.response", "http.intercept")
+    _ = bus.offer(String(ACCESSORY), "ui.mount")
+    _ = bus.provide("ui.update", "ui.mount", fake_update)
+    let jobs = start_share_card(Options { log: "{dir}/log", tool: fake_tool, switch: fake_switch }) else fail "didn't start"
+
+    // On from the start, before any share link: the card is asked for under
+    // messages (any drawn before are asked again) and the listing is read.
+    assert(wait_for("updates", #"cinder.share {"point":"ui.message_accessory","instance":"*","tree":null}"#))
+    assert(bus.wants(String(ACCESSORY)))
+    assert(wait_for("tool", "store list\n"))
+
+    // A new message: Discord's preview goes, and the card is with Cinder
+    // before Discord draws the message.
+    let create = #"{"t":"MESSAGE_CREATE","s":1,"op":0,"d":{"id":"100","channel_id":"1","content":"get https://cinder.moe/p/translate","embeds":[{"url":"https://cinder.moe/p/translate","title":"Translate"}]}}"#
+    let passed = bus.filter(String(CREATE), String(create)) else fail "dropped"
+    assert(passed == #"{"t":"MESSAGE_CREATE","s":1,"op":0,"d":{"id":"100","channel_id":"1","content":"get https://cinder.moe/p/translate","embeds":[]}}"#)
+    assert(wait_for("updates", #"cinder.share {"point":"ui.message_accessory","instance":"100","tree":{"#))
+    // The next run knows it has a link.
+    assert(wait_for("data/cinder.share/messages.json", #"{"id":"100","plugins":["translate"]}"#))
+    let card = card_for("100", "install:translate")
+    assert(card.contains(#""text":"Translate""#) and card.contains(#""text":"by Cinder · 1.0.0"#) and card.contains("install:translate"))
+    // Each listed plugin's tile is in the card's files folder by then.
+    let tile = read_text(plugin_file_path(config_dir(), String(NAME), tile_file(String("translate"))))! ?? String()
+    assert(tile.starts_with("<svg ") and tile.ends_with("</svg>"))
+    assert(file_text("tool").starts_with("store list\n"))
+    // The log says what Discord asked for, for a run in Discord.
+    assert(wait_for("log", "share links: asked about message 100, which has a link: card, "))
+
+    // Install: the button says so at once, then Installed once it's done,
+    // with the plugin turned on.
+    let busy = click("100", "install:translate")
+    assert(busy.starts_with(#"{"render": "#) and busy.contains("Installing…"))
+    assert(wait_for("updates", #""label":"Installed""#))
+    assert(file_text("tool").contains("store install translate\n"))
+    assert(file_text("switch") == "translate true\n")
+    assert(file_text("updates").contains(#"cinder.share {"point":"ui.message_accessory","instance":"100","tree":"#))
+    assert(file_text("updates").contains(STARTS_ON_RESTART))
+
+    // A native plugin asks first, and Cancel goes back.
+    let history = #"[{"id":"200","channel_id":"1","content":"https://cinder.moe/p/codec","embeds":[]}]"#
+    var o = LinkedMap<String, Json>()
+    o.insert("url", Json.Str(String("https://discord.com/api/v9/channels/1/messages?limit=50")))
+    o.insert("method", Json.Str(String("GET")))
+    o.insert("status", Json.Int(200))
+    o.insert("body", Json.Str(String(history)))
+    let response = "{Json.Object(o)}"
+    let kept = bus.filter(String(RESPONSE), response.copy()) else fail "dropped"
+    assert(kept == response)
+    assert(card_for("200", "install:codec").contains("install:codec"))
+    let asking = click("200", "install:codec")
+    assert(asking.contains("confirm:codec") and asking.contains("cancel:codec") and asking.contains("Run outside the sandbox"))
+    assert(not file_text("tool").contains("codec"))
+    let back = click("200", "cancel:codec")
+    assert(back.contains("install:codec") and not back.contains("confirm:codec"))
+    // A yes without the card asking installs nothing.
+    assert(click("200", "confirm:codec").contains("install:codec"))
+    assert(click("200", "accept:codec").contains("install:codec"))
+    assert(not file_text("tool").contains("codec"))
+
+    // A click for a plugin the card doesn't show does nothing.
+    assert(click("200", "install:translate").is_empty())
+
+    // A plugin the cached index lacks fetches the index once, and draws
+    // nothing while the store doesn't have it.
+    let unknown = #"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"300","channel_id":"1","content":"https://cinder.moe/p/nope"}}"#
+    _ = bus.filter(String(CREATE), String(unknown))
+    assert(card_for("300", "nope").is_empty())
+    assert(wait_for("tool", "store refresh\n"))
+
+    // A message you send is drawn under its nonce, and Discord may ask
+    // about it before the gateway says what it holds: the card comes then,
+    // and goes with an edit to the message's own id.
+    let early = bus.contributions(String(ACCESSORY), #"{"instance": "1583199106753363968", "message_id": "1583199106753363968", "channel_id": "1"}"#)
+    assert(early.all(|e| e.tree.is_empty()))
+    let sent = #"{"t":"MESSAGE_CREATE","s":4,"op":0,"d":{"id":"1583199109781426186","nonce":"1583199106753363968","channel_id":"1","content":"https://cinder.moe/p/translate"}}"#
+    _ = bus.filter(String(CREATE), String(sent))
+    assert(wait_for("updates", #""instance":"1583199106753363968","tree":{"#))
+    assert(card_for("1583199106753363968", "Installed").contains("Translate"))
+    let unsent = #"{"t":"MESSAGE_UPDATE","s":5,"op":0,"d":{"id":"1583199109781426186","channel_id":"1","content":"gone"}}"#
+    _ = bus.filter(String(UPDATE), String(unsent))
+    assert(wait_for("updates", #""instance":"1583199106753363968","tree":null"#))
+
+    // An edit that takes the link out takes the card away.
+    let edit = #"{"t":"MESSAGE_UPDATE","s":3,"op":0,"d":{"id":"100","channel_id":"1","content":"never mind"}}"#
+    _ = bus.filter(String(UPDATE), String(edit))
+    assert(wait_for("updates", #""instance":"100","tree":null"#))
+    // And the next run doesn't keep it.
+    for _ in 0..200 {
+        if not file_text("data/cinder.share/messages.json").contains(#""id":"100""#) {
+            break
+        }
+        unsafe { sleep(10000000) }
+    }
+    assert(not file_text("data/cinder.share/messages.json").contains(#""id":"100""#))
+
+    var stop = jobs
+    stop.send(bus.Job { kind: bus.JOB_STOP, name: String(), json: String(), caller: String(), reply: none, expires: 0, deadline: 0, id: 0 })
+    unsafe { sleep(50000000) }
+    bus.reset()
+}
+
+@test
+fn saves_messages() ! String {
+    let dir = test_dir()
+    if not exists(dir.copy()) {
+        fail "run it with make test-share, which makes an empty CINDER_CONFIG"
+    }
+    // Only ids and names a share link can hold come back.
+    let saved = #"{"messages":[{"id":"100","plugins":["translate","translate","Bad Name"]},{"id":"x1","plugins":["codec"]},{"id":"200","plugins":[]},{"id":"300","plugins":["codec"]}]}"#
+    write_text("{dir}/saved-in.json", String(saved))!
+    var c = chat()
+    read_messages(mut c, "{dir}/saved-in.json", "{dir}/saved-log")
+    assert(c.order == [String("100"), String("300")])
+    let first = c.names.find(String("100")) else fail "100 wasn't read"
+    assert(first == [String("translate")])
+    // Saved newest last, and read back the same.
+    save_messages(c, "{dir}/saved/out.json", "{dir}/saved-log")
+    let want = #"{"messages":[{"id":"100","plugins":["translate"]},{"id":"300","plugins":["codec"]}]}"#
+    assert(file_text("saved/out.json") == "{want}\n")
+    var again = chat()
+    read_messages(mut again, "{dir}/saved/out.json", "{dir}/saved-log")
+    assert(again.order == c.order)
+    // No file yet is no messages, and nothing logged.
+    var none_yet = chat()
+    read_messages(mut none_yet, "{dir}/saved/missing.json", "{dir}/saved-log")
+    assert(none_yet.order.is_empty() and file_text("saved-log").is_empty())
+}

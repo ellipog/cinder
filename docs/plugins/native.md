@@ -368,7 +368,9 @@ if api.wants("nvenc_tuner.encoded") {
 
 Cinder counts a bad start for a native plugin when Discord crashed in the plugin's code (its signal handler sees the fault inside the plugin's library), or when Discord didn't stay up for 20 seconds after the plugin started. After two bad starts in a row the plugin is turned off, and the Plugins page shows why. An early crash also counts against Cinder's own start guard, so turning the plugin off gives Cinder its tries back.
 
-The marks are in `~/.cache/cinder/native/`: `<Name>.pending` while a start isn't settled, `<Name>.crashed` after a crash in its code, `<Name>.bad` with the count, and `<Name>.off` with the reason it was turned off. Turning the plugin on again clears `.off`.
+A start that didn't stay up isn't counted when the inspector or a dev build was turning on during it, or when the plugin already stayed up with the same library on this Discord build. The log names the cause instead. A crash in the plugin's own code always counts.
+
+The marks are in `~/.cache/cinder/native/`: `<Name>.pending` while a start isn't settled, `<Name>.crashed` after a crash in its code, `<Name>.bad` with the count, `<Name>.good` with the library and build of its last start that stayed up, and `<Name>.off` with the reason it was turned off. Turning the plugin on again clears `.off`.
 
 The crash handler goes in 3 seconds after start, in front of Discord's own. It only writes the mark and hands the crash on: Discord still crashes as it would have.
 

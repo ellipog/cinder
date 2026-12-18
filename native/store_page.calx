@@ -34,6 +34,11 @@ import std.toml.{Toml, parse}
 import native.media_clip.{set_clip_text}
 import native.settings_model.{with_share}
 import native.share_link.{share_url}
+import readme.{Shown, load_readme}
+import native.config.{set_value, text_value}
+import native.settings_model.{sort_listed, with_downloads}
+import native.settings_model.{with_update_ask}
+import native.settings_pages.{SORT_DOWNLOADS, sort_choices}
 
 extern "C" fn cinder_ptr(addr: u64) -> *u8
 extern "C" fn getpid() -> i32
@@ -71,6 +76,8 @@ const UPDATE: u8 = 3
 const RECOUNT: u8 = 4
 /// Copies a plugin's share link, `what` being its name.
 const SHARE: u8 = 5
+/// Reads the README of plugin `what`, for its dialog.
+const README: u8 = 6
 
 /// What a job found, for the main thread.
 struct Report {
@@ -96,6 +103,10 @@ struct Report {
     recounted: bool
     /// The plugin whose share link was copied, or empty.
     shared: String
+    /// The plugin whose README was read, or empty, and the README, or none
+    /// when it has none.
+    readme_for: String = ""
+    readme: Shown? = none
 }
 
 fn report() -> Report {
@@ -136,6 +147,8 @@ pub struct StorePage {
     tab: u8
     /// The plugin waiting for a yes to go on, or empty.
     confirm: String
+    /// The plugin whose update asks for more, waiting for a yes, or empty.
+    asking_update: String = ""
     /// The plugin whose dialog is open, or empty, and the tab it shows.
     open: String
     open_tab: u8
@@ -185,6 +198,14 @@ pub struct StorePage {
     recounting: bool
     /// The plugin whose share link was just copied, or empty.
     shared: String
+    /// The Discover list's sort menu is open.
+    sort_open: bool = false
+    expanded_setting: String = String()
+    revealed: String = String()
+    /// The plugin whose README is read or being read, or empty, and the
+    /// README once it's read.
+    readme_for: String = ""
+    readme: Shown? = none
     reports: Receiver<Report>
     to_page: Sender<Report>
 }
@@ -193,6 +214,16 @@ fn note(log: String, line: String) {
     if let err(_) = append_text(log, "{line}\n") {
         return
     }
+}
+
+/// The Discover list's order as native.toml keeps it, or most downloaded
+/// first when it names none the page knows.
+fn store_sort() -> String {
+    let kept = text_value("cinder", "store_sort") ?? String(SORT_DOWNLOADS)
+    if sort_choices().any(|c| c.0 == kept) {
+        return kept
+    }
+    return String(SORT_DOWNLOADS)
 }
 
 /// Whether Cinder checks for its updates when Discord starts.
@@ -348,6 +379,10 @@ pub fn store_update(addr: u64, dispatch: u64, app: u64, notify: u64, entity: u64
 fn apply(page: mut StorePage, r: own Report) {
     if not r.shared.is_empty() {
         page.shared = r.shared.copy()
+    }
+    // A README read for a dialog that has closed since is dropped.
+    if not r.readme_for.is_empty() and r.readme_for == page.readme_for {
+        page.readme = r.readme.copy()
     }
     if let l = r.listing {
         page.listing = l.copy()
@@ -512,6 +547,10 @@ fn draw_plugins(page: mut StorePage, k: Kit, entity: u64, app: u64) -> Element {
         edit_focused: edit_focused,
         edit_caret: edit_caret,
         setting_problem: page.setting_problem.copy(),
+        sort: store_sort(),
+        sort_open: page.sort_open,
+        expanded_setting: page.expanded_setting.copy(),
+        revealed: page.revealed.copy(),
     }
     // A tab that's gone, and Discover, which is part of it now, show the
     // Plugins tab.
@@ -536,7 +575,7 @@ fn draw_plugins(page: mut StorePage, k: Kit, entity: u64, app: u64) -> Element {
         _ => {
             p.cards = search_cards(installed_cards(page.locals.copy(), page.listing.plugins.copy()), p.query.copy())
             p.empty = String("No plugins installed")
-            p.store = search_cards(store_cards(page.listing.plugins.copy(), page.locals.copy()), p.query.copy())
+            p.store = search_cards(store_cards(sort_listed(page.listing.plugins.copy(), p.sort.copy()), page.locals.copy()), p.query.copy())
             p.store_empty = if not page.listed {
                 String("Loading")
             } else if page.listing.plugins.any(|l| l.available) {
@@ -557,7 +596,11 @@ fn draw_plugins(page: mut StorePage, k: Kit, entity: u64, app: u64) -> Element {
                         settings = some(Element.read(mem.at()))
                     }
                 }
-                p.dialog = some(with_share(d, page.listing.plugins.copy(), page.shared == page.open))
+                var opened = with_update_ask(with_downloads(with_share(d, page.listing.plugins.copy(), page.shared == page.open), page.listing.plugins.copy()), page.listing.plugins.copy(), page.asking_update == page.open)
+                if page.readme_for == page.open {
+                    opened.readme = page.readme.copy()
+                }
+                p.dialog = some(opened)
             },
             none => close_dialog(mut page),
         }
@@ -764,10 +807,29 @@ pub fn store_click(addr: u64, number: u64, poster: MainPoster?, entity: u64, swi
 fn click(page: mut StorePage, number: u64, poster: MainPoster?, entity: u64, switch: fn(String, bool) -> String) -> bool {
     let found = page.ui.command(number) else return false
     let cmd = found.0.copy()
-    note(page.log.copy(), "settings: {cmd}")
+    if not cmd.starts_with("setting ") {
+        note(page.log.copy(), "settings: {cmd}")
+    }
     if cmd == "noop" {
         return false
     }
+    // The Discover list's sort menu, which anything else used closes.
+    if cmd == "sort open" {
+        page.sort_open = not page.sort_open
+        return true
+    }
+    if cmd == "sort close" {
+        page.sort_open = false
+        return true
+    }
+    if let key = after(cmd.copy(), "sort by ") {
+        page.sort_open = false
+        if let err(e) = set_value("cinder", "store_sort", Toml.Str(key)) {
+            note(page.log.copy(), "settings: {e}")
+        }
+        return true
+    }
+    page.sort_open = false
     // The search field has the keyboard until another control is used.
     if cmd == "search" {
         field_focus(FIELD_PLUGINS, entity, poster.copy())
@@ -778,6 +840,11 @@ fn click(page: mut StorePage, number: u64, poster: MainPoster?, entity: u64, swi
         return true
     }
     _ = field_blur(FIELD_PLUGINS)
+    if let key = after(cmd.copy(), "reveal ") {
+        page.revealed = if key == page.revealed { String() } else { key.copy() }
+        return true
+    }
+    page.revealed = String()
     // A setting's field has the keyboard until another control is used,
     // which saves what's typed.
     if let key = after(cmd.copy(), "edit ") {
@@ -824,6 +891,11 @@ fn click(page: mut StorePage, number: u64, poster: MainPoster?, entity: u64, swi
         close_dialog(mut page)
         return true
     }
+    if let key = after(cmd.copy(), "choices ") {
+        page.expanded_setting = if key == page.expanded_setting { String() } else { key.copy() }
+        return true
+    }
+    page.expanded_setting = String()
     if let which = after(cmd.copy(), "dtab ") {
         page.open_tab = u8.parse(which) ?? ABOUT
         if page.open_tab == SETTINGS and not page.values_ready {
@@ -835,7 +907,7 @@ fn click(page: mut StorePage, number: u64, poster: MainPoster?, entity: u64, swi
         let (key, text) = rest.split_once(" ") else return false
         match json_parse(text) {
             ok(v) => set_setting(mut page, key, v),
-            err(e) => note(page.log.copy(), "settings: {cmd}: {e}"),
+            err(_) => note(page.log.copy(), "settings: invalid value for {key}"),
         }
         return true
     }
@@ -894,8 +966,16 @@ fn click(page: mut StorePage, number: u64, poster: MainPoster?, entity: u64, swi
         turn(mut page, name, true, switch)
         return true
     }
+    // An update that asks for more says what in the plugin's dialog first;
+    // its Update there runs `store update NAME --accept`.
+    if let name = after(cmd.copy(), "ask update ") {
+        open_dialog(mut page, name.copy(), ABOUT, entity, poster.copy())
+        page.asking_update = name
+        return true
+    }
     if cmd == "cancel" {
         page.confirm = String()
+        page.asking_update = String()
         return true
     }
     if cmd == "toggle-check" {
@@ -935,6 +1015,7 @@ fn click(page: mut StorePage, number: u64, poster: MainPoster?, entity: u64, swi
         return false
     }
     let j = store_job(cmd.copy(), found.1.copy(), page.to_page.copy(), poster.copy(), entity, page.log.copy())
+    page.asking_update = String()
     page.busy = j.what.copy()
     page.problem = String()
     page.detail = String()
@@ -975,6 +1056,16 @@ fn open_dialog(page: mut StorePage, name: String, tab: u8, entity: u64, poster: 
         if page.confirm != name {
             page.confirm = String()
         }
+        page.asking_update = String()
+    }
+    // Its README is read off the main thread each time it opens, so a
+    // folder in development shows what it has now.
+    if page.readme_for != name {
+        page.readme_for = name.copy()
+        page.readme = none
+        var j = job(README, name.copy(), page.to_page.copy(), poster.copy(), entity, page.log.copy())
+        j.action = ["store", "readme", name.copy()]
+        start(page, j)
     }
     page.open = name.copy()
     page.open_tab = tab
@@ -989,10 +1080,15 @@ fn close_dialog(page: mut StorePage) {
         return
     }
     page.open = String()
+    page.expanded_setting = String()
+    page.revealed = String()
     page.confirm = String()
+    page.asking_update = String()
     page.editing = String()
     page.values_ready = false
     page.setting_problem = String()
+    page.readme_for = String()
+    page.readme = none
     _ = field_blur(FIELD_SETTING)
     modal_close(MODAL_PLUGINS)
     page.modal_live = false
@@ -1166,7 +1262,7 @@ fn store_job(cmd: String, busy: String, to_page: own Sender<Report>, poster: own
     if words[0] == "store" {
         j.changes = true
     } else if words[0] == "admin" {
-        j.list = words.len() < 2 or words[1] != "source"
+        j.list = words.len() < 2 or (words[1] != "source" and words[1] != "diff")
         j.pending = j.list
     } else {
         // dev and publish: what's built and installed changes.
@@ -1195,6 +1291,13 @@ impl Task for Job {
                     r.detail = e
                 },
             }
+            self.finish(r)
+            return
+        }
+        if self.kind == README {
+            var r = report()
+            r.readme_for = self.what.copy()
+            r.readme = read_readme(self.log.copy(), self.what.copy(), self.action.copy())
             self.finish(r)
             return
         }
@@ -1302,6 +1405,36 @@ impl Job {
                 note(self.log.copy(), "settings: cannot post the page's refresh")
             }
         }
+    }
+}
+
+/// Plugin `name`'s README, from the folder `args` print, or none when it has
+/// none or it can't be read. What's wrong with it goes to the log.
+fn read_readme(log: String, name: String, args: List<String>) -> Shown? {
+    let out = match tool(args, COMMAND_MS) {
+        ok(o) => o,
+        err(e) => {
+            note(log, "settings: cannot find the README of {name}: {e}")
+            return none
+        },
+    }
+    let dir = out.trim()
+    if dir.is_empty() {
+        return none
+    }
+    match load_readme(dir) {
+        ok(found) => {
+            let s = found else return none
+            note(log.copy(), "settings: README of {name}: {s.pieces.len()} blocks, {s.pics.len()} images")
+            for p in s.problems {
+                note(log.copy(), "settings: README of {name}: {p}")
+            }
+            return some(s)
+        },
+        err(e) => {
+            note(log, "settings: cannot read the README of {name}: {e}")
+            return none
+        },
     }
 }
 

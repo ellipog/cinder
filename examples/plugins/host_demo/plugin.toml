@@ -1,7 +1,8 @@
 name = "host_demo"
+title = "Plugin Host Demo"
 version = "1.0.0"
 authors = ["Cinder"]
-description = "The plugin host's test plugin: filters, events, timers, storage, settings, UI, a capability and calls that don't wait."
+description = "Test how Cinder handles events, timers, storage and requests."
 abi = 3
 permissions = ["ui.mount", "network.fetch"]
 points = ["test.*", "menu.image"]

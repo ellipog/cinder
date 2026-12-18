@@ -10,7 +10,7 @@ import std.process.{Command, Output, Stdio}
 import std.thread.{sleep}
 
 const NAME: str = "cinder-linux-x86_64"
-const PAYLOAD: [str; 8] = ["libcinder.so", "build/runner", "build/libwasmtime.so", "build/cinder_accent.wasm", "examples/cinder_accent.toml", "cinder.svg", "LICENSE", "Wasmtime-LICENSE"]
+const PAYLOAD: [str; 9] = ["libcinder.so", "sdk.calx", "build/runner", "build/libwasmtime.so", "build/cinder_accent.wasm", "examples/cinder_accent.toml", "cinder.svg", "LICENSE", "Wasmtime-LICENSE"]
 
 /// What a run printed, both streams, and whether it succeeded.
 struct Ran {

@@ -5,18 +5,33 @@ module native.host_wasm
 // plugin, and a module and a long-lived instance for each. Host imports
 // reach native/host.calx's `cinder_wasm_import`.
 
+import std.bytes.{hex}
+import std.fs
+import std.hash.{sha256}
+import std.uuid.{Uuid}
+
 @link("cinder_wasm")
 extern "C" {
     fn cinder_wasm_version() -> i32
     fn cinder_wasm_open(path: *const u8, len: usize) -> i32
     fn cinder_wasm_engine() -> u64
     fn cinder_wasm_tick(engine: u64)
+    fn cinder_wasm_ticker_active(engine: u64) -> i32
+    fn cinder_wasm_ticker_wait(engine: u64) -> i32
+    fn cinder_wasm_ticker_stop(engine: u64)
     fn cinder_wasm_compile(engine: u64, bytes: *const u8, len: usize, compiled: i32, status: *i32) -> u64
+    fn cinder_wasm_serialize(code: u64, out: *u64) -> usize
+    fn cinder_wasm_bytes_free(bytes: u64)
     fn cinder_wasm_module_drop(code: u64)
     fn cinder_wasm_instantiate(engine: u64, code: u64, memory_bytes: i64, ticks: u64, ctx: u64, status: *i32) -> u64
     fn cinder_wasm_has(instance: u64, name: *const u8, len: usize) -> i32
     fn cinder_wasm_call(instance: u64, name: *const u8, len: usize, params: *const u8, args: *const i64, nargs: usize, result: u8, ticks: u64, out: *i64) -> i32
     fn cinder_wasm_drop(instance: u64)
+}
+
+extern "C" {
+    @link_name("memcpy")
+    fn copy_from_addr(dst: *u8, src: u64, n: usize) -> *u8
 }
 
 /// How often the epoch ticks, so deadlines are counted in these.
@@ -41,7 +56,7 @@ pub struct Outcome {
 }
 
 /// The bridge's interface version, raised with each change to its functions.
-pub const BRIDGE_VERSION: i32 = 3
+pub const BRIDGE_VERSION: i32 = 4
 
 /// Opens libwasmtime at `path`, or with an empty `path` the one an installed
 /// Cinder keeps beside libcinder. Only the first call's path counts.
@@ -64,6 +79,22 @@ pub fn tick(engine: u64) {
     unsafe { cinder_wasm_tick(engine) }
 }
 
+/// Whether any Wasm call or instantiation is currently running on `engine`.
+pub fn ticker_active(engine: u64) -> bool {
+    return unsafe { cinder_wasm_ticker_active(engine) } != 0
+}
+
+/// Sleeps until a Wasm call starts on `engine` or `ticker_stop` is called.
+/// Gives false when stopping.
+pub fn ticker_wait(engine: u64) -> bool {
+    return unsafe { cinder_wasm_ticker_wait(engine) } != 0
+}
+
+/// Wakes a sleeping ticker so it can exit.
+pub fn ticker_stop(engine: u64) {
+    unsafe { cinder_wasm_ticker_stop(engine) }
+}
+
 /// The ticks that cover `ms`, rounded up, and at least one.
 pub fn ticks(ms: u64) -> u64 {
     return (ms + TICK_MS - 1) / TICK_MS + 1
@@ -75,6 +106,51 @@ pub fn compile(engine: u64, bytes: List<u8>) -> u64 ! String {
     let code = unsafe { cinder_wasm_compile(engine, bytes.as_ptr(), bytes.len(), 0, status.as_mut_ptr()) }
     if code == 0 {
         fail if status[0] == NO_WASMTIME { "Wasmtime isn't loaded" } else { "not a valid WebAssembly module" }
+    }
+    return code
+}
+
+/// Loads a precompiled module from `cache_dir` (keyed by SHA-256 of `bytes`
+/// and bridge version), or compiles `bytes` and caches the serialized code.
+/// Incompatible or corrupt cache entries are transparently ignored and
+/// recompiled.
+pub fn compile_cached(engine: u64, bytes: List<u8>, cache_dir: String) -> u64 ! String {
+    if cache_dir.is_empty() {
+        return try compile(engine, bytes)
+    }
+    let key = hex(sha256(bytes))
+    let path = "{cache_dir}/{key}.v{BRIDGE_VERSION}.cwasm"
+    if let ok(cached) = fs.read(path.copy()) {
+        if not cached.is_empty() {
+            var status: List<i32> = [0]
+            let code = unsafe { cinder_wasm_compile(engine, cached.as_ptr(), cached.len(), 1, status.as_mut_ptr()) }
+            if code != 0 {
+                return code
+            }
+        }
+    }
+    let code = try compile(engine, bytes)
+    var ptr: List<u64> = [0]
+    let n = unsafe { cinder_wasm_serialize(code, ptr.as_mut_ptr()) }
+    if n > 0 and ptr[0] != 0 {
+        var out: List<u8> = []
+        out.reserve(n)
+        unsafe {
+            _ = copy_from_addr(out.as_mut_ptr(), ptr[0], n)
+            out.set_len(n)
+            cinder_wasm_bytes_free(ptr[0])
+        }
+        if let err(_) = fs.make_dir_all(cache_dir.copy()) {
+            return code
+        }
+        let tmp = "{path}.{Uuid.random()}.tmp"
+        if let ok = fs.write(tmp.copy(), out) {
+            if let err(_) = fs.rename(tmp.copy(), path) {
+                if let err(_) = fs.remove_file(tmp) {
+                    // Best-effort cleanup.
+                }
+            }
+        }
     }
     return code
 }

@@ -1,8 +1,8 @@
 name = "keep_calls"
 title = "Keep Calls Going"
-version = "1.0.0"
+version = "1.0.1"
 authors = ["Cinder"]
-description = "Stops Discord leaving a DM or group call for you after three minutes alone in it."
+description = "Stay in a DM call when everyone else leaves."
 abi = 3
 permissions = ["calls.stay"]
 points = ["calls.idle_disconnect"]

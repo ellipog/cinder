@@ -1,7 +1,7 @@
 module native.settings_locate
 
-import native.elf.{Image, Range, contains}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, STORE8, Step, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, next_call, steps_wide}
+import native.elf.{Image, Range}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, STORE8, Step, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, location_slots_at_line, next_call, steps_wide}
 import native.x86.{Branch, decode}
 
 /// Bytes the hook engine may overwrite at a function's entry: it copies the
@@ -126,44 +126,12 @@ fn calls_to(ss: List<Step>, target: u64) -> usize {
     return ss.filter(|s| s.kind == CALL and s.target == target).len()
 }
 
-/// Every occurrence of each needle in .rodata, in one pass, as
-/// `(needle index, address)`.
+/// Every occurrence of each needle in .rodata, as `(needle index, address)`.
 fn find_texts(image: Image, needles: List<str>) -> List<(usize, u64)> {
     var out: List<(usize, u64)> = []
-    let ro = image.section(".rodata") else return out
-    var firsts: List<u32> = []
-    for _b in 0..256 {
-        firsts.push(0)
-    }
-    var wants: List<List<u8>> = []
     for (k, n) in needles.enumerate() {
-        let w = n.to_bytes()
-        firsts[usize(w[0])] = firsts[usize(w[0])] | (1u32 << u32.wrap(k))
-        wants.push(w)
-    }
-    let start = usize.wrap(ro.offset)
-    let end = start + usize.wrap(ro.size)
-    unsafe {
-        let p = image.bytes.as_ptr()
-        let f = firsts.as_ptr()
-        var i = start
-        while i < end {
-            let m = f.add(usize(p.add(i).read())).read()
-            if m != 0 {
-                for (k, w) in wants.enumerate() {
-                    if (m >> u32.wrap(k)) & 1 == 0 or i + w.len() > end {
-                        continue
-                    }
-                    var j: usize = 1
-                    while j < w.len() and p.add(i + j).read() == w[j] {
-                        j += 1
-                    }
-                    if j == w.len() {
-                        out.push((k, ro.addr + u64(i - start)))
-                    }
-                }
-            }
-            i += 1
+        for addr in image.find_bytes(".rodata", n.to_bytes()) {
+            out.push((k, addr))
         }
     }
     return out
@@ -177,42 +145,17 @@ struct TextScan {
     stores: List<u64>
 }
 
-/// One pass over .text for references to `direct` or one of `slots`
-/// (sorted, close together), and for the byte stores of sil at `store`
-/// from rdi, which a setter taking `(self, u8)` makes.
+/// References in .text to `direct` or one of `slots`, and the byte stores
+/// of sil at `store` from rdi (`40 88 B7 <disp32>`).
 fn scan_text(image: Image, direct: u64, slots: List<u64>, store: u64) -> TextScan {
-    var scan = TextScan { refs: [], stores: [] }
-    let text = image.section(".text") else return scan
-    let low = if slots.is_empty() { direct } else { slots[0] }
-    let span: u64 = if slots.is_empty() { 0 } else { slots[slots.len() - 1] - low }
-    let start = usize.wrap(text.offset)
-    let end = start + usize.wrap(text.size) - 8
-    let delta = text.addr - u64(start) + 4
-    let want = i32.wrap(store)
-    unsafe {
-        let p = image.bytes.as_ptr()
-        var i = start + 3
-        while i < end {
-            let raw = p.add(i).cast<i32>().read()
-            let target = u64(i) + delta + u64.wrap(i64(raw))
-            // One unsigned compare for the slot range: `target >= low` alone
-            // is a coin flip on random bytes and mispredicts every other time.
-            if target == direct {
-                scan.refs.push((target, u64(i) + delta - 4))
-            } else if target.wrapping_sub(low) <= span {
-                if contains(slots, target) {
-                    scan.refs.push((target, u64(i) + delta - 4))
-                }
-            }
-            if raw == want {
-                if p.add(i - 1).read() == 0xB7 and p.add(i - 2).read() == 0x88 and p.add(i - 3).read() == 0x40 {
-                    scan.stores.push(u64(i) + delta - 7)
-                }
-            }
-            i += 1
-        }
-    }
-    return scan
+    var targets = slots.copy()
+    targets.push(direct)
+    targets.sort()
+    let refs = image.rip_refs(targets)
+    let w = u32.wrap(store)
+    let needle: List<u8> = [0x40, 0x88, 0xB7, u8.wrap(w), u8.wrap(w >> 8), u8.wrap(w >> 16), u8.wrap(w >> 24)]
+    let stores = image.find_bytes(".text", needle)
+    return TextScan { refs: refs, stores: stores }
 }
 
 /// The functions with a reference to one of `hits`, in address order.
@@ -436,11 +379,32 @@ fn child_shape(image: Image, addr: u64) -> (u64, u64)? {
 /// functions; the builder is the one most called through the GOT.
 fn builders_at(image: Image, anchors: List<(str, u32, u32)>) -> List<u64> ! String {
     let got = image.section(".got") else fail "no .got"
+    var per_anchor: List<List<u64>> = []
+    var all_loc_slots: List<u64> = []
+    for a in anchors {
+        let ls = location_slots_at_line(image, String(a.0), a.1, a.2)
+        for s in ls {
+            all_loc_slots.push(s)
+        }
+        per_anchor.push(ls)
+    }
+    all_loc_slots.sort()
+    let loc_refs = image.rip_refs(all_loc_slots)
     var found: List<List<Range>> = []
     var slots: List<u64> = []
     var owner: List<(u64, u64)> = []
-    for a in anchors {
-        let fs = functions_at_line(image, a.0, a.1, a.2)
+    for (k, a) in anchors.enumerate() {
+        var fs: List<Range> = []
+        let ls = per_anchor[k].copy()
+        for r in loc_refs {
+            if ls.contains(r.0) {
+                if let f = image.function(r.1) {
+                    if not fs.any(|g| g.start == f.start) {
+                        fs.push(f)
+                    }
+                }
+            }
+        }
         if fs.is_empty() {
             fail "nothing at {a.0}:{a.1}:{a.2}"
         }
@@ -689,8 +653,8 @@ fn find_img_any(image: Image, img_new: u64, size: u64) -> u64 {
 
 /// `Div::id`: ButtonBase::new builds its box with `div()` and then gives
 /// it its id, passing the box it built.
-fn find_div_id(image: Image, div_new: u64) -> u64 {
-    for f in functions_at(image, BUTTON_BASE) {
+fn find_div_id(image: Image, button_fns: List<Range>, div_new: u64) -> u64 {
+    for f in button_fns {
         let ss = steps_wide(image, f)
         for k in 0..ss.len() {
             if ss[k].kind != CALL or ss[k].target != div_new {
@@ -716,11 +680,11 @@ fn find_div_id(image: Image, div_new: u64) -> u64 {
 /// it loads the length, then the pointer 8 bytes before it, and stores the
 /// length back. The render is found through the vtable of a closure that
 /// button_base.rs defines.
-fn find_clicks(image: Image, size: u64) -> u64 {
+fn find_clicks(image: Image, button_fns: List<Range>, size: u64) -> u64 {
     var vtables: List<u64> = []
     // A closure's vtable: drop, size and alignment, then its three calls.
     let backs: List<u64> = [0x18, 0x20, 0x28]
-    for f in functions_at(image, BUTTON_BASE) {
+    for f in button_fns {
         for slot in image.pointers_to(f.start) {
             for back in backs {
                 if slot > back and not vtables.contains(slot - back) {
@@ -797,13 +761,14 @@ fn kit_pieces(image: Image, div_new: u64, out: mut Values) {
     } else {
         out.notes.push("{imgs.len()} img() candidates")
     }
-    let div_id = find_div_id(image, div_new)
+    let button_fns = functions_at(image, BUTTON_BASE)
+    let div_id = find_div_id(image, button_fns, div_new)
     if div_id != 0 {
         out.lines.push("div_id = {hexs(div_id)}")
     } else {
         out.notes.push("Div::id not found")
     }
-    let clicks = find_clicks(image, size)
+    let clicks = find_clicks(image, button_fns, size)
     if clicks != 0 {
         out.lines.push("clicks = {hexs(clicks)}")
     } else {

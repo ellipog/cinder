@@ -20,7 +20,7 @@ import native.plan.{PLAN_VERSION}
 import manifest.{PluginManifest, load_v3, plugins_v3}
 import std.c.{CLibrary}
 import std.env.{os, variable}
-import std.fs.{FsError, append_text, copy as copy_file, exists, make_dir_all, read_link, read_text, remove_dir_all, remove_file, temp_dir, write_text}
+import std.fs.{FsError, append_text, copy as copy_file, exists, list, make_dir_all, metadata, read_link, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.thread.{Task, sleep}
 import std.time.{Timestamp}
 import std.toml.{Toml, parse}
@@ -405,7 +405,11 @@ fn drop_file(path: String) {
 /// Discord (a fault in its code, from the signal handler) or never got past
 /// the first 20 seconds counts a bad start. After `CRASHES` in a row it's
 /// turned off. Since an early crash counts against every plugin loaded and
-/// against Cinder, turning one off gives Cinder its tries back.
+/// against Cinder, turning one off gives Cinder its tries back. A start cut
+/// short with no fault in the plugin's code isn't counted when something
+/// else was turning on during it (the inspector, a dev build), or when the
+/// plugin already started fine with the same library on this Discord build,
+/// since then the crash isn't the plugin's own (CIN-46).
 pub fn native_guard(cache: String, build: String, log: String) {
     let dir = guard_dir(cache.copy())
     if let err(_) = make_dir_all(dir.copy()) {
@@ -415,11 +419,23 @@ pub fn native_guard(cache: String, build: String, log: String) {
     for p in native_manifests(config_dir()) {
         let crashed = exists("{dir}/{p.name}.crashed")
         let unsettled = exists("{dir}/{p.name}.pending")
+        let since = modified_ms("{dir}/{p.name}.pending")
         drop_file("{dir}/{p.name}.crashed")
         drop_file("{dir}/{p.name}.pending")
         if not crashed and not unsettled {
             drop_file("{dir}/{p.name}.bad")
             continue
+        }
+        if not crashed {
+            let cause = start_cause(cache.copy(), build.copy(), since)
+            if not cause.is_empty() {
+                note(log.copy(), "native plugin {p.name}: Discord went down while {cause}; not counted against {p.name}")
+                continue
+            }
+            if proven(dir.copy(), p.name.copy(), library_key(build.copy(), p.library.copy())) {
+                note(log.copy(), "native plugin {p.name}: Discord went down at start, but {p.name} started fine before with this library; not counted against it")
+                continue
+            }
         }
         let bad = count_in("{dir}/{p.name}.bad") + 1
         if bad < CRASHES {
@@ -445,11 +461,69 @@ pub fn native_guard(cache: String, build: String, log: String) {
     }
 }
 
-/// Clears each loaded plugin's start mark once Discord stayed up, and puts
-/// the crash handler in front of Phoenix's own after they're installed.
+/// When `path` was last written, in Unix ms, or -1 when it's missing.
+fn modified_ms(path: String) -> i64 {
+    return match metadata(path) {
+        ok(m) => m.modified.unix_ms,
+        err(_) => -1,
+    }
+}
+
+/// What else was turning on in the start whose marks were written at
+/// `since` (Unix ms), or "": the views inspector (its marker in
+/// native/views.calx) or a dev build cinder-dev staged (native/inspect_dev.calx).
+/// Both markers go once that has run 20 seconds.
+fn start_cause(cache: String, build: String, since: i64) -> String {
+    if modified_ms("{cache}/plans/{build}.v{PLAN_VERSION}.inspect") >= since {
+        return "the inspector was turning on"
+    }
+    let names: List<String> = match list("{cache}/dev") {
+        ok(v) => v,
+        err(_) => [],
+    }
+    for n in names {
+        if modified_ms("{cache}/dev/{n}/starting") >= since {
+            return "the dev build of {n} was starting"
+        }
+    }
+    return String()
+}
+
+/// A plugin library as `{name}.good` keeps it once a start with it lasted:
+/// the Discord build, and the library's size and modified time. "" when the
+/// library is missing.
+fn library_key(build: String, library: String) -> String {
+    return match metadata(library) {
+        ok(m) => "{build} {m.size} {m.modified.unix_ms}",
+        err(_) => String(),
+    }
+}
+
+/// Whether plugin `name` already had a start that lasted with the library
+/// whose key is `key`.
+fn proven(dir: String, name: String, key: String) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    return match read_text("{dir}/{name}.good") {
+        ok(some(t)) => t.trim() == key,
+        _ => false,
+    }
+}
+
+/// A plugin start_native loaded, and its library's key (`library_key`).
+struct Good {
+    name: String
+    key: String
+}
+
+/// Clears each started plugin's start mark once Discord stayed up, notes
+/// which loaded plugins did, and puts the crash handler in front of
+/// Phoenix's own after they're installed.
 struct Settled {
     dir: String
     names: List<String>
+    goods: List<Good>
     log: String
     /// How long a start must last to count as good, in ns.
     wait: u64
@@ -467,6 +541,13 @@ impl Task for Settled {
         unsafe { sleep(self.wait - first) }
         for n in self.names {
             drop_file("{self.dir}/{n}.pending")
+        }
+        for g in self.goods {
+            if not g.key.is_empty() {
+                if let err(_) = write_text("{self.dir}/{g.name}.good", "{g.key}\n") {
+                    note(self.log.copy(), "native plugin {g.name}: cannot write {self.dir}/{g.name}.good")
+                }
+            }
         }
     }
 }
@@ -1517,16 +1598,17 @@ pub fn prepare_native(plan: Toml, base: u64, build: String, cache: String, log: 
     return init_manager(plan, base, build, cache, log)
 }
 
-/// What `start_native` and `native_dev` need from the manager.
-fn manager_paths() -> (u64, String, String, u64)? {
+/// What `start_native` and `native_dev` need from the manager: the image
+/// base, the cache and log paths, the settle wait and the Discord build.
+fn manager_paths() -> (u64, String, String, u64, String)? {
     let root = lock()
     if root == 0 {
         return none
     }
-    var out: (u64, String, String, u64) = (0, String(), String(), 0)
+    var out: (u64, String, String, u64, String) = (0, String(), String(), 0, String())
     unsafe {
         let m = cinder_native_ptr(peek(root + 8)).cast<Manager>().to_box()
-        out = (m.value.base, m.value.cache.copy(), m.value.log.copy(), m.value.settle_ns)
+        out = (m.value.base, m.value.cache.copy(), m.value.log.copy(), m.value.settle_ns, m.value.build.copy())
         _ = m.into_ptr()
     }
     unlock(root)
@@ -1558,21 +1640,24 @@ pub fn start_native() -> u32 {
     }
     var started: u32 = 0
     var started_names: List<String> = []
+    var goods: List<Good> = []
     for p in wanted {
         if let err(_) = write_text("{dir}/{p.name}.pending", "1\n") {
             note(log.copy(), "native plugins: cannot write {dir}/{p.name}.pending")
         }
         started_names.push(p.name.copy())
         let guard_name = p.name.copy()
+        let good = Good { name: p.name.copy(), key: library_key(paths.4.copy(), p.library.copy()) }
         match load(p, base, guard_name, String()) {
             ok => {
                 started += 1
+                goods.push(good)
                 note(log.copy(), "native plugin {p.name} started")
             },
             err(why) => note(log.copy(), "native plugin {p.name} didn't start: {why}"),
         }
     }
-    _ = unsafe { Thread.spawn(Settled { dir: dir, names: started_names, log: log.copy(), wait: paths.3 }) }
+    _ = unsafe { Thread.spawn(Settled { dir: dir, names: started_names, goods: goods, log: log.copy(), wait: paths.3 }) }
     return started
 }
 
@@ -2099,6 +2184,74 @@ fn crash_guard() ! FsError {
     native_guard(cache.copy(), "b1", log.copy())
     assert(plugin_on("Probe") and not exists("{marks}/Probe.bad"))
     reset_manager()
+    try remove_dir_all(config)
+    try remove_dir_all(cache)
+}
+
+/// A start cut short isn't put on a plugin when the inspector or a dev
+/// build was turning on during it, or when the plugin already started fine
+/// with the same library. A fault in its code still counts, and a changed
+/// library has to start fine again first (CIN-46).
+@test
+fn crash_guard_names_the_cause() ! FsError {
+    let config = try temp_dir()
+    let cache = try temp_dir()
+    test_config(config.copy())
+    let plugins = "{config}/plugins"
+    try make_dir_all(plugins.copy())
+    try write_text("{plugins}/Probe.toml", "name = \"Probe\"\nabi = 3\nversion = \"1.0.0\"\nauthors = [\"Ada\"]\ntrust = \"native\"\n")
+    let library = "{plugins}/Probe{library_ext()}"
+    try write_text(library.copy(), "")
+    try write_text("{config}/native.toml", "[plugins]\nProbe = true\n")
+    try make_dir_all("{cache}/plans")
+    let log = "{cache}/native.log"
+    let marks = guard_dir(cache.copy())
+    try make_dir_all(marks.copy())
+    let inspect = "{cache}/plans/b1.v{PLAN_VERSION}.inspect"
+    // The inspector turned on after the plugin started.
+    try write_text("{marks}/Probe.pending", "1\n")
+    try write_text(inspect.copy(), "release\n")
+    native_guard(cache.copy(), "b1", log.copy())
+    assert(not exists("{marks}/Probe.bad") and not exists("{marks}/Probe.pending") and plugin_on("Probe"))
+    assert(((try read_text(log.copy())) ?? "").contains("native plugin Probe: Discord went down while the inspector was turning on"))
+    // Its marker from an earlier start isn't this start's cause.
+    unsafe { sleep(20000000) }
+    try write_text("{marks}/Probe.pending", "1\n")
+    native_guard(cache.copy(), "b1", log.copy())
+    assert((try read_text("{marks}/Probe.bad")) == some(String("1\n")))
+    try remove_file(inspect)
+    // A dev build was starting.
+    try make_dir_all("{cache}/dev/Shiny")
+    try write_text("{marks}/Probe.pending", "1\n")
+    try write_text("{cache}/dev/Shiny/starting", "4 0\n")
+    native_guard(cache.copy(), "b1", log.copy())
+    assert((try read_text("{marks}/Probe.bad")) == some(String("1\n")) and plugin_on("Probe"))
+    assert(((try read_text(log.copy())) ?? "").contains("while the dev build of Shiny was starting"))
+    try remove_dir_all("{cache}/dev")
+    // It started fine before with this library.
+    try write_text("{marks}/Probe.good", "{library_key("b1", library.copy())}\n")
+    try write_text("{marks}/Probe.pending", "1\n")
+    native_guard(cache.copy(), "b1", log.copy())
+    assert((try read_text("{marks}/Probe.bad")) == some(String("1\n")) and plugin_on("Probe"))
+    assert(((try read_text(log.copy())) ?? "").contains("Probe started fine before with this library"))
+    // A fault in its code counts all the same.
+    try write_text("{marks}/Probe.crashed", "1\n")
+    native_guard(cache.copy(), "b1", log.copy())
+    assert(not plugin_on("Probe"))
+    assert((try read_text("{marks}/Probe.off")) == some(String("Turned off after crashing Discord twice in a row.\n")))
+    match set_plugin("Probe", true) {
+        ok => {},
+        err(e) => panic(e),
+    }
+    // An updated library has to start fine again first.
+    try write_text(library.copy(), "new")
+    try write_text("{marks}/Probe.pending", "1\n")
+    native_guard(cache.copy(), "b1", log.copy())
+    assert((try read_text("{marks}/Probe.bad")) == some(String("1\n")))
+    // A start that lasts notes the library it started with.
+    let key = library_key("b1", library.copy())
+    Settled { dir: marks.copy(), names: ["Probe"], goods: [Good { name: "Probe", key: key.copy() }], log: log.copy(), wait: 20 }.run()
+    assert(proven(marks.copy(), "Probe", key) and not proven(marks, "Probe", library_key("b2", library)))
     try remove_dir_all(config)
     try remove_dir_all(cache)
 }

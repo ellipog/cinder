@@ -8,9 +8,9 @@ module examples.plugins.ui_mounts.plugin
 // `calx build --target wasm32 -o ui_mounts.wasm examples/plugins/ui_mounts/plugin.calx`.
 
 import std.json.{Json}
-import sdk.{KEEP, Node, answer_ui, button, column, contribute, contribute_all, event, icon_button, info, menu_item, object, render, row, set_state, state, subscribe, text, text_of, ui_event, warn}
+import sdk.{KEEP, Node, PickerOption, answer_ui, button, column, composer_flyout, contribute, contribute_all, event, flyout_header, grouped_picker, icon_button, info, inline_accessory, menu_item, message_content, object, password_input, render, row, segmented, set_state, slider, state, subscribe, text, text_of, toggle_row, ui_event, update_tree, warn}
 
-const POINTS: [str; 14] = [
+const POINTS: [str; 16] = [
     "menu.message",
     "menu.user",
     "menu.channel",
@@ -19,6 +19,8 @@ const POINTS: [str; 14] = [
     "menu.link",
     "menu.attachment",
     "ui.composer_button",
+    "ui.chat_panel",
+    "ui.message_body",
     "ui.message_accessory",
     "ui.message_toolbar",
     "ui.channel_header",
@@ -31,6 +33,20 @@ const POINTS: [str; 14] = [
 const CHECKED: i32 = 0
 const RECORDING: i32 = 1
 const CLICKS: i32 = 2
+const DELAY: i32 = 3
+const AUTO: i32 = 4
+const PANEL: i32 = 5
+
+fn controls(delay: f64) -> Node {
+    let mode = if state(AUTO) == 0 { "manual" } else { "auto" }
+    return composer_flyout([
+        flyout_header("Delay", "close", "close"),
+        segmented([("manual", "Manual"), ("auto", "Auto")], mode, "mode"),
+        slider(0.0, 500.0, delay, "delay").label("Delay").step(10.0).suffix(" ms").disabled(state(AUTO) != 0),
+        grouped_picker([PickerOption { value: "short", label: "Short", detail: "Brief", section: "Presets", prefix: "S" }, PickerOption { value: "long", label: "Long", detail: "Extended", section: "Presets", prefix: "L" }], if state(DELAY) > 200 { "long" } else { "short" }, "preset", compact: true).height(Json.Int(96)),
+        toggle_row("Automatic", state(AUTO) != 0, "automatic", compact: true),
+    ], "close").key("timer")
+}
 
 fn record_button() -> Node {
     if state(RECORDING) != 0 {
@@ -68,7 +84,11 @@ fn init() -> i32 {
 /// Contribution requests: the event's name is the point.
 @export_c("cinder_filter")
 fn on_filter(point_len: i32, context_len: i32) -> i32 {
-    let point = event(point_len, context_len).name
+    let request = event(point_len, context_len)
+    let point = request.name.copy()
+    if point == "ui.message_body" and text_of(request.data(), "message_id") == "1" {
+        return contribute(message_content([text("Caption"), text("example.pdf")]))
+    }
     if point == "menu.message" {
         return contribute_all([
             menu_item("UI test: message", "message").icon("Copy"),
@@ -96,7 +116,13 @@ fn on_filter(point_len: i32, context_len: i32) -> i32 {
     if point == "ui.composer_button" {
         return contribute(record_button())
     }
+    if point == "ui.chat_panel" and state(PANEL) != 0 {
+        return contribute(controls(f64.nearest(state(DELAY))))
+    }
     if point == "ui.message_accessory" {
+        if text_of(request.data(), "message_id") == "2" {
+            return contribute(inline_accessory([text("Timer")], "count"))
+        }
         return contribute(accessory())
     }
     if point == "ui.message_toolbar" {
@@ -112,7 +138,7 @@ fn on_filter(point_len: i32, context_len: i32) -> i32 {
         return contribute(button("UI test: member list", "members").variant("secondary").size("sm"))
     }
     if point == "ui.settings" {
-        return contribute(button("UI test: settings button", "settings").variant("secondary"))
+        return contribute_all([button("UI test: settings button", "settings").variant("secondary"), password_input("fixture", "password")])
     }
     return KEEP
 }
@@ -120,11 +146,39 @@ fn on_filter(point_len: i32, context_len: i32) -> i32 {
 @export_c("cinder_ui")
 fn on_ui(handler_len: i32, event_len: i32) -> i32 {
     let e = ui_event(handler_len, event_len)
+    if e.point == "ui.chat_panel" {
+        if e.handler == "close" {
+            set_state(PANEL, 0)
+            return answer_ui([("render", Json.Null)])
+        }
+        if e.handler == "preset" {
+            set_state(DELAY, if e.value.as_str() == some(String("long")) { 400 } else { 100 })
+        }
+        if e.handler == "mode" {
+            set_state(AUTO, if e.value.as_str() == some(String("auto")) { 1 } else { 0 })
+        }
+        if e.handler == "automatic" {
+            set_state(AUTO, if e.value.as_bool() == some(true) { 1 } else { 0 })
+        }
+        if e.handler == "delay" {
+            let delay = e.value.as_f64() else return KEEP
+            if not e.dragging() {
+                set_state(DELAY, i64.saturate(delay))
+            }
+            return render(controls(delay))
+        }
+        return render(controls(f64.nearest(state(DELAY))))
+    }
     if e.handler == "checked" {
         set_state(CHECKED, if state(CHECKED) != 0 { 0 } else { 1 })
     }
     if e.handler == "record" {
         set_state(RECORDING, if state(RECORDING) != 0 { 0 } else { 1 })
+        set_state(PANEL, state(RECORDING))
+        let tree = if state(PANEL) != 0 { controls(f64.nearest(state(DELAY))).json() } else { Json.Null }
+        if let err(why) = update_tree("ui.chat_panel", e.instance, tree) {
+            warn(why)
+        }
         return answer_ui([("render", record_button().json()), ("toast", toast(e.handler, e.context))])
     }
     if e.handler == "count" {

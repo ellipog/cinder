@@ -1,6 +1,6 @@
 name = "relative_time"
 version = "1.0.0"
-description = "Copies Discord's relative timestamp for when a message, user, channel or server was made."
+description = "Copy a timestamp that updates as time passes, like \"5 minutes ago\"."
 authors = ["Cinder"]
 abi = 2
 permissions = []

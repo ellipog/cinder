@@ -10,6 +10,7 @@ Media covers what Discord shows in messages (images, attachments, embeds and lin
 | `files.upload` | capability | Works against a local fake Discord. Not yet sent to the real one |
 | `clipboard.read`, `clipboard.write` | capabilities | Works on Wayland. X11, Windows and macOS are written but untested |
 | `media.fetch` | capability | Works |
+| `media.thumbnail` | capability | Works |
 | `media.image` | point | Runs inside the network area's request hook. Not checked in Discord |
 
 Changing how GIFs autoplay isn't done. Phoenix decides it in its image code and in an account setting, and neither has a safe hook yet.
@@ -185,6 +186,10 @@ An image comes as PNG when the clipboard has PNG, else as the first image type i
 ```
 
 Gives `{}`. On Windows and macOS an image must be PNG.
+
+### `media.thumbnail`
+
+With `media.fetch` permission, pass `{ "file": "walls/photo.jpg" }` from the plugin's files folder. The result is `{ "data": "<base64 PNG>" }` at most 48 by 32 pixels. Add `"blur": true` for a blurred backdrop up to 160 by 160 pixels instead. The optional `radius` is 0 to 16 pixels, default 7. PNG and JPEG inputs are limited to 10 MiB and 8,388,608 pixels. Use `host.start` to decode off the plugin thread. No network request is made.
 
 ### `media.fetch`
 

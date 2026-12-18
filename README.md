@@ -130,33 +130,35 @@ From a checkout, `./cinder` takes the same commands. Switches are saved under `[
 
 ### Official plugins
 
-[plugins/](plugins/) has Cinder's own plugins. Each has a README.
+Each plugin's README appears in its About tab. Build instructions and implementation notes are in `DEVELOPMENT.md` beside it.
 
 | Plugin | Kind | Does |
 | --- | --- | --- |
-| [message_logger](plugins/message_logger) | WebAssembly | Keeps deleted messages on screen, every earlier version of edited ones and their attachments, with a log you can search, saved on this computer |
-| [keep_calls](plugins/keep_calls) | WebAssembly | Stops Discord leaving a DM or group DM call for you after 3 minutes alone in it |
-| [media_codecs](plugins/media_codecs) | Native | Plays the AAC audio and H.265 video in videos with the system's FFmpeg when GStreamer can't |
-| [hide_blocked](plugins/hide_blocked) | WebAssembly | Removes blocked users' messages instead of showing Discord's "Blocked message" rows |
+| [Message Logger](plugins/message_logger) | WebAssembly | Search deleted messages, earlier edits and ghost pings on this device |
+| [Keep Calls Going](plugins/keep_calls) | WebAssembly | Stay in a DM call when everyone else leaves |
+| [Media Codecs](plugins/media_codecs) | Native | Play AAC audio and H.265 video when Discord can't decode them |
+| [Hide Blocked Users](plugins/hide_blocked) | WebAssembly | Hide blocked users' messages without leaving a placeholder |
+| [DM Wallpapers](plugins/dm_wallpaper) | WebAssembly | Share a photo or GIF as the background of a DM or group chat |
+| [Translator](plugins/translator) | WebAssembly | Translate messages in place or translate your replies before sending |
 
-`make build/message_logger.wasm`, `build/keep_calls.wasm`, `build/plugins/media_codecs.so` and `build/hide_blocked.wasm` build them. `make test-message-logger`, `test-keep-calls`, `test-media-codecs` and `test-hide-blocked` test them outside Discord.
+`make build/message_logger.wasm`, `build/keep_calls.wasm`, `build/plugins/media_codecs.so`, `build/hide_blocked.wasm`, `build/dm_wallpaper.wasm` and `build/translator.wasm` build them. `make test-message-logger`, `test-keep-calls`, `test-media-codecs`, `test-hide-blocked`, `test-dm_wallpaper` and `test-translator` test them outside Discord.
 
 ### Examples
 
-[examples/plugins/](examples/plugins/) has these. Most have a README that says how to install them.
+The [example plugins](examples/plugins/) show how to use the SDK. See each example's `DEVELOPMENT.md` for plugin-specific build notes where needed.
 
 | Plugin | Kind | Does |
 | --- | --- | --- |
-| [translate](examples/plugins/translate) | WebAssembly | Translates messages with a LibreTranslate server, per conversation, both what you receive and what you send |
-| [translator](examples/plugins/translator) | WebAssembly | Translates a message from its menu, and what you send, with Google Translate, DeepL or LibreTranslate |
-| [save_image](examples/plugins/save_image) | WebAssembly | Adds Save image to the menu of an image in a message |
-| [voice_messages](examples/plugins/voice_messages) | WebAssembly | Adds a microphone button to the message box that records a voice message and sends it as Discord's own |
-| [video_codec_fix](examples/plugins/video_codec_fix) | WebAssembly | Stops Discord offering the video codecs you pick in calls, so others send you one your computer decodes well |
-| [theme](examples/plugins/theme) | Theme | Tide: a teal accent, green-gray backgrounds and Roboto |
-| [ui_mounts](examples/plugins/ui_mounts) | WebAssembly | Adds one test item at every UI mount point |
-| [host_demo](examples/plugins/host_demo) | WebAssembly | The plugin host's test plugin |
-| [engine_probe](examples/plugins/engine_probe) | Native | Logs Discord's calls into its media engine |
-| [relative_time](examples/plugins/relative_time) | ABI 2 menu | Adds Copy relative time to the message, user, channel and server menus |
+| [LibreTranslate](examples/plugins/translate) | WebAssembly | Automatically translate conversations using your own server |
+| [Save Image](examples/plugins/save_image) | WebAssembly | Right-click an image in chat to save it to Downloads |
+| [Voice Messages](examples/plugins/voice_messages) | WebAssembly | Record a voice message and listen back before sending it |
+| [Call Video Codecs](examples/plugins/video_codec_fix) | WebAssembly | Choose which video codecs Discord can send or receive in calls |
+| [Tide](examples/plugins/theme) | Theme | Give Discord teal accents, softer backgrounds and Roboto type |
+| [Plugin UI Demo](examples/plugins/ui_mounts) | WebAssembly | Try sample controls in Discord's menus, chat and settings |
+| [Plugin Host Demo](examples/plugins/host_demo) | WebAssembly | Test how Cinder handles events, timers, storage and requests |
+| [Media Engine Probe](examples/plugins/engine_probe) | Native | Log media engine calls and disable camera background effects |
+| [Relative Time](examples/plugins/relative_time) | ABI 2 menu | Copy a timestamp that updates as time passes, like "5 minutes ago" |
+| [Cinder Accent](examples/cinder_accent.calx) | ABI 1 accent | Choose black on light backgrounds and white on dark backgrounds |
 
 `make build/<name>.wasm` builds a WebAssembly example, and `make build/plugins/engine_probe.so` the native one. `make test-translate`, `test-media` (save_image), `test-voice`, `test-video`, `test-theme`, `test-ui`, `test-host` and `test-plugins` (relative_time) test them outside Discord.
 

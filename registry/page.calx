@@ -8,6 +8,7 @@ import native.share_link.{share_url}
 import native.tile_art.{tile_colors, tile_glyph, tile_letter, tile_look, tile_svg}
 import std.html.{escape}
 import std.image.{Color, Filter, Image, Kind, Paint}
+import std.time.{Timestamp}
 
 /// What a plugin's page shows, from the store's index.
 pub struct Shown {
@@ -18,6 +19,18 @@ pub struct Shown {
     pub authors: List<String>
     /// The systems a native plugin has builds for; empty for any.
     pub platforms: List<String>
+    /// From the signed index: when its version was approved, in Unix
+    /// seconds, its public source at that commit, and whether it's one of
+    /// Cinder's own.
+    pub approved: i64 = 0
+    pub source: String = ""
+    pub official: bool = false
+}
+
+/// `at`, Unix seconds, as "17 December 2026", in UTC.
+fn day_label(at: i64) -> String {
+    let text = Timestamp { unix_ms: at * 1000 }.format("%d %B %Y", 0)
+    return text.trim_prefix("0").copy()
 }
 
 /// How wide and high the preview image is, in pixels.
@@ -145,7 +158,16 @@ pub fn plugin_page(p: Shown) -> String {
         line.push_str("by {escape(p.authors.join(", "))} · ")
     }
     line.push_str("{escape(p.version)}")
-    out.push_str("      <p class=\"by\">{line}</p>\n    </div>\n")
+    out.push_str("      <p class=\"by\">{line}</p>\n")
+    // Every plugin here is in the signed index, so reviewed.
+    var trust = if p.official { String("Official · Reviewed") } else { String("Reviewed") }
+    if p.approved > 0 {
+        trust.push_str(" {day_label(p.approved)}")
+    }
+    if p.source.starts_with("https://github.com/") {
+        trust.push_str(" · <a href=\"{escape(p.source)}\">Source</a>")
+    }
+    out.push_str("      <p class=\"by\">{trust}</p>\n    </div>\n")
     if not p.description.is_empty() {
         out.push_str("    <p class=\"description\">{escape(p.description)}</p>\n")
     }
@@ -291,6 +313,17 @@ fn page() {
     let n = plugin_page(native)
     assert(n.contains("<h1>hide_blocked</h1>") and n.contains("<p class=\"by\">1.2.0</p>"))
     assert(n.contains("<p class=\"only\">Only for Linux and macOS on Apple silicon</p>"))
+    // What the index says about its review, and nothing else.
+    assert(n.contains("<p class=\"by\">Reviewed</p>"))
+    var reviewed = sample()
+    reviewed.approved = 1797465600
+    reviewed.official = true
+    reviewed.source = "https://github.com/ellipog/cinder/tree/0123456789abcdef0123456789abcdef01234567/plugins/hide_blocked"
+    let r = plugin_page(reviewed)
+    assert(r.contains("<p class=\"by\">Official · Reviewed 17 December 2026 · <a href=\"https://github.com/ellipog/cinder/tree/0123456789abcdef0123456789abcdef01234567/plugins/hide_blocked\">Source</a></p>"))
+    var odd = sample()
+    odd.source = "javascript:alert(1)"
+    assert(not plugin_page(odd).contains("javascript:"))
     let missing = missing_page()
     assert(missing.contains("<h1>Plugin not found</h1>") and missing.contains("noindex") and not missing.contains("og:"))
 }

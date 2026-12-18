@@ -8,9 +8,9 @@ import native.assets.{button_lottie, cinder_icon, prepare_assets}
 import native.composer.{composer_button_spec, composer_button_unused, composer_handlers, composer_hooked, composer_plugins, make_composer}
 import native.sidebar.{add_group, read_groups}
 import native.dispatch.{MainPoster, main_poster, make_dispatch}
-import native.ui_mount.{composer_buttons, make_ui, menu_built, menu_input, start_ui}
+import native.ui_mount.{PanelDrag, composer_buttons, composer_first_buttons, dismiss_panel, make_ui, menu_built, menu_input, panel_motion, panel_press, panel_search, start_ui}
 import native.ui_views.{start_ui_views}
-import native.hook.{CTX_RAX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, image_base, install_hook, peek, read_mem}
+import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, image_base, install_hook, peek, read_mem}
 import native.settings.{EXPERIMENTS_PAGE, NOT_OURS, PLUGINS_PAGE, Row, SWITCH_WORDS, Settings}
 import native.store_page.{PluginOn, STORE_BUTTONS, make_store_page, store_click, store_draw, store_rows, store_shows, store_text, store_update}
 import native.settings_kit.{Kit}
@@ -20,12 +20,13 @@ import native.audio.{audio_handlers, start_audio}
 import native.call_idle.{call_idle_handlers, start_call_idle}
 import native.voice.{start_voice}
 import native.net.{net_handlers, start_network}
+import native.share_card
 import native.saved
-import native.app.{app_pre, hand_poster, make_app, start_app}
+import native.app.{APP_INIT, APP_INPUT, APP_LINK, APP_NAV, APP_TITLE, app_pre_kind, escape_input, hand_poster, make_app, start_app}
 import native.inspect.{start_devtools}
 import native.views.{start_views}
 import native.native_plugins.{native_guard, native_switch, prepare_native, start_native}
-import native.experiments_live.{experiments_client, experiments_plan, keep_poster, keep_start_poster, start_experiments}
+import native.experiments_live.{client_address, experiments_client, experiments_plan, keep_poster, keep_start_poster, start_experiments}
 import native.experiments_page.{Calls, experiments_click, experiments_draw, experiments_rows, is_page_index}
 import native.theme.{start_theme, theme_switched}
 import native.theme_file.{with_themes}
@@ -57,12 +58,85 @@ fn c_text(s: String) -> List<u8> {
     return b
 }
 
+const ROLE_OTHER: u8 = 0
+const ROLE_MENU_MESSAGE: u8 = 1
+const ROLE_MENU_USER: u8 = 2
+const ROLE_MENU_CHANNEL: u8 = 3
+const ROLE_MENU_GUILD: u8 = 4
+const ROLE_PAGE_VISIBLE: u8 = 5
+const ROLE_PAGE_NAME: u8 = 6
+const ROLE_SETTINGS_PAGE: u8 = 7
+const ROLE_EXPERIMENTS_CLIENT: u8 = 8
+const ROLE_COMPOSER_SLOT: u8 = 9
+const ROLE_COMPOSER_START: u8 = 10
+const ROLE_VIDEO_ENGINE: u8 = 11
+const ROLE_APP_INPUT: u8 = 12
+const ROLE_APP_TITLE: u8 = 13
+const ROLE_APP_LINK: u8 = 14
+const ROLE_APP_NAV: u8 = 15
+const ROLE_APP_INIT: u8 = 16
+
+fn parse_role(role: String) -> u8 {
+    if role == "menu_message" {
+        return ROLE_MENU_MESSAGE
+    }
+    if role == "menu_user" {
+        return ROLE_MENU_USER
+    }
+    if role == "menu_channel" {
+        return ROLE_MENU_CHANNEL
+    }
+    if role == "menu_guild" {
+        return ROLE_MENU_GUILD
+    }
+    if role == "page_visible" {
+        return ROLE_PAGE_VISIBLE
+    }
+    if role == "page_name" {
+        return ROLE_PAGE_NAME
+    }
+    if role == "settings_page" {
+        return ROLE_SETTINGS_PAGE
+    }
+    if role == "experiments_client" {
+        return ROLE_EXPERIMENTS_CLIENT
+    }
+    if role == "composer_slot" {
+        return ROLE_COMPOSER_SLOT
+    }
+    if role == "composer_start" {
+        return ROLE_COMPOSER_START
+    }
+    if role == "video_engine" {
+        return ROLE_VIDEO_ENGINE
+    }
+    if role == "app_input" {
+        return ROLE_APP_INPUT
+    }
+    if role == "app_title" {
+        return ROLE_APP_TITLE
+    }
+    if role == "app_link" {
+        return ROLE_APP_LINK
+    }
+    if role == "app_nav" {
+        return ROLE_APP_NAV
+    }
+    if role == "app_init" {
+        return ROLE_APP_INIT
+    }
+    return ROLE_OTHER
+}
+
 /// What every hook handler reaches through the `state` pointer its stub passes.
 pub struct State {
     pub log: String
     pub base: u64
     pub names: List<String>
     pub roles: List<String>
+    pub role_kinds: List<u8>
+    pub poster_handed: bool
+    panel_drag: PanelDrag? = none
     pub trampolines: List<u64>
     pub calls: List<u64>
     pub probes: List<u64>
@@ -221,15 +295,16 @@ fn pre(id: u64, ctx: *u64, state: *u8) -> i32 {
     unsafe {
         var s = state.cast<State>().to_box()
         let i = usize.wrap(id)
+        let kind = s.value.role_kinds[i]
         // The message menu drops its input before returning, so read the
         // message id on the way in.
-        if s.value.roles[i] == "menu_message" and s.value.message_id != 0 {
+        if kind == ROLE_MENU_MESSAGE and s.value.message_id != 0 {
             s.value.pending[i] = peek(ctx_get(ctx, 1) + s.value.message_id)
             if s.value.message_channel != 0 {
                 s.value.pending_extra[i] = peek(ctx_get(ctx, 1) + s.value.message_channel)
             }
             menu_input(ctx_get(ctx, 1), s.value.pending[i], s.value.pending_extra[i])
-        } else if s.value.roles[i] == "page_visible" {
+        } else if kind == ROLE_PAGE_VISIBLE {
             // Discord hides the pages Cinder's pages take the place of.
             if let st = s.value.settings {
                 let which = st.which(ctx_get(ctx, 0))
@@ -245,7 +320,7 @@ fn pre(id: u64, ctx: *u64, state: *u8) -> i32 {
                     skip = 1
                 }
             }
-        } else if s.value.roles[i] == "page_name" {
+        } else if kind == ROLE_PAGE_NAME {
             if let st = s.value.settings {
                 let which = st.which(ctx_get(ctx, 1))
                 // Discord names its own Experiments page.
@@ -255,17 +330,57 @@ fn pre(id: u64, ctx: *u64, state: *u8) -> i32 {
                     skip = 1
                 }
             }
-        } else if s.value.roles[i] == "settings_page" {
+        } else if kind == ROLE_SETTINGS_PAGE {
             skip = settings_page(mut s.value, ctx)
-        } else if s.value.roles[i] == "experiments_client" {
+        } else if kind == ROLE_EXPERIMENTS_CLIENT {
             experiments_client(ctx_get(ctx, 0))
-        } else if s.value.roles[i].starts_with("app_") {
-            skip = app_pre(s.value.roles[i].copy(), ctx)
+        } else if kind >= ROLE_APP_INPUT {
+            let app_kind: u8 = if kind == ROLE_APP_INPUT {
+                let input = ctx_get(ctx, 1)
+                // GPUI MouseDown: dismiss before the new target opens, but
+                // still dispatch the press to that target.
+                let tag = peek(input) & 0xffffffff
+                if tag == 10 {
+                    s.value.panel_drag = panel_press(input, ctx_get(ctx, 0))
+                } else if tag == 11 or tag == 13 {
+                    if tag == 13 and s.value.panel_drag == none {
+                        panel_motion(input, false)
+                    }
+                    var keep = false
+                    if let drag = mut s.value.panel_drag {
+                        keep = drag.motion(input, ctx_get(ctx, 0), tag == 11)
+                    }
+                    if not keep {
+                        s.value.panel_drag = none
+                    }
+                } else if tag == 14 {
+                    panel_motion(input, true)
+                } else if (escape_input(input) and dismiss_panel()) or panel_search(input, ctx_get(ctx, 0)) {
+                    s.value.panel_drag = none
+                    ctx_set(ctx, CTX_RAX, 0)
+                    ctx_set(ctx, CTX_RDX, 1)
+                    _ = s.into_ptr()
+                    return 1
+                }
+                APP_INPUT
+            } else if kind == ROLE_APP_TITLE {
+                APP_TITLE
+            } else if kind == ROLE_APP_LINK {
+                APP_LINK
+            } else if kind == ROLE_APP_NAV {
+                APP_NAV
+            } else {
+                APP_INIT
+            }
+            skip = app_pre_kind(app_kind, ctx)
             // The first app hook after the poster exists hands it to
             // experiments, so experiments.set needn't wait for its page.
-            let poster = hand_poster()
-            if poster != none {
-                keep_start_poster(poster)
+            if not s.value.poster_handed {
+                let poster = hand_poster()
+                if poster != none {
+                    s.value.poster_handed = true
+                    keep_start_poster(poster)
+                }
             }
         }
         if s.value.probes[i] > 0 and s.value.calls[i] < 3 {
@@ -567,25 +682,26 @@ fn post(id: u64, ctx: *u64, state: *u8) -> i32 {
             }
             log_line(s.value.log.copy(), "{s.value.names[i]} return rax {ctx_get(ctx, CTX_RAX):x} out{words}")
         }
-        let role = s.value.roles[i].copy()
-        if role == "composer_slot" {
+        let kind = s.value.role_kinds[i]
+        if kind == ROLE_COMPOSER_SLOT {
             composer_slot(mut s.value, ctx_get(ctx, 0), ctx_get(ctx, 2), ctx_get(ctx, 4), n)
-        } else if role == "menu_message" {
-            menu_items(s.value, "message", ctx_get(ctx, 0), s.value.pending[i], s.value.pending_extra[i], n)
-        } else if role == "menu_user" {
-            menu_items(s.value, "user", ctx_get(ctx, 0), ctx_get(ctx, 1), 0, n)
-        } else if role == "menu_channel" {
-            menu_items(s.value, "channel", ctx_get(ctx, 0), ctx_get(ctx, 1), 0, n)
-        } else if role == "menu_guild" {
-            menu_items(s.value, "server", ctx_get(ctx, 0), ctx_get(ctx, 1), 0, n)
-        } else if role == "video_engine" {
-            engine_call(s.value.names[i].copy(), n)
-        }
-        // Plugin UI (native/ui_mount.calx).
-        if role.starts_with("menu_") {
-            menu_built(role.copy(), ctx_get(ctx, 0), if role == "menu_message" { s.value.pending[i] } else { ctx_get(ctx, 1) }, s.value.pending_extra[i])
-        } else if role == "composer_slot" {
             _ = composer_buttons(ctx_get(ctx, 0), ctx_get(ctx, 1), ctx_get(ctx, 2), ctx_get(ctx, 3), ctx_get(ctx, 4))
+        } else if kind == ROLE_COMPOSER_START {
+            _ = composer_first_buttons(ctx_get(ctx, 0), ctx_get(ctx, 1), ctx_get(ctx, 2), ctx_get(ctx, 3), ctx_get(ctx, 4))
+        } else if kind == ROLE_MENU_MESSAGE {
+            menu_items(s.value, "message", ctx_get(ctx, 0), s.value.pending[i], s.value.pending_extra[i], n)
+            menu_built(String("menu_message"), ctx_get(ctx, 0), s.value.pending[i], s.value.pending_extra[i])
+        } else if kind == ROLE_MENU_USER {
+            menu_items(s.value, "user", ctx_get(ctx, 0), ctx_get(ctx, 1), 0, n)
+            menu_built(String("menu_user"), ctx_get(ctx, 0), ctx_get(ctx, 1), s.value.pending_extra[i])
+        } else if kind == ROLE_MENU_CHANNEL {
+            menu_items(s.value, "channel", ctx_get(ctx, 0), ctx_get(ctx, 1), 0, n)
+            menu_built(String("menu_channel"), ctx_get(ctx, 0), ctx_get(ctx, 1), s.value.pending_extra[i])
+        } else if kind == ROLE_MENU_GUILD {
+            menu_items(s.value, "server", ctx_get(ctx, 0), ctx_get(ctx, 1), 0, n)
+            menu_built(String("menu_guild"), ctx_get(ctx, 0), ctx_get(ctx, 1), s.value.pending_extra[i])
+        } else if kind == ROLE_VIDEO_ENGINE {
+            engine_call(s.value.names[i].copy(), n)
         }
         if n == 1 or n % 500 == 0 {
             log_line(s.value.log.copy(), "{s.value.names[i]} called {n} times")
@@ -965,7 +1081,7 @@ fn guard(build: String) -> String ! String {
     let same = lines.len() == 2 and lines[1] == key
     let n = if same { u32.parse(lines[0].copy()) ?? 0 } else { 0 }
     if n >= 2 {
-        fail "the last {n} starts with Cinder didn't get to Discord's UI, so Cinder stays off for this build"
+        fail "the last {n} Cinder starts did not pass the startup check; install a new Cinder release to retry"
     }
     let marked = "{n + 1}\n{key}\n"
     if let err(_) = write_text(path.copy(), marked.copy()) {
@@ -1036,6 +1152,8 @@ fn start_hooks(log: String) -> i32 ! String {
         base: base,
         names: [],
         roles: [],
+        role_kinds: [],
+        poster_handed: false,
         trampolines: [],
         calls: [],
         probes: [],
@@ -1070,15 +1188,17 @@ fn start_hooks(log: String) -> i32 ! String {
     var i: usize = 0
     loop {
         let h = hooks.at(i) else break
+        let role_name = string(h, "role", "count")
         state.names.push(string(h, "name", "?"))
-        state.roles.push(string(h, "role", "count"))
+        state.roles.push(role_name.copy())
+        state.role_kinds.push(parse_role(role_name.copy()))
         state.trampolines.push(0)
         state.calls.push(0)
         state.probes.push(word(h, "probe", 0))
         state.pending.push(0)
         state.pending_extra.push(0)
         specs.push((try number(h, "offset"), u32.wrap(try number(h, "stack_args"))))
-        kinds.push((string(h, "role", "count"), word(h, "call_site", 0) == 1))
+        kinds.push((role_name, word(h, "call_site", 0) == 1))
         i += 1
     }
     let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = pre
@@ -1164,7 +1284,7 @@ fn start_hooks(log: String) -> i32 ! String {
             ok(addr) => s.value.dispatch = addr,
             err(e) => log_line(log.copy(), "no main-thread posting, buttons run in place: {e}"),
         }
-        if let err(e) = make_ui(plan, base, s.value.gpui, s.value.menu, s.value.dispatch, composer, log.copy()) {
+        if let err(e) = make_ui(plan, base, s.value.gpui, s.value.menu, s.value.dispatch, composer, client_address, log.copy()) {
             log_line(log.copy(), "no plugin UI: {e}")
         }
         start_theme(plan, base, mut arena, log.copy(), s.value.dispatch)
@@ -1176,6 +1296,7 @@ fn start_hooks(log: String) -> i32 ! String {
         }
         let back = s.into_ptr()
         var done: List<u64> = []
+        var hook_log = String()
         for j in 0..specs.len() {
             let spec = specs[j]
             let pane = composer_handlers(composer, kinds[j].0, mut statics)
@@ -1186,13 +1307,18 @@ fn start_hooks(log: String) -> i32 ! String {
                         composer_hooked(p.0, t)
                     }
                     done.push(t)
-                    log_line(log.copy(), "hooked {j} at 0x{spec.0:x}")
+                    hook_log.push_str("hooked {j} at 0x{spec.0:x}\n")
                     installed += 1
                 },
                 err(e) => {
                     done.push(0)
-                    log_line(log.copy(), "hook {j} failed: {e}")
+                    hook_log.push_str("hook {j} failed: {e}\n")
                 },
+            }
+        }
+        if not hook_log.is_empty() {
+            if let err(_) = append_text(log.copy(), hook_log) {
+                // Best-effort log.
             }
         }
         // Before Discord's assets are patched too: an arena that can't run
@@ -1237,6 +1363,8 @@ fn start() -> i32 {
             // Before Phoenix's main opens its store (docs/plugins/network.md).
             saved.start(log.copy())
             start_experiments()
+            // Share links in chat, after the UI and network areas it uses.
+            _ = share_card.start_share_card(share_card.Options { log: log.copy(), tool: share_card.run_tool, switch: switch_plugin })
             // After every area's start, before the plugin host's.
             let natives = start_native()
             if natives > 0 {

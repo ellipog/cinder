@@ -1,7 +1,7 @@
 name = "media_codecs"
 title = "Media Codecs"
-version = "1.0.1"
-description = "Plays AAC audio and H.265 video with your system's FFmpeg when GStreamer can't."
+version = "1.0.2"
+description = "Play AAC audio and H.265 video when Discord can't decode them."
 authors = ["Cinder"]
 abi = 3
 trust = "native"

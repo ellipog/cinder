@@ -8,9 +8,10 @@ Network covers what Phoenix and Discord send each other: the gateway (the live c
 | `gateway.send` | point (filter) | Unit-tested. Not checked in Discord |
 | `http.request` | point (filter) | Unit-tested on fake requests laid out as Phoenix's. Checked in Discord: plugins see Phoenix's requests, and a changed URL goes out |
 | `http.response` | point (filter) | Unit-tested. Checked in Discord: a changed history body is what Phoenix shows |
-| `state.ready`, `state.guild`, `state.channel`, `state.role`, `state.member`, `state.relationship`, `state.user`, `state.message` | points (events) | Unit-tested |
+| `state.ready`, `state.guild`, `state.channel`, `state.role`, `state.member`, `state.relationship`, `state.user`, `state.message`, `state.history` | points (events) | Unit-tested |
 | `discord.request` | capability | Works against a local fake API. Not yet sent to the real one |
 | `state.get`, `state.list`, `state.messages` | capabilities | Unit-tested |
+| `messages.local_history` | point (local rows) | Host-tested |
 | `saved.hide_authors` | capability | Unit-tested on stores laid out as Phoenix's. Checked in Discord |
 | `media.image` | point (media's, run here) | Unit-tested. Not checked in Discord |
 
@@ -34,6 +35,9 @@ The hooks are found in Phoenix 2.0.101652 and come out of `cinder plan` as the `
 | `discord.request` | `discord.request` |
 | `state.ready`, `state.guild`, `state.channel`, `state.role`, `state.member`, `state.relationship`, `state.user` | `state.read` |
 | `state.message` | `messages.read` |
+| `state.history` | `messages.read` |
+| `state.history_attachment` | `messages.read` |
+| `messages.local_history` | `messages.read` and `ui.mount` |
 | `state.get`, `state.list` | `state.read` |
 | `state.messages` | `messages.read` |
 | `saved.hide_authors` | `gateway.intercept` |
@@ -149,7 +153,15 @@ A filter for each message you send, before it goes out. Unlike the other points,
 - Only `POST /api/v<n>/channels/<id>/messages` to Discord with a JSON body of at most 64 KB and a non-empty `content`. Messages with files (multipart bodies) go out unchanged.
 - After a plugin changes the text, Phoenix's local copy shows the original until Discord's echo replaces it.
 
-[examples/plugins/translator](../../examples/plugins/translator) translates what you send this way.
+[plugins/translator](../../plugins/translator) translates what you send this way.
+
+### `messages.local_history`
+
+For a loaded message page, the plugin gets `{ "channel_id", "after", "before" }` with exclusive message ID bounds. Return an array of `{ "id", "channel_id", "author" }` for locally saved deletions. The author needs an `id` and `username`. Draw the saved content at `ui.message_body` for that ID. The default body is `(deleted)`.
+
+Cinder merges up to 100 missing rows in send order, using the current author profile when available. Live rows win. The layout index uses the message, channel and author IDs for grouping and bubble placement. Local rows do not enter Cinder's message cache, `state.history` or the gateway.
+
+If a response filter shortens a page, the oldest visible live ID remains the lower bound. An older saved deletion must not become the cursor for the next page and skip messages Discord has not shown yet.
 
 ### `state.*`
 
@@ -165,6 +177,8 @@ Events from the state cache, after it applies a dispatch. The cache runs only wh
 | `state.relationship` | `{ "op", "relationship" }` |
 | `state.user` | `{ "user" }` when the account's user changes |
 | `state.message` | `{ "op", "channel_id", "id", "before", "after" }` |
+| `state.history` | `{ "channel_id", "ids", "latest" }` for a nonempty message page. `latest` is false for `before`, `after` and `around` requests. |
+| `state.history_attachment` | One original message object per row with attachments on a history page, even outside the 100-message cache. Pages can overlap. This excludes locally restored rows and contains no file bytes. |
 
 `state.message` is what a message logger needs. `op` is `create`, `update` or `delete`; a bulk delete gives one `delete` for each message. `before` is the message as the cache had it, or `null`. `after` is the message after the change: for an update, the old message with the update's fields on top, so it's whole even when Discord sends only some fields; `null` for a delete.
 
@@ -231,6 +245,7 @@ A request to Discord's HTTP API as the signed-in user, with Phoenix's session:
 { "channel_id": "1100000000000000001", "limit": 20 }
 { "channel_id": "1100000000000000001", "id": "1100000000000000002" }
 { "id": "1100000000000000002" }
+{ "channel_id": "1100000000000000001", "id": "1100000000000000002", "fetch": true }
 ```
 
 ```json
@@ -239,6 +254,8 @@ A request to Discord's HTTP API as the signed-in user, with Phoenix's session:
 ```
 
 The messages the cache holds for a channel, oldest first: what the gateway sent while the cache ran, and history Phoenix loaded (after any `http.response` filter). With `id`, that message or `null`, and with `id` but no `channel_id`, the message with that id in any channel the cache holds. `limit` is 1 to 100, 50 by default. A delete removes the message, and its `state.message` event carries it as `before`. When a `gateway.receive.MESSAGE_DELETE` filter drops the delete, the cache keeps the message, as Phoenix does.
+
+The cache can lack messages that are on screen, when Phoenix showed them without loading their history while the cache ran. With `fetch: true`, an `id` and a `channel_id`, a message the cache lacks is asked of Discord: one `GET /channels/{id}/messages?around={id}&limit=1` as you, counted in `discord.request`'s limit, and kept like loaded history. It takes a request's time, so call it with `start_call`. The plugin needs only `messages.read`. A failed request fails the call with what Discord answered.
 
 ### `saved.hide_authors`
 

@@ -717,18 +717,30 @@ fn route(point: String) -> Route {
     if index < 0 or unsafe { cinder_bus_wanted(index) } == 0 {
         return out
     }
-    var words: List<u64> = []
-    for w in 0..4 {
-        words.push(unsafe { cinder_bus_mask(index, w) })
+    let w0 = unsafe { cinder_bus_mask(index, 0) }
+    let w1 = unsafe { cinder_bus_mask(index, 1) }
+    let w2 = unsafe { cinder_bus_mask(index, 2) }
+    let w3 = unsafe { cinder_bus_mask(index, 3) }
+    if (w0 | w1 | w2 | w3) == 0 {
+        return out
     }
     let me = unsafe { cinder_bus_current() }
     let state = lock_read() else return out
-    for (i, slot) in state.value.slots.enumerate() {
-        if i >= 256 or i32.wrap(i) == me or (words[i / 64] >> u64(i % 64)) & 1 == 0 {
-            continue
-        }
-        if let jobs = slot.jobs {
-            out.targets.push(Target { plugin: slot.name.copy(), slot: i32.wrap(i), jobs: jobs.copy() })
+    let nslots = state.value.slots.len()
+    let words: [u64; 4] = [w0, w1, w2, w3]
+    for (wi, mask) in words.enumerate() {
+        var bits = mask
+        let base = wi * 64
+        while bits != 0 {
+            let bit = usize.wrap(bits.trailing_zeros())
+            bits = bits & (bits - 1)
+            let i = base + bit
+            if i >= nslots or i32.wrap(i) == me {
+                continue
+            }
+            if let jobs = state.value.slots[i].jobs {
+                out.targets.push(Target { plugin: state.value.slots[i].name.copy(), slot: i32.wrap(i), jobs: jobs.copy() })
+            }
         }
     }
     out.budget_ms = budget_of(state.value, point)

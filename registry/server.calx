@@ -5,13 +5,17 @@ module registry.server
 // signs with the wasm and native library files it names.
 import manifest.{MODULE_LIMIT, MODULE_LIMIT_V3, plugin_manifest}
 import native.tile_art.{tile_path}
+import readme.{README_NAME, image_ext}
 import registry.page.{Shown, missing_page, page_target, plugin_page, tile_png}
+import registry.protocol.{Readme, readme_of}
+import registry.protocol.{official, source_link}
 import registry.protocol.{
-    BUILD_SECONDS, Build, Chain, Entry, Hosted, ImportRequest, Index, Menu, Pending, RejectRequest, ReviewRequest,
-    RotateRequest, Rotation, SOURCE_LIMIT, SourceFile, Submitted, WASM, WINDOW, admin_statement, build_command, build_ext,
-    chain_key, check_files, check_index, compare_versions, compressed, hosted_manifest, import_statement, native_command,
-    native_platform, native_script, pack, read_archive, same_build, same_hosted, sha256_hex, source_file, strip_wasm,
-    submit_statement, valid_nonce, valid_path, valid_public, valid_sha256, verifies, write_source,
+    BUILD_SECONDS, Build, Chain, Entry, Hosted, ImportRequest, Index, Menu, OFFICIAL_REPOSITORY, Pending, RejectRequest,
+    ReviewRequest, RotateRequest, Rotation, SOURCE_LIMIT, Submitted, WASM, WINDOW, adds_hosted_origin, adds_origin,
+    admin_statement, build_command, build_ext, chain_key, check_files, check_index, check_not_official, compare_versions,
+    github_files, hosted_manifest, import_statement, name_key, native_command, native_platform, native_script, pack,
+    read_archive, repository_url, same_build, same_hosted, sha256_hex, store_manifest, strip_wasm, submit_statement,
+    valid_commit, valid_nonce, valid_path, valid_public, valid_repo, valid_sha256, verifies, write_source,
 }
 import std.env.{arch, args, os}
 import std.fs
@@ -23,10 +27,8 @@ import std.text.utf8.{decode_lossy_unicode}
 import std.process.{Child, Command, Stdio, exit}
 import std.signal.{handle, take}
 import std.sqlite.{Database, Value}
-import std.tar.{Kind, Tar}
 import std.time.{Instant, Timestamp}
 import std.uuid.{Uuid}
-import std.zlib.{Format, decompress}
 
 /// The most submissions one client address may make in an hour.
 const IP_LIMIT: i64 = 20
@@ -42,9 +44,9 @@ const ATTEMPT_LIMIT: usize = 60
 const ATTEMPT_ADDRESSES: usize = 4096
 /// The most GitHub imports fetched at once.
 const MAX_IMPORTS: usize = 4
-/// The largest GitHub archive, compressed and inflated.
-const GITHUB_LIMIT: usize = 8 * 1048576
-const GITHUB_INFLATED: usize = 32 * 1048576
+/// The largest GitHub archive, compressed (protocol's GITHUB_INFLATED
+/// is the limit once inflated).
+const GITHUB_LIMIT: usize = 16 * 1048576
 /// The most build log kept, in bytes.
 const LOG_LIMIT: usize = 65536
 /// The most bytes kept under `--data` (sources, builds and served files).
@@ -69,6 +71,9 @@ struct Options {
     work: String
     /// A folder with `sdk_native.calx` and `native/`, for native builds.
     native_sdk: String
+    /// Whether source archives may be uploaded. Off, the store takes only
+    /// public GitHub repositories at a commit, so every source is public.
+    allow_uploads: bool
 }
 
 /// A build that's running.
@@ -89,6 +94,8 @@ struct Import {
     author: String
     ip: String
     origin: String
+    repo: String
+    commit: String
     path: String
     started: Instant
 }
@@ -122,6 +129,13 @@ struct Meta {
     /// An ABI 3 plugin's plugin.toml.
     manifest: String = ""
     hosts: List<String> = []
+    /// Where the source came from: a repository's address, the commit and
+    /// the folder, or empty for an upload.
+    repository: String = ""
+    commit: String = ""
+    path: String = ""
+    /// The source's README and the images it shows.
+    readme: Readme? = none
 }
 
 /// The platform this server builds native plugins for.
@@ -148,18 +162,23 @@ fn now() -> i64 {
 }
 
 fn usage() -> never {
-    eprintln("usage: cinder-registry --listen ADDR:PORT --db PATH --data DIR --calx PATH --sdk PATH --root PUBKEY [--native-sdk DIR] [--trust-proxy] [--work DIR] [--codeload URL]")
+    eprintln("usage: cinder-registry --listen ADDR:PORT --db PATH --data DIR --calx PATH --sdk PATH --root PUBKEY [--native-sdk DIR] [--trust-proxy] [--allow-uploads] [--work DIR] [--codeload URL]")
     exit(2)
 }
 
 fn options() -> Options ! String {
     let argv = args()
-    var o = Options { host: "127.0.0.1", port: 8080, db: "", data: "", calx: "", sdk: "", root: "", trust_proxy: false, codeload: String(CODELOAD), work: "", native_sdk: "" }
+    var o = Options { host: "127.0.0.1", port: 8080, db: "", data: "", calx: "", sdk: "", root: "", trust_proxy: false, codeload: String(CODELOAD), work: "", native_sdk: "", allow_uploads: false }
     var i: usize = 0
     while i < argv.len() {
         let flag = argv[i].copy()
         if flag == "--trust-proxy" {
             o.trust_proxy = true
+            i += 1
+            continue
+        }
+        if flag == "--allow-uploads" {
+            o.allow_uploads = true
             i += 1
             continue
         }
@@ -364,6 +383,11 @@ fn reply(server: mut Server, req: Request, ip: String, res: Response) {
     server.respond(req, res)
 }
 
+/// Whether `path` names a README or one of its images.
+fn readme_file(path: String) -> bool {
+    return path.ends_with(".md") or image_ext(path) != none
+}
+
 fn reply_file(server: mut Server, req: Request, ip: String, path: String, cache: String) {
     let stamp = unsafe { Timestamp.now() }.iso(0)
     let headers: List<Header> = [Header { name: "Cache-Control", value: cache.copy() }]
@@ -384,7 +408,7 @@ fn handle_request(s: mut State, server: mut Server, req: Request) {
         reply_file(mut server, req, ip, "{s.opts.data}/keys.json", "no-cache")
     } else if get and (path == "/v1/index.json" or path == "/v1/index.sig") {
         reply_file(mut server, req, ip, "{s.opts.data}{path[3..]}", "no-cache")
-    } else if get and path.starts_with("/v1/files/") and (path.ends_with(".wasm") or path.ends_with(".so")) {
+    } else if get and path.starts_with("/v1/files/") and (path.ends_with(".wasm") or path.ends_with(".so") or path.ends_with(".tar") or readme_file(path.copy())) {
         let (sha, ext) = path[10..].split_once(".") ?? (String(), String())
         if not valid_sha256(sha.copy()) {
             reply(mut server, req, ip, json_error(404, "not found"))
@@ -601,10 +625,30 @@ fn shown(s: State, name: String) -> Shown? {
                 platforms.push(b.platform.copy())
             }
         }
-        return some(Shown { name: name.copy(), title: m.title.copy(), version: h.version.copy(), description: m.description.copy(), authors: m.authors.copy(), platforms })
+        return some(Shown {
+            name: name.copy(),
+            title: m.title.copy(),
+            version: h.version.copy(),
+            description: m.description.copy(),
+            authors: m.authors.copy(),
+            platforms,
+            approved: h.approved_at,
+            source: source_link(h.repository.copy(), h.commit.copy(), h.path.copy()),
+            official: official(h.repository.copy(), h.author_key.copy(), admin_keys(s.chain)),
+        })
     }
     if let e = current_entry(s, name.copy()) {
-        return some(Shown { name: name.copy(), title: String(), version: e.version.copy(), description: e.description.copy(), authors: e.authors.copy(), platforms: [] })
+        return some(Shown {
+            name: name.copy(),
+            title: String(),
+            version: e.version.copy(),
+            description: e.description.copy(),
+            authors: e.authors.copy(),
+            platforms: [],
+            approved: e.approved_at,
+            source: source_link(e.repository.copy(), e.commit.copy(), e.path.copy()),
+            official: official(e.repository.copy(), e.author_key.copy(), admin_keys(s.chain)),
+        })
     }
     return none
 }
@@ -723,6 +767,9 @@ fn submit(s: mut State, req: Request, ip: String) -> Response {
     if let err(res) = attempt(mut s, ip.copy()) {
         return res
     }
+    if not s.opts.allow_uploads {
+        return json_error(403, "this store takes plugins only from a public GitHub repository at a commit: push the plugin, then run cinder publish in its folder, or cinder publish --github OWNER/REPO@COMMIT --path FOLDER")
+    }
     if req.body.len() > SOURCE_LIMIT {
         return json_error(413, "a source archive is at most {SOURCE_LIMIT} bytes")
     }
@@ -748,17 +795,23 @@ fn submit(s: mut State, req: Request, ip: String) -> Response {
     if not verifies(author.copy(), submit_statement(src.name.copy(), src.version.copy(), sha.copy(), time), sig) {
         return json_error(401, "the signature doesn't match the archive and key")
     }
-    return accept(mut s, req.body.copy(), author, ip, "upload")
+    return accept(mut s, req.body.copy(), author, ip, "upload", ("", "", ""))
 }
 
 /// Records a checked source archive as a new submission and queues its build.
-fn accept(s: mut State, archive: List<u8>, author: String, ip: String, origin: String) -> Response {
+/// `from` is the repository's address, the commit and the folder it came
+/// from, or empty strings for an upload.
+fn accept(s: mut State, archive: List<u8>, author: String, ip: String, origin: String, from: (String, String, String)) -> Response {
     let files = match read_archive(archive.copy()) {
         ok(f) => f,
         err(e) => return json_error(400, e),
     }
     let src = match check_files(files) {
         ok(x) => x,
+        err(e) => return json_error(400, e),
+    }
+    let readme_found = match readme_of(files) {
+        ok(r) => r,
         err(e) => return json_error(400, e),
     }
     // Native code runs with Discord's full access and can't be reviewed as
@@ -773,9 +826,28 @@ fn accept(s: mut State, archive: List<u8>, author: String, ip: String, origin: S
     if let err(res) = limits(s, ip.copy(), author.copy()) {
         return res
     }
+    // Cinder's own names, and names, titles and authors that read as Cinder,
+    // are the admin's.
+    if author != s.admin {
+        let title = if src.abi == 3 {
+            match store_manifest(src.manifest.copy()) {
+                ok(m) => m.title,
+                err(e) => return json_error(400, e),
+            }
+        } else {
+            String()
+        }
+        if let err(e) = check_not_official(src.name.copy(), title, src.authors.copy()) {
+            return json_error(403, e)
+        }
+    }
+    if let other = taken_alike(s, src.name.copy(), author.copy()) {
+        return json_error(403, "{src.name} reads the same as {other}, which another author key has")
+    }
     let owner = submission_owner(s, src.name.copy())
-    // A native plugin stays the admin's after the admin key rotates.
-    let moved = native and admin_keys(s.chain).contains(owner)
+    // A plugin of the admin's, such as a native one or one of Cinder's own,
+    // stays the admin's after the admin key rotates.
+    let moved = author == s.admin and admin_keys(s.chain).contains(owner)
     if not owner.is_empty() and owner != author and not moved {
         return json_error(403, "{src.name} belongs to another author key")
     }
@@ -808,7 +880,7 @@ fn accept(s: mut State, archive: List<u8>, author: String, ip: String, origin: S
             return json_error(500, "cannot record the owner")
         }
     }
-    let meta = Meta { description: src.description.copy(), authors: src.authors.copy(), permissions: src.permissions.copy(), menus: src.menus.copy(), abi: src.abi, trust: src.trust.copy(), manifest: if src.abi == 3 { src.manifest.copy() } else { String() }, hosts: src.hosts.copy() }
+    let meta = Meta { description: src.description.copy(), authors: src.authors.copy(), permissions: src.permissions.copy(), menus: src.menus.copy(), abi: src.abi, trust: src.trust.copy(), manifest: if src.abi == 3 { src.manifest.copy() } else { String() }, hosts: src.hosts.copy(), repository: from.0.copy(), commit: from.1.copy(), path: from.2.copy(), readme: readme_found }
     let params: List<Value> = [
         Value.Text(src.name.copy()),
         Value.Text(src.version.copy()),
@@ -840,41 +912,25 @@ fn submission_owner(s: State, name: String) -> String {
     }
 }
 
-fn valid_repo(repo: String) -> bool {
-    let (owner, name) = repo.split_once("/") else return false
-    if owner.is_empty() or owner.len() > 39 or name.is_empty() or name.len() > 100 or name == "." or name == ".." {
-        return false
+/// A name another author key has that reads the same as `name`, such as
+/// `media-codecs` for `media_codecs`.
+fn taken_alike(s: State, name: String, author: String) -> String? {
+    let rows = match s.db.query("SELECT name, author_key FROM owners WHERE replace(replace(lower(name), '-', ''), '_', '') = ? AND name != ?", [Value.Text(name_key(name.copy())), Value.Text(name.copy())]) {
+        ok(r) => r,
+        err(e) => {
+            eprintln("error: {e}")
+            return some(String("a name the store can't check"))
+        },
     }
-    for r in owner.runes() {
-        if not (ascii_alnum(r) or r == '-') {
-            return false
+    for row in rows {
+        if (row[1].as_text() ?? String()) != author {
+            return some(row[0].as_text() ?? String())
         }
     }
-    for r in name.runes() {
-        if not (ascii_alnum(r) or r == '-' or r == '_' or r == '.') {
-            return false
-        }
-    }
-    return true
+    return none
 }
 
-fn valid_ref(text: String) -> bool {
-    if text.is_empty() or text.len() > 128 or text.contains("..") or text.starts_with("/") or text.starts_with("-") or text.ends_with("/") {
-        return false
-    }
-    for r in text.runes() {
-        if not (ascii_alnum(r) or r == '-' or r == '_' or r == '.' or r == '/') {
-            return false
-        }
-    }
-    return true
-}
-
-fn ascii_alnum(r: rune) -> bool {
-    return (r >= '0' and r <= '9') or (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z')
-}
-
-/// POST /v1/import: starts fetching a folder of a GitHub repository.
+/// POST /v1/import: starts fetching a folder of a GitHub repository at a commit.
 fn start_import(s: mut State, req: Request, ip: String) -> Import ! Response {
     try attempt(mut s, ip.copy())
     if req.body.len() > 4096 {
@@ -885,8 +941,12 @@ fn start_import(s: mut State, req: Request, ip: String) -> Import ! Response {
         ok(x) => x,
         err(e) => fail json_error(400, "{e}"),
     }
-    if not valid_repo(r.repo.copy()) or not valid_ref(r.git_ref.copy()) or (not r.path.is_empty() and not valid_path(r.path.copy())) {
-        fail json_error(400, "expected OWNER/REPO, a ref and an optional relative path")
+    if not valid_repo(r.repo.copy()) or (not r.path.is_empty() and not valid_path(r.path.copy())) {
+        fail json_error(400, "expected OWNER/REPO and an optional relative path")
+    }
+    // A branch or tag can move after review; a commit can't.
+    if not valid_commit(r.git_ref.copy()) {
+        fail json_error(400, "the store takes a plugin at one commit: give its full 40-character SHA, not a branch or tag")
     }
     let t = now()
     if r.time < t - WINDOW or r.time > t + WINDOW {
@@ -894,6 +954,9 @@ fn start_import(s: mut State, req: Request, ip: String) -> Import ! Response {
     }
     if not valid_public(r.author.copy()) or not verifies(r.author.copy(), import_statement(r.repo.copy(), r.git_ref.copy(), r.path.copy(), r.time), r.sig.copy()) {
         fail json_error(401, "the signature doesn't match the request and key")
+    }
+    if repository_url(r.repo.copy()).to_lower_root() == OFFICIAL_REPOSITORY and r.author != s.admin {
+        fail json_error(403, "plugins from Cinder's own repository are published only by its admin key")
     }
     try limits(s, ip.copy(), r.author.copy())
     if s.imports.len() >= MAX_IMPORTS {
@@ -908,55 +971,11 @@ fn start_import(s: mut State, req: Request, ip: String) -> Import ! Response {
         author: r.author.copy(),
         ip: ip.copy(),
         origin: "github:{r.repo}@{r.git_ref}{if r.path.is_empty() { String() } else { ":{r.path}" }}",
+        repo: r.repo.copy(),
+        commit: r.git_ref.copy(),
         path: r.path.copy(),
         started: unsafe { Instant.now() },
     }
-}
-
-/// The source files under `path` of a GitHub archive's single top folder.
-fn github_files(body: List<u8>, path: String) -> List<SourceFile> ! String {
-    let plain = match decompress(body, Format.Gzip, GITHUB_INFLATED) {
-        ok(p) => p,
-        err(e) => fail "the archive isn't a gzipped tar within {GITHUB_INFLATED} bytes: {e}",
-    }
-    if compressed(plain.copy()) {
-        fail "the archive is compressed twice"
-    }
-    let t = match Tar.open(plain) {
-        ok(t) => t,
-        err(e) => fail "unreadable archive: {e}",
-    }
-    var files: List<SourceFile> = []
-    var total: usize = 0
-    for (i, e) in t.entries().enumerate() {
-        if e.kind == Kind.Other {
-            continue
-        }
-        let (_, inner) = e.name.split_once("/") else continue
-        var rel = inner.copy()
-        if not path.is_empty() {
-            let prefix = "{path}/"
-            if not rel.starts_with(prefix) {
-                continue
-            }
-            rel = rel[prefix.len()..].copy()
-        }
-        if rel.is_empty() or e.kind == Kind.Dir or not source_file(rel.copy()) {
-            continue
-        }
-        if e.kind != Kind.File {
-            fail "{rel} is a link; a source holds only regular files"
-        }
-        total += e.size
-        if total > SOURCE_LIMIT or files.len() >= 64 {
-            fail "the folder is over {SOURCE_LIMIT} bytes or 64 files"
-        }
-        files.push(SourceFile { name: rel, bytes: t.read(i) })
-    }
-    if files.is_empty() {
-        fail "no plugin source in {if path.is_empty() { String("the repository") } else { path.copy() }}"
-    }
-    return files
 }
 
 fn finish_import(s: mut State, imp: Import) -> Response {
@@ -976,7 +995,7 @@ fn finish_import(s: mut State, imp: Import) -> Response {
         return json_error(400, e)
     }
     let archive = pack(files)
-    return accept(mut s, archive, imp.author.copy(), imp.ip.copy(), imp.origin.copy())
+    return accept(mut s, archive, imp.author.copy(), imp.ip.copy(), imp.origin.copy(), (repository_url(imp.repo.copy()), imp.commit.copy(), imp.path.copy()))
 }
 
 fn poll_imports(s: mut State, server: mut Server) {
@@ -1025,6 +1044,10 @@ fn pending(s: State) -> Response {
             platform: platform_of(meta.copy()),
             manifest: meta.manifest.copy(),
             hosts: meta.hosts.copy(),
+            repository: meta.repository.copy(),
+            commit: meta.commit.copy(),
+            path: meta.path.copy(),
+            readme: meta.readme.copy(),
         }
         if i > 0 {
             out.push_str(",")
@@ -1088,6 +1111,9 @@ fn built_entry(s: State, e: Entry) -> (i64, Entry)? {
         wasm_size: u64.wrap(row[2].as_int() ?? 0),
         source_sha256: e.source_sha256.copy(),
         approved_at: e.approved_at,
+        repository: meta.repository,
+        commit: meta.commit,
+        path: meta.path,
     }
     return some((row[0].as_int() ?? 0, built))
 }
@@ -1113,7 +1139,7 @@ fn built_hosted(s: State, h: Hosted) -> (i64, Hosted)? {
         return none
     }
     let build = Build { platform: platform_of(meta.copy()), sha256: h.builds[0].sha256.copy(), size: u64.wrap(row[2].as_int() ?? 0) }
-    let built = Hosted { name: h.name.copy(), version: h.version.copy(), author_key: h.author_key.copy(), manifest: meta.manifest.copy(), builds: [build], source_sha256: h.source_sha256.copy(), approved_at: h.approved_at }
+    let built = Hosted { name: h.name.copy(), version: h.version.copy(), author_key: h.author_key.copy(), manifest: meta.manifest.copy(), builds: [build], source_sha256: h.source_sha256.copy(), approved_at: h.approved_at, repository: meta.repository.copy(), commit: meta.commit.copy(), path: meta.path.copy(), readme: meta.readme.copy() }
     return some((row[0].as_int() ?? 0, built))
 }
 
@@ -1149,6 +1175,11 @@ fn check_new_index(s: State, text: String, sig: String, key: String) -> (Index, 
             if same_build(cur, e) {
                 continue
             }
+            // The admin saying where an older plugin's source came from.
+            if adds_origin(cur, e) {
+                try check_claims(s, e.name.copy(), String(), e.authors.copy(), e.repository.copy(), e.author_key.copy())
+                continue
+            }
         }
         try above_published(s, e.name.copy(), e.version.copy())
         let (id, built) = built_entry(s, e) else fail json_error(409, "{e.name} {e.version} doesn't match a built submission")
@@ -1159,11 +1190,21 @@ fn check_new_index(s: State, text: String, sig: String, key: String) -> (Index, 
         if owner != e.author_key {
             fail json_error(409, "{e.name} belongs to another author key")
         }
+        try check_public(s, e.name.copy(), e.repository.copy())
+        try check_claims(s, e.name.copy(), String(), e.authors.copy(), e.repository.copy(), e.author_key.copy())
         approved.push(id)
     }
     for h in index.hosted {
+        let m = match hosted_manifest(h) {
+            ok(m) => m,
+            err(e) => fail json_error(400, e),
+        }
         if let cur = current_hosted(s, h.name.copy()) {
             if same_hosted(cur, h) {
+                continue
+            }
+            if adds_hosted_origin(cur, h) {
+                try check_claims(s, h.name.copy(), m.title.copy(), m.authors.copy(), h.repository.copy(), h.author_key.copy())
                 continue
             }
         }
@@ -1176,16 +1217,37 @@ fn check_new_index(s: State, text: String, sig: String, key: String) -> (Index, 
         if owner != h.author_key {
             fail json_error(409, "{h.name} belongs to another author key")
         }
-        let m = match hosted_manifest(h) {
-            ok(m) => m,
-            err(e) => fail json_error(400, e),
-        }
         if m.trust == "native" and h.author_key != s.admin {
             fail json_error(409, "{h.name} is native, and native plugins come only from the admin key")
         }
+        try check_public(s, h.name.copy(), h.repository.copy())
+        try check_claims(s, h.name.copy(), m.title.copy(), m.authors.copy(), h.repository.copy(), h.author_key.copy())
         approved.push(id)
     }
     return (index, approved)
+}
+
+/// Checks that a new version names the public repository its source came
+/// from, unless this store takes uploads.
+fn check_public(s: State, name: String, repository: String) ! Response {
+    if repository.is_empty() and not s.opts.allow_uploads {
+        fail json_error(409, "{name} has no public source: this store takes plugins only from a repository at a commit")
+    }
+}
+
+/// Checks that a plugin only Cinder's own plugins may be (one of their names,
+/// one that reads as Cinder, or one from Cinder's repository) is signed by
+/// an admin key.
+fn check_claims(s: State, name: String, title: String, authors: List<String>, repository: String, key: String) ! Response {
+    if admin_keys(s.chain).contains(key) {
+        return
+    }
+    if repository.to_lower_root() == OFFICIAL_REPOSITORY {
+        fail json_error(409, "{name} comes from Cinder's own repository, which only the admin key publishes")
+    }
+    if let err(e) = check_not_official(name.copy(), title, authors) {
+        fail json_error(409, "{name}: {e}")
+    }
 }
 
 /// Copies the build `sha`.`ext` of `name` to the files the server serves.
@@ -1201,6 +1263,59 @@ fn serve_build(s: State, name: String, sha: String, ext: String) ! String {
     try write_atomic(dest, data)
 }
 
+/// Copies the reviewed source `sha` of `name` to the files the server
+/// serves, so anyone can read what was approved.
+fn serve_source(s: State, name: String, sha: String) ! String {
+    let dest = "{s.opts.data}/files/{sha}.tar"
+    if fs.exists(dest.copy()) {
+        return
+    }
+    let data = read_small("{s.opts.data}/sources/{sha}.tar", SOURCE_LIMIT) else fail "the source of {name} is missing"
+    if sha256_hex(data.copy()) != sha {
+        fail "the source of {name} doesn't match its hash"
+    }
+    try write_atomic(dest, data)
+}
+
+/// Serves the source of every plugin in `index`: done on publishing, and on
+/// starting for an index from before sources were served.
+fn serve_sources(s: State, index: Index) ! String {
+    for e in index.plugins {
+        try serve_source(s, e.name.copy(), e.source_sha256.copy())
+    }
+    for h in index.hosted {
+        try serve_source(s, h.name.copy(), h.source_sha256.copy())
+        try serve_readme(s, h)
+    }
+}
+
+/// Copies the README of `h` and the images it shows out of its approved
+/// source to the files the server serves, each named by its hash.
+fn serve_readme(s: State, h: Hosted) ! String {
+    let r = h.readme else return
+    var wanted: List<(String, String, String)> = [(String(README_NAME), r.sha256.copy(), String("md"))]
+    for m in r.media {
+        let ext = image_ext(m.path.copy()) else fail "{m.path} of {h.name} isn't an image"
+        wanted.push((m.path.copy(), m.sha256.copy(), String(ext)))
+    }
+    if wanted.all(|w| fs.exists("{s.opts.data}/files/{w.1}.{w.2}")) {
+        return
+    }
+    let tar = read_small("{s.opts.data}/sources/{h.source_sha256}.tar", SOURCE_LIMIT) else fail "the source of {h.name} is missing"
+    let files = try read_archive(tar)
+    for w in wanted {
+        let dest = "{s.opts.data}/files/{w.1}.{w.2}"
+        if fs.exists(dest.copy()) {
+            continue
+        }
+        let f = files.find(|f| f.name == w.0) else fail "the source of {h.name} has no {w.0}"
+        if sha256_hex(f.bytes.copy()) != w.1 {
+            fail "{w.0} of {h.name} doesn't match its hash"
+        }
+        try write_atomic(dest, f.bytes.copy())
+    }
+}
+
 fn publish(s: mut State, index: Index, text: String, sig: String, approved: List<i64>) ! String {
     for e in index.plugins {
         try serve_build(s, e.name.copy(), e.wasm_sha256.copy(), "wasm")
@@ -1210,6 +1325,7 @@ fn publish(s: mut State, index: Index, text: String, sig: String, approved: List
             try serve_build(s, h.name.copy(), b.sha256.copy(), build_ext(b.platform.copy()))
         }
     }
+    try serve_sources(s, index)
     try write_atomic("{s.opts.data}/index.sig", "{sig.trim()}\n".to_bytes())
     try write_atomic("{s.opts.data}/index.json", text.to_bytes())
     for id in approved {
@@ -1462,6 +1578,11 @@ fn finish_native(s: State, path: String, ext: String) -> (String, u64) ! String 
 fn main() ! Error {
     let o = try options()
     var s = try open(o)
+    if let index = s.index {
+        if let err(e) = serve_sources(s, index) {
+            eprintln("warning: {e}")
+        }
+    }
     handle()
     var server = try Server.listen(s.opts.port, s.opts.host.copy())
     server.max_body = 2 * SOURCE_LIMIT

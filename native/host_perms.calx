@@ -45,6 +45,7 @@ pub fn catalog() -> List<Permission> {
     out.push(row("ui.modal", "Open dialogs", Risk.Low))
     out.push(row("ui.toast", "Show short notices", Risk.Low))
     out.push(row("ui.remote_images", "Load images from the internet, which lets the image's server see your IP address", Risk.Medium))
+    out.push(row("messages.show", "Change how messages read on your screen, for you only", Risk.Medium))
 
     // native (docs/plugins/native.md)
     // Never granted: every `trust = "native"` plugin has it, so the

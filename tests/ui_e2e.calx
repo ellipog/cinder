@@ -13,7 +13,9 @@ import native.bus
 import native.config.{config_dir}
 import native.host
 import native.ui_settings.{setting_change, settings_page_text}
-import native.ui_tree.{Kind, read_contribution, read_reply, read_value}
+import native.ui_state.{filtered}
+import native.ui_tree.{EV_CHANGE, Kind, event_json, read_contribution, read_reply, read_value}
+import sdk
 import std.json.{Json}
 
 const PLUGIN: str = "ui_mounts"
@@ -60,6 +62,48 @@ fn contribution(point: String, context: String) -> List<Kind> ! String {
 }
 
 @test
+fn every_ui_kind_has_a_public_builder() ! String {
+    let controls = [
+        sdk.row([]), sdk.column([]), sdk.spacer(), sdk.text("Text"), sdk.heading("Title", 2),
+        sdk.button("OK", "accept"), sdk.icon_button("Clock", "Time", "time"),
+        sdk.toggle("Sound", true, "sound"), sdk.checkbox("Enabled", false, "enabled"),
+        sdk.radio_group([("a", "A")], "a", "choose"), sdk.text_input("", "name"),
+        sdk.text_area("", "notes"), sdk.select([("a", "A")], "a", "select"),
+        sdk.slider(0.0, 1.0, 0.5, "amount").step(0.1), sdk.tabs([("a", "A")], "a", "tab"),
+        sdk.image("files:photo.png"), sdk.avatar("123"), sdk.icon("ArrowLeft"), sdk.divider(),
+        sdk.tooltip(sdk.text("Help"), "Details"), sdk.popover(sdk.text("More"), sdk.text("Info"), true, "close"),
+        sdk.progress(0.5), sdk.spinner(), sdk.segmented([("a", "A")], "a", "mode"),
+    ]
+    var seen = List<Kind>()
+    for control in controls {
+        let tree = try read_value("ui.settings", control.json())
+        seen.push(tree[0].kind)
+    }
+    for item in [sdk.menu_item("Open", "open"), sdk.menu_separator()] {
+        let tree = try read_value("menu.message", item.json())
+        seen.push(tree[0].kind)
+    }
+    let add = try read_value("ui.chat_panel", sdk.add_button("new").json())
+    assert(add[0].on_click == "new" and add[0].children.len() == 1)
+    let upload = try read_value("ui.chat_panel", sdk.add_button("upload", "Upload", dashed: true).width(Json.Int(140)).height(Json.Int(60)).json())
+    assert(upload[0].role == "add_tile" and upload[0].on_click == "upload" and upload[0].children[1].text == "Upload")
+    let poster = sdk.image("files:poster.jpg").cover(1.2, 0.45).backdrop("files:under.png").message_style("sides", 0.85, true, names_inside: false)
+    let wall = try read_value("ui.chat_background", poster.json())
+    let style = wall[0].message_style else fail "missing style"
+    assert(wall[0].zoom == 0.45 and wall[0].backdrop == "files:under.png" and style.mode == "sides" and style.tint and not style.names_inside)
+    let chips = try read_value("ui.chat_panel", sdk.swatches([("night", "#112233"), ("day", "#ffffff")], "day", "pick").json())
+    assert(chips[0].options[0].swatch == some(0x112233ff) and chips[0].on_change == "pick")
+    let ramp = try read_value("ui.chat_background", sdk.image("files:test.png").gradient("#112233", "#445566").json())
+    assert(ramp[0].gradient == some((0x112233ff, 0x445566ff)))
+    // A new renderer kind must have an example built through the SDK.
+    for tag in 0u8..255u8 {
+        if let kind = Kind.try_from(tag) {
+            assert(seen.contains(kind))
+        }
+    }
+}
+
+@test
 fn mounts_in_the_host() ! String {
     if variable("CINDER_CONFIG") == none {
         fail "run it with make test-ui, which sets CINDER_CONFIG"
@@ -81,11 +125,20 @@ fn mounts_in_the_host() ! String {
     }
     assert((try contribution("ui.composer_button", #"{"instance": "2", "channel_id": "2"}"#)) == [Kind.IconButton])
     assert((try contribution("ui.message_accessory", message)) == [Kind.Row])
+    let badge = bus.contributions("ui.message_accessory", #"{"instance":"2","message_id":"2"}"#)
+    let inline = try read_contribution("ui.message_accessory", badge[0].tree.copy())
+    assert(inline[0].role == "inline_accessory" and inline[0].on_click == "count")
+    let content = bus.contributions("ui.message_body", message)
+    assert(content.len() == 1)
+    let replacement = (try read_contribution("ui.message_body", content[0].tree.copy()))[0].copy()
+    assert(replacement.role == "message_content" and replacement.children[1].text == "example.pdf")
     assert((try contribution("ui.message_toolbar", message)) == [Kind.IconButton])
     assert((try contribution("ui.channel_header", #"{"instance": "2", "channel_id": "2"}"#)) == [Kind.IconButton])
     assert((try contribution("ui.user_popout", #"{"instance": "3", "user_id": "3"}"#)) == [Kind.Column])
     assert((try contribution("ui.member_list", #"{"instance": "2", "channel_id": "2"}"#)) == [Kind.Button])
-    assert((try contribution("ui.settings", #"{"instance": "ui_mounts", "plugin": "ui_mounts"}"#)) == [Kind.Button])
+    let settings = bus.contributions("ui.settings", #"{"instance": "ui_mounts", "plugin": "ui_mounts"}"#)
+    let controls = try read_contribution("ui.settings", settings[0].tree.copy())
+    assert(controls[0].kind == Kind.Button and controls[1].kind == Kind.TextInput and controls[1].password)
 
     // A click answers with a toast; the image's names its file.
     let image = bus.ui_event(PLUGIN, "image", #"{"point": "menu.image", "instance": "1", "context": {"filename": "a.png"}, "key": "0", "event": "click", "value": null}"#) ?? ""
@@ -95,6 +148,49 @@ fn mounts_in_the_host() ! String {
     // The record button and the accessory answer with a new tree.
     let record = try read_reply("ui.composer_button", bus.ui_event(PLUGIN, "record", #"{"point": "ui.composer_button", "instance": "2", "context": {}, "key": "0", "event": "click", "value": null}"#) ?? "")
     assert(record.has_render and record.render.len() == 1 and record.render[0].icon == "EndCall")
+    let point = String("ui.chat_panel")
+    let panel_context = String(#"{"instance":"2","channel_id":"2"}"#)
+    let panels = bus.contributions(point, panel_context)
+    assert(panels.len() == 1)
+    let roots = try read_contribution(point, panels[0].tree.copy())
+    let panel = roots[0].copy()
+    assert(panel.role == "flyout" and panel.path == "timer" and panel.on_close == "close")
+    assert(panel.children[0].children[0].children[0].icon == "ArrowLeft")
+    let opener = sdk.choice_row("Read", "Units", "Seconds", "units", compact: true)
+    let sheet = sdk.flyout([sdk.flyout_header("Timer", "back", "close", compact: true), opener], "close")
+    let compact = (try read_contribution(point, "{sheet.json()}"))[0].children.copy()
+    assert(compact[0].children[1].size == 14.0 and compact[0].children[3].on_click == "close")
+    let units = compact[1].copy()
+    assert(units.on_click == "units" and units.children[3].children[0].text == "Seconds")
+    let mode = panel.children[1].copy()
+    let delay = panel.children[2].copy()
+    assert(mode.kind == Kind.Segmented and mode.options.len() == 2)
+    assert(delay.kind == Kind.Slider and delay.step == 10.0 and delay.suffix == " ms")
+    for (dragging, ms) in [(true, 130), (false, 160)] {
+        let change = #"{"point":"ui.chat_panel","instance":"2","context":{"dragging":#{dragging}},"key":"timer/2","event":"change","value":#{ms}}"#
+        let reply = try read_reply(point, bus.ui_event(PLUGIN, delay.on_change, change) ?? "")
+        assert(reply.render[0].children[2].number == f64(ms))
+        let fresh = bus.contributions(point, panel_context)
+        let saved = (try read_contribution(point, fresh[0].tree.copy()))[0].children[2].number
+        assert(saved == (if dragging { 0.0 } else { 160.0 }))
+    }
+    let choose = event_json(point, "2", Json.Null, mode.path, EV_CHANGE, Json.Str("auto"))
+    let changed = try read_reply(point, bus.ui_event(PLUGIN, mode.on_change, choose) ?? "")
+    assert(changed.render[0].children[1].value == "auto" and changed.render[0].children[2].disabled)
+    let preset = panel.children[3].copy()
+    assert(panel.width.v == 556.0 and preset.width.v == 530.0 and preset.width == delay.width and preset.width == mode.width)
+    assert(preset.size_class == 1 and panel.children[4].role == "toggle_row")
+    assert(preset.role == "search_picker" and filtered(preset.options, "eXT")[0].value == "long")
+    assert(preset.options[0].section == "Presets" and preset.options[0].prefix == "S")
+    let automatic = panel.children[4].children[2].copy()
+    let manual = event_json(point, "2", Json.Null, automatic.path, EV_CHANGE, Json.Bool(false))
+    let reset = try read_reply(point, bus.ui_event(PLUGIN, automatic.on_change, manual) ?? "")
+    assert(not reset.render[0].children[2].disabled and reset.render[0].children[1].value == "manual")
+    let selection = event_json(point, "2", Json.Null, preset.path, EV_CHANGE, Json.Str("long"))
+    let result = try read_reply(point, bus.ui_event(PLUGIN, preset.on_change, selection) ?? "")
+    assert(result.render[0].children[2].number == 400.0)
+    let close = bus.ui_event(PLUGIN, panel.on_close, #"{"point":"ui.chat_panel","instance":"2","key":"timer","event":"close"}"#) ?? ""
+    assert((try read_reply(point, close)).has_render and bus.contributions(point, panel_context).is_empty())
     let count = try read_reply("ui.message_accessory", bus.ui_event(PLUGIN, "count", #"{"point": "ui.message_accessory", "instance": "1", "context": {}, "key": "0/1", "event": "click", "value": null}"#) ?? "")
     assert(count.has_render and count.render[0].children[1].label == "Clicked 1")
 

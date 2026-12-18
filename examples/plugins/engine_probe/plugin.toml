@@ -1,6 +1,7 @@
 name = "engine_probe"
+title = "Media Engine Probe"
 version = "1.0.0"
-description = "Logs Discord's calls into its media engine."
+description = "Log media engine calls and disable camera background effects."
 authors = ["Cinder"]
 abi = 3
 trust = "native"

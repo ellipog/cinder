@@ -1,32 +1,41 @@
-module examples.plugins.translator.plugin
+module plugins.translator.plugin
 
-// Translator: translates a message from its menu, and what you send, with
-// Google Translate (no key), DeepL (your key) or LibreTranslate. Build it
-// from the repository root with
-// `calx build --target wasm32 -o translator.wasm examples/plugins/translator/plugin.calx`.
+// Translator: translates a message in place from its menu, and what you
+// send, with Google Translate (no key), DeepL (your key) or
+// LibreTranslate. Build it from the repository root with
+// `calx build --target wasm32 -o translator.wasm plugins/translator/plugin.calx`.
 //
 // - Only a message's text goes to the service. Mentions, emoji, links, code
 //   and timestamps are swapped for markers (⟦0⟧, ⟦1⟧, ...) and put back in
 //   the answer. When a marker comes back changed, the text between the
 //   markers is translated piece by piece instead.
 // - Translate on a message's menu starts the request apart (host.start), so
-//   the plugin keeps answering meanwhile. The translation shows under the
-//   message (ui.message_accessory), or in a toast while Cinder doesn't draw
-//   that point.
-// - The composer button opens a menu in Discord's own popover: translate
-//   what you send on or off, the language to send in, and the language
-//   messages are translated into. Those are the settings page's settings.
+//   the plugin keeps answering meanwhile. The answer replaces the message's
+//   text on this client (messages.show), with a clickable accessory.
+// - The composer button, first in the row, opens a flyout in Discord's own
+//   popover: the language to send in, and the language messages are
+//   translated into. What you send in is kept per server, or per channel
+//   with Only this channel, and the settings page's is the default.
 // - What you send goes through the `messages.outgoing` filter, which only
 //   a Cinder thread waits on, so the filter translates the text there and
-//   then. It subscribes only while translating what you send is on.
+//   then. It subscribes only while something is sent translated.
 
 import std.json.{Json, json}
-import sdk.{DROP, Finished, KEEP, Node, UiEvent, answer_ui, button, call_json, column, contribute, event, icon_button, menu_item, menu_separator, monotonic_ns, object, open_composer_menu, parse, replace, row, set_setting, set_state, settings, spinner, start_call, state, storage_delete, storage_get, storage_keys, storage_set, subscribe, text, text_of, toast, ui_event, unsubscribe, warn}
+import sdk.{DROP, Finished, KEEP, Node, PickerOption, UiEvent, answer_ui, call_json, choice_row, column, composer_flyout, contribute, divider, event, flyout_header, grouped_picker, icon, icon_button, inline_accessory, menu_item, monotonic_ns, object, parse, replace, row, segmented, set_setting, set_state, settings, spacer, start_call, state, storage_delete, storage_get, storage_keys, storage_set, subscribe, text, text_of, toast, toggle_row, ui_event, unsubscribe, update_tree, warn}
 
 const OUTGOING: str = "messages.outgoing"
 const MESSAGE_MENU: str = "menu.message"
-const ACCESSORY: str = "ui.message_accessory"
 const COMPOSER: str = "ui.composer_button"
+const PANEL: str = "ui.chat_panel"
+const ACCESSORY: str = "ui.message_accessory"
+const OPEN_CHANNEL: i32 = 0
+const PAGE: i32 = 1
+const HOME: i64 = 1
+const SEND_PICK: i64 = 2
+const READ_PICK: i64 = 3
+const PREFERENCES: i64 = 4
+const DEFAULT_PICK: i64 = 5
+const PREF_READ_PICK: i64 = 6
 
 /// Not one of Discord's composer icons, so Cinder draws its own.
 const ICON: str = "Translate"
@@ -42,30 +51,26 @@ const SEND_BUDGET_MS: i64 = 9000
 const READ_TIMEOUT_MS: i64 = 15000
 /// The least time worth a second request.
 const RETRY_MIN_MS: i64 = 500
-/// Translations kept for messages on screen, newest last.
+/// Messages kept as shown translated, newest last.
 const SHOWN_MAX: usize = 200
-/// Runes of a translation a toast shows.
-const TOAST_MAX: usize = 300
 
 /// Where a run of kept text was: `⟦n⟧`.
 const OPEN: str = "⟦"
 const CLOSE: str = "⟧"
 const MARK_LEN: usize = 3
 
-// Storage keys. `tr:<message id>` holds a translation shown under a
-// message, `job:<call id>` a request that runs, and SHOWN the ids of the
-// messages with one, oldest first.
+// Storage keys. `tr:<message id>` holds a message shown translated,
+// `job:<call id>` a request that runs, SHOWN the ids of the messages shown
+// translated, oldest first, and `send:g<server id>` or `send:c<channel id>`
+// what a place sends in: a code, or OFF.
 const SHOWN: str = "shown"
-
-// State slots.
-/// 1 once Cinder has asked for `ui.message_accessory`, so it draws it.
-const DRAWN: i32 = 0
+const OFF: str = "off"
 
 /// The languages, as the manifest's selects list them: code, then name.
 const LANGUAGES: str = "ar Arabic;bg Bulgarian;ca Catalan;zh-CN Chinese (Simplified);zh-TW Chinese (Traditional);hr Croatian;cs Czech;da Danish;nl Dutch;en English;et Estonian;fi Finnish;fr French;de German;el Greek;he Hebrew;hi Hindi;hu Hungarian;is Icelandic;id Indonesian;it Italian;ja Japanese;ko Korean;lv Latvian;lt Lithuanian;nb Norwegian;fa Persian;pl Polish;pt Portuguese;ro Romanian;ru Russian;sr Serbian;sk Slovak;sl Slovenian;es Spanish;sv Swedish;th Thai;tr Turkish;uk Ukrainian;vi Vietnamese"
 
-/// The languages the composer's menu lists.
-const COMMON: str = "en nb sv da de fr es pt ru ja ko zh-CN"
+/// In the same order as LANGUAGES, also searchable by local spelling.
+const LOCAL_NAMES: str = "العربية;Български;Català;简体中文;繁體中文;Hrvatski;Čeština;Dansk;Nederlands;English;Eesti;Suomi;Français;Deutsch;Ελληνικά;עברית;हिन्दी;Magyar;Íslenska;Bahasa Indonesia;Italiano;日本語;한국어;Latviešu;Lietuvių;Norsk;فارسی;Polski;Português;Română;Русский;Српски;Slovenčina;Slovenščina;Español;Svenska;ไทย;Türkçe;Українська;Tiếng Việt"
 
 // ---------------------------------------------------------------------------
 // Languages.
@@ -585,14 +590,16 @@ fn translate_now(s: Service, source: String, to: String, budget_ms: i64) -> Outc
 }
 
 // ---------------------------------------------------------------------------
-// Settings.
+// Settings, and where you send in what.
 
 struct Options {
     /// What messages are translated into.
     receive: String
+    /// Whether places without their own choice send translated.
     send_all: bool
-    /// What you send is translated into.
+    /// What those places send in.
     send: String
+    display: String
     service: Service
 }
 
@@ -611,6 +618,7 @@ fn options_of(values: Json) -> Options {
         receive: language_of(values, "receive_language"),
         send_all: (values.get("send_all") ?? Json.Null).as_bool() ?? false,
         send: language_of(values, "send_language"),
+        display: text_or(values, "translation_display", "source"),
         service: Service { kind: text_or(values, "service", GOOGLE), deepl_key: text_of(values, "deepl_key"), libre_url: text_or(values, "libre_url", "https://libretranslate.com"), libre_key: text_of(values, "libre_key") },
     }
 }
@@ -622,8 +630,86 @@ fn options() -> Options {
     })
 }
 
-/// Subscribes to what you send only while it's translated, so Cinder holds
-/// no message otherwise.
+/// A chat: its channel, and its server, or "" for a DM or a channel Cinder
+/// doesn't know yet.
+struct Place {
+    channel: String
+    guild: String
+}
+
+fn place_of(channel: String) -> Place {
+    if channel.is_empty() {
+        return Place { channel: String(), guild: String() }
+    }
+    let got = match call_json("state.get", object([("kind", Json.Str("channel")), ("id", Json.Str(channel.copy()))])) {
+        ok(j) => j,
+        err(why) => {
+            warn(why)
+            Json.Null
+        },
+    }
+    return Place { channel: channel.copy(), guild: text_of(got.get("value") ?? Json.Null, "guild_id") }
+}
+
+fn channel_key(p: Place) -> String {
+    return "send:c{p.channel}"
+}
+
+/// A kept choice as a code, or "" for as written.
+fn choice_code(value: String) -> String {
+    return if value == OFF or not known(value) { String() } else { value.copy() }
+}
+
+/// What `p` sends in: its channel's choice, then its server's, then the
+/// settings'. A code, or "" for as written.
+fn send_choice(p: Place, o: Options) -> String {
+    if not p.channel.is_empty() {
+        if let v = storage_get(channel_key(p)) {
+            return choice_code(v)
+        }
+    }
+    if not p.guild.is_empty() {
+        if let v = storage_get("send:g{p.guild}") {
+            return choice_code(v)
+        }
+    }
+    return if o.send_all { o.send.copy() } else { String() }
+}
+
+/// Whether `p`'s channel has a choice of its own.
+fn own_channel(p: Place) -> bool {
+    return not p.channel.is_empty() and storage_get(channel_key(p)) != none
+}
+
+/// Where a choice made in `p` is kept: its channel's when it has one or is
+/// a DM, else its server's.
+fn choice_key(p: Place) -> String {
+    return if p.guild.is_empty() or own_channel(p) { channel_key(p) } else { "send:g{p.guild}" }
+}
+
+/// Where `p`'s choice applies, for a toast.
+fn scope_of(p: Place) -> String {
+    if p.guild.is_empty() {
+        return String("in this chat")
+    }
+    return if own_channel(p) { String("in this channel") } else { String("in this server") }
+}
+
+/// Whether anything is sent translated: the settings, or a place's choice.
+fn any_send(o: Options) -> bool {
+    if o.send_all {
+        return true
+    }
+    for key in storage_keys() {
+        if key.starts_with("send:") and not choice_code(storage_get(key) ?? String()).is_empty() {
+            return true
+        }
+    }
+    return false
+}
+
+/// Subscribes to what you send only while something is sent translated, so
+/// Cinder holds no message otherwise.
 fn follow(on: bool) {
     if not on {
         unsubscribe(String(OUTGOING))
@@ -633,7 +719,7 @@ fn follow(on: bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Toasts and trees.
+// Toasts, the composer and the menus.
 
 fn toast_json(line: String, kind: str) -> Json {
     return object([("text", Json.Str(line.copy())), ("kind", Json.Str(String(kind)))])
@@ -649,101 +735,197 @@ fn say(line: String, kind: str) {
     }
 }
 
-/// `s` cut to `max` runes, with "..." where it was cut.
-fn short(s: String, max: usize) -> String {
-    var out = String()
-    var n: usize = 0
-    for r in s.runes() {
-        if n == max {
-            out.push_str("...")
-            return out
-        }
-        out.push(r)
-        n += 1
-    }
-    return out
+/// The composer's button, first in the row. `code` is what the chat sends
+/// in, or "".
+fn composer_button(code: String) -> Node {
+    let label = if code.is_empty() { String("Translate") } else { "Sending in {name_of(code)}" }
+    return icon_button(if code.is_empty() { String(ICON) } else { String("TranslateOn") }, label, "menu").with("side", Json.Str("start"))
 }
+
+/// Asks every composer for its button again, after a choice changed.
+fn refresh_buttons() {
+    if let err(why) = call_json("ui.update", object([("point", Json.Str(String(COMPOSER))), ("instance", Json.Str("*")), ("tree", Json.Null)])) {
+        warn(why)
+    }
+}
+
+fn glyph(name: str, size: i64) -> Node {
+    return icon(String(name)).with("size", Json.Int(size))
+}
+
+const PANEL_WIDTH: i64 = 278
+
+fn translator_panel(rows: own List<Node>) -> Node {
+    return composer_flyout(rows, "dismiss").width(Json.Int(PANEL_WIDTH))
+}
+
+fn main_panel(o: Options, code: String, scope: str) -> Node {
+    let gear = icon_button("Settings", "Translator settings", "preferences")
+    var rows = [
+        row([glyph(ICON, 16), text("Translator").size("sm").weight("semibold"), spacer(), gear]).height(Json.Int(30)).align("center").gap(6).with("padding", Json.Array([Json.Int(0), Json.Int(0), Json.Int(0), Json.Int(5)])),
+        toggle_row("Translate on send", not code.is_empty(), "enabled", compact: true),
+        choice_row("Send", "Send in", if code.is_empty() { String("As written") } else { name_of(code) }, "send_pick", compact: true),
+        choice_row("Read", "Read in", name_of(o.receive), "read_pick", compact: true),
+    ].to_list()
+    if not scope.is_empty() {
+        rows.push(divider().with("margin", Json.Array([Json.Int(6), Json.Int(0), Json.Int(4), Json.Int(0)])))
+        rows.push(text("Send setting applies to").size("xs").weight("semibold").color("text-muted").padding(5))
+        rows.push(segmented([("channel", "This channel"), ("server", "Entire server")], String(scope), "scope").width(Json.Str("100%")))
+    }
+    return translator_panel(rows).gap(3)
+}
+
+fn preferences(o: Options) -> Node {
+    let defaults = column([
+        choice_row("Read", "Read in", name_of(o.receive), "pref_read_pick", compact: true),
+        divider(),
+        toggle_row("Translate on send", o.send_all, "default_enabled", compact: true),
+        divider(),
+        choice_row("Send", "Send in", name_of(o.send), "default_pick", compact: true),
+    ]).padding(2).border("#88889944", 1).radius(7)
+    return translator_panel([
+        flyout_header("Translator settings", "home", "dismiss", compact: true),
+        text("Default languages").size("xs").weight("semibold").color("text-muted"),
+        defaults,
+        text("Translated messages").size("xs").weight("semibold").color("text-muted"),
+        segmented([("source", "Show source"), ("inline", "Inline badge")], o.display.copy(), "display").width(Json.Str("100%")),
+        text("Translation service").size("xs").weight("semibold").color("text-muted"),
+        segmented([("google", "Google"), ("deepl", "DeepL"), ("libre", "LibreTranslate")], o.service.kind.copy(), "service").width(Json.Str("100%")),
+    ])
+}
+
+fn language_panel(page: i64, current: String, recent: String, preferred: String) -> Node {
+    let writing = page == SEND_PICK
+    let field = if writing { "send" } else if page == DEFAULT_PICK { "default" } else { "read" }
+    var choices = List<PickerOption>()
+    if writing {
+        choices.push(PickerOption { value: String(OFF), label: "As written", icon: "Off" })
+    }
+    let local = String(LOCAL_NAMES).split(";")
+    let all = languages()
+    var codes = List<String>()
+    let first = if recent.is_empty() { preferred.copy() } else { recent.copy() }
+    for key in "{current} {first}".split(" ") {
+        if codes.len() < 3 and not key.is_empty() and known(key.copy()) and not codes.contains(key) {
+            codes.push(key.copy())
+        }
+    }
+    let top = codes.len()
+    for (k, _) in all {
+        if not codes.contains(k) {
+            codes.push(k.copy())
+        }
+    }
+    for (index, code) in codes.enumerate() {
+        for (i, pair) in all.enumerate() {
+            if pair.0 == code {
+                let prefix = if let (base, _) = code.split_once("-") { base.to_upper_root() } else { code.to_upper_root() }
+                choices.push(PickerOption {
+                    value: code.copy(),
+                    label: pair.1.copy(),
+                    detail: if pair.1 == local[i] { String() } else { local[i].copy() },
+                    prefix: prefix,
+                    section: if index >= top { String("All languages") } else if recent.is_empty() { String("Default languages") } else { String("Recent") },
+                })
+                break
+            }
+        }
+    }
+    let selected = if writing and current.is_empty() { String(OFF) } else { current.copy() }
+    let title = if writing or page == DEFAULT_PICK { "Send in" } else { "Read in" }
+    let head = flyout_header(String(title), if page == DEFAULT_PICK or page == PREF_READ_PICK { String("preferences") } else { String("home") }, "dismiss", compact: true).height(Json.Int(22))
+    // The picker takes a pixel width inside the 12 px padding and 1 px border.
+    let picker = grouped_picker(choices, selected, String(field), "Search languages", compact: true).key(String(field)).width(Json.Int(PANEL_WIDTH - 26)).height(Json.Int(258))
+    return translator_panel([head, picker])
+}
+
+fn panel_tree(channel: String) -> Json {
+    if channel.is_empty() or state(OPEN_CHANNEL) == 0 or "{state(OPEN_CHANNEL)}" != channel {
+        return Json.Null
+    }
+    let p = place_of(channel)
+    let o = options()
+    let page = state(PAGE)
+    if page == PREFERENCES {
+        return preferences(o).json()
+    }
+    if page == SEND_PICK or page == READ_PICK or page == DEFAULT_PICK or page == PREF_READ_PICK {
+        let current = if page == SEND_PICK { send_choice(p, o) } else if page == DEFAULT_PICK { o.send.copy() } else { o.receive.copy() }
+        return language_panel(page, current, storage_get("recent") ?? String(), "{o.send} {o.receive}").json()
+    }
+    return main_panel(o, send_choice(p, o), if p.guild.is_empty() { "" } else if own_channel(p) { "channel" } else { "server" }).json()
+}
+
+fn redraw(point: str, instance: String, tree: own Json) {
+    if let err(why) = update_tree(String(point), instance, tree) {
+        warn(why)
+    }
+}
+
+fn open_panel(channel: String, page: i64) -> i32 {
+    let id = i64.parse(channel) else return 0
+    if page == 0 and state(OPEN_CHANNEL) != id {
+        return 0
+    }
+    if state(OPEN_CHANNEL) != 0 and state(OPEN_CHANNEL) != id {
+        redraw(PANEL, "{state(OPEN_CHANNEL)}", Json.Null)
+    }
+    set_state(OPEN_CHANNEL, if page == 0 { 0 } else { id })
+    set_state(PAGE, page)
+    redraw(PANEL, channel, panel_tree(channel))
+    return 0
+}
+
+fn remember_language(code: String) {
+    var recent = [code.copy()].to_list()
+    for old in (storage_get("recent") ?? String()).split(" ") {
+        if recent.len() < 3 and not old.is_empty() and old != code {
+            recent.push(old.copy())
+        }
+    }
+    if let err(why) = storage_set("recent", recent.join(" ")) {
+        warn(why)
+    }
+}
+
+/// A message menu item, with Discord's Language icon, before Copy Text.
+fn message_item(label: String, handler: str) -> Node {
+    return menu_item(label, String(handler)).icon("Language").with("before", Json.Str("copy-text"))
+}
+
+// ---------------------------------------------------------------------------
+// Messages shown translated.
 
 @json
 struct Shown {
-    text: String = ""
+    /// What the message said when it was translated.
+    original: String = ""
     /// The plugin's code, or empty when the service didn't say.
     from: String = ""
     to: String = ""
 }
 
-fn translation_tree(s: Shown) -> Node {
-    let said = if s.from.is_empty() { String("Translated") } else { "Translated from {name_of(s.from)}" }
-    return column([
-        text(s.text).markdown(),
-        row([text(said).size("xs").color("text-muted"), button("Hide", "hide").variant("secondary").size("xs")]).gap(8).align("center"),
-    ]).gap(4)
-}
-
-fn waiting_tree() -> Node {
-    return row([spinner().size("sm"), text("Translating").size("xs").color("text-muted")]).gap(8).align("center")
-}
-
-fn drawn() -> bool {
-    return state(DRAWN) != 0
-}
-
-/// Sets what the message shows under it, or nothing.
-fn update_accessory(id: String, tree: Node?) {
-    let t = match tree {
-        some(n) => n.json(),
-        none => Json.Null,
+fn accessory(s: Shown, display: String) -> Node {
+    if display == "inline" {
+        return inline_accessory([glyph(ICON, 13), text(s.to.to_upper_root()).size("xs").weight("semibold").color("text-brand")], "original").background("#5865f222").tooltip("Show original")
     }
-    if let err(why) = call_json("ui.update", object([("point", Json.Str(String(ACCESSORY))), ("instance", Json.Str(id.copy())), ("tree", t)])) {
-        warn(why)
-    }
+    let source = if s.from.is_empty() { String("Translated") } else { "Translated from {name_of(s.from)}" }
+    let action = row([text("Show original").size("xs").weight("semibold").color("text-brand")]).on_click("original")
+    return row([glyph(ICON, 14), text(source).size("xs").color("text-muted"), action]).align("center").gap(6).with("wrap", Json.Bool(true))
 }
 
-fn composer_button(on: bool, code: String) -> Node {
-    let label = if on { "Translating to {name_of(code)}" } else { String("Translate") }
-    return icon_button(String(ICON), label, "menu")
+fn refresh_message(id: String, shown: Shown?) {
+    let detail = if let s = shown { accessory(s, options().display).json() } else { Json.Null }
+    redraw(ACCESSORY, id, detail)
 }
 
-/// Every composer's button, after a setting changed.
-fn refresh_buttons() {
-    let o = options()
-    if let err(why) = call_json("ui.update", object([("point", Json.Str(String(COMPOSER))), ("instance", Json.Str("*")), ("tree", composer_button(o.send_all, o.send).json())])) {
-        warn(why)
+/// Shows `content` in place of message `id`'s text, on this client only.
+fn show(channel: String, id: String, content: String) ! String {
+    if channel.is_empty() {
+        fail "Cinder doesn't know this message's channel"
     }
+    _ = try call_json("messages.show", object([("channel_id", Json.Str(channel.copy())), ("message_id", Json.Str(id.copy())), ("content", Json.Str(content.copy()))]))
 }
-
-fn main_items(o: Options) -> List<Node> {
-    return [
-        menu_item("Translate what I send", "send_toggle").with("checked", Json.Bool(o.send_all)),
-        menu_item("Send in {name_of(o.send)}", "send_pick"),
-        menu_separator(),
-        menu_item("Translate messages into {name_of(o.receive)}", "read_pick"),
-    ]
-}
-
-/// The languages to pick from, `current` checked, each firing
-/// `<prefix><code>`.
-fn language_items(prefix: str, current: String) -> List<Node> {
-    var codes = List<String>()
-    if not String(COMMON).split(" ").any(|c| c == current) {
-        codes.push(current.copy())
-    }
-    for c in String(COMMON).split(" ") {
-        codes.push(c.copy())
-    }
-    var out = List<Node>()
-    for c in codes {
-        var item = menu_item(name_of(c), "{prefix}{c}")
-        if c == current {
-            item = item.with("checked", Json.Bool(true))
-        }
-        out.push(item)
-    }
-    return out
-}
-
-// ---------------------------------------------------------------------------
-// Translations shown under messages.
 
 fn shown_of(id: String) -> Shown? {
     let saved = storage_get("tr:{id}") else return none
@@ -777,6 +959,7 @@ fn keep_shown(id: String, s: Shown) {
         first = ids.len() - SHOWN_MAX
         for i in 0..first {
             _ = storage_delete("tr:{ids[i]}")
+            refresh_message(ids[i], none)
         }
     }
     var left = List<String>()
@@ -788,35 +971,56 @@ fn keep_shown(id: String, s: Shown) {
     }
 }
 
-fn hide(id: String) {
+fn forget(id: String) {
     _ = storage_delete("tr:{id}")
     var ids = shown_ids()
     ids.retain(|x| x != id)
     if let err(why) = storage_set(String(SHOWN), ids.join(" ")) {
         warn(why)
     }
-    update_accessory(id, none)
 }
 
-/// A message's text from Cinder's state cache, or none when it doesn't
-/// hold the message.
-fn message_text(channel: String, id: String) -> String? {
-    var args: List<(String, Json)> = [("id", Json.Str(id.copy()))]
-    if not channel.is_empty() {
-        args.push(("channel_id", Json.Str(channel.copy())))
-    }
-    let got = match call_json("state.messages", object(args)) {
-        ok(j) => j,
-        err(why) => {
-            warn(why)
-            return none
-        },
-    }
-    let m = got.get("value") ?? Json.Null
+/// The text of the message `state.messages` answered with, or none.
+fn content_of(answer: Json) -> String? {
+    let m = answer.get("value") ?? Json.Null
     if m.is_null() {
         return none
     }
     return some(text_of(m, "content"))
+}
+
+fn lookup(args: own List<(String, Json)>) -> String? {
+    return match call_json("state.messages", object(args)) {
+        ok(j) => content_of(j),
+        err(why) => {
+            warn(why)
+            none
+        },
+    }
+}
+
+/// A message's text from Cinder's state cache, or none when it doesn't
+/// hold the message. The cache has what was sent, not what's shown.
+fn message_text(channel: String, id: String) -> String? {
+    if not channel.is_empty() {
+        if let t = lookup([("id", Json.Str(id.copy())), ("channel_id", Json.Str(channel.copy()))]) {
+            return some(t)
+        }
+    }
+    return lookup([("id", Json.Str(id.copy()))])
+}
+
+fn show_original(e: UiEvent) -> i32 {
+    let id = text_of(e.context, "message_id")
+    let channel = text_of(e.context, "channel_id")
+    let s = shown_of(id) else return 0
+    let original = message_text(channel, id) ?? s.original
+    if let err(why) = show(channel, id, original) {
+        return toast_answer("Original not shown: {why}", "error")
+    }
+    forget(id)
+    refresh_message(id, none)
+    return 0
 }
 
 // ---------------------------------------------------------------------------
@@ -826,6 +1030,7 @@ fn message_text(channel: String, id: String) -> String? {
 @json
 struct Job {
     message: String = ""
+    channel: String = ""
     to: String = ""
     /// The service it was sent to.
     service: String = ""
@@ -840,25 +1045,65 @@ fn start_job(job: Job, s: Service) ! String {
     try storage_set("job:{id}", job.to_json_text())
 }
 
-fn translate_message(e: UiEvent) -> i32 {
-    let id = text_of(e.context, "message_id")
-    let source = message_text(text_of(e.context, "channel_id"), id) else return toast_answer("Cinder doesn't have this message's text", "error")
+/// Starts translating message `id`, whose text is `source`. Gives a toast's
+/// text and kind when it can't.
+fn begin(id: String, channel: String, source: String) -> (String, str)? {
     if not translatable(pieces_of(source)) {
-        return toast_answer("Nothing to translate", "info")
+        return some((String("Nothing to translate"), "info"))
     }
     let o = options()
-    let job = Job { message: id.copy(), to: o.receive.copy(), service: o.service.kind.copy(), parts: marked(source), source: source }
+    let job = Job { message: id.copy(), channel: channel.copy(), to: o.receive.copy(), service: o.service.kind.copy(), parts: marked(source), source: source.copy() }
     if let err(why) = start_job(job, o.service) {
-        return toast_answer("Not translated: {why}", "error")
+        return some(("Not translated: {why}", "error"))
     }
-    if drawn() {
-        update_accessory(id, some(waiting_tree()))
+    return none
+}
+
+fn translate_message(e: UiEvent) -> i32 {
+    let id = text_of(e.context, "message_id")
+    let channel = text_of(e.context, "channel_id")
+    let source = message_text(channel, id) else return fetch_message(id, channel)
+    if let t = begin(id, channel, source) {
+        return toast_answer(t.0, t.1)
     }
     return 0
 }
 
-/// What a request's answer does: shows the translation, or starts the
-/// piece by piece request when the markers came back changed.
+/// A message the cache doesn't hold: Cinder asks Discord for it apart, and
+/// its answer starts the translation (on_fetched).
+fn fetch_message(id: String, channel: String) -> i32 {
+    if channel.is_empty() {
+        return toast_answer("Cinder doesn't know this message's channel", "error")
+    }
+    let args = object([("channel_id", Json.Str(channel.copy())), ("id", Json.Str(id.copy())), ("fetch", Json.Bool(true))])
+    let call = match start_call("state.messages", args) {
+        ok(c) => c,
+        err(why) => return toast_answer("Not translated: {why}", "error"),
+    }
+    if let err(why) = storage_set("fetch:{call}", "{channel} {id}") {
+        return toast_answer("Not translated: {why}", "error")
+    }
+    return 0
+}
+
+fn on_fetched(f: Finished, saved: String) {
+    let (channel, id) = saved.split_once(" ") else return
+    if not f.error.is_empty() {
+        say("Not translated: {f.error}", "error")
+        return
+    }
+    let source = content_of(f.value) else {
+        say("Not translated: Discord didn't give this message", "error")
+        return
+    }
+    if let t = begin(id.copy(), channel.copy(), source) {
+        say(t.0, t.1)
+    }
+}
+
+/// What a request's answer does: shows the translation in the message's
+/// place, or starts the piece by piece request when the markers came back
+/// changed.
 fn settle(job: Job, f: Finished) ! String {
     if not f.error.is_empty() {
         fail f.error.copy()
@@ -870,26 +1115,31 @@ fn settle(job: Job, f: Finished) ! String {
     let done = finish(pieces, job.parts, got) else {
         var s = options().service
         s.kind = job.service.copy()
-        try start_job(Job { message: job.message.copy(), to: job.to.copy(), service: job.service.copy(), parts: true, source: job.source.copy() }, s)
+        try start_job(Job { message: job.message.copy(), channel: job.channel.copy(), to: job.to.copy(), service: job.service.copy(), parts: true, source: job.source.copy() }, s)
         return
     }
     if from == job.to {
-        if drawn() {
-            update_accessory(job.message, none)
-        }
         say("Already in {name_of(job.to)}", "info")
         return
     }
-    let shown = Shown { text: done, from: from, to: job.to.copy() }
-    if not drawn() {
-        say("{name_of(shown.from)}: {short(shown.text, TOAST_MAX)}", "info")
-        return
+    if let latest = message_text(job.channel, job.message) {
+        if latest != job.source {
+            fail "Message changed during translation"
+        }
     }
-    update_accessory(job.message, some(translation_tree(shown)))
-    keep_shown(job.message, shown)
+    try show(job.channel, job.message, done)
+    let translated = Shown { original: job.source.copy(), from: from, to: job.to.copy() }
+    keep_shown(job.message, translated)
+    refresh_message(job.message, some(translated))
 }
 
 fn on_finished(f: Finished) {
+    let asked = "fetch:{f.id}"
+    if let saved = storage_get(asked.copy()) {
+        _ = storage_delete(asked)
+        on_fetched(f, saved)
+        return
+    }
     let key = "job:{f.id}"
     let saved = storage_get(key) else return
     _ = storage_delete(key)
@@ -898,9 +1148,6 @@ fn on_finished(f: Finished) {
         err(_) => return,
     }
     if let err(why) = settle(job, f) {
-        if drawn() {
-            update_accessory(job.message, none)
-        }
         say("Not translated: {why}", "error")
     }
 }
@@ -920,13 +1167,14 @@ fn with_content(payload: Json, content: String) -> String {
 
 fn on_outgoing(payload: Json) -> i32 {
     let o = options()
-    if not o.send_all {
+    let to = send_choice(place_of(text_of(payload, "channel_id")), o)
+    if to.is_empty() {
         return KEEP
     }
     let content = text_of(payload, "content")
-    return match translate_now(o.service, content, o.send, SEND_BUDGET_MS) {
+    return match translate_now(o.service, content, to, SEND_BUDGET_MS) {
         ok(out) => {
-            if not out.changed or out.from == o.send or out.text == content {
+            if not out.changed or out.from == to or out.text == content {
                 KEEP
             } else {
                 replace(with_content(payload, out.text))
@@ -949,16 +1197,16 @@ fn init() -> i32 {
     // An earlier run's requests and translations: call ids start at 1
     // again, and what Discord showed is gone.
     for key in storage_keys() {
-        if key.starts_with("job:") or key.starts_with("tr:") or key == SHOWN {
+        if key.starts_with("job:") or key.starts_with("fetch:") or key.starts_with("tr:") or key == SHOWN {
             _ = storage_delete(key)
         }
     }
-    for point in [MESSAGE_MENU, ACCESSORY, COMPOSER] {
+    for point in [MESSAGE_MENU, COMPOSER, PANEL, ACCESSORY, "state.message"] {
         if let err(why) = subscribe(String(point)) {
             warn("not subscribed to {point}: {why}")
         }
     }
-    follow(options().send_all)
+    follow(any_send(options()))
     return 0
 }
 
@@ -969,13 +1217,30 @@ fn on_event(point_len: i32, json_len: i32) -> i32 {
         on_finished(f)
         return 0
     }
-    if e.name == "settings.changed" {
-        let key = text_of(e.data(), "key")
-        if key == "send_all" {
-            follow(options().send_all)
+    if e.name == "state.message" {
+        let change = e.data()
+        let op = text_of(change, "op")
+        if op == "update" or op == "delete" {
+            let id = text_of(change, "id")
+            if let s = shown_of(id) {
+                if op == "delete" or text_of(change.get("after") ?? Json.Null, "content") != s.original {
+                    forget(id)
+                    refresh_message(id, none)
+                }
+            }
         }
+    } else if e.name == "settings.changed" {
+        let key = text_of(e.data(), "key")
         if key == "send_all" or key == "send_language" {
+            follow(any_send(options()))
             refresh_buttons()
+        }
+        if key == "translation_display" {
+            redraw(ACCESSORY, "*", Json.Null)
+        }
+        if state(OPEN_CHANNEL) != 0 {
+            let channel = "{state(OPEN_CHANNEL)}"
+            redraw(PANEL, channel, panel_tree(channel))
         }
     }
     return 0
@@ -983,15 +1248,23 @@ fn on_event(point_len: i32, json_len: i32) -> i32 {
 
 fn on_message_menu(context: Json) -> i32 {
     let id = text_of(context, "message_id")
-    if storage_get("tr:{id}") != none {
-        return contribute(menu_item("Hide translation", "hide"))
+    let source = message_text(text_of(context, "channel_id"), id)
+    if let s = shown_of(id) {
+        // Edited since: Discord shows the new text, so it can be translated
+        // again.
+        if source == none or source == some(s.original.copy()) {
+            return contribute(message_item("Show original", "original"))
+        }
+        forget(id)
+        refresh_message(id, none)
     }
-    if let source = message_text(text_of(context, "channel_id"), id) {
-        if not translatable(pieces_of(source)) {
+    // A message the cache doesn't hold: its text comes when it's clicked.
+    if let t = source {
+        if not translatable(pieces_of(t)) {
             return KEEP
         }
     }
-    return contribute(menu_item("Translate", "translate"))
+    return contribute(message_item("Translate to {name_of(options().receive)}", "translate"))
 }
 
 @export_c("cinder_filter")
@@ -1001,40 +1274,62 @@ fn on_filter(point_len: i32, json_len: i32) -> i32 {
     if e.name == OUTGOING {
         return on_outgoing(d)
     }
-    if e.name == ACCESSORY {
-        set_state(DRAWN, 1)
-        let s = shown_of(text_of(d, "message_id")) else return KEEP
-        return contribute(translation_tree(s))
-    }
     if e.name == MESSAGE_MENU {
         return on_message_menu(d)
     }
+    if e.name == ACCESSORY {
+        let s = shown_of(text_of(d, "message_id")) else return KEEP
+        return contribute(accessory(s, options().display))
+    }
+    if e.name == PANEL {
+        let tree = panel_tree(text_of(d, "channel_id"))
+        return if tree.is_null() { KEEP } else { replace("{tree}") }
+    }
     if e.name == COMPOSER {
-        let o = options()
-        return contribute(composer_button(o.send_all, o.send))
+        return contribute(composer_button(send_choice(place_of(text_of(d, "channel_id")), options())))
     }
     return KEEP
 }
 
-fn open_menu(channel: String, items: own List<Node>) -> i32 {
-    if let err(why) = open_composer_menu(channel, items) {
-        return toast_answer(why, "error")
-    }
-    return 0
+/// After `p`'s choice changed: what you send is followed, every button
+/// asks again, and a toast says what `p` sends in now.
+fn changed(p: Place) -> i32 {
+    let o = options()
+    follow(any_send(o))
+    refresh_buttons()
+    _ = open_panel(p.channel, HOME)
+    let code = send_choice(p, o)
+    let line = if code.is_empty() { "Sending as written {scope_of(p)}" } else { "Sending in {name_of(code)} {scope_of(p)}" }
+    return toast_answer(line, "success")
 }
 
-/// Turns translating what you send on or off, in `code`. The plugin's own
-/// changes don't come back as `settings.changed`, so it follows them here.
-fn set_send(on: bool, code: String) -> i32 {
-    for (key, value) in [("send_language", Json.Str(code.copy())), ("send_all", Json.Bool(on))] {
-        if let err(why) = set_setting(String(key), value) {
+/// Keeps `value`, a code or OFF, as what `p` sends in.
+fn set_choice(p: Place, value: String) -> i32 {
+    let key = choice_key(p)
+    if let err(why) = storage_set(key, value) {
+        return toast_answer(why, "error")
+    }
+    if value != OFF {
+        if let err(why) = storage_set("last:{key}", value) {
+            warn(why)
+        }
+        remember_language(value)
+    }
+    return changed(p)
+}
+
+/// Only this channel: on, the channel keeps what it sends in now; off, it
+/// follows its server again.
+fn toggle_channel(p: Place) -> i32 {
+    if own_channel(p) {
+        _ = storage_delete(channel_key(p))
+    } else {
+        let code = send_choice(p, options())
+        if let err(why) = storage_set(channel_key(p), if code.is_empty() { String(OFF) } else { code }) {
             return toast_answer(why, "error")
         }
     }
-    follow(on)
-    refresh_buttons()
-    let line = if on { "Sending in {name_of(code)}" } else { String("Sending as written") }
-    return answer_ui([("render", composer_button(on, code).json()), ("toast", toast_json(line, "success"))])
+    return changed(p)
 }
 
 fn on_click(e: UiEvent) -> i32 {
@@ -1042,38 +1337,72 @@ fn on_click(e: UiEvent) -> i32 {
     if h == "translate" {
         return translate_message(e)
     }
-    if h == "hide" {
-        hide(text_of(e.context, "message_id"))
-        return 0
+    if h == "original" {
+        return show_original(e)
     }
     let channel = text_of(e.context, "channel_id")
-    let o = options()
     if h == "menu" {
-        return open_menu(channel, main_items(o))
+        return open_panel(channel, if "{state(OPEN_CHANNEL)}" == channel { 0 } else { HOME })
     }
-    if h == "send_pick" {
-        return open_menu(channel, language_items("send:", o.send))
-    }
-    if h == "read_pick" {
-        return open_menu(channel, language_items("read:", o.receive))
-    }
-    if h == "send_toggle" {
-        return set_send(e.value.as_bool() ?? not o.send_all, o.send)
-    }
-    let code = h[5..].copy()
-    if not known(code) {
+    if e.point != PANEL or "{state(OPEN_CHANNEL)}" != channel {
         return 0
     }
-    if h.starts_with("send:") {
-        return set_send(true, code)
+    if h == "dismiss" {
+        return open_panel(channel, 0)
     }
-    if h.starts_with("read:") {
-        if let err(why) = set_setting("receive_language", Json.Str(code.copy())) {
-            return toast_answer(why, "error")
+    if h == "home" {
+        return open_panel(channel, HOME)
+    }
+    if h == "preferences" {
+        return open_panel(channel, PREFERENCES)
+    }
+    if h == "default_pick" {
+        return open_panel(channel, DEFAULT_PICK)
+    }
+    if h == "pref_read_pick" {
+        return open_panel(channel, PREF_READ_PICK)
+    }
+    if h == "send_pick" {
+        return open_panel(channel, SEND_PICK)
+    }
+    if h == "read_pick" {
+        return open_panel(channel, READ_PICK)
+    }
+    let p = place_of(channel)
+    let code = e.value.as_str() ?? String()
+    if h == "scope" {
+        if p.guild.is_empty() or (code != "channel" and code != "server") or own_channel(p) == (code == "channel") {
+            return 0
         }
-        return toast_answer("Translating messages into {name_of(code)}", "success")
+        return toggle_channel(p)
     }
-    return 0
+    if h == "enabled" {
+        let on = e.value.as_bool() else return 0
+        let last = storage_get("last:{choice_key(p)}") ?? String()
+        return set_choice(p, if not on { String(OFF) } else if known(last) { last } else { options().send })
+    }
+    if h == "send" and (code == OFF or known(code)) {
+        return set_choice(p, code)
+    }
+    let key = match h.copy() {
+        "default_enabled" => "send_all",
+        "display" => "translation_display",
+        "default" => "send_language",
+        "read" => "receive_language",
+        "service" => "service",
+        _ => return 0,
+    }
+    if let err(why) = set_setting(String(key), e.value) {
+        return toast_answer(why, "error")
+    }
+    if h == "read" or h == "default" {
+        remember_language(code)
+    }
+    if h == "read" {
+        _ = open_panel(channel, if state(PAGE) == PREF_READ_PICK { PREFERENCES } else { HOME })
+        return toast_answer("Reading in {name_of(code)}", "success")
+    }
+    return open_panel(channel, PREFERENCES)
 }
 
 @export_c("cinder_ui")
@@ -1193,9 +1522,7 @@ fn codes_and_names() {
     assert(ours("NO") == "nb" and ours("EN-US") == "en" and ours("zh-Hans") == "zh-CN" and ours("ZH") == "zh-CN" and ours("iw") == "he" and ours("pt-BR") == "pt")
     assert(name_of("NB") == "Norwegian" and name_of("zh-CN") == "Chinese (Simplified)" and name_of("tl") == "TL")
     assert(languages().len() == 40 and known("zh-TW") and not known("xx"))
-    for c in String(COMMON).split(" ") {
-        assert(known(c.copy()))
-    }
+    assert(String(LOCAL_NAMES).split(";").len() == languages().len())
     assert(form_encode("æ ø-å_.~*") == "%C3%A6+%C3%B8-%C3%A5_.%7E*")
 }
 
@@ -1205,15 +1532,16 @@ fn settings_and_menus() {
     assert(o.receive == "en" and not o.send_all and o.send == "en" and o.service.kind == GOOGLE and o.service.libre_url == "https://libretranslate.com")
     let set = options_of(parse(#"{"receive_language":"nb","send_all":true,"send_language":"xx","service":"deepl","deepl_key":"k"}"#))
     assert(set.receive == "nb" and set.send_all and set.send == "en" and set.service.kind == DEEPL and set.service.deepl_key == "k")
-    let main = "{Json.Array(main_items(set).map(|n| n.json()))}"
-    assert(main == #"[{"type":"menu_item","label":"Translate what I send","on_click":"send_toggle","checked":true},{"type":"menu_item","label":"Send in English","on_click":"send_pick"},{"type":"menu_separator"},{"type":"menu_item","label":"Translate messages into Norwegian","on_click":"read_pick"}]"#)
-    let langs = language_items("send:", String("fi"))
-    assert(langs.len() == 13 and "{langs[0].json()}" == #"{"type":"menu_item","label":"Finnish","on_click":"send:fi","checked":true}"#)
-    assert("{language_items("read:", String("nb"))[1].json()}" == #"{"type":"menu_item","label":"Norwegian","on_click":"read:nb","checked":true}"#)
-    assert("{composer_button(true, String("nb")).json()}" == #"{"type":"icon_button","icon":"Translate","label":"Translating to Norwegian","on_click":"menu"}"#)
-    let shown = "{translation_tree(Shown { text: String("hello"), from: String("nb"), to: String("en") }).json()}"
-    assert(shown.contains(#""text":"hello","markdown":true"#) and shown.contains("Translated from Norwegian") and shown.contains(#""on_click":"hide""#))
+    // In a DM there's no server to follow.
+    let dm = Place { channel: String("5"), guild: String() }
+    let panel = "{main_panel(o, String(), "").json()}"
+    assert(panel.contains("As written") and not panel.contains("Entire server"))
+    assert(choice_key(dm) == "send:c5" and scope_of(dm) == "in this chat")
+    assert("{composer_button(String("nb")).json()}".contains("TranslateOn"))
+    assert("{composer_button(String()).json()}".contains(#""label":"Translate""#))
+    assert("{message_item("Translate", "translate").json()}" == #"{"type":"menu_item","label":"Translate","on_click":"translate","icon":"Language","before":"copy-text"}"#)
+    assert(choice_code(String(OFF)) == "" and choice_code(String("xx")) == "" and choice_code(String("nb")) == "nb")
+    assert("{accessory(Shown {}, o.display).json()}".contains("Show original"))
     let payload = parse(#"{"channel_id":"1","content":"hei","message":{"content":"hei","nonce":"7"}}"#)
     assert(with_content(payload, String("hi")) == #"{"channel_id":"1","content":"hi","message":{"content":"hei","nonce":"7"}}"#)
-    assert(short("héllo", 2) == "hé..." and short("hi", 2) == "hi")
 }

@@ -26,10 +26,12 @@ import native.discord.{call2, call3}
 import native.dispatch.{CALL, MainJob, MainPoster, main_poster}
 import native.hook.{CodeArena, copy_mem, ctx_get, ctx_set, install_hook, peek, poke, read_mem, write_bytes}
 import native.theme_file.{Layer, color_text, mix, mix_fonts, plugin_theme, read_font, theme_from_json, theme_from_toml, theme_plugins, shown, unknown_scopes}
+import std.env.{os}
 import std.fs
 import std.fs.{append_text}
 import std.json
 import std.json.{Json}
+import std.process.{Command, Stdio}
 import std.toml
 import std.toml.{Toml}
 
@@ -89,6 +91,7 @@ const WINDOWS_AT: u64 = 0x108
 /// Cinder's own record of the themes and what's applied.
 struct ThemeState {
     log: String
+    desktop_dark: bool? = none
     // Discord's themes, from the plan.
     themes: u64
     size: u64
@@ -207,7 +210,7 @@ pub fn start_theme(plan: Toml, base: u64, arena: mut CodeArena, log: String, dis
         note(log.copy(), "theme: off, Discord's themes weren't located")
         return
     }
-    let block = make_state(plan, base, log.copy(), dispatch, load_files(log.copy()))
+    let block = make_state(plan, base, log.copy(), dispatch, load_files(log.copy()), desktop_scheme())
     if block == 0 {
         return
     }
@@ -238,9 +241,26 @@ pub fn stop_theme() {
     _ = b
 }
 
+/// Only a first-frame fallback. Never run a command from a layout callback.
+fn desktop_scheme() -> bool? {
+    if os() != "linux" {
+        return none
+    }
+    let cmd = Command.new("gsettings").args(["get", "org.gnome.desktop.interface", "color-scheme"]).env("LD_PRELOAD", "").stdin(Stdio.Null).timeout(200)
+    let ok(out) = cmd.output() else return none
+    if not out.status.success() {
+        return none
+    }
+    return match out.text().trim() {
+        "'prefer-light'" => some(false),
+        "'prefer-dark'" => some(true),
+        _ => none,
+    }
+}
+
 /// Builds the theme state from the plan and makes it the process's. Gives
 /// the record font hooks read, or 0 when the plan can't be used.
-fn make_state(plan: Toml, base: u64, log: String, dispatch: u64, files: own List<Layer>) -> u64 {
+fn make_state(plan: Toml, base: u64, log: String, dispatch: u64, files: own List<Layer>, desktop_dark: bool? = none) -> u64 {
     let t = plan.get("theme") else return 0
     let themes = plan_word(t, "themes")
     let count = plan_word(t, "theme_count")
@@ -284,6 +304,7 @@ fn make_state(plan: Toml, base: u64, log: String, dispatch: u64, files: own List
     let refresh = plan_word(t, "window_refresh")
     let state = ThemeState {
         log: log.copy(),
+        desktop_dark: desktop_dark,
         themes: base + themes,
         size: plan_word(t, "theme_size"),
         count: count,
@@ -462,6 +483,111 @@ fn is_dark(index: Map<String, usize>, vals: List<u32>, id: String) -> bool {
 
 fn decode(shifts: List<u32>, v: u32) -> u32 {
     return (((v >> shifts[0]) & 0xFF) << 24) | (((v >> shifts[1]) & 0xFF) << 16) | (((v >> shifts[2]) & 0xFF) << 8) | ((v >> shifts[3]) & 0xFF)
+}
+
+pub struct ChatPalette {
+    pub index: u64
+    pub chat: u32
+    pub raised: u32?
+    pub border: u32?
+}
+
+/// The table contains every Appearance choice. Prefer the window's actual
+/// paints; the desktop preference is only a fallback for ambiguous frames.
+pub fn chat_palette(fills: List<u32>, ink: u32?, previous: u64?) -> ChatPalette? {
+    var b = lock_state() else return none
+    // The splash window can finish discovery before themes become ready.
+    if not b.value.ready and peek32(b.value.once) == 0 {
+        ready_up(mut b.value)
+        if b.value.ready {
+            _ = apply(mut b.value)
+        }
+    }
+    var choice = if b.value.ready { match_chat(b.value, fills, ink, previous) } else { none }
+    if choice == none {
+        if let dark = b.value.desktop_dark {
+            let base = if dark { 0x313338ffu32 } else { 0xffffffffu32 }
+            choice = some(ChatPalette { index: b.value.count, chat: base, raised: none, border: none })
+        }
+    }
+    unlock_state(b)
+    return choice
+}
+
+fn live_color(s: ThemeState, t: u64, name: str) -> u32? {
+    let i = s.index.get(String(name)) else return none
+    let at = s.themes + t * s.size + s.colors + u64(i) * 4
+    return some(decode(s.shifts, peek32(at)))
+}
+
+fn opaque_token(s: ThemeState, t: u64, name: str) -> u32? {
+    let c = live_color(s, t, name) else return none
+    return if (c & 255) == 255 { some(c) } else { none }
+}
+
+/// Plain compositor backings can alternate between layout passes.
+pub fn plain_backing(c: u32) -> bool {
+    return c == 0x000000ff or c == 0xffffffff
+}
+
+fn match_chat(s: ThemeState, fills: List<u32>, ink: u32?, previous: u64?) -> ChatPalette? {
+    let same_ink = if let last = previous {
+        ink != none and last < s.count and ink == opaque_token(s, last, "text-default")
+    } else {
+        false
+    }
+    var best = 0
+    var fallback: u64? = none
+    var selected: u64? = none
+    for t in 0u64..s.count {
+        let chat = opaque_token(s, t, "chat-background")
+        let base = opaque_token(s, t, "background-base-low")
+        if chat == none and base == none {
+            continue
+        }
+        if fallback == none and s.desktop_dark == some(s.dark[usize.wrap(t)]) {
+            fallback = some(t)
+        }
+        let lower = opaque_token(s, t, "background-base-lower")
+        let lowest = opaque_token(s, t, "background-base-lowest")
+        let frame = opaque_token(s, t, "app-frame-background")
+        let text_matches = ink != none and ink == opaque_token(s, t, "text-default")
+        // A matching text palette must outrank any number of frame fills.
+        var score = if text_matches { 32 } else { 0 }
+        for (i, c) in fills.enumerate() {
+            let v = some(c)
+            if v != chat and v != base and v != lower and v != lowest and v != frame {
+                continue
+            }
+            // Use a neutral fill only to disambiguate a new text palette,
+            // never to switch away from one that already fits the text.
+            if plain_backing(c) {
+                if i == 0 and text_matches and not same_ink and (v == chat or v == base) {
+                    score += 1
+                }
+                continue
+            }
+            score += 4
+            if i == 0 and (v == chat or v == base) {
+                score += 1
+            }
+        }
+        let cached = previous == some(t)
+        if score > best or (score == best and cached) {
+            best = score
+            selected = some(t)
+        }
+    }
+    // An unmatched paint may be a button, highlight or overlay. It is
+    // not a reason to discard a known palette or tint the entire chat.
+    let t = if let choice = selected { choice } else { fallback ?? s.count }
+    if t == s.count {
+        return none
+    }
+    let chat = opaque_token(s, t, "chat-background") ?? (opaque_token(s, t, "background-base-low") ?? 0)
+    let raised = opaque_token(s, t, "background-surface-high")
+    let border = live_color(s, t, "border-subtle")
+    return some(ChatPalette { index: t, chat: chat, raised: raised, border: border })
 }
 
 fn encode(shifts: List<u32>, rgba: u32) -> u32 {
@@ -857,7 +983,9 @@ fn draw_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
         s.value.poster_tries += 1
         s.value.poster = main_poster(s.value.dispatch, app, s.value.notify)
     }
-    if s.value.ready and (s.value.poster != none or s.value.poster_tries >= 3) {
+    // The first window can be the splash screen. Keep observing draws
+    // until a live window has actually identified the App's window list.
+    if s.value.ready and (s.value.windows_at != 0 or s.value.poster_tries >= 3) {
         poke(block + F_DRAWN, 1)
     }
     unlock_state(s)
@@ -937,6 +1065,16 @@ fn redraw(poster: MainPoster?) {
     var q = p.copy()
     let f: extern "C" fn(u64) -> u64 = refresh_windows
     _ = q.post(MainJob { kind: CALL, entity: unsafe { u64(f.addr()) }, tries: 0 })
+}
+
+/// Asks the main thread to redraw every window in full, as a new theme
+/// does. GPUI keeps a cached view's drawing until the view changes, and a
+/// full redraw draws them all again. Does nothing before the first draw.
+pub fn redraw_windows() {
+    let b = lock_state() else return
+    let poster = b.value.poster.copy()
+    unlock_state(b)
+    redraw(poster)
 }
 
 fn changed(plugin: String, reason: String) {
@@ -1177,8 +1315,8 @@ fn test_call(plugin: String, name: String, body: String) -> String ! String {
 
 @test
 fn colours_apply() ! String {
-    let tokens: List<String> = ["background-brand", "background-base-low", "text-default", "text-brand"]
-    let names = unsafe { calloc(4, 16) }
+    let tokens: List<String> = ["background-brand", "background-base-low", "text-default", "text-brand", "chat-background", "background-surface-high", "border-subtle", "app-frame-background"]
+    let names = unsafe { calloc(u64(tokens.len()), 16) }
     for (i, n) in tokens.enumerate() {
         poke(names + u64(i) * 16, forever(n.copy()))
         poke(names + u64(i) * 16 + 8, u64(n.len()))
@@ -1200,7 +1338,7 @@ fn colours_apply() ! String {
             put32(at + TEST_COLORS + u64(k) * 4, encode(test_shifts(), v))
         }
     }
-    let plan_text = "[theme]\nthemes = {themes}\ntheme_count = 4\ntheme_size = {TEST_SIZE}\ncolors = {TEST_COLORS}\ntheme_state = {once}\ntoken_names = {names}\ntoken_count = 4\n"
+    let plan_text = "[theme]\nthemes = {themes}\ntheme_count = 4\ntheme_size = {TEST_SIZE}\ncolors = {TEST_COLORS}\ntheme_state = {once}\ntoken_names = {names}\ntoken_count = {tokens.len()}\n"
     let plan = match toml.parse(plan_text) {
         ok(p) => p,
         err(e) => fail "plan: {e}",
@@ -1218,7 +1356,7 @@ fn colours_apply() ! String {
     settle()
     let text = (fs.read_text(log.copy())!) ?? String()
     assert(text.contains("theme: Discord's themes: dark dark, light light, midnight dark, darker dark; shifts 0 8 16 24; background-brand #5865f2ff"))
-    assert(text.contains("theme: on, 4 tokens, 1 theme plugins on"))
+    assert(text.contains("theme: on, {tokens.len()} tokens, 1 theme plugins on"))
 
     // Every theme gets `colors`, each mode its table, midnight its own, and
     // text-brand copies the accent.
@@ -1233,6 +1371,11 @@ fn colours_apply() ! String {
     assert(test_color(themes, 2, 2) == 0xffffffff)
     assert(test_color(themes, 3, 1) == 0x1a2624ff)
     assert(test_color(themes, 3, 2) == 0xdbdee1ff)
+    let day = chat_palette([0x000000ff, 0xf4f8f7ff], some(0x313338ff), none) else panic("missing light palette")
+    assert(day.index == 1 and day.chat == 0xf4f8f7ff)
+    let night = chat_palette([0x1a2624ff], some(0xffffffff), some(day.index)) else panic("missing midnight palette")
+    assert(night.index == 2 and night.chat == 0x1a2624ff)
+    assert(chat_palette([0x204060ff], none, some(day.index)) == some(day))
     // The font hooks' record names the text family only.
     let map = peek(block + F_MAP)
     assert(map != 0)
@@ -1275,10 +1418,13 @@ fn colours_apply() ! String {
     // A view's colours last until its render ends.
     let saved = begin_view_colors([("background-base-low", 0x112233ffu32), ("nope", 0u32)])
     assert(saved.len() == 4)
+    let override = chat_palette([], none, some(day.index)) else panic("missing updated palette")
+    assert(override.chat == 0x112233ff)
     for t in 0u64..4 {
         assert(test_color(themes, t, 1) == 0x112233ff)
     }
     end_view_colors(saved)
+    assert(chat_palette([], none, some(day.index)) == some(day))
     assert(test_color(themes, 0, 1) == 0x1a2624ff)
     assert(test_color(themes, 1, 1) == 0xf4f8f7ff)
 
@@ -1324,6 +1470,47 @@ fn colours_apply() ! String {
         }
     }
     assert(peek(block + F_MAP) == 0)
+
+    // The frame can be black or white even when the chat has another
+    // colour. A cached pane with only text should switch themes too.
+    for (i, th) in own_colors.enumerate() {
+        let selected = chat_palette([th.2[1]], some(th.2[2]), none) else panic("no palette for {th.1}")
+        assert(selected.index == u64(i) and selected.chat == th.2[1])
+    }
+    let switched = chat_palette([], some(0x313338ff), some(0)) else panic("missed light theme")
+    assert(switched.chat == 0xffffffff)
+    // A cached pane may expose only a backing. Both Dark and Midnight
+    // use the same text colour, so matching that text alone isn't a switch.
+    for (i, th) in own_colors.enumerate() {
+        for backing in [0x000000ffu32, 0xffffffff] {
+            for ink in [some(th.2[2]), none] {
+                let kept = chat_palette([backing], ink, some(u64(i))) else panic("lost {th.1}")
+                assert(kept.index == u64(i) and kept.chat == th.2[1])
+            }
+        }
+    }
+    let dark_again = chat_palette([0xffffffff, 0x313338ff], some(0xdbdee1ff), some(switched.index)) else panic("missed dark theme")
+    assert(dark_again.index == 0)
+    assert(chat_palette([0x264046ff, 0xffffffff], none, some(switched.index)) == some(switched))
+    assert(chat_palette([], none, none) == none)
+    _ = try test_call("Lagoon", "theme.set", ##"{"dark":{"app-frame-background":"#0f1716","chat-background":"#16211f","background-surface-high":"#1d2a28","border-subtle":"#86968f44"},"light":{"chat-background":"#fbfdfc"}}"##)
+    let custom = chat_palette([0xffffffff, 0x0f1716ff], none, some(switched.index)) else panic("missing custom palette")
+    assert(custom.chat == 0x16211fff and custom.raised == some(0x1d2a28ff) and custom.border == some(0x86968f44))
+    let custom_day = chat_palette([0x000000ff], some(0x313338ff), some(custom.index)) else panic("missed custom light theme")
+    assert(custom_day.chat == 0xfbfdfcff)
+    // A light chat can have a dark frame and multiple dark ancestors.
+    let framed = chat_palette([0x0f1716ff, 0x16211fff], some(0x313338ff), some(custom_day.index))
+    assert(framed == some(custom_day))
+    _ = try test_call("Lagoon", "theme.set", "null")
+    assert(chat_palette([0x2b9262ff], none, some(switched.index)) == some(switched))
+    if let b = lock_state() {
+        var state = b
+        state.value.desktop_dark = some(false)
+        unlock_state(state)
+    }
+    assert(chat_palette([0x2b9262ff], none, none) == some(switched))
+    assert(chat_palette([0x000000ff], none, none) == some(switched))
+    assert(chat_palette([0x313338ff], some(0xdbdee1ff), none) == some(dark_again))
 
     stop_theme()
     bus.reset()

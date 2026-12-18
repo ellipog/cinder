@@ -51,10 +51,23 @@ pub fn set_plugin(name: String, on: bool) ! String {
     try set_switch("plugins", name, on)
 }
 
+/// What `key` in table `table` of native.toml says, if it is text.
+pub fn text_value(table: String, key: String) -> String? {
+    let t = document().get(table) else return none
+    let v = t.get(key) else return none
+    return v.as_str()
+}
+
 /// Sets `key` in table `table` of native.toml to `on`, keeping everything
+/// else.
+pub fn set_switch(table: String, key: String, on: bool) ! String {
+    try set_value(table, key, Toml.Bool(on))
+}
+
+/// Sets `key` in table `table` of native.toml to `value`, keeping everything
 /// else. The old `[features]` table of Cinder's removed built-in features is
 /// dropped.
-pub fn set_switch(table: String, key: String, on: bool) ! String {
+pub fn set_value(table: String, key: String, value: Toml) ! String {
     let doc = document()
     var top = LinkedMap<String, Toml>()
     var found = false
@@ -65,13 +78,13 @@ pub fn set_switch(table: String, key: String, on: bool) ! String {
         let v = doc.get(k.copy()) ?? Toml.Bool(false)
         if k == table {
             found = true
-            top.insert(k.copy(), with_switch(v, key.copy(), on))
+            top.insert(k.copy(), with_value(v, key.copy(), value.copy()))
         } else {
             top.insert(k.copy(), v)
         }
     }
     if not found {
-        top.insert(table.copy(), with_switch(Toml.Table(LinkedMap()), key.copy(), on))
+        top.insert(table.copy(), with_value(Toml.Table(LinkedMap()), key.copy(), value.copy()))
     }
     let dir = config_dir()
     if let err(_) = make_dir_all(dir.copy()) {
@@ -86,19 +99,19 @@ pub fn set_switch(table: String, key: String, on: bool) ! String {
     }
 }
 
-fn with_switch(table: Toml, key: String, on: bool) -> Toml {
+fn with_value(table: Toml, key: String, value: Toml) -> Toml {
     var out = LinkedMap<String, Toml>()
     var found = false
     for k in table.keys() {
         if k == key {
             found = true
-            out.insert(k.copy(), Toml.Bool(on))
+            out.insert(k.copy(), value.copy())
         } else {
             out.insert(k.copy(), table.get(k.copy()) ?? Toml.Bool(false))
         }
     }
     if not found {
-        out.insert(key.copy(), Toml.Bool(on))
+        out.insert(key.copy(), value.copy())
     }
     return Toml.Table(out)
 }

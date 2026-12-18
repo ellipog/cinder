@@ -91,6 +91,16 @@ const BUTTON_VARIANT: u64 = 0x32c
 const BUTTON_SIZE: u64 = 0x325
 /// Where an Img keeps its style.
 const IMG_STYLE: u64 = 0x410
+/// Where an Img keeps its element id, its source and its ObjectFit, and the
+/// source's tags: `Resource::Embedded`, which `img("x")` makes, and
+/// `Resource::Path`, which GPUI's loader reads from disk. Without an id an
+/// animated image shows its first frame only.
+const IMG_ID: u64 = 0x390
+const IMG_SOURCE: u64 = 0x4f0
+const IMG_FIT: u64 = 0x530
+const SOURCE_EMBEDDED: u64 = 2
+const SOURCE_PATH: u64 = 1
+const FIT_CONTAIN: u8 = 1
 
 /// What a control calls when it's used: its payload's state, the number it
 /// gets, and the vtable Discord calls it through.
@@ -185,6 +195,46 @@ impl Kit {
         var mem = Scratch.new(PIECE)
         let at = mem.at()
         _ = call4(self.st.img_new, at, path.ptr, path.len, self.gpui.div_loc)
+        let style = peek(at + IMG_STYLE)
+        let size = self.gpui.style_gap + 0x30
+        poke(style + size, px(w))
+        poke(style + size + 8, px(h))
+        // flex_shrink: Some(0.0)
+        poke(style + self.gpui.style_gap - 0xc0, 1)
+        var out = Scratch.new(ANY)
+        _ = call2(self.st.img_any, out.at(), at)
+        return Element.read(out.at())
+    }
+
+    /// The image file at `file`, `w` by `h` pixels, which GPUI reads and
+    /// decodes off the main thread; with element id `id`, so an animated
+    /// GIF or WebP plays. Drawn empty when this build's Img isn't as known.
+    pub fn picture(self, file: String, w: f32, h: f32, id: Text) -> Element {
+        var mem = Scratch.new(PIECE)
+        let at = mem.at()
+        let stub = String("x").to_bytes()
+        unsafe {
+            _ = call4(self.st.img_new, at, u64(stub.as_ptr().addr()), u64(stub.len()), self.gpui.div_loc)
+        }
+        let source = at + IMG_SOURCE
+        // The stub's name sits inside the source, so nothing is lost when
+        // the path takes its place. GPUI frees the Arc<Path> with the Img.
+        if self.st.alloc != 0 and peek(source) == SOURCE_EMBEDDED and (peek(source + 8) & 0xff) <= 0x17 {
+            let bytes = file.to_bytes()
+            let len = u64(bytes.len())
+            let arc = call2(self.st.alloc, (16 + len + 7) / 8 * 8, 8)
+            if arc != 0 {
+                poke(arc, 1)
+                poke(arc + 8, 1)
+                write_bytes(arc + 16, bytes)
+                poke(source, SOURCE_PATH)
+                poke(source + 8, arc)
+                poke(source + 16, len)
+                poke(source + 24, 0)
+                poke_u8(at + IMG_FIT, FIT_CONTAIN)
+                element_name(at + IMG_ID, id)
+            }
+        }
         let style = peek(at + IMG_STYLE)
         let size = self.gpui.style_gap + 0x30
         poke(style + size, px(w))
@@ -439,6 +489,12 @@ impl Block {
         return self
     }
 
+    /// Lets its children wrap onto more lines: flex-wrap.
+    pub fn wrap(own self) -> Block {
+        poke_u8(self.style + self.k.gpui.style_align_items - 3, 1)
+        return self
+    }
+
     /// justify-content: 1 end, 4 centre, 6 space-between.
     pub fn justify(own self, v: u8) -> Block {
         poke_u8(self.style + self.k.gpui.style_align_items + 3, v)
@@ -471,6 +527,15 @@ impl Block {
     /// the flow, which doesn't move anything else.
     pub fn nudge(own self, dy: f32) -> Block {
         poke(self.gap_at() + 0x10, px(dy))
+        return self
+    }
+
+    /// Placed at `top` and `right` inside its parent, out of the flow.
+    pub fn at_top_right(own self, top: f32, right: f32) -> Block {
+        poke_u8(self.style + self.k.gpui.style_align_items - 4, 1)
+        let inset = self.gap_at() + 0x10
+        poke(inset, px(top))
+        poke(inset + 8, px(right))
         return self
     }
 

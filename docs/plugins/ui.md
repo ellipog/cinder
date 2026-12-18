@@ -20,6 +20,57 @@ A plugin adds interface to Discord by answering a mount point with a UI tree: JS
 }
 ```
 
+## Reusable controls
+
+`cinder dev build DIR` uses `CINDER_SDK` if set, then looks for `sdk.calx` in `DIR` and up to three parents, then beside Cinder and up to three parents. The Linux installer includes the SDK.
+
+```calx
+import sdk.{Node, back_button, flyout, row, segmented, slider, text}
+
+fn timer(delay: f64, mode: String) -> Node {
+    return flyout([
+        row([back_button("close"), text("Delay")]).gap(6),
+        segmented([("manual", "Manual"), ("auto", "Auto")], mode, "mode"),
+        slider(0.0, 500.0, delay, "delay").label("Delay").step(10.0).suffix(" ms"),
+    ], "close").key("timer")
+}
+```
+
+Return the flyout at `ui.chat_panel`. A button sends a click, the segmented control sends a string, and the slider sends a number. Return `render(timer(...))` to refresh this instance. While `e.dragging()` is true, preview the value without saving. On release or a single click, save it. To close, return `answer_ui([("render", Json.Null)])` and stop contributing the panel. See [ui_mounts](../../examples/plugins/ui_mounts/plugin.calx) for a working example.
+
+In `ui.chat_panel` flyouts Cinder fades the highlight in over 90 ms and out over 120 ms for clickable rows, tiles, icon controls, switch rows, slider tracks, segments and picker controls. Selected options keep their selection color. Disabled controls and clipped picker rows do not highlight. This is local visual feedback, not an `on_hover` callback. Without native element bounds the controls keep their static appearance.
+
+| SDK | Contract |
+| --- | --- |
+| `flyout(children, on_close)` | A single `column` root with `role: "flyout"` at `ui.chat_panel`. Dismisses on Escape or outside press. |
+| `composer_flyout(children, on_close)` | Same mount, dismissal and events as `flyout`, sized like the GIF picker. A 556 px panel with 530 px of usable width (`COMPOSER_CONTENT`). Direct slider, segmented, swatch and search picker children fill that width unless given a width. Use `flyout` for smaller panels. Without native drag support, sliders use step buttons. |
+| `flyout_header(title, back, close, compact = false)` | A title between Back and Close in a `ui.chat_panel` flyout. `compact: true` uses `sm` instead of `md` and tighter spacing, keeping both click targets. Each sends `click` to its handler. |
+| `choice_row(symbol, label, value, on_click, compact = false)` | In a `ui.chat_panel` flyout, shows an icon, label, trailing value and chevron. The row sends one `click`. The labels stay readable without icons. Compact rows are 30 px high. |
+| `toggle_row(label, checked, on_change, compact = false)` | Single-line label with a trailing switch. The switch sends `change` with a boolean. Compact rows are 30 px high. Outside a flyout the switch keeps its native feedback. |
+| `search_picker(options, value, on_change, placeholder = "Search")` | One direct child of a `flyout` at `ui.chat_panel`. Pass 1 to 200 `(value, label, detail)` strings as triples. The list scrolls under a fixed search field. Filtering and scrolling stay local. Only choosing an item sends `change` with its string value. Use ordinary `select` outside a flyout. |
+| `grouped_picker(options, value, on_change, placeholder = "Search", compact = false)` | Same mount and events as `search_picker`. Pass `PickerOption` entries with unique `value`, `label`, optional `detail`, `section` heading, and a short `prefix` or bundled `icon`. Compact search and result rows are 30 px instead of 35. Search matches the value, prefix, label and detail, hiding headings. Without native scrolling, narrow the results with search. |
+| `inline_accessory(children, on_click)` | One root row at `ui.message_accessory`. Sends `click` with the message context. Sits beside the native text on recognized single-body rows. With multiple accessories, replacement bodies or other layouts it goes below instead. |
+| `password_input(value, on_change)` | A masked `text_input` at any general tree mount. The stand-in is read-only and emits no events. For an editable setting use a `text` field with `secret = true` in the manifest. |
+| `text_button(label, handler, compact = false)`, `back_button(handler)` | Both send `click`. Compact text buttons have 12 px labels and 30 px targets. The back arrow comes from Cinder, not plugin files. |
+| `add_button(handler, caption = "", dashed = false)` | Clickable row with a 24 px plus. `dashed: true` uses an 18 px plus and a dashed outline. Set pixel width and height on the tile. Without absolute layout or pixel dimensions it keeps the plus and click target without the outline. |
+| `image(src).cover(aspect, zoom, x, y)` | Source aspect and optional zoom (0.1 to 8, default 1) and focus (0 to 1). Without an aspect, falls back to centered cover. |
+| `image(src).backdrop("files:path")` | On local cover images below 1x zoom, fills exposed space with a second local cover image. Use `background` for a solid fill. No events. Ignored when the host cannot position the image. |
+| `image(src).gradient(start, end)` | Two hex colors, top to bottom, behind a zoomed-out cover image. Ignored at or above cover size. No events. |
+| `swatches(options, value, on_change)` | A segmented palette of `(value, hex color)` pairs. Sends the selected string value. At `ui.chat_panel` it draws color chips. Hosts without swatch rendering show the hex labels. |
+| `image(src).message_style(mode, strength, tint, names_inside)` | On a root `ui.chat_background` image. Modes: `grouped`, `separate`, `sides`, `rows`, `fade`, `glass`. Strength is 0 to 1 (default 0.95), tint defaults to false, names inside defaults to true. No events. Omit to keep normal messages. Older hosts reject unknown properties. |
+| `crop_preview(picture, handler, match_chat: true)` | A row with `role: "chat_crop"` fitting the chat within the picture's width and height. Omit `match_chat` for a fixed `crop`. Inside a flyout, dragging sends `{x, y}` percentages from 0 to 100. Divide by 100 for `cover`. |
+| `chat_status(glyph, children)` | A single `row` root with `role: "chat_status"` at `ui.message_body`. Cinder aligns the glyph with avatars and adds the message timestamp. The first notice gets 12 px above it. Adjacent notices stay compact. |
+| `message_content(children)` | A single nonempty `column` root at `ui.message_body`. Replaces both caption and media on recognized rows, preserving author, reply, toolbar and footer. On unfamiliar layouts native media stays. Child events work as in `column()`. |
+| `update_tree(point, instance, tree)` | Replace a contribution with `node.json()`, `nodes(list)` or `Json.Null`. Use `update` for a single node. |
+
+Keys identify nodes, not roles. Give repeated controls distinct keys if their order can change.
+
+Message styling follows the viewer's Discord theme. Cinder matches the pane's fills and inherited text color against the local palettes, then uses `chat-background`, falling back to `background-base-low` or the pane's own fill. A black or white backing alone doesn't change the window's last color. Tint uses `background-surface-high` when it is distinct and on the same light or dark side. Only the style settings are shared.
+
+The chat keeps its surface color while a flyout is open. Cover images use that surface behind transparent areas. Restored messages follow the chat's style, while `chat_status` notices stay unboxed.
+
+`sides` puts your text on the right. `glass` uses a translucent surface with `border-subtle`, not a live blur. `fade` shades the wallpaper itself and ignores tint and name placement. An unrecognized row layout keeps Discord's original rendering.
+
 ## How it works
 
 1. Discord draws something with a mount point, for example a message.
@@ -48,6 +99,7 @@ The schema below is the whole contract, and a tree that follows it is accepted e
 | `radio_group` | A column of options, each with Mana's radio mark before its `label` and `description`. A click on an option that isn't picked fires `on_change` |
 | `divider` | Mana Divider |
 | `progress` | A track and a fill in `background-mod-strong` and `background-brand` |
+| `segmented` | A row of equal-width choices with the selected value highlighted |
 | `menu_item`, `menu_separator` | Discord's context menu items, with `icon` and `checked` |
 | `icon_button` at `ui.composer_button` | Discord's composer button, with an animated icon (see below) |
 
@@ -55,14 +107,14 @@ Stand-ins:
 
 - `select`, `tabs`: a row of buttons, the chosen one in `primary`. A click fires `on_change` with that option's `value`.
 - `checkbox` and `radio_group`, on a Discord build where Cinder can't find Mana's checkbox and radio marks: a switch, and a column of buttons.
-- `slider`: buttons that step `value` down and up by `step`, with the value between them.
+- `slider`: a track in chat panels. Elsewhere, buttons step `value` down and up by `step`, with the value between them.
 - `text_input`, `text_area`: the `value`, or the `placeholder`, as muted text. Typing isn't possible yet.
-- `image`, `avatar`: the `alt` text, or nothing.
-- `icon`: nothing.
-- `icon_button` outside the composer: a button with its `label`.
+- `image` with a `files:` source: GPUI's own image. Other `image`s, and `avatar`: the `alt` text, or nothing.
+- `icon`: `ArrowLeft`, `Translate`, `Settings`, `Send`, `Read`, `Check`, `Selected`, `ChevronRight`, `Star`, `Close`, `Search` and `Off` have bundled artwork. Other names have no stand-in.
+- `icon_button` outside the composer: a clickable glyph for the bundled icons except `ArrowLeft`, otherwise a button with its `label`.
 - `tooltip`, `popover`: their `child` alone.
 - `spinner`, a `button` with `loading`: an ellipsis.
-- `markdown: true`: the plain text.
+- `markdown: true`: bold and inline code, and headings in bold, lists, quotes and code blocks on lines of their own. Italics, strikethrough, spoilers, mentions and emoji show as plain text, and links as their text.
 - `scroll`: not scrolled.
 - Menu items' `hint`, `danger` and `children` are ignored, and a click on a checkbox item closes the menu.
 
@@ -97,14 +149,14 @@ Values:
 - **edges**: a number for all sides, `[vertical, horizontal]`, or `[top, right, bottom, left]`.
 - **color**: one of Discord's color tokens, so it follows the theme, or `#RRGGBB` / `#RRGGBBAA`. Tokens: `text-default`, `text-muted`, `text-subtle`, `text-strong`, `text-link`, `text-brand`, `text-positive`, `text-warning`, `text-critical`, `text-feedback-positive`, `text-feedback-warning`, `text-feedback-critical`, `text-feedback-info`, `icon-default`, `icon-muted`, `icon-subtle`, `icon-strong`, `icon-link`, `icon-brand`, `background-default`, `background-brand`, `background-feedback-mod-positive`, `background-feedback-mod-warning`, `background-feedback-mod-critical`, `background-feedback-mod-info`, `border-default`, `border-subtle`, `border-muted`, `border-strong`, and the rest of the tokens in [theme.md](theme.md).
 - **handler**: a name the plugin picks, 1 to 64 characters from `A-Z a-z 0-9 _ . : -`. Cinder sends it back in the event.
-- **icon**: the name of one of Discord's icons, such as `Clock`, `Settings`, `Microphone`, `Translate`, `Download`. `cinder icons` (devtools) lists them for the running build.
+- **icon**: the name of one of Discord's icons, such as `Clock`, `Settings`, `Microphone`, `Language`, `Download`. `cinder icons` (devtools) lists them for the running build.
 
 ### Layout
 
 | Type | Properties | Draws |
 | --- | --- | --- |
-| `row` | `children`, `gap`, `align`, `justify`, `wrap`, `scroll` | Children left to right |
-| `column` | `children`, `gap`, `align`, `justify`, `wrap`, `scroll` | Children top to bottom |
+| `row` | `children`, `gap`, `align`, `justify`, `wrap`, `scroll`, `on_click` | Children left to right |
+| `column` | `children`, `gap`, `align`, `justify`, `wrap`, `scroll`, `on_click` | Children top to bottom |
 | `spacer` | | Takes the free space in its row or column (`grow: 1`) |
 
 - `children`: a list of nodes.
@@ -113,6 +165,7 @@ Values:
 - `justify`: main-axis placement, `start`, `center`, `end`, `between`, `around` or `evenly`. Default `start`.
 - `wrap`: `true` lets children wrap onto more lines.
 - `scroll`: `none`, `x`, `y` or `both`. A scrolling container needs a size limit on that axis, for example `max_height`.
+- `on_click`: a click anywhere on the row or column fires it as a `click` with value `null`, and the pointer is a hand over it. Keep buttons out of a clickable row, since a click on one may reach both.
 
 ### Text
 
@@ -123,7 +176,7 @@ Values:
 
 - `size`: `xs` (12), `sm` (14), `md` (16, default), `lg` (20), `xl` (24), or pixels.
 - `weight`: `normal` (default), `medium`, `semibold` or `bold`.
-- `color`: a color. Default `text-default`.
+- `color`: a color. Default `text-default`. Text takes `text-default`, `text-strong`, `text-muted`, `text-subtle`, `text-link`, `text-brand`, and `text-critical`, `text-positive` and `text-warning` (or their `text-feedback-` names); any other color draws as `text-default`.
 - `truncate`: `true` for one line with an ellipsis, or the most lines to show.
 - `markdown`: `true` draws the text with Discord's message markdown: bold, italics, links, code, spoilers, mentions and emoji. Links open through Discord's link warning.
 - `align`: `start` (default), `center` or `end`.
@@ -136,37 +189,41 @@ Every control takes `disabled`. Values in the tree are the truth: a switch shows
 | Type | Properties | Event value |
 | --- | --- | --- |
 | `button` | `label`, `variant`, `size`, `icon`, `loading`, `on_click` | none |
-| `icon_button` | `icon`, `label`, `variant`, `size`, `on_click` | none |
+| `icon_button` | `icon`, `label`, `variant`, `size`, `side`, `on_click` | none |
 | `switch` | `checked`, `label`, `description`, `on_change` | bool |
 | `checkbox` | `checked`, `label`, `description`, `on_change` | bool |
 | `radio_group` | `options`, `value`, `on_change` | the option's `value` |
 | `text_input` | `value`, `placeholder`, `max_length`, `password`, `on_change`, `on_submit` | the text |
 | `text_area` | `value`, `placeholder`, `max_length`, `rows`, `on_change`, `on_submit` | the text |
 | `select` | `options`, `value`, `placeholder`, `multiple`, `on_change` | the option's `value`, or a list with `multiple` |
-| `slider` | `min`, `max`, `step`, `value`, `markers`, `on_change` | number |
+| `slider` | `label`, `min`, `max`, `step`, `value`, `suffix`, `markers`, `on_change` | number, without the display suffix |
+| `segmented` | `options`, `value`, `on_change` | selected option's string value |
 | `tabs` | `tabs`, `value`, `on_change` | the tab's `value` |
 
-- `variant` of a button: `primary` (default), `secondary`, `critical`, `critical-secondary`, `active`, `overlay`, `overlay-secondary` or `expressive`. An `icon_button` defaults to `secondary`.
-- `size`: `xs`, `sm` or `md` (default).
+- `variant` of a button: `primary` (default), `secondary`, `critical`, `critical-secondary`, `active` (green, as Discord's Join), `overlay`, `overlay-secondary` or `expressive`. An `icon_button` defaults to `secondary`.
+- `size`: `xs`, `sm` or `md` (default). `xs` and `sm` are Discord's small button, 24 pixels tall.
 - `icon_button`'s `label` is its tooltip and the name screen readers say. It's required.
 - `options`: a list of `{ "value": string, "label": string, "description"?: string, "icon"?: icon, "disabled"?: bool }`.
 - `tabs`: a list of `{ "value": string, "label": string }`. Tabs only switch `value`; the plugin answers `on_change` with the content for the new tab.
 - `on_change` of a text input fires as people type, at most every 150 ms. `on_submit` fires on Enter in a text input and Ctrl+Enter in a text area.
+- In a chat flyout, sliders and draggable crop previews send `on_change` with `context.dragging` set to `true` while dragging. Use those values for previews. Save the value when `dragging` is `false` (release) or absent (click).
 - `markers`: slider values to mark under the track.
 
 ### Images and icons
 
 | Type | Properties | Draws |
 | --- | --- | --- |
-| `image` | `src`, `width`, `height`, `fit`, `radius`, `alt` | An image, with Discord's loading placeholder |
+| `image` | `src`, `width`, `height`, `fit`, `focus`, `zoom`, `aspect`, `radius`, `alt`, `grayscale` | Set `grayscale: true` to draw a local image in grey without changing the file |
 | `avatar` | `user` or `src`, `size`, `status` | A round avatar |
 | `icon` | `name`, `size`, `color` | One of Discord's icons |
 
 - `src` of an image:
   - `https://...`: loaded from the internet. Needs the `ui.remote_images` permission. Discord's media proxy URLs and attachment URLs don't.
   - `plugin:path/in/plugin.png`: a file the plugin ships next to its module.
+  - `files:path/in/files.png`: a file in the plugin's own files folder ([media.md](media.md)), such as one `media.fetch` saved or the plugin wrote. Letters, digits, `.`, `_` and `-` in parts joined by `/`. GPUI reads and decodes it off the main thread and plays a GIF. GPUI keeps the first answer for a path, so write a new picture under a new name.
   - `data:image/png;base64,...`: the bytes themselves, up to 4 MiB. PNG, JPEG, GIF, WebP and SVG.
 - `fit`: `cover` (default), `contain` or `fill`.
+- `focus`, `zoom` and `aspect` crop a `cover` image the same way in any box shape. `aspect` is the picture's own width over its height, and Cinder needs it to place the picture. `zoom` ranges from 0.1 to 8 relative to the size that covers the box (default 1). `focus`, `[x, y]` with each 0 to 1 (default `[0.5, 0.5]`), is the point of the picture that sits as far across and down the box as it is across and down the picture: `[0, 0]` keeps the top left corner in view. Without `aspect`, the picture is centred at zoom 1.
 - `user` of an avatar: a user id as a string. Cinder draws that user's avatar as Discord has it, with their avatar decoration left off.
 - `size` of an avatar: 16, 20, 24, 32, 40, 56, 80 or 120. Default 32.
 - `status`: `online`, `idle`, `dnd`, `offline` or `none` (default).
@@ -187,17 +244,19 @@ Every control takes `disabled`. Values in the tree are the truth: a switch shows
 
 ### Menu items
 
-The `menu.*` points take menu items. A context menu draws them after Discord's own items, below a separator.
+The `menu.*` points take menu items. A context menu draws them after Discord's own items, below a separator, unless they have `before`.
 
 | Type | Properties | Draws |
 | --- | --- | --- |
-| `menu_item` | `label`, `icon`, `hint`, `danger`, `checked`, `children`, `on_click` | An item. With `children`, a submenu. With `checked`, a checkbox item |
+| `menu_item` | `label`, `icon`, `hint`, `danger`, `checked`, `children`, `before`, `deleted_message`, `on_click` | An item. With `children`, a submenu. With `checked`, a checkbox item |
 | `menu_separator` | | A line between items |
 
 - `hint`: short muted text on the right, such as a shortcut.
 - `danger`: `true` draws it in Discord's critical color.
 - `checked`: `true` or `false` makes it a checkbox item, drawn with a check mark when `true`. The event is a `click` whose value is the new state, a bool. The menu asks the plugin again each time it opens, so answer with the new state then.
 - `icon`: one of the icon names in the plan's `[icons]` table, such as `Copy`, `Image`, `Link`, `Download`.
+- `before`: the id of one of Discord's items. The item goes right before it, or last when the menu doesn't have it. The message menu's ids include `reply`, `copy-text`, `mark-unread`, `copy-link`, `share-link` and `message-details`.
+- `deleted_message`: on `menu.message`, a plugin with `gateway.intercept` can set this to `true` for a deletion it kept locally. On supported builds the menu keeps Copy Text, the plugin's actions and Copy Message ID, when available. Other messages keep the normal menu.
 - A click closes the menu.
 
 ## Events
@@ -239,7 +298,8 @@ Cinder keeps each instance's last tree, so scrolling a message away and back doe
 ```
 
 - `tree: null` removes the contribution from that instance.
-- `"instance": "*"` drops every kept tree of this plugin at that point, and Cinder asks again the next time each instance draws.
+- `"instance": "*"` with a tree puts that tree in every instance. With `tree: null` it drops every kept tree of this plugin at that point, and Cinder asks again the next time each instance draws.
+- A tree for an instance that hasn't drawn yet is kept for its first draw, so it shows on that first frame. Cinder still asks the plugins then, and the tree stays up until they answer.
 
 Only the views showing that instance draw again. A message accessory update redraws that message, not the chat.
 
@@ -257,18 +317,25 @@ Each point is a `bus.contributions` point that `start_ui()` offers with the perm
 | `menu.link` | The message menu of a link | `url`, `message_id`, `channel_id` | menu items | yes |
 | `menu.attachment` | The message menu of an attachment | the attachment, see below | menu items | yes |
 | `ui.composer_button` | The buttons at the right of the message box | `channel_id` | `icon_button` nodes | yes |
-| `ui.message_accessory` | Below a message's content, with its embeds and attachments | `message_id`, `channel_id` | any node | yes, not yet checked in Discord |
-| `ui.message_toolbar` | The toolbar that shows when you hover a message | `message_id`, `channel_id` | `icon_button` nodes | not yet |
+| `ui.message_body` | Instead of a message's text, or `message_content()` to include attachments | `message_id`, `channel_id` | any node | yes |
+| `ui.message_accessory` | Below a message's body, with its embeds and attachments | `message_id`, `channel_id` | any node | yes, not yet checked in Discord |
+| `ui.message_toolbar` | Before Discord's actions when its hover toolbar is present | `message_id`, `channel_id` | `icon_button` nodes | recognized floating toolbar layouts only |
 | `ui.channel_header` | The buttons at the right of the channel's header | `channel_id` | `icon_button` nodes | yes, not yet checked in Discord |
 | `ui.user_popout` | The end of a user's profile (`ProfileView`) | `view` for now, `user_id` planned | any node | yes |
 | `ui.member_list` | Above a channel's member list (`MemberListView`) | `view` for now, `channel_id` planned | any node | yes |
+| `ui.chat_background` | Behind the messages and composer (`chat-pane`) | `channel_id` | any node, each filling the pane | yes |
+| `ui.chat_panel` | Above the message box (`composer-area`) | `channel_id` | any node | yes |
 | `ui.settings` | The plugin's own settings page | `plugin` | any node, see below | yes |
 
 "Not yet" points take contributions and events like the rest; Cinder doesn't draw them inside Discord until their views are hooked. `guild_id` and `author_id` aren't in message contexts yet.
 
 `ui.channel_header` goes after Discord's own buttons in the header, in a row, through the views area's `channel_header` part ([views.md](views.md#other-areas-points-on-views)). It's drawn only in a channel's header, so `channel_id` is always there.
 
-`ui.message_accessory` goes inside each message's content, as its last child, through the views area's `message` row ([views.md](views.md#other-areas-points-on-views)). Each plugin's nodes go in a column. The id comes from the message's element id. `channel_id` is the channel the state cache ([network.md](network.md#statemessages)) holds the message in, and it's missing when the cache doesn't have it. The context is `{ "instance", "message_id" }` then, and the plugin is asked again once the id is found.
+`ui.message_body` and `ui.message_accessory` are drawn for each message through the views area's `message_body` part ([views.md](views.md#other-areas-points-on-views)), which reads the message's id as Discord builds its body. `ui.message_accessory` goes under the body, inside the message's row where Discord's own embeds go, so it lines up with the text and is part of the row's hover; each plugin's nodes go in a column. Don't add a left margin for the avatar. `ui.message_body` replaces the body when a plugin's tree isn't empty, and Discord's own body stays for every message the plugin returns nothing for, so return `null` for messages you don't change. When more than one plugin draws for the same message, their nodes go in a column. `channel_id` is the channel the state cache ([network.md](network.md#statemessages)) holds the message in, and it's missing when the cache doesn't have it. The context is `{ "instance", "message_id" }` then, and the plugin is asked again once the id is found.
+
+`ui.chat_background` covers the chat pane down to the bottom edge, behind the composer, through the views area's `back` place ([views.md](views.md#points)). Its context is the channel Discord shows, and `instance` is that channel's id, so a plugin is asked again when the user switches channels and redraws one channel with `ui.update` on its id. Each node fills the pane, later ones over earlier ones, with `width` and `height` at `100%` unless the node sets them. The pane clips the image. Nothing is drawn when the plugin's tree is empty.
+
+`ui.chat_panel` has the same context as `ui.chat_background`. Its nodes stack above the input inside the composer, which reserves space for them below the messages. A single root with `role: "flyout"` floats above the right edge of the input instead. Give that row or column an `on_close` handler. Escape or a press outside the sheet dismisses it and sends `close`. The outside press still reaches its target. Return `null` while the panel is closed. Older trees using `chat-flyout`, `crop`, `chat-crop` or `chat-status` as keys are still recognized on their original mounts.
 
 `ui.user_popout` and `ui.member_list` are drawn through the views area ([views.md](views.md)), so their context is that of a view for now: `view` (the view's Rust type) and `instance` (its entity id). The ids are added once Cinder reads them from each view.
 
@@ -280,7 +347,7 @@ Modals and toasts aren't points: a plugin opens them with capabilities.
 
 ### Composer buttons
 
-Each `icon_button` a plugin gives `ui.composer_button` is its own button next to Discord's, with the `label` as its tooltip. The `icon` is one of Discord's animated composer icons: `AppsIcon`, `EndCall`, `Gif`, `Gift`, `Headphones`, `Microphone`, `Screenshare`, `Settings`, `Soundboard`, `Sticker`, `Video` or `Waveform`. Any other name gets Cinder's icon. A click fires its `on_click` with the composer's context, and a `render` answer swaps the button, for example to `EndCall` while recording.
+Each `icon_button` a plugin gives `ui.composer_button` is its own button next to Discord's, with the `label` as its tooltip. It goes after Discord's buttons, or with `"side": "start"` before them. The `icon` is one of Discord's animated composer icons: `AppsIcon`, `EndCall`, `Gif`, `Gift`, `Headphones`, `Microphone`, `Screenshare`, `Settings`, `Soundboard`, `Sticker`, `Video` or `Waveform`, or `Translate`, `TranslateOn` and `Wallpaper`, which Cinder draws. Any other name gets Cinder's icon. A click fires its `on_click` with the composer's context, and a `render` answer swaps the button, for example to `EndCall` while recording.
 
 While a plugin answers a click on its composer button, it can act on that composer with two capabilities:
 
@@ -325,8 +392,11 @@ A plugin that subscribes to `ui.settings` can add its own nodes after Cinder's, 
 | `ui.modal.close` | `ui.modal` | `{ modal }` | `{}` | not yet |
 | `composer.insert` | `ui.mount` | `{ channel_id, text }` | `{}` | yes, while answering a composer click |
 | `composer.open_menu` | `ui.mount` | `{ channel_id, items }` | `{}` | yes, while answering a composer click |
+| `messages.show` | `messages.show` | `{ channel_id, message_id, content }` | `{}` | yes, not yet checked in Discord |
 
 The SDK (`sdk.calx`) wraps `ui.update` and `ui.toast` as `update(point, instance, node)` and `toast(text, kind)`, and the composer's two as `open_composer_menu(channel_id, items)` and `insert_text(channel_id, text)`.
+
+`messages.show` changes the text a message shows on this client, the way Discord's own Translate does. Discord draws the new `content` in the message's place with its own markdown, so mentions, emoji, links and timestamps work, and attachments and embeds stay. Nothing goes to Discord and nobody else sees it. The message shows what was sent again when it's edited, when Discord loads the channel again, or when the plugin shows the original content the same way. `content` is at most 16384 bytes, and the ids are strings. Cinder does it on Discord's main thread through Discord's own client (native/message_show.calx), from the plan's `[messages]` table. On a build where that isn't found, the call fails and the plan's problems say so.
 
 A modal:
 
@@ -364,6 +434,7 @@ A toast:
 | `ui.modal` | Open dialogs |
 | `ui.toast` | Show short notices |
 | `ui.remote_images` | Load images from the internet, which lets the image's server see your IP address |
+| `messages.show` | Change how messages read on your screen, for you only |
 
 ## Limits
 
@@ -417,7 +488,7 @@ A plugin that adds a "Translate" item to the message menu and shows the result u
 
 ```json
 // menu.message
-[{ "type": "menu_item", "label": "Translate", "icon": "Translate", "on_click": "translate" }]
+[{ "type": "menu_item", "label": "Translate", "icon": "Language", "before": "copy-text", "on_click": "translate" }]
 ```
 
 On `translate`, the plugin fetches the translation and calls `ui.update`:
@@ -436,7 +507,7 @@ On `translate`, the plugin fetches the translation and calls `ui.update`:
         "type": "row",
         "gap": 6,
         "children": [
-          { "type": "icon", "name": "Translate", "size": 14, "color": "icon-muted" },
+          { "type": "icon", "name": "Language", "size": 14, "color": "icon-muted" },
           { "type": "text", "text": "Translated from Norwegian", "size": "xs", "color": "text-muted" },
           { "type": "button", "label": "Hide", "variant": "secondary", "size": "xs", "on_click": "hide" }
         ]

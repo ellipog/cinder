@@ -1,0 +1,2300 @@
+module readme
+
+// A plugin's README: the Markdown its page in the store shows, read into the
+// blocks Cinder draws with Discord's own pieces; the images it shows from
+// next to it; and the limits the store holds both to. The registry, the
+// store client and libcinder all read READMEs with this.
+import manifest.{shown_rune}
+import std.bytes.{hex}
+import std.fs
+import std.hash.{sha256}
+import std.html.{start_tags, unescape}
+import std.image.png
+import std.uuid.{Uuid}
+
+/// The file a plugin's README is in, at the top of its folder.
+pub const README_NAME: str = "README.md"
+/// The largest README, in bytes.
+pub const README_LIMIT: usize = 65536
+/// The largest image a README shows, in bytes.
+pub const IMAGE_LIMIT: usize = 4194304
+/// The most bytes of images one README shows, all together.
+pub const MEDIA_LIMIT: usize = 8388608
+/// The most images one README shows.
+pub const MAX_IMAGES: usize = 16
+/// The widest and tallest an image may be, in pixels.
+pub const IMAGE_SIDE: u32 = 4096
+/// The most pixels an image may have in all its frames together, and the
+/// most a README's images may have together. Discord keeps an image
+/// decoded, 4 bytes a pixel, so one README holds at most 64 MiB.
+pub const IMAGE_PIXELS: u64 = 8388608
+pub const MEDIA_PIXELS: u64 = 16777216
+
+// Images.
+
+/// What an image file holds, told by how it starts.
+pub enum Kind {
+    Png
+    Jpeg
+    Gif
+    Webp
+}
+
+/// The extension an image of kind `k` is served with.
+pub fn kind_ext(k: Kind) -> str {
+    return match k {
+        Png => "png",
+        Jpeg => "jpg",
+        Gif => "gif",
+        Webp => "webp",
+    }
+}
+
+/// An image file's kind, size in pixels, and how many frames it has: more
+/// than one for an animated GIF or WebP.
+pub struct Picture {
+    pub kind: Kind
+    pub width: u32
+    pub height: u32
+    pub frames: u32
+}
+
+fn be16(b: List<u8>, at: usize) -> u32 {
+    return (u32(b[at]) << 8) | u32(b[at + 1])
+}
+
+fn be32(b: List<u8>, at: usize) -> u32 {
+    return (u32(b[at]) << 24) | (u32(b[at + 1]) << 16) | (u32(b[at + 2]) << 8) | u32(b[at + 3])
+}
+
+fn le16(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | (u32(b[at + 1]) << 8)
+}
+
+fn le24(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16)
+}
+
+fn le32(b: List<u8>, at: usize) -> u32 {
+    return le24(b, at) | (u32(b[at + 3]) << 24)
+}
+
+fn has(b: List<u8>, at: usize, text: str) -> bool {
+    if at + text.len() > b.len() {
+        return false
+    }
+    for i in 0..text.len() {
+        if b[at + i] != text.byte_at(i) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The kind, size and frames of the PNG, JPEG, GIF or WebP image in `b`,
+/// read from its headers without decoding it.
+pub fn picture(b: List<u8>) -> Picture ! String {
+    if b.len() >= 24 and b[0] == 0x89 and has(b, 1, "PNG\r\n") and b[6] == 0x1a and b[7] == 0x0a {
+        return try read_png(b)
+    }
+    if b.len() >= 4 and b[0] == 0xff and b[1] == 0xd8 and b[2] == 0xff {
+        return try read_jpeg(b)
+    }
+    if b.len() >= 13 and (has(b, 0, "GIF87a") or has(b, 0, "GIF89a")) {
+        return try read_gif(b)
+    }
+    if b.len() >= 30 and has(b, 0, "RIFF") and has(b, 8, "WEBP") {
+        return try read_webp(b)
+    }
+    fail "not a PNG, JPEG, GIF or WebP image"
+}
+
+fn read_png(b: List<u8>) -> Picture ! String {
+    if not has(b, 12, "IHDR") {
+        fail "a PNG without its header"
+    }
+    // Discord draws a PNG's first frame, even an animated one's.
+    return Picture { kind: Kind.Png, width: be32(b, 16), height: be32(b, 20), frames: 1 }
+}
+
+fn read_jpeg(b: List<u8>) -> Picture ! String {
+    var at: usize = 2
+    while at + 4 <= b.len() {
+        if b[at] != 0xff {
+            fail "a broken JPEG"
+        }
+        let m = b[at + 1]
+        if m == 0xff {
+            at += 1
+            continue
+        }
+        if m == 0x01 or (m >= 0xd0 and m <= 0xd8) {
+            at += 2
+            continue
+        }
+        if m == 0xd9 or m == 0xda {
+            break
+        }
+        let len = usize(be16(b, at + 2))
+        // Start of frame, any kind but the tables that share its numbers.
+        if m >= 0xc0 and m <= 0xcf and m != 0xc4 and m != 0xc8 and m != 0xcc {
+            if at + 9 > b.len() {
+                break
+            }
+            return Picture { kind: Kind.Jpeg, width: be16(b, at + 7), height: be16(b, at + 5), frames: 1 }
+        }
+        at += 2 + len
+    }
+    fail "a JPEG without its size"
+}
+
+/// Skips GIF data sub-blocks from `at`, giving where they end, past the
+/// empty one.
+fn gif_blocks(b: List<u8>, from: usize) -> usize? {
+    var at = from
+    while at < b.len() {
+        let n = usize(b[at])
+        at += 1 + n
+        if n == 0 {
+            return some(at)
+        }
+    }
+    return none
+}
+
+fn read_gif(b: List<u8>) -> Picture ! String {
+    let width = le16(b, 6)
+    let height = le16(b, 8)
+    var at: usize = 13
+    if b[10] & 0x80 != 0 {
+        at += 3 * (1usize << (usize(b[10] & 7) + 1))
+    }
+    var frames: u32 = 0
+    while at < b.len() {
+        let tag = b[at]
+        if tag == 0x3b {
+            break
+        }
+        if tag == 0x21 {
+            if at + 2 > b.len() {
+                break
+            }
+            at = gif_blocks(b, at + 2) ?? b.len()
+        } else if tag == 0x2c {
+            if at + 11 > b.len() {
+                break
+            }
+            frames += 1
+            let flags = b[at + 9]
+            at += 10
+            if flags & 0x80 != 0 {
+                at += 3 * (1usize << (usize(flags & 7) + 1))
+            }
+            // The LZW code size, then the image's data.
+            at = gif_blocks(b, at + 1) ?? b.len()
+        } else {
+            fail "a broken GIF"
+        }
+    }
+    if frames == 0 {
+        fail "a GIF without frames"
+    }
+    return Picture { kind: Kind.Gif, width: width, height: height, frames: frames }
+}
+
+fn read_webp(b: List<u8>) -> Picture ! String {
+    var at: usize = 12
+    var width: u32 = 0
+    var height: u32 = 0
+    var frames: u32 = 0
+    var still = false
+    while at + 8 <= b.len() {
+        let size = usize(le32(b, at + 4))
+        let data = at + 8
+        if has(b, at, "VP8X") and data + 10 <= b.len() {
+            width = le24(b, data + 4) + 1
+            height = le24(b, data + 7) + 1
+        } else if has(b, at, "VP8 ") and data + 10 <= b.len() {
+            if width == 0 {
+                width = le16(b, data + 6) & 0x3fff
+                height = le16(b, data + 8) & 0x3fff
+            }
+            still = true
+        } else if has(b, at, "VP8L") and data + 5 <= b.len() {
+            if width == 0 {
+                let bits = le32(b, data + 1)
+                width = (bits & 0x3fff) + 1
+                height = ((bits >> 14) & 0x3fff) + 1
+            }
+            still = true
+        } else if has(b, at, "ANMF") {
+            frames += 1
+        }
+        at = data + size + (size & 1)
+    }
+    if width == 0 or height == 0 or (frames == 0 and not still) {
+        fail "a broken WebP"
+    }
+    return Picture { kind: Kind.Webp, width: width, height: height, frames: if frames == 0 { 1 } else { frames } }
+}
+
+/// Checks the image `name` in `b` against the store's limits and gives what
+/// it is.
+pub fn check_picture(name: String, b: List<u8>) -> Picture ! String {
+    if b.len() > IMAGE_LIMIT {
+        fail "{name} is over {IMAGE_LIMIT / 1048576} MiB"
+    }
+    let p = match picture(b) {
+        ok(p) => p,
+        err(e) => fail "{name}: {e}",
+    }
+    if p.width == 0 or p.height == 0 or p.width > IMAGE_SIDE or p.height > IMAGE_SIDE {
+        fail "{name} is {p.width} by {p.height} pixels; images are 1 to {IMAGE_SIDE} pixels wide and high"
+    }
+    if pixels(p) > IMAGE_PIXELS {
+        fail "{name} has {pixels(p)} pixels in its {p.frames} frames, over {IMAGE_PIXELS}; make it smaller or shorter"
+    }
+    return p
+}
+
+/// The pixels of every frame of `p` together.
+pub fn pixels(p: Picture) -> u64 {
+    return u64(p.width) * u64(p.height) * u64(p.frames)
+}
+
+/// A line that stands for a file that isn't text, such as an image a README
+/// shows, in a review's diff: what it is and its hash, so a picture changed
+/// at the same size shows as changed.
+pub fn binary_line(bytes: List<u8>) -> String {
+    let sha = hex(sha256(bytes.copy()))
+    return match picture(bytes.copy()) {
+        ok(p) => "(image: {kind_ext(p.kind)} {p.width}x{p.height}, {p.frames} {if p.frames == 1 { "frame" } else { "frames" }}, {bytes.len()} bytes, sha256 {sha})\n",
+        err(_) => "(not UTF-8, {bytes.len()} bytes, sha256 {sha})\n",
+    }
+}
+
+/// The extension of an image file a README may show, from its name, or
+/// `none` for any other file.
+pub fn image_ext(path: String) -> str? {
+    let lower = path.to_lower_root()
+    if lower.ends_with(".png") {
+        return some("png")
+    }
+    if lower.ends_with(".jpg") or lower.ends_with(".jpeg") {
+        return some("jpg")
+    }
+    if lower.ends_with(".gif") {
+        return some("gif")
+    }
+    if lower.ends_with(".webp") {
+        return some("webp")
+    }
+    return none
+}
+
+/// Whether `path` is a safe path for a file next to a README: up to four
+/// parts of 1 to 64 letters, digits, `.`, `_` and `-`, none starting with `.`.
+pub fn plain_path(path: String) -> bool {
+    let parts = path.split("/")
+    if parts.is_empty() or parts.len() > 4 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() or part.len() > 64 or part.byte_at(0) == b'.' {
+            return false
+        }
+        for i in 0..part.len() {
+            let c = part.byte_at(i)
+            let allowed = (c >= b'0' and c <= b'9') or (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or c == b'.' or c == b'_' or c == b'-'
+            if not allowed {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// What an image's address in a README points at.
+pub enum Source {
+    /// A file next to the README, at this path.
+    Local(String)
+    /// Somewhere on the web, which Cinder doesn't load.
+    Remote
+    /// Something no plugin can show, and why.
+    Bad(String)
+}
+
+/// Where the image at `src` in a README is.
+pub fn image_source(src: String) -> Source {
+    let s = src.trim()
+    let lower = s.to_lower_root()
+    if lower.starts_with("https://") or lower.starts_with("http://") or lower.starts_with("data:") {
+        return Source.Remote
+    }
+    let path = s.trim_prefix("./")
+    if lower.contains(":") or not plain_path(path) {
+        return Source.Bad("{s} isn't a file next to README.md")
+    }
+    if image_ext(path) == none {
+        return Source.Bad("{s} isn't a PNG, JPEG, GIF or WebP image")
+    }
+    return Source.Local(path.copy())
+}
+
+// Markdown.
+
+/// A piece of text in one style.
+pub struct Run {
+    pub text: String
+    pub bold: bool = false
+    pub italic: bool = false
+    pub code: bool = false
+    pub strike: bool = false
+    /// The http or https address it links to, or "".
+    pub link: String = ""
+}
+
+/// What a README is read into, block by block.
+pub enum Block {
+    /// A heading of level 1 to 6.
+    Heading { level: u32, runs: List<Run> }
+    /// A paragraph. A run of "\n" breaks the line.
+    Para(List<Run>)
+    /// A list item, numbered or not, `depth` lists deep.
+    Item { ordered: bool, number: u32, depth: u32, runs: List<Run> }
+    Code { lang: String, text: String }
+    Rule
+    /// An image, with the address it links to, if any, and the width the
+    /// README asked for, or 0.
+    Image { alt: String, src: String, link: String, width: u32 }
+    /// A table: `columns` cells a row, the first row its head.
+    Table { columns: usize, cells: List<List<Run>> }
+}
+
+/// A block, and how many quotes it's in.
+pub struct Piece {
+    pub quote: u32
+    pub block: Block
+}
+
+/// What a line of text holds once it's read.
+enum Inline {
+    Text(Run)
+    Pic { alt: String, src: String, link: String, width: u32 }
+    Break
+}
+
+// Token kinds, before emphasis is matched.
+const T_TEXT: u8 = 0
+const T_CODE: u8 = 1
+const T_DELIM: u8 = 2
+const T_LINK: u8 = 3
+const T_PIC: u8 = 4
+const T_BREAK: u8 = 5
+
+// Styles, as bits.
+const BOLD: u8 = 1
+const ITALIC: u8 = 2
+const CODE: u8 = 4
+const STRIKE: u8 = 8
+
+struct Tok {
+    kind: u8
+    text: String
+    /// A delimiter's character: `*`, `_` or `~`, or the HTML tag it stands
+    /// for: `B`, `I`, `C`, `S` or `A`.
+    ch: u8
+    count: usize
+    open: bool
+    close: bool
+    link: String
+    kids: List<Inline>
+    width: u32
+}
+
+fn tok(kind: u8, text: own String) -> Tok {
+    return Tok { kind: kind, text: text, ch: 0, count: 0, open: false, close: false, link: String(), kids: [], width: 0 }
+}
+
+fn delim(ch: u8, count: usize, open: bool, close: bool) -> Tok {
+    return Tok { kind: T_DELIM, text: String(), ch: ch, count: count, open: open, close: close, link: String(), kids: [], width: 0 }
+}
+
+struct Span {
+    start: usize
+    end: usize
+    style: u8
+    link: String
+}
+
+fn is_space(b: u8) -> bool {
+    return b == b' ' or b == b'\t' or b == b'\n' or b == b'\r'
+}
+
+fn is_punct(b: u8) -> bool {
+    return (b >= 33 and b <= 47) or (b >= 58 and b <= 64) or (b >= 91 and b <= 96) or (b >= 123 and b <= 126)
+}
+
+fn is_alnum(b: u8) -> bool {
+    return (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b >= 0x80
+}
+
+/// How many bytes the UTF-8 rune starting with `b` takes.
+fn rune_len(b: u8) -> usize {
+    if b < 0xc0 {
+        return 1
+    }
+    if b < 0xe0 {
+        return 2
+    }
+    if b < 0xf0 {
+        return 3
+    }
+    return 4
+}
+
+/// `url` if it's an http or https address Cinder may open, else "".
+pub fn clean_link(url: String) -> String {
+    let u = url.trim()
+    let lower = u.to_lower_root()
+    if not lower.starts_with("https://") and not lower.starts_with("http://") {
+        return String()
+    }
+    for i in 0..u.len() {
+        let b = u.byte_at(i)
+        if b <= b' ' or b == 0x7f {
+            return String()
+        }
+    }
+    return u.copy()
+}
+
+/// A reference label as it's looked up: lowercase, white space as single
+/// spaces.
+fn label_key(label: String) -> String {
+    return label.split_whitespace().join(" ").to_lower_root()
+}
+
+/// Where the `]` that closes the `[` at `open` is, if anything closes it.
+fn close_bracket(s: String, open: usize) -> usize? {
+    var depth: usize = 0
+    var i = open + 1
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b == b'\\' {
+            i += 2
+            continue
+        }
+        if b == b'`' {
+            // A code span's brackets don't count.
+            if let end = s[i + 1..].find("`") {
+                i += end + 2
+                continue
+            }
+        }
+        if b == b'[' {
+            depth += 1
+        } else if b == b']' {
+            if depth == 0 {
+                return some(i)
+            }
+            depth -= 1
+        }
+        i += 1
+    }
+    return none
+}
+
+/// The address in `(...)` at `at`, and where it ends, past the `)`.
+fn destination(s: String, at: usize) -> (String, usize)? {
+    if at >= s.len() or s.byte_at(at) != b'(' {
+        return none
+    }
+    var i = at + 1
+    while i < s.len() and is_space(s.byte_at(i)) {
+        i += 1
+    }
+    var url = String()
+    if i < s.len() and s.byte_at(i) == b'<' {
+        let end = s[i + 1..].find(">") ?? s.len()
+        if end == s.len() {
+            return none
+        }
+        url = s[i + 1..i + 1 + end].copy()
+        i += end + 2
+    } else {
+        let from = i
+        var depth: usize = 0
+        while i < s.len() {
+            let b = s.byte_at(i)
+            if is_space(b) {
+                break
+            }
+            if b == b'\\' and i + 1 < s.len() {
+                i += 2
+                continue
+            }
+            if b == b'(' {
+                depth += 1
+            } else if b == b')' {
+                if depth == 0 {
+                    break
+                }
+                depth -= 1
+            }
+            i += 1
+        }
+        url = s[from..i].copy()
+    }
+    while i < s.len() and is_space(s.byte_at(i)) {
+        i += 1
+    }
+    // A title, which isn't shown.
+    if i < s.len() and (s.byte_at(i) == b'"' or s.byte_at(i) == b'\'') {
+        let q = s.byte_at(i)
+        var j = i + 1
+        while j < s.len() and s.byte_at(j) != q {
+            j += 1
+        }
+        if j >= s.len() {
+            return none
+        }
+        i = j + 1
+        while i < s.len() and is_space(s.byte_at(i)) {
+            i += 1
+        }
+    }
+    if i >= s.len() or s.byte_at(i) != b')' {
+        return none
+    }
+    return some((url, i + 1))
+}
+
+/// The address a link or image whose label closes at `close` goes to, and
+/// where it ends: `(url)`, `[ref]`, `[]` or nothing but a defined label.
+fn target(s: String, label: String, close: usize, refs: Map<String, String>) -> (String, usize)? {
+    let after = close + 1
+    if after < s.len() and s.byte_at(after) == b'(' {
+        return destination(s, after)
+    }
+    if after < s.len() and s.byte_at(after) == b'[' {
+        if let end = s[after + 1..].find("]") {
+            let name = s[after + 1..after + 1 + end]
+            let key = if name.trim().is_empty() { label_key(label) } else { label_key(name) }
+            if let url = refs.find(key) {
+                return some((url.copy(), after + end + 2))
+            }
+            return none
+        }
+    }
+    if let url = refs.find(label_key(label)) {
+        return some((url.copy(), after))
+    }
+    return none
+}
+
+/// The plain text of `parts`, for an image's alt text.
+fn plain_of(parts: List<Inline>) -> String {
+    var out = String()
+    for p in parts {
+        match p {
+            Text(r) => out.push_str(r.text),
+            Pic { alt, .. } => out.push_str(alt),
+            Break => out.push(' '),
+        }
+    }
+    return out
+}
+
+/// The plain text of `runs`.
+pub fn plain(runs: List<Run>) -> String {
+    var out = String()
+    for r in runs {
+        out.push_str(r.text)
+    }
+    return out
+}
+
+/// Whether any of `runs` is bold, code or a link, which plain text can't
+/// show.
+pub fn has_style(runs: List<Run>) -> bool {
+    return runs.any(|x| x.bold or x.code or not x.link.is_empty())
+}
+
+/// `runs` split into words at spaces, for drawing one by one in a row that
+/// wraps. A word may have pieces in more than one style; an empty word
+/// breaks the line. Code keeps its spaces.
+pub fn split_words(runs: List<Run>) -> List<List<Run>> {
+    var words: List<List<Run>> = []
+    var word: List<Run> = []
+    for x in runs {
+        if x.code {
+            word.push(x.copy())
+            continue
+        }
+        var part = String()
+        for ch in x.text.runes() {
+            if ch == '\n' or ch == ' ' or ch == '\t' {
+                if not part.is_empty() {
+                    var y = x.copy()
+                    y.text = part.copy()
+                    word.push(y)
+                    part = String()
+                }
+                if not word.is_empty() {
+                    words.push(word.copy())
+                    word = []
+                }
+                if ch == '\n' {
+                    words.push([])
+                }
+            } else {
+                part.push(ch)
+            }
+        }
+        if not part.is_empty() {
+            var y = x.copy()
+            y.text = part
+            word.push(y)
+        }
+    }
+    if not word.is_empty() {
+        words.push(word)
+    }
+    return words
+}
+
+/// Markdown `text` as one run of text: headings bold, code blocks as code,
+/// images as their alt text, and blocks on lines of their own.
+pub fn text_runs(text: String) -> List<Run> {
+    var out: List<Run> = []
+    for p in parse(text) {
+        if not out.is_empty() {
+            out.push(Run { text: String("\n") })
+        }
+        match p.block {
+            Heading { runs, .. } => {
+                for r in runs {
+                    var b = r.copy()
+                    b.bold = true
+                    out.push(b)
+                }
+            },
+            Para(runs) => out.extend(runs),
+            Item { ordered, number, runs, .. } => {
+                out.push(Run { text: if ordered { "{number}. " } else { String("• ") } })
+                out.extend(runs)
+            },
+            Code { text: code, .. } => out.push(Run { text: code.trim_end().copy(), code: true }),
+            Rule => out.push(Run { text: String("―") }),
+            Image { alt, .. } => out.push(Run { text: alt.copy() }),
+            Table { cells, .. } => {
+                for c in cells {
+                    out.extend(c)
+                    out.push(Run { text: String(" ") })
+                }
+            },
+        }
+    }
+    return out
+}
+
+fn parse_width(v: own String?) -> u32 {
+    let text = v ?? String()
+    return u32.parse(text.trim().trim_suffix("px")) ?? 0
+}
+
+/// Reads one paragraph's text into runs, images and line breaks.
+fn inline(s: String, refs: Map<String, String>) -> List<Inline> {
+    var toks: List<Tok> = []
+    var buf = String()
+    var i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b == b'\\' and i + 1 < s.len() {
+            let next = s.byte_at(i + 1)
+            if next == b'\n' {
+                if not buf.is_empty() {
+                    toks.push(tok(T_TEXT, buf.copy()))
+                    buf.clear()
+                }
+                toks.push(tok(T_BREAK, String()))
+                i += 2
+                continue
+            }
+            if is_punct(next) {
+                buf.push_str(s[i + 1..i + 2])
+                i += 2
+                continue
+            }
+        }
+        if b == b'`' {
+            var n: usize = 0
+            while i + n < s.len() and s.byte_at(i + n) == b'`' {
+                n += 1
+            }
+            let fence = "`".repeat(n)
+            var j = i + n
+            var found: usize? = none
+            while j < s.len() {
+                let at = s[j..].find(fence) ?? s.len()
+                if at == s.len() {
+                    break
+                }
+                let k = j + at
+                var m: usize = 0
+                while k + m < s.len() and s.byte_at(k + m) == b'`' {
+                    m += 1
+                }
+                if m == n {
+                    found = some(k)
+                    break
+                }
+                j = k + m
+            }
+            if let end = found {
+                if not buf.is_empty() {
+                    toks.push(tok(T_TEXT, buf.copy()))
+                    buf.clear()
+                }
+                let raw = s[i + n..end].replace("\n", " ")
+                let pad = raw.len() >= 2 and raw.starts_with(" ") and raw.ends_with(" ") and not raw.trim().is_empty()
+                toks.push(tok(T_CODE, if pad { raw[1..raw.len() - 1].copy() } else { raw.copy() }))
+                i = end + n
+            } else {
+                buf.push_str(fence)
+                i += n
+            }
+            continue
+        }
+        if b == b'*' or b == b'_' or b == b'~' {
+            var n: usize = 0
+            while i + n < s.len() and s.byte_at(i + n) == b {
+                n += 1
+            }
+            let before: u8 = if i == 0 { b' ' } else { s.byte_at(i - 1) }
+            let after: u8 = if i + n >= s.len() { b' ' } else { s.byte_at(i + n) }
+            let left = not is_space(after) and (not is_punct(after) or is_space(before) or is_punct(before))
+            let right = not is_space(before) and (not is_punct(before) or is_space(after) or is_punct(after))
+            var open = left
+            var close = right
+            if b == b'_' {
+                open = left and (not right or is_punct(before))
+                close = right and (not left or is_punct(after))
+            }
+            if b == b'~' and n > 2 {
+                open = false
+                close = false
+            }
+            if not buf.is_empty() {
+                toks.push(tok(T_TEXT, buf.copy()))
+                buf.clear()
+            }
+            toks.push(delim(b, n, open, close))
+            i += n
+            continue
+        }
+        if b == b'!' and i + 1 < s.len() and s.byte_at(i + 1) == b'[' {
+            if let close = close_bracket(s, i + 1) {
+                let label = s[i + 2..close]
+                if let (src, end) = target(s, label, close, refs) {
+                    if not buf.is_empty() {
+                        toks.push(tok(T_TEXT, buf.copy()))
+                        buf.clear()
+                    }
+                    var t = tok(T_PIC, plain_of(inline(label, refs)))
+                    t.link = src.trim().copy()
+                    toks.push(t)
+                    i = end
+                    continue
+                }
+            }
+        }
+        if b == b'[' {
+            if let close = close_bracket(s, i) {
+                let label = s[i + 1..close]
+                if let (url, end) = target(s, label, close, refs) {
+                    if not buf.is_empty() {
+                        toks.push(tok(T_TEXT, buf.copy()))
+                        buf.clear()
+                    }
+                    var t = tok(T_LINK, String())
+                    t.kids = inline(label, refs)
+                    t.link = clean_link(url)
+                    toks.push(t)
+                    i = end
+                    continue
+                }
+            }
+        }
+        if b == b'<' and i + 1 < s.len() {
+            if s[i..].starts_with("<!--") {
+                let end = s[i + 4..].find("-->") ?? s.len()
+                i = if end == s.len() { s.len() } else { i + 4 + end + 3 }
+                continue
+            }
+            if starts_ci(s, i + 1, "https://") or starts_ci(s, i + 1, "http://") {
+                if let end = s[i + 1..].find(">") {
+                    let url = s[i + 1..i + 1 + end]
+                    if not url.contains(" ") {
+                        if not buf.is_empty() {
+                            toks.push(tok(T_TEXT, buf.copy()))
+                            buf.clear()
+                        }
+                        var t = tok(T_LINK, String())
+                        t.kids = [Inline.Text(Run { text: url.copy() })]
+                        t.link = clean_link(url)
+                        toks.push(t)
+                        i += end + 2
+                        continue
+                    }
+                }
+            }
+            let next = s.byte_at(i + 1)
+            let closing = next == b'/'
+            let first: u8 = if closing and i + 2 < s.len() { s.byte_at(i + 2) } else { next }
+            if (first >= b'a' and first <= b'z') or (first >= b'A' and first <= b'Z') {
+                if let end = s[i..].find(">") {
+                    let html = s[i..i + end + 1]
+                    if not buf.is_empty() {
+                        toks.push(tok(T_TEXT, buf.copy()))
+                        buf.clear()
+                    }
+                    if closing {
+                        let name = html[2..html.len() - 1].trim().to_lower_root()
+                        let ch = tag_delim(name)
+                        if ch != 0 {
+                            toks.push(delim(ch, 1, false, true))
+                        }
+                    } else {
+                        for tag in start_tags(html.copy()) {
+                            if tag.name == "img" {
+                                var t = tok(T_PIC, tag.get("alt") ?? String())
+                                t.link = (tag.get("src") ?? String()).trim().copy()
+                                t.width = parse_width(tag.get("width"))
+                                toks.push(t)
+                            } else if tag.name == "br" {
+                                toks.push(tok(T_BREAK, String()))
+                            } else {
+                                let ch = tag_delim(tag.name)
+                                if ch != 0 {
+                                    var t = delim(ch, 1, true, false)
+                                    if ch == b'A' {
+                                        t.link = clean_link(tag.get("href") ?? String())
+                                    }
+                                    toks.push(t)
+                                }
+                            }
+                        }
+                    }
+                    i += end + 1
+                    continue
+                }
+            }
+        }
+        if b == b'&' {
+            var end = i + 1
+            while end < s.len() and end < i + 32 and (is_alnum(s.byte_at(end)) or s.byte_at(end) == b'#') and s.byte_at(end) < 0x80 {
+                end += 1
+            }
+            if end > i + 1 and end < s.len() and s.byte_at(end) == b';' {
+                let entity = s[i..end + 1]
+                let text = unescape(entity)
+                if text != entity {
+                    buf.push_str(text)
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        if (b == b'h' or b == b'H') and (i == 0 or not is_alnum(s.byte_at(i - 1))) {
+            if starts_ci(s, i, "https://") or starts_ci(s, i, "http://") {
+                var end = i
+                while end < s.len() {
+                    let c = s.byte_at(end)
+                    if is_space(c) or c == b'<' or c == b'>' or c == b'"' or c == b'`' {
+                        break
+                    }
+                    end += 1
+                }
+                // Punctuation that ends a sentence isn't part of the address,
+                // nor is a `)` it doesn't open.
+                while end > i {
+                    let c = s.byte_at(end - 1)
+                    if c == b'.' or c == b',' or c == b':' or c == b';' or c == b'!' or c == b'?' or c == b'\'' or c == b'*' or c == b'_' or c == b'~' {
+                        end -= 1
+                    } else if c == b')' and s[i..end].split("(").len() <= s[i..end].split(")").len() - 1 {
+                        end -= 1
+                    } else {
+                        break
+                    }
+                }
+                let url = s[i..end]
+                if url.len() > 8 {
+                    if not buf.is_empty() {
+                        toks.push(tok(T_TEXT, buf.copy()))
+                        buf.clear()
+                    }
+                    var t = tok(T_LINK, String())
+                    t.kids = [Inline.Text(Run { text: url.copy() })]
+                    t.link = clean_link(url)
+                    toks.push(t)
+                    i = end
+                    continue
+                }
+            }
+        }
+        if b == b'\n' {
+            // Two spaces before a line's end break it, as does a line with
+            // nothing on it inside a list item.
+            let hard = buf.ends_with("  ") or (i + 1 < s.len() and s.byte_at(i + 1) == b'\n')
+            while buf.ends_with(" ") {
+                buf.truncate(buf.len() - 1)
+            }
+            i += 1
+            while i < s.len() and (s.byte_at(i) == b' ' or s.byte_at(i) == b'\n') {
+                i += 1
+            }
+            if hard {
+                if not buf.is_empty() {
+                    toks.push(tok(T_TEXT, buf.copy()))
+                    buf.clear()
+                }
+                toks.push(tok(T_BREAK, String()))
+            } else {
+                buf.push(' ')
+            }
+            continue
+        }
+        let n = rune_len(b).min(s.len() - i)
+        buf.push_str(s[i..i + n])
+        i += n
+    }
+    if not buf.is_empty() {
+        toks.push(tok(T_TEXT, buf.copy()))
+    }
+    return emphasis(mut toks)
+}
+
+/// Whether `s` has `prefix`, which is lowercase ASCII, at `at`, in any case.
+fn starts_ci(s: String, at: usize, prefix: str) -> bool {
+    if at + prefix.len() > s.len() {
+        return false
+    }
+    for k in 0..prefix.len() {
+        var c = s.byte_at(at + k)
+        if c >= b'A' and c <= b'Z' {
+            c += 32
+        }
+        if c != prefix.byte_at(k) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The delimiter an HTML tag that styles text stands for, or 0.
+fn tag_delim(name: String) -> u8 {
+    return match name {
+        "b" | "strong" => b'B',
+        "i" | "em" => b'I',
+        "code" | "kbd" | "tt" | "samp" => b'C',
+        "s" | "del" | "strike" => b'S',
+        "a" => b'A',
+        _ => 0,
+    }
+}
+
+fn delim_style(ch: u8, used: usize) -> u8 {
+    return match ch {
+        b'B' => BOLD,
+        b'I' => ITALIC,
+        b'C' => CODE,
+        b'S' | b'~' => STRIKE,
+        b'A' => 0,
+        _ => if used >= 2 { BOLD } else { ITALIC },
+    }
+}
+
+/// Matches emphasis delimiters, as CommonMark does without its rule of
+/// three, and gives the styled runs.
+fn emphasis(toks: mut List<Tok>) -> List<Inline> {
+    var spans: List<Span> = []
+    for c in 0..toks.len() {
+        if toks[c].kind != T_DELIM or not toks[c].close {
+            continue
+        }
+        while toks[c].count > 0 {
+            var found: usize? = none
+            var o = c
+            while o > 0 {
+                o -= 1
+                if toks[o].kind == T_DELIM and toks[o].ch == toks[c].ch and toks[o].open and toks[o].count > 0 {
+                    if toks[o].ch != b'~' or toks[o].count == toks[c].count {
+                        found = some(o)
+                        break
+                    }
+                }
+            }
+            let opener = found else break
+            let ch = toks[c].ch
+            var used: usize = 1
+            if ch == b'~' {
+                used = toks[c].count
+            } else if (ch == b'*' or ch == b'_') and toks[c].count >= 2 and toks[opener].count >= 2 {
+                used = 2
+            }
+            spans.push(Span { start: opener, end: c, style: delim_style(ch, used), link: toks[opener].link.copy() })
+            toks[opener].count -= used
+            toks[c].count -= used
+            // Delimiters between them can't match any more.
+            for k in opener + 1..c {
+                if toks[k].kind == T_DELIM {
+                    toks[k].open = false
+                    toks[k].close = false
+                }
+            }
+        }
+    }
+    var styles: List<u8> = [0u8; toks.len()]
+    var links: List<String> = []
+    for _ in 0..toks.len() {
+        links.push(String())
+    }
+    for sp in spans {
+        for k in sp.start + 1..sp.end {
+            styles[k] |= sp.style
+            if links[k].is_empty() and not sp.link.is_empty() {
+                links[k] = sp.link.copy()
+            }
+        }
+    }
+    var out: List<Inline> = []
+    for (k, t) in toks.enumerate() {
+        let st = styles[k]
+        if t.kind == T_TEXT {
+            push_run(mut out, styled(t.text.copy(), st, links[k].copy()))
+        } else if t.kind == T_CODE {
+            push_run(mut out, styled(t.text.copy(), st | CODE, links[k].copy()))
+        } else if t.kind == T_DELIM {
+            if t.count > 0 and (t.ch == b'*' or t.ch == b'_' or t.ch == b'~') {
+                var lit = String()
+                for _ in 0..t.count {
+                    lit.push_str(s_of(t.ch))
+                }
+                push_run(mut out, styled(lit, st, links[k].copy()))
+            }
+        } else if t.kind == T_LINK {
+            let link = if t.link.is_empty() { links[k].copy() } else { t.link.copy() }
+            for kid in t.kids {
+                match kid {
+                    Text(r) => {
+                        var run = r.copy()
+                        run.bold = run.bold or st & BOLD != 0
+                        run.italic = run.italic or st & ITALIC != 0
+                        run.code = run.code or st & CODE != 0
+                        run.strike = run.strike or st & STRIKE != 0
+                        if run.link.is_empty() {
+                            run.link = link.copy()
+                        }
+                        push_run(mut out, run)
+                    },
+                    Pic { alt, src, link: kid_link, width } => {
+                        out.push(Inline.Pic { alt: alt.copy(), src: src.copy(), link: if kid_link.is_empty() { link.copy() } else { kid_link.copy() }, width: width })
+                    },
+                    Break => out.push(Inline.Break),
+                }
+            }
+        } else if t.kind == T_PIC {
+            out.push(Inline.Pic { alt: t.text.copy(), src: t.link.copy(), link: links[k].copy(), width: t.width })
+        } else {
+            out.push(Inline.Break)
+        }
+    }
+    return out
+}
+
+fn s_of(ch: u8) -> str {
+    return match ch {
+        b'*' => "*",
+        b'_' => "_",
+        _ => "~",
+    }
+}
+
+fn styled(text: own String, st: u8, link: own String) -> Run {
+    return Run { text: text, bold: st & BOLD != 0, italic: st & ITALIC != 0, code: st & CODE != 0, strike: st & STRIKE != 0, link: link }
+}
+
+fn same_style(a: Run, b: Run) -> bool {
+    return a.bold == b.bold and a.italic == b.italic and a.code == b.code and a.strike == b.strike and a.link == b.link
+}
+
+/// Adds `r`, joined to the run before it when they look the same.
+fn push_run(out: mut List<Inline>, r: own Run) {
+    if r.text.is_empty() {
+        return
+    }
+    if not out.is_empty() {
+        let at = out.len() - 1
+        if let Text(last) = mut out[at] {
+            if same_style(last, r) {
+                last.text.push_str(r.text)
+                return
+            }
+        }
+    }
+    out.push(Inline.Text(r))
+}
+
+// Blocks.
+
+/// One piece of text between the images in it: runs, or an image.
+struct Seg {
+    runs: List<Run>
+    pic: Block?
+}
+
+/// Splits what a paragraph holds at its images.
+fn segments(parts: List<Inline>) -> List<Seg> {
+    var out: List<Seg> = []
+    var runs: List<Run> = []
+    for p in parts {
+        match p {
+            Text(r) => runs.push(r.copy()),
+            Break => runs.push(Run { text: "\n" }),
+            Pic { alt, src, link, width } => {
+                if not blank_runs(runs) {
+                    out.push(Seg { runs: trimmed(runs), pic: none })
+                }
+                runs = []
+                out.push(Seg { runs: [], pic: some(Block.Image { alt: alt.copy(), src: src.copy(), link: link.copy(), width: width }) })
+            },
+        }
+    }
+    if not blank_runs(runs) {
+        out.push(Seg { runs: trimmed(runs), pic: none })
+    }
+    return out
+}
+
+fn blank_runs(runs: List<Run>) -> bool {
+    return runs.all(|r| r.text.trim().is_empty())
+}
+
+/// `runs` without white space or line breaks at either end.
+fn trimmed(runs: List<Run>) -> List<Run> {
+    var out: List<Run> = []
+    var started = false
+    for r in runs {
+        if not started {
+            let t = r.text.trim_start()
+            if t.is_empty() {
+                continue
+            }
+            started = true
+            var first = r.copy()
+            first.text = t.copy()
+            out.push(first)
+        } else {
+            out.push(r.copy())
+        }
+    }
+    while not out.is_empty() {
+        let at = out.len() - 1
+        let t = out[at].text.trim_end().copy()
+        if t.is_empty() {
+            _ = out.pop()
+        } else {
+            out[at].text = t
+            break
+        }
+    }
+    return out
+}
+
+/// A list item's marker at the start of `t`: whether it's numbered, its
+/// number, and how far the item's text starts after it.
+fn marker(t: String) -> (bool, u32, usize)? {
+    if t.is_empty() {
+        return none
+    }
+    let b = t.byte_at(0)
+    var width: usize = 0
+    var ordered = false
+    var number: u32 = 0
+    if b == b'-' or b == b'*' or b == b'+' {
+        width = 1
+    } else {
+        var n: usize = 0
+        while n < t.len() and n < 9 and t.byte_at(n) >= b'0' and t.byte_at(n) <= b'9' {
+            n += 1
+        }
+        if n == 0 or n >= t.len() or (t.byte_at(n) != b'.' and t.byte_at(n) != b')') {
+            return none
+        }
+        number = u32.parse(t[..n]) ?? 0
+        ordered = true
+        width = n + 1
+    }
+    if width == t.len() {
+        return some((ordered, number, width))
+    }
+    if t.byte_at(width) != b' ' {
+        return none
+    }
+    var gap: usize = 0
+    while width + gap < t.len() and t.byte_at(width + gap) == b' ' {
+        gap += 1
+    }
+    if gap > 4 or width + gap == t.len() {
+        gap = 1
+    }
+    return some((ordered, number, width + gap))
+}
+
+/// Whether `t` is a thematic break: three or more `-`, `*` or `_`.
+fn is_rule(t: String) -> bool {
+    if t.is_empty() {
+        return false
+    }
+    let c = t.byte_at(0)
+    if c != b'-' and c != b'*' and c != b'_' {
+        return false
+    }
+    var n: usize = 0
+    for i in 0..t.len() {
+        let b = t.byte_at(i)
+        if b == c {
+            n += 1
+        } else if b != b' ' and b != b'\t' {
+            return false
+        }
+    }
+    return n >= 3
+}
+
+/// Whether `t` is made of `c` only, with white space after.
+fn all_of(t: String, c: u8) -> bool {
+    let s = t.trim_end()
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if s.byte_at(i) != c {
+            return false
+        }
+    }
+    return true
+}
+
+/// A table row's cells.
+fn row_cells(line: String) -> List<String> {
+    var s = line.trim()
+    if s.starts_with("|") {
+        s = s[1..]
+    }
+    if s.ends_with("|") and not s.ends_with("\\|") {
+        s = s[..s.len() - 1]
+    }
+    var cells: List<String> = []
+    var cell = String()
+    var i: usize = 0
+    var code = false
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b == b'\\' and i + 1 < s.len() and s.byte_at(i + 1) == b'|' {
+            cell.push('|')
+            i += 2
+            continue
+        }
+        if b == b'`' {
+            code = not code
+        }
+        if b == b'|' and not code {
+            cells.push(cell.trim().copy())
+            cell.clear()
+        } else {
+            let n = rune_len(b).min(s.len() - i)
+            cell.push_str(s[i..i + n])
+            i += n
+            continue
+        }
+        i += 1
+    }
+    cells.push(cell.trim().copy())
+    return cells
+}
+
+/// Whether `line` is a table's delimiter row, such as `| --- | :-: |`.
+fn delimiter_row(line: String) -> bool {
+    if not line.contains("-") {
+        return false
+    }
+    for cell in row_cells(line) {
+        let c = cell.trim_prefix(":").trim_suffix(":")
+        if not all_of(c, b'-') {
+            return false
+        }
+    }
+    return true
+}
+
+fn leading(line: String) -> usize {
+    var n: usize = 0
+    while n < line.len() and line.byte_at(n) == b' ' {
+        n += 1
+    }
+    return n
+}
+
+/// What reading a README keeps between its lines.
+struct Reader {
+    refs: Map<String, String>
+    out: List<Piece>
+    para: List<String>
+    para_quote: u32
+    item: List<String>
+    item_on: bool
+    item_ordered: bool
+    item_number: u32
+    item_depth: u32
+    /// Where the open item's text starts, in spaces.
+    item_indent: usize
+    /// A blank line since the open item's last line.
+    item_gap: bool
+    /// The marker indents of the open lists, outermost first.
+    indents: List<usize>
+    /// 0, or 1 in a fenced code block, or 2 in an indented one.
+    code_on: u8
+    code: List<String>
+    fence: String
+    fence_indent: usize
+    lang: String
+    table: List<List<Run>>
+    columns: usize
+    table_on: bool
+    quote: u32
+    comment: bool
+}
+
+impl Reader {
+    fn emit(mut self, block: own Block) {
+        self.out.push(Piece { quote: self.quote, block: block })
+    }
+
+    fn cells(self, line: String) -> List<List<Run>> {
+        var row: List<List<Run>> = []
+        for cell in row_cells(line) {
+            var runs: List<Run> = []
+            for p in inline(cell, self.refs) {
+                match p {
+                    Text(r) => runs.push(r.copy()),
+                    Pic { alt, .. } => runs.push(Run { text: alt.copy() }),
+                    Break => runs.push(Run { text: " " }),
+                }
+            }
+            row.push(runs)
+        }
+        return row
+    }
+
+    fn flush_para(mut self) {
+        if self.para.is_empty() {
+            return
+        }
+        let text = self.para.join("\n")
+        self.para.clear()
+        for seg in segments(inline(text, self.refs)) {
+            if let pic = seg.pic {
+                self.emit(pic.copy())
+            } else {
+                self.emit(Block.Para(seg.runs.copy()))
+            }
+        }
+    }
+
+    fn flush_item(mut self) {
+        if not self.item_on {
+            return
+        }
+        self.item_on = false
+        let text = self.item.join("\n")
+        self.item.clear()
+        let ordered = self.item_ordered
+        let number = self.item_number
+        let depth = self.item_depth
+        var first = true
+        for seg in segments(inline(text, self.refs)) {
+            if let pic = seg.pic {
+                if first {
+                    self.emit(Block.Item { ordered: ordered, number: number, depth: depth, runs: [] })
+                }
+                self.emit(pic.copy())
+            } else if first {
+                self.emit(Block.Item { ordered: ordered, number: number, depth: depth, runs: seg.runs.copy() })
+            } else {
+                self.emit(Block.Para(seg.runs.copy()))
+            }
+            first = false
+        }
+        if first {
+            self.emit(Block.Item { ordered: ordered, number: number, depth: depth, runs: [] })
+        }
+    }
+
+    fn end_list(mut self) {
+        self.flush_item()
+        self.indents.clear()
+        self.item_indent = 0
+        self.item_gap = false
+    }
+
+    fn flush_code(mut self) {
+        if self.code_on == 0 {
+            return
+        }
+        while not self.code.is_empty() and self.code[self.code.len() - 1].trim().is_empty() {
+            _ = self.code.pop()
+        }
+        let text = self.code.join("\n")
+        self.code.clear()
+        self.code_on = 0
+        let lang = self.lang.copy()
+        self.emit(Block.Code { lang: lang, text: text })
+    }
+
+    fn flush_table(mut self) {
+        if not self.table_on {
+            return
+        }
+        self.table_on = false
+        var cells: List<List<Run>> = []
+        for c in self.table {
+            cells.push(c.copy())
+        }
+        self.table.clear()
+        let columns = self.columns
+        self.emit(Block.Table { columns: columns, cells: cells })
+    }
+
+    fn flush_all(mut self) {
+        self.flush_para()
+        self.flush_table()
+        self.flush_code()
+        self.end_list()
+    }
+
+    fn line(mut self, raw: String) {
+        // Inside a fenced code block, only its fence ends it.
+        if self.code_on == 1 {
+            var body = raw.copy()
+            for _ in 0..self.quote {
+                let t = body.trim_start()
+                if t.starts_with(">") {
+                    body = t[1..].trim_prefix(" ").copy()
+                }
+            }
+            let t = body.trim()
+            if t.starts_with(self.fence) and all_of(t, self.fence.byte_at(0)) and leading(body) < 4 {
+                self.flush_code()
+                return
+            }
+            let cut = leading(body).min(self.fence_indent)
+            self.code.push(body[cut..].copy())
+            return
+        }
+        // Quotes.
+        var q: u32 = 0
+        var rest = raw.copy()
+        loop {
+            let t = rest.trim_start()
+            if rest.len() - t.len() <= 3 and t.starts_with(">") {
+                q += 1
+                rest = t[1..].trim_prefix(" ").copy()
+            } else {
+                break
+            }
+        }
+        let blank = rest.trim().is_empty()
+        if self.comment {
+            if rest.contains("-->") {
+                self.comment = false
+            }
+            return
+        }
+        // A line that carries on a quoted paragraph needs no `>`.
+        if q < self.quote and not blank and not self.para.is_empty() and q == 0 {
+            q = self.quote
+        }
+        if q != self.quote {
+            self.flush_all()
+            self.quote = q
+        }
+        if blank {
+            if self.code_on == 2 {
+                self.code.push(String())
+                return
+            }
+            self.flush_para()
+            self.flush_table()
+            if self.item_on or not self.indents.is_empty() {
+                self.item_gap = true
+            }
+            return
+        }
+        let indent = leading(rest)
+        let t = rest[indent..].copy()
+        if self.code_on == 2 {
+            if indent >= 4 {
+                self.code.push(rest[4..].copy())
+                return
+            }
+            self.flush_code()
+        }
+        let in_item = not self.indents.is_empty() and indent >= self.item_indent and self.item_indent > 0
+        if t.starts_with("<!--") {
+            if not t.contains("-->") {
+                self.flush_para()
+                self.comment = true
+                return
+            }
+            if t.trim_end().ends_with("-->") and (t.find("-->") ?? 0) + 3 == t.trim_end().len() {
+                return
+            }
+        }
+        // Fenced code.
+        if (indent < 4 or in_item) and (t.starts_with("```") or t.starts_with("~~~")) {
+            let c = t.byte_at(0)
+            var n: usize = 0
+            while n < t.len() and t.byte_at(n) == c {
+                n += 1
+            }
+            let info = t[n..].trim()
+            if c != b'`' or not info.contains("`") {
+                self.flush_para()
+                self.flush_table()
+                if in_item {
+                    self.flush_item()
+                } else {
+                    self.end_list()
+                }
+                self.code_on = 1
+                self.fence = t[..n].copy()
+                self.fence_indent = indent
+                let words = info.split_whitespace()
+                self.lang = if words.is_empty() { String() } else { words[0].copy() }
+                return
+            }
+        }
+        if indent < 4 {
+            // Headings.
+            if t.starts_with("#") {
+                var n: usize = 0
+                while n < t.len() and t.byte_at(n) == b'#' {
+                    n += 1
+                }
+                if n <= 6 and (n == t.len() or t.byte_at(n) == b' ' or t.byte_at(n) == b'\t') {
+                    let text = heading_text(t[n..].trim())
+                    self.flush_all()
+                    self.heading(u32.wrap(n), text)
+                    return
+                }
+            }
+            if not self.para.is_empty() and not self.item_on {
+                if all_of(t, b'=') {
+                    let text = self.para.join("\n")
+                    self.para.clear()
+                    self.flush_all()
+                    self.heading(1, text)
+                    return
+                }
+                if all_of(t, b'-') {
+                    let text = self.para.join("\n")
+                    self.para.clear()
+                    self.flush_all()
+                    self.heading(2, text)
+                    return
+                }
+            }
+            if is_rule(t) {
+                self.flush_all()
+                self.emit(Block.Rule)
+                return
+            }
+            // HTML headings, as READMEs often center their title.
+            let lower = t.to_lower_root()
+            if lower.len() > 4 and lower.starts_with("<h") and lower.byte_at(2) >= b'1' and lower.byte_at(2) <= b'6' and (lower.byte_at(3) == b'>' or lower.byte_at(3) == b' ') {
+                if let close = lower.find("</h") {
+                    let open_end = lower.find(">") ?? 0
+                    if open_end < close {
+                        self.flush_all()
+                        self.heading(u32(lower.byte_at(2) - b'0'), t[open_end + 1..close].copy())
+                        return
+                    }
+                }
+            }
+        }
+        // List items.
+        if let (ordered, number, width) = marker(t) {
+            let lists = not self.indents.is_empty()
+            let interrupts = not self.para.is_empty() and ordered and number != 1
+            if (indent < 4 or lists) and not interrupts and not is_rule(t) {
+                self.flush_para()
+                self.flush_table()
+                self.flush_code()
+                if not lists {
+                    self.indents.push(indent)
+                } else if indent >= self.item_indent {
+                    self.flush_item()
+                    self.indents.push(indent)
+                } else {
+                    self.flush_item()
+                    while self.indents.len() > 1 and indent < self.indents[self.indents.len() - 1] {
+                        _ = self.indents.pop()
+                    }
+                }
+                self.item_on = true
+                self.item_gap = false
+                self.item_ordered = ordered
+                self.item_number = number
+                self.item_depth = u32.wrap(self.indents.len() - 1)
+                self.item_indent = indent + width
+                self.item.push(t[width.min(t.len())..].copy())
+                return
+            }
+        }
+        // Tables.
+        if self.table_on {
+            if t.contains("|") {
+                let row = self.cells(t)
+                for c in 0..self.columns {
+                    self.table.push(if c < row.len() { row[c].copy() } else { [] })
+                }
+                return
+            }
+            self.flush_table()
+        }
+        if self.para.len() == 1 and not self.item_on and self.para[0].contains("|") and t.contains("|") and delimiter_row(t) {
+            let head = self.cells(self.para[0])
+            self.para.clear()
+            self.flush_all()
+            self.table_on = true
+            self.columns = head.len()
+            for c in head {
+                self.table.push(c.copy())
+            }
+            return
+        }
+        // The open item's text.
+        if self.item_on {
+            if not self.item_gap {
+                self.item.push(t)
+                return
+            }
+            if indent >= self.item_indent {
+                self.item.push(String())
+                self.item.push(t)
+                self.item_gap = false
+                return
+            }
+        }
+        // Indented code.
+        if indent >= 4 and self.para.is_empty() and not in_item {
+            self.flush_all()
+            self.code_on = 2
+            self.lang = String()
+            self.code.push(rest[4..].copy())
+            return
+        }
+        if not self.indents.is_empty() and not in_item and self.para.is_empty() {
+            self.end_list()
+        } else if self.item_on and self.item_gap {
+            self.flush_item()
+        }
+        self.para.push(t)
+    }
+
+    fn heading(mut self, level: u32, text: String) {
+        var first = true
+        for seg in segments(inline(text, self.refs)) {
+            if let pic = seg.pic {
+                self.emit(pic.copy())
+            } else if first {
+                self.emit(Block.Heading { level: level, runs: seg.runs.copy() })
+            } else {
+                self.emit(Block.Para(seg.runs.copy()))
+            }
+            first = false
+        }
+    }
+}
+
+/// `text` without a heading's closing run of `#`s.
+fn heading_text(text: String) -> String {
+    let t = text.trim_end()
+    var end = t.len()
+    while end > 0 and t.byte_at(end - 1) == b'#' {
+        end -= 1
+    }
+    if end == t.len() {
+        return t.copy()
+    }
+    if end == 0 {
+        return String()
+    }
+    if t.byte_at(end - 1) == b' ' or t.byte_at(end - 1) == b'\t' {
+        return t[..end].trim_end().copy()
+    }
+    return t.copy()
+}
+
+/// A reference definition, `[label]: url`, as (label, url).
+fn definition(line: String) -> (String, String)? {
+    let t = line.trim()
+    if leading(line) > 3 or not t.starts_with("[") or t.starts_with("[^") {
+        return none
+    }
+    let close = t.find("]:") ?? 0
+    if close < 2 {
+        return none
+    }
+    let label = t[1..close]
+    if label.contains("[") or label.contains("]") {
+        return none
+    }
+    let rest = t[close + 2..].trim()
+    if rest.is_empty() {
+        return none
+    }
+    var url = rest.split_whitespace()[0].copy()
+    if url.starts_with("<") and url.ends_with(">") {
+        let inner = url[1..url.len() - 1].copy()
+        url = inner
+    }
+    return some((label_key(label), url))
+}
+
+/// `text` without the characters a manifest's text may not have: control
+/// characters other than line ends and tabs, and characters that are
+/// invisible or turn text around, so a README reads as what it says.
+fn shown_text(text: String) -> String {
+    var out = String()
+    for r in text.runes() {
+        if r == '\n' or r == '\t' or shown_rune(r) {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+/// Reads a README's Markdown into blocks.
+pub fn parse(text: String) -> List<Piece> {
+    let lines = shown_text(text).replace("\t", "    ").lines()
+    var refs = Map<String, String>()
+    var keep: List<bool> = []
+    var fenced = false
+    for line in lines {
+        let t = line.trim_start()
+        if t.starts_with("```") or t.starts_with("~~~") {
+            fenced = not fenced
+        }
+        if not fenced {
+            if let (label, url) = definition(line) {
+                if not refs.contains(label) {
+                    refs.insert(label, url)
+                }
+                keep.push(false)
+                continue
+            }
+        }
+        keep.push(true)
+    }
+    var r = Reader {
+        refs: refs, out: [], para: [], para_quote: 0, item: [], item_on: false, item_ordered: false, item_number: 0,
+        item_depth: 0, item_indent: 0, item_gap: false, indents: [], code_on: 0, code: [], fence: String(), fence_indent: 0,
+        lang: String(), table: [], columns: 0, table_on: false, quote: 0, comment: false,
+    }
+    for (i, line) in lines.enumerate() {
+        if keep[i] {
+            r.line(line)
+        }
+    }
+    r.flush_all()
+    return r.out
+}
+
+/// The files next to the README that its images show, each once, in the
+/// order it shows them; or what's wrong with one of them.
+pub fn local_images(pieces: List<Piece>) -> List<String> ! String {
+    var out: List<String> = []
+    for p in pieces {
+        if let Image { src, .. } = p.block {
+            match image_source(src) {
+                Local(path) => {
+                    if not out.contains(path) {
+                        out.push(path.copy())
+                    }
+                },
+                Remote => {},
+                Bad(why) => fail why,
+            }
+        }
+    }
+    return out
+}
+
+/// The web addresses of the images the README shows, which Cinder doesn't load.
+pub fn remote_images(pieces: List<Piece>) -> List<String> {
+    var out: List<String> = []
+    for p in pieces {
+        if let Image { src, .. } = p.block {
+            if image_source(src.copy()) == Source.Remote and not out.contains(src) {
+                out.push(src.copy())
+            }
+        }
+    }
+    return out
+}
+
+/// The README's text, after checking its size and that it's UTF-8.
+pub fn readme_text(bytes: List<u8>) -> String ! String {
+    if bytes.len() > README_LIMIT {
+        fail "{README_NAME} is over {README_LIMIT / 1024} KiB"
+    }
+    let text = String.from_utf8(bytes.copy()) else fail "{README_NAME} isn't UTF-8"
+    return text
+}
+
+// Reading one from a folder.
+
+/// An image a README shows from beside it: its path next to the README, the
+/// file that is, and its size in pixels.
+pub struct Pic {
+    pub path: String
+    pub file: String
+    pub width: u32
+    pub height: u32
+}
+
+/// A README read to be drawn: its blocks, the images of its own it can
+/// show, and what was wrong with the ones it can't.
+pub struct Shown {
+    pub pieces: List<Piece>
+    pub pics: List<Pic>
+    pub problems: List<String>
+}
+
+/// The README in folder `dir`, or none when it has none. Each image it shows
+/// from beside it is checked as the store checks it; one that fails or goes
+/// over the README's limits is left out, and its alt text shows instead.
+pub fn load_readme(dir: String) -> Shown? ! String {
+    let path = "{dir}/{README_NAME}"
+    let bytes = match fs.read_part(path.copy(), 0, README_LIMIT + 1) {
+        ok(b) => b,
+        err(fs.FsError.NotFound) => return none,
+        err(e) => fail "cannot read {path}: {e}",
+    }
+    let pieces = parse(try readme_text(bytes))
+    var out = Shown { pieces: [], pics: [], problems: [] }
+    var size: usize = 0
+    var dots: u64 = 0
+    var tried: List<String> = []
+    for p in pieces {
+        let Image { src, .. } = p.block else continue
+        let rel = match image_source(src.copy()) {
+            Local(rel) => rel,
+            Remote => continue,
+            Bad(why) => {
+                out.problems.push(why)
+                continue
+            },
+        }
+        if tried.contains(rel) {
+            continue
+        }
+        tried.push(rel.copy())
+        if out.pics.len() == MAX_IMAGES {
+            out.problems.push("{README_NAME} shows more than {MAX_IMAGES} images")
+            break
+        }
+        let file = "{dir}/{rel}"
+        let data = match fs.read_part(file.copy(), 0, IMAGE_LIMIT + 1) {
+            ok(b) => b,
+            err(e) => {
+                out.problems.push("cannot read {rel}: {e}")
+                continue
+            },
+        }
+        let pic = match check_picture(rel.copy(), data.copy()) {
+            ok(x) => x,
+            err(e) => {
+                out.problems.push(e)
+                continue
+            },
+        }
+        if size + data.len() > MEDIA_LIMIT or dots + pixels(pic) > MEDIA_PIXELS {
+            out.problems.push("{rel} goes over what a README's images may hold together")
+            continue
+        }
+        size += data.len()
+        dots += pixels(pic)
+        out.pics.push(Pic { path: rel.copy(), file: file, width: pic.width, height: pic.height })
+    }
+    out.pieces = pieces
+    return some(out)
+}
+
+/// The image `src` shows in `s`, when it's one of the README's own that
+/// can be shown.
+pub fn pic_for(s: Shown, src: String) -> Pic? {
+    let Local(rel) = image_source(src) else return none
+    return s.pics.find(|p| p.path == rel)
+}
+
+fn read_or_none(b: List<u8>) -> Picture {
+    return match picture(b) {
+        ok(p) => p,
+        err(_) => Picture { kind: Kind.Png, width: 0, height: 0, frames: 0 },
+    }
+}
+
+fn text_or_bad(b: List<u8>) -> String {
+    return match readme_text(b) {
+        ok(t) => t,
+        err(_) => String("bad"),
+    }
+}
+
+fn unreadable(b: List<u8>) -> bool {
+    return match picture(b) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+fn refused(name: String, b: List<u8>) -> bool {
+    return match check_picture(name, b) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+fn bad(s: Source) -> bool {
+    return match s {
+        Bad(_) => true,
+        _ => false,
+    }
+}
+
+@test
+fn images() {
+    var gif: List<u8> = "GIF89a".to_bytes()
+    gif.extend([0x40u8, 0x01, 0xf0, 0x00, 0x80, 0, 0])
+    gif.extend([0u8; 6])
+    for _ in 0..3 {
+        // A graphic control extension, then a frame of one sub-block.
+        gif.extend([0x21u8, 0xf9, 4, 0, 10, 0, 0, 0])
+        gif.extend([0x2cu8, 0, 0, 0, 0, 0x40, 0x01, 0xf0, 0x00, 0, 2, 2, 0x4c, 0x01, 0])
+    }
+    gif.push(0x3b)
+    let g = read_or_none(gif)
+    assert(g.kind == Kind.Gif and g.width == 320 and g.height == 240 and g.frames == 3)
+
+    var p: List<u8> = [0x89u8, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13]
+    p.extend("IHDR".to_bytes())
+    p.extend([0u8, 0, 2, 0, 0, 0, 1, 0x2c, 8, 6, 0, 0, 0])
+    let pic = read_or_none(p)
+    assert(pic.kind == Kind.Png and pic.width == 512 and pic.height == 300 and pic.frames == 1)
+
+    var j: List<u8> = [0xffu8, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0, 100, 0, 200, 3]
+    j.extend([0u8; 8])
+    let jp = read_or_none(j)
+    assert(jp.kind == Kind.Jpeg and jp.width == 200 and jp.height == 100)
+
+    // An animated WebP: VP8X, ANIM, then two frames.
+    var w: List<u8> = "RIFF".to_bytes()
+    w.extend([0u8, 0, 0, 0])
+    w.extend("WEBPVP8X".to_bytes())
+    w.extend([10u8, 0, 0, 0, 0x12, 0, 0, 0, 0x3f, 0x01, 0, 0xef, 0, 0])
+    w.extend("ANIM".to_bytes())
+    w.extend([6u8, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    for _ in 0..2 {
+        w.extend("ANMF".to_bytes())
+        w.extend([2u8, 0, 0, 0, 0, 0])
+    }
+    let wp = read_or_none(w)
+    assert(wp.kind == Kind.Webp and wp.width == 320 and wp.height == 240 and wp.frames == 2)
+
+    // Nine frames of 2048 by 2048 pixels are more than an image may hold.
+    var long: List<u8> = "GIF89a".to_bytes()
+    long.extend([0x00u8, 0x08, 0x00, 0x08, 0, 0, 0])
+    for _ in 0..9 {
+        long.extend([0x2cu8, 0, 0, 0, 0, 0, 0x08, 0, 0x08, 0, 2, 0])
+    }
+    long.push(0x3b)
+    assert(read_or_none(long).frames == 9)
+    assert(refused("long.gif", long))
+    var wide: List<u8> = "GIF89a".to_bytes()
+    wide.extend([0x01u8, 0x10, 0x10, 0x00, 0, 0, 0])
+    wide.extend([0x2cu8, 0, 0, 0, 0, 0x01, 0x10, 0x10, 0, 0, 2, 0])
+    wide.push(0x3b)
+    assert(refused("wide.gif", wide))
+    assert(unreadable("<svg/>".to_bytes()))
+    assert(not refused("ok.gif", gif))
+}
+
+@test
+fn sources() {
+    assert(image_source("media/shot.png") == Source.Local("media/shot.png"))
+    assert(image_source("./demo.GIF") == Source.Local("demo.GIF"))
+    assert(image_source("https://example.com/a.png") == Source.Remote)
+    assert(bad(image_source("../secret.png")))
+    assert(bad(image_source("/etc/a.png")))
+    assert(bad(image_source("media/notes.txt")))
+    assert(bad(image_source("file:///a.png")))
+    assert(clean_link("https://cinder.moe/p/x") == "https://cinder.moe/p/x")
+    assert(clean_link("javascript:alert(1)") == "")
+    assert(clean_link("docs/setup.md") == "")
+}
+
+fn runs_of(p: Piece) -> List<Run> {
+    return match p.block {
+        Heading { runs, .. } => runs.copy(),
+        Para(runs) => runs.copy(),
+        Item { runs, .. } => runs.copy(),
+        _ => [],
+    }
+}
+
+@test
+fn inline_styles() {
+    let doc = parse("Some **bold**, *italic*, `code` and [a link](https://cinder.moe \"title\").\nsnake_case_name stays ~~gone~~.")
+    assert(doc.len() == 1)
+    let runs = runs_of(doc[0])
+    assert(plain(runs) == "Some bold, italic, code and a link. snake_case_name stays gone.")
+    var bold = String()
+    var italic = String()
+    var code = String()
+    var link = String()
+    var strike = String()
+    for r in runs {
+        if r.bold {
+            bold.push_str(r.text)
+        }
+        if r.italic {
+            italic.push_str(r.text)
+        }
+        if r.code {
+            code.push_str(r.text)
+        }
+        if r.strike {
+            strike.push_str(r.text)
+        }
+        if r.link == "https://cinder.moe" {
+            link.push_str(r.text)
+        }
+    }
+    assert(bold == "bold" and italic == "italic" and code == "code" and link == "a link" and strike == "gone")
+
+    let nested = runs_of(parse("***both*** and **bold *both* bold** and a * lone star and 2 * 3 * 4")[0])
+    assert(plain(nested) == "both and bold both bold and a * lone star and 2 * 3 * 4", plain(nested))
+    assert(nested[0].bold and nested[0].italic)
+    let mid = nested.find(|r| r.text == "both" and not r.bold) == none
+    assert(mid)
+
+    let escaped = runs_of(parse("\\*not italic\\* &amp; `a | b` <b>html bold</b> <https://x.org/a>")[0])
+    assert(plain(escaped) == "*not italic* & a | b html bold https://x.org/a", plain(escaped))
+    assert(escaped.any(|r| r.bold and r.text == "html bold"))
+    assert(escaped.any(|r| r.link == "https://x.org/a"))
+
+    let bare = runs_of(parse("See https://cinder.moe/p/x. Or (https://a.org/b_(c)) and line  \nbreak")[0])
+    assert(bare.any(|r| r.link == "https://cinder.moe/p/x" and r.text == "https://cinder.moe/p/x"))
+    assert(bare.any(|r| r.link == "https://a.org/b_(c)"))
+    assert(bare.any(|r| r.text == "\n"))
+
+    let rel = runs_of(parse("[setup](docs/setup.md) and [js](javascript:x)")[0])
+    assert(rel.all(|r| r.link.is_empty()))
+    assert(plain(rel) == "setup and js")
+}
+
+@test
+fn blocks() {
+    let text = #"
+# Title #
+
+Intro paragraph
+over two lines.
+
+Setext
+------
+
+## Install
+
+1. First
+2. Second
+   continued
+   - nested *one*
+   - nested two
+3. Third
+
+* a
++ b
+
+> A quote with **bold**.
+> > Deeper.
+
+```calx
+fn main() {
+    let x = 1 # not a heading
+}
+```
+
+    indented code
+
+---
+
+| Name | What |
+| ---- | :--: |
+| `a` | first |
+| b \| c | second |
+
+![Demo](media/demo.gif)
+
+Text [![badge](https://img.shields.io/x.svg)](https://ci.org) after.
+
+<p align="center"><img src="media/logo.png" alt="Logo" width="240"></p>
+
+<!-- hidden
+comment -->
+
+[ref link][r] and [r].
+
+[r]: https://ref.example/x "Title"
+"#
+    let doc = parse(text)
+    var kinds = String()
+    for p in doc {
+        let k = match p.block {
+            Heading { level, .. } => "h{level}",
+            Para(_) => String("p"),
+            Item { depth, .. } => "i{depth}",
+            Code { .. } => String("c"),
+            Rule => String("r"),
+            Image { .. } => String("img"),
+            Table { .. } => String("t"),
+        }
+        kinds.push_str(if p.quote > 0 { "q{p.quote}{k} " } else { "{k} " })
+    }
+    assert(kinds == "h1 p h2 h2 i0 i0 i1 i1 i0 i0 i0 q1p q2p c c r t img p img p img p ", kinds)
+    assert(plain(runs_of(doc[0])) == "Title")
+    assert(plain(runs_of(doc[1])) == "Intro paragraph over two lines.")
+    assert(plain(runs_of(doc[5])) == "Second continued", plain(runs_of(doc[5])))
+    if let Item { ordered, number, .. } = doc[5].block {
+        assert(ordered and number == 2)
+    }
+    assert(runs_of(doc[6]).any(|r| r.italic and r.text == "one"))
+    if let Code { lang, text: code } = doc[13].block {
+        assert(lang == "calx" and code == "fn main() \{\n    let x = 1 # not a heading\n\}", code)
+    }
+    if let Code { text: code, .. } = doc[14].block {
+        assert(code == "indented code")
+    }
+    if let Table { columns, cells } = doc[16].block {
+        assert(columns == 2 and cells.len() == 6)
+        assert(cells[2][0].code and plain(cells[2]) == "a")
+        assert(plain(cells[4]) == "b | c")
+    }
+    if let Image { alt, src, .. } = doc[17].block {
+        assert(alt == "Demo" and src == "media/demo.gif")
+    }
+    if let Image { src, link, .. } = doc[19].block {
+        assert(src == "https://img.shields.io/x.svg" and link == "https://ci.org")
+    }
+    if let Image { alt, src, width, .. } = doc[21].block {
+        assert(alt == "Logo" and src == "media/logo.png" and width == 240)
+    }
+    let refs = runs_of(doc[22])
+    assert(refs.len() == 4 and refs[0].link == "https://ref.example/x" and refs[1].link.is_empty() and refs[2].link == "https://ref.example/x", "{refs.len()} {plain(refs)} {refs[0].link}")
+    let shown = match local_images(doc) {
+        ok(list) => list,
+        err(_) => List<String>(),
+    }
+    assert(shown.len() == 2 and shown[0] == "media/demo.gif" and shown[1] == "media/logo.png")
+    let wrong = match local_images(parse("![x](../up.png)")) {
+        ok(_) => String(),
+        err(e) => e,
+    }
+    assert(wrong == "../up.png isn't a file next to README.md", wrong)
+}
+
+@test
+fn edges() {
+    assert(parse("").is_empty())
+    assert(parse("\n\n   \n").is_empty())
+    // Text that turns around or hides is drawn without those characters,
+    // and Windows line ends read as plain ones.
+    let spoof = plain(runs_of(parse("Safe \u{202E}gnp.exe\u{202C} and a\u{200B}b\r\nnext")[0]))
+    assert(spoof == "Safe gnp.exe and ab next", spoof)
+    // Joiners that emoji need stay.
+    assert(plain(runs_of(parse("\u{1F468}\u{200D}\u{1F469}")[0])) == "\u{1F468}\u{200D}\u{1F469}")
+    // Unclosed things are text.
+    assert(plain(runs_of(parse("a [b and `c and **d")[0])) == "a [b and `c and **d")
+    assert(plain(runs_of(parse("x < y > z & w")[0])) == "x < y > z & w")
+    // An unclosed fence runs to the end.
+    let doc = parse("```\ncode")
+    assert(doc.len() == 1)
+    // Long input with deep nesting stays linear enough.
+    let many = "**a** ".repeat(2000)
+    assert(runs_of(parse(many)[0]).len() > 1)
+    assert(text_or_bad([0xffu8, 0xfe]) == "bad")
+    assert(text_or_bad("# Hi".to_bytes()) == "# Hi")
+}
+
+@test
+fn binary_lines() {
+    // Two pictures of one size differ in the diff by their hash.
+    let black = png.encode(2, 2, 3, [0u8; 12])
+    let white = png.encode(2, 2, 3, [0xffu8; 12])
+    let a = binary_line(black)
+    let b = binary_line(white)
+    assert(a.starts_with("(image: png 2x2, 1 frame, ") and a.contains("sha256 ") and a != b, "{a} {b}")
+    assert(binary_line([0xffu8, 0xfe, 0x00]).starts_with("(not UTF-8, 3 bytes, sha256 "))
+}
+
+@test
+fn words_and_text_runs() {
+    let runs = text_runs("# Title\n\nSome **bold**, `a b` and\nmore.\n\n- one\n\n```\nx = 1\n```")
+    assert(has_style(runs))
+    assert(not has_style(text_runs("just text")))
+    let words = split_words(runs)
+    let shown = words.map(|w| if w.is_empty() { String("|") } else { plain(w) }).join(" ")
+    assert(shown == "Title | Some bold, a b and more. | • one | x = 1", shown)
+    // "bold," is one word of two styles, and code keeps its space.
+    let bold = words.find(|w| plain(w) == "bold,") ?? List<Run>()
+    assert(bold.len() == 2 and bold[0].bold and not bold[1].bold)
+    assert(words.any(|w| w.len() == 1 and w[0].code and w[0].text == "a b"))
+}
+
+@test
+fn loads_a_folder() ! String {
+    let dir = "/tmp/cinder-readme-{Uuid.random()}"
+    if let err(e) = fs.make_dir_all("{dir}/shots") {
+        fail "{e}"
+    }
+    let text = "# Demo\n\n![Shot](shots/a.png)\n\n![Again](./shots/a.png)\n\n![Gone](missing.png)\n\n![Fake](fake.png)\n\n![Web](https://example.com/b.png)\n"
+    for (name, bytes) in [("README.md", text.to_bytes()), ("shots/a.png", png.encode(3, 2, 3, [0u8; 18])), ("fake.png", "not a png".to_bytes())] {
+        if let err(e) = fs.write("{dir}/{name}", bytes) {
+            fail "{e}"
+        }
+    }
+    let shown = (try load_readme(dir.copy())) else fail "no README"
+    assert(shown.pieces.len() == 6)
+    assert(shown.pics.len() == 1 and shown.pics[0].file == "{dir}/shots/a.png" and shown.pics[0].width == 3 and shown.pics[0].height == 2)
+    assert(shown.problems.len() == 2)
+    assert(pic_for(shown, "./shots/a.png") != none and pic_for(shown, "fake.png") == none and pic_for(shown, "https://example.com/b.png") == none)
+    assert((try load_readme("{dir}/shots")) == none)
+    if let err(e) = fs.remove_dir_all(dir.copy()) {
+        fail "{e}"
+    }
+}

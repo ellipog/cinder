@@ -1,6 +1,6 @@
 module native.discord
 
-import native.hook.{Statics, copy_mem, peek, poke, write_bytes}
+import native.hook.{Statics, copy_mem, peek, poke, read_mem, write_bytes}
 
 // Made by the preload shim: Calx has no way to turn an address into a pointer.
 extern "C" fn cinder_ptr(addr: u64) -> *u8
@@ -159,9 +159,19 @@ impl Gpui {
         if peek(pa + self.button_click) != 0 or peek(pa + self.button_click - 16) != 0 {
             return none
         }
+        // What the Apps button passes the next setter, made by the same
+        // function from the id text. In Phoenix 2.0.101652 that setter is
+        // `.child()` and this is an empty element: an `ElementId` written
+        // here instead was drawn as a child, and Discord crashed.
+        if self.element_id == 0 {
+            return none
+        }
+        _ = call3(self.element_id, id.at(), spec.element_id.ptr, spec.element_id.len)
+        if peek(id.at()) == 0 {
+            return none
+        }
         poke(pa + self.button_click, spec.rc)
         poke(pa + self.button_click + 8, spec.vtable)
-        element_name(id.at(), spec.element_id)
         _ = call3(self.button_id, pb, pa, id.at())
         _ = call3(self.button_into_any, out.at(), pb, self.button_loc)
         let e = Element.read(out.at())
@@ -290,6 +300,107 @@ impl Menu {
             self.push(vec, pb)
         }
         return true
+    }
+
+    /// Where this build's items keep their id: the offset of the inline
+    /// 24-byte string holding `id` (its length byte, then its bytes) in the
+    /// item at `item`, which `push_action` made with that id. None when
+    /// it isn't there, so nothing reads ids at a guessed place.
+    pub fn id_offset(self, item: u64, id: Text) -> u64? {
+        if id.len == 0 or id.len > 23 {
+            return none
+        }
+        let want = read_mem(id.ptr, usize.wrap(id.len))
+        var off: u64 = 8
+        while off + 24 <= self.item_size {
+            let head = read_mem(item + off, usize.wrap(id.len) + 1)
+            if u64(head[0]) == id.len and head[1..] == want {
+                return some(off)
+            }
+            off += 8
+        }
+        return none
+    }
+
+    /// The index of the first action among the first `n` items of the
+    /// `Vec<MenuItem>` at `vec` whose id is `id`, read at `id_at`. Only
+    /// inline ids are compared, so nothing is read past an item.
+    pub fn find_action(self, vec: u64, id_at: u64, id: String, n: u64) -> u64? {
+        let want = id.to_bytes()
+        let len = u64(want.len())
+        if len == 0 or len > 23 or id_at + 24 > self.item_size {
+            return none
+        }
+        let items = peek(vec + 8)
+        for i in 0u64..n {
+            let at = items + i * self.item_size
+            if peek(at) != ACTION {
+                continue
+            }
+            let head = read_mem(at + id_at, usize.wrap(len) + 1)
+            if u64(head[0]) == len and head[1..] == want {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    /// The logger's actions were appended together, without moving any
+    /// original item. Keep Discord's working copy actions around them.
+    /// Never shorten the Vec unless we can release every omitted handler.
+    pub fn deleted_actions(self, vec: u64, id_at: u64, drop_item: u64, start: u64, danger: u64) -> bool {
+        let len = peek(vec + 16)
+        if drop_item == 0 or id_at == 0 or start >= len or len > 512 or len > peek(vec) {
+            return false
+        }
+        let copy = self.find_action(vec, id_at, "copy-text", start)
+        let id = self.find_action(vec, id_at, "copy-id", start)
+        if copy == none and id == none and self.find_action(vec, id_at, "reply", start) == none {
+            return false
+        }
+        let items = peek(vec + 8)
+        var saved = Scratch.new(len * self.item_size)
+        let src = saved.at()
+        copy_mem(src, items, len * self.item_size)
+        poke(vec + 16, 0)
+        if let i = copy {
+            self.push(vec, src + i * self.item_size)
+        }
+        for i in start..len {
+            if i == danger {
+                self.push_separator(vec)
+            }
+            self.push(vec, src + i * self.item_size)
+        }
+        if let i = id {
+            self.push_separator(vec)
+            self.push(vec, src + i * self.item_size)
+        }
+        let release = unsafe { cinder_ptr(drop_item).to_fn<extern "C" fn(u64)>() }
+        for i in 0u64..start {
+            if some(i) != copy and some(i) != id {
+                unsafe { release(src + i * self.item_size) }
+            }
+        }
+        return true
+    }
+
+    /// Moves the last item of the `Vec<MenuItem>` at `vec` to index `k`,
+    /// and the items from `k` on one place later.
+    pub fn move_last(self, vec: u64, k: u64) {
+        let len = peek(vec + 16)
+        if len < 2 or k >= len - 1 {
+            return
+        }
+        let items = peek(vec + 8)
+        var last = Scratch.new(self.item_size)
+        copy_mem(last.at(), items + (len - 1) * self.item_size, self.item_size)
+        var i = len - 1
+        while i > k {
+            copy_mem(items + i * self.item_size, items + (i - 1) * self.item_size, self.item_size)
+            i -= 1
+        }
+        copy_mem(items + k * self.item_size, last.at(), self.item_size)
     }
 
     /// Copies `text` the way Discord's "Copy ID" items do, toast included.

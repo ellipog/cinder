@@ -1062,17 +1062,25 @@ impl Locator {
         }
         let text = self.image.section(".text") else return out
         let start = usize.wrap(text.offset)
-        let end = start + usize.wrap(text.size)
-        var i = start
-        while i + want.len() <= end {
-            var j: usize = 0
-            while j < want.len() and (not want[j].1 or self.image.bytes[i + j] == want[j].0) {
-                j += 1
+        let total = self.image.raw_len()
+        if start > total or text.size > u64(total - start) or text.size < u64(want.len()) {
+            return out
+        }
+        // A mapped image has no owned byte list. Bound the scan to the file.
+        let last = start + usize.wrap(text.size) - want.len()
+        unsafe {
+            let data = self.image.raw_ptr()
+            var i = start
+            while i <= last {
+                var j: usize = 0
+                while j < want.len() and (not want[j].1 or data.add(i + j).read() == want[j].0) {
+                    j += 1
+                }
+                if j == want.len() {
+                    out.push(self.live(text.addr + u64(i - start)))
+                }
+                i += 1
             }
-            if j == want.len() {
-                out.push(self.live(text.addr + u64(i - start)))
-            }
-            i += 1
         }
         return out
     }

@@ -61,6 +61,16 @@ hosts = ["api.example.com"]
 
 It also takes `title` (the name people see, when it differs from `name`), `trust`, `provides`, `memory`, `after` and typed `[[settings]]` (switch, text, number, select, color, keybind, list), which Cinder draws as a settings page. Each key and rule: [host.md](host.md#manifest).
 
+### README
+
+`description` is the one line a plugin's row shows. A `README.md` beside the manifest is the rest: the About tab of the plugin's dialog shows it under the description, for installed plugins, plugins in the store before they're installed, and folders in development.
+
+- Markdown: headings, paragraphs, bullet and numbered lists, quotes, code blocks, rules, tables, bold, inline code and links. Italics and strikethrough show as plain text. Of HTML, `<img>`, `<br>`, `<a>`, `<b>`, `<strong>` and `<code>` are drawn, and other tags left out.
+- Images: PNG, JPEG, GIF or WebP files in the plugin's folder, named by a relative path, as in `![Settings](shots/settings.png)` or `<img src="demo.gif" width="320">`. They're drawn at their own width, or `width`, and at most the dialog's, keeping their shape. GIFs play.
+- Images from the web aren't loaded, so a README can't tell anyone who read it. Their alt text shows instead.
+- Links open in the browser. Only full `https://` or `http://` addresses are links: a relative one, like `../../docs/x.md`, shows as plain text, since an installed plugin has no repo beside it.
+- Limits: the README 64 KiB. An image 4 MiB, 4,096 pixels a side, and 8,388,608 pixels over all its frames. At most 16 images, 8 MiB and 16,777,216 pixels in all. An image over a limit shows its alt text, and the store refuses a README over one.
+
 ## Permissions
 
 The catalog is native/host_perms.calx: each permission's name, the one line people see, and its risk (low, medium or high). Each area lists its permissions in its doc, and the capability `host.permissions` gives the catalog as JSON.
@@ -72,7 +82,8 @@ A native plugin's permissions start with `native.code`, which it has for being n
 | `cinder --enable NAME` | Each permission's line, name and risk, and the manifest's `hosts` after `network.fetch` | Before turning on a native plugin or one with any permission. Without a terminal, a native plugin needs `--trust-native` and a WebAssembly one `--grant-permissions` |
 | `cinder --list` | `permissions` (name, description, risk) and `hosts` for each ABI 3 plugin with a valid manifest | No |
 | The Plugins page | A Permissions list on each card, high-risk ones marked, with the hosts after `network.fetch` | Before turning on a native plugin or one with a high-risk permission: the card lists the high-risk ones, with Turn on and Cancel |
-| The store's Review tab | Each submission's permissions, with name and risk | No |
+| The store's Review tab | Each submission's permissions, with name and risk, after what it adds or drops since the approved version | No |
+| An update, on the Plugins page, in a chat card or with `cinder store update` | The permissions, hosts or native code the new version adds | Always, before an update that adds any. `cinder store update NAME --accept` takes it in a terminal |
 
 A plugin with no permissions goes on without a question. `cinder-dev` runs a plugin without asking.
 
@@ -107,4 +118,17 @@ To install it by hand, copy `<Name>.toml` and `<Name>.wasm` to `~/.config/cinder
 
 `make test-host` runs the host's tests, with [examples/plugins/host_demo](../../examples/plugins/host_demo) loaded in the host outside Discord. Copy [tests/host_e2e.calx](../../tests/host_e2e.calx) to test your own plugin the same way.
 
-`cinder publish [DIR]` sends a plugin's source to the store, which builds and reviews it. A native plugin is taken only from the store's admin ([native.md](native.md#the-store)).
+`cinder publish [DIR]` sends a plugin's source to the store, which builds and reviews it. A native plugin is taken only from the store's admin ([native.md](native.md#the-store)). The source includes `README.md` and the images it shows ([README](#readme)); other images in the folder are left out. Installing the plugin puts them in `~/.config/cinder/plugins/<Name>.readme/`.
+
+The store takes a plugin only from a public GitHub repository at a commit: push the folder, then run `cinder publish` in it, or `cinder publish --github OWNER/REPO@COMMIT --path FOLDER`. Every version is reviewed. An update that asks for more permissions or hosts waits for each user's OK. [security.md](../security.md) covers how the store checks plugins, what Official and Reviewed mean, and which names are reserved.
+
+## Share links
+
+Once it's in the store, a plugin has a link: `https://cinder.moe/p/<name>`, with the plugin's id from the index. Share in a store plugin's dialog on the Plugins page copies it. Plugins that aren't from the store have no link.
+
+- Without Cinder, the link opens a page with the plugin and how to install Cinder. Discord's preview of it shows the plugin's tile, title and description.
+- With Cinder, a message with the link gets a card under it in place of Discord's preview: the tile, title, authors, version, description and one button, Install, Installed or Update. Install does what Install and turning it on do on the Plugins page, and a native plugin or one with a high-risk permission asks first, in the card. A sandboxed plugin starts when Discord restarts.
+
+The card's text and what Install installs come only from the store's signed index, never from the message. A link to a name the index doesn't have draws no card; Cinder fetches the index once in case it's new (at most every 10 minutes). Links in code don't count, and a message gets at most three cards.
+
+Cinder reads links from new and edited messages (`gateway.receive.MESSAGE_CREATE` and `MESSAGE_UPDATE`) and from history, search and pins (`http.response`), as the built-in participant `cinder.share` on the bus (native/share_card.calx). It asks for the card under messages (`ui.message_accessory`) only once a share link has come in. `make test-share` runs its tests: reading links, the payloads, the card's states and trees, and the whole path on the bus with a fake store.

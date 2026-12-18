@@ -3,7 +3,9 @@ module registry.protocol
 // What the registry server and cinder-core's store client agree on: key
 // files, signed statements, the key chain, the index, plugin sources and the
 // sandboxed build.
-import manifest.{MANIFEST_LIMIT, MODULE_LIMIT, MODULE_LIMIT_V3, NativeBuild, PluginManifest, menu_entries, plugin_manifest, reserved_name, valid_name}
+import manifest.{MANIFEST_LIMIT, MODULE_LIMIT, MODULE_LIMIT_V3, NativeBuild, PluginManifest, menu_entries, plugin_manifest, reserved_name, shown_rune, valid_name}
+import readme.{IMAGE_LIMIT, MAX_IMAGES, MEDIA_LIMIT, README_LIMIT, README_NAME, check_picture, image_ext, local_images, parse as parse_readme, plain_path, readme_text}
+import readme.{MEDIA_PIXELS, pixels}
 import std.bytes.{base64, from_base64, from_hex, hex}
 import std.crypto.{Ed25519Key, Ed25519PublicKey}
 import std.fs
@@ -12,9 +14,14 @@ import std.json.{json, pretty}
 import std.process.{Command}
 import std.tar.{Kind, Tar, Writer}
 import std.toml.{Toml, parse}
+import std.unicode.{Form, combining, normalize}
+import std.zlib.{Format, decompress}
 
-/// The largest source archive, in bytes.
-pub const SOURCE_LIMIT: usize = 1048576
+/// The largest source archive, in bytes: its code, and the images its
+/// README shows.
+pub const SOURCE_LIMIT: usize = 10 * 1048576
+/// The most bytes a source's files other than images hold together.
+pub const CODE_LIMIT: usize = 1048576
 /// The most files a source archive holds.
 pub const MAX_FILES: usize = 64
 /// How far a signed request's time may be from the server's clock, in seconds.
@@ -27,6 +34,19 @@ pub const AUTHOR_KEY: str = "cinder-author-key-v1"
 pub const WASM: str = "wasm32"
 /// The platforms the store builds native plugins for, as `{os}-{arch}`.
 pub const NATIVE_PLATFORMS: [str; 1] = ["linux-x86_64"]
+/// Where store sources come from: GitHub repositories, at a commit.
+pub const GITHUB: str = "https://github.com/"
+/// Cinder's own repository. A plugin from it, signed by the admin key, is
+/// one of Cinder's own.
+pub const OFFICIAL_REPOSITORY: str = "https://github.com/ellipog/cinder"
+/// The plugins in Cinder's repository, under plugins/ and examples/plugins/.
+/// Only the admin key publishes these names, or names that read the same.
+pub const OFFICIAL_NAMES: [str; 15] = [
+    "dm_wallpaper", "engine_probe", "hide_blocked", "host_demo", "keep_calls", "media_codecs", "message_logger", "relative_time",
+    "save_image", "theme", "translate", "translator", "ui_mounts", "video_codec_fix", "voice_messages",
+]
+/// The largest GitHub archive once inflated.
+pub const GITHUB_INFLATED: usize = 32 * 1048576
 
 // Key files.
 
@@ -265,6 +285,13 @@ pub struct Entry {
     pub wasm_size: u64
     pub source_sha256: String
     pub approved_at: i64
+    /// The public repository the source came from, as
+    /// `https://github.com/OWNER/REPO`, the commit, and the plugin's folder
+    /// in it. Empty for plugins published before sources had to come from
+    /// one; clients from before these fields pass over them.
+    pub repository: String = ""
+    pub commit: String = ""
+    pub path: String = ""
 }
 
 /// One build of an ABI 3 plugin: a WebAssembly module, or a native
@@ -275,6 +302,24 @@ pub struct Build {
     pub platform: String
     pub sha256: String
     pub size: u64
+}
+
+/// An image a plugin's README shows, served as `/v1/files/SHA256.EXT`.
+@json
+pub struct Media {
+    /// Where it is next to README.md, such as `media/demo.gif`.
+    pub path: String
+    pub sha256: String
+    pub size: u64
+}
+
+/// A plugin's README.md, served as `/v1/files/SHA256.md`, and the images it
+/// shows.
+@json
+pub struct Readme {
+    pub sha256: String
+    pub size: u64
+    pub media: List<Media> = []
 }
 
 /// One approved ABI 3 plugin in the index. Its description, authors,
@@ -289,6 +334,12 @@ pub struct Hosted {
     pub builds: List<Build>
     pub source_sha256: String
     pub approved_at: i64
+    /// Where the source came from, as `Entry` gives it.
+    pub repository: String = ""
+    pub commit: String = ""
+    pub path: String = ""
+    /// The source's README, if it has one.
+    pub readme: Readme? = none
 }
 
 /// The signed list of approved plugins: menu plugins in `plugins`, and
@@ -381,6 +432,12 @@ pub struct Pending {
     /// An ABI 3 plugin's plugin.toml.
     pub manifest: String = ""
     pub hosts: List<String> = []
+    /// Where the source came from: empty for an upload.
+    pub repository: String = ""
+    pub commit: String = ""
+    pub path: String = ""
+    /// The source's README, if it has one, served before it's approved.
+    pub readme: Readme? = none
 }
 
 /// The text the admin signs for `index`.
@@ -399,7 +456,33 @@ pub fn same_build(a: Entry, b: Entry) -> bool {
             return false
         }
     }
-    return a.name == b.name and a.version == b.version and a.description == b.description and a.authors == b.authors and a.author_key == b.author_key and a.permissions == b.permissions and a.wasm_sha256 == b.wasm_sha256 and a.wasm_size == b.wasm_size and a.source_sha256 == b.source_sha256
+    return a.name == b.name and a.version == b.version and a.description == b.description and a.authors == b.authors and a.author_key == b.author_key and a.permissions == b.permissions and a.wasm_sha256 == b.wasm_sha256 and a.wasm_size == b.wasm_size and a.source_sha256 == b.source_sha256 and a.repository == b.repository and a.commit == b.commit and a.path == b.path
+}
+
+/// Whether `b` is `a` with the repository, commit and path added that `a`
+/// lacked: the admin saying where a plugin published before sources had to
+/// come from a repository came from, after checking it's the same source.
+pub fn adds_origin(a: Entry, b: Entry) -> bool {
+    if not a.repository.is_empty() or b.repository.is_empty() {
+        return false
+    }
+    var bare = b.copy()
+    bare.repository = String()
+    bare.commit = String()
+    bare.path = String()
+    return same_build(a, bare)
+}
+
+/// `adds_origin` for ABI 3 entries.
+pub fn adds_hosted_origin(a: Hosted, b: Hosted) -> bool {
+    if not a.repository.is_empty() or b.repository.is_empty() {
+        return false
+    }
+    var bare = b.copy()
+    bare.repository = String()
+    bare.commit = String()
+    bare.path = String()
+    return same_hosted(a, bare)
 }
 
 /// Whether two ABI 3 entries say the same in every field but `approved_at`.
@@ -413,7 +496,48 @@ pub fn same_hosted(a: Hosted, b: Hosted) -> bool {
             return false
         }
     }
-    return a.name == b.name and a.version == b.version and a.author_key == b.author_key and a.manifest == b.manifest and a.source_sha256 == b.source_sha256
+    return a.name == b.name and a.version == b.version and a.author_key == b.author_key and a.manifest == b.manifest and a.source_sha256 == b.source_sha256 and a.repository == b.repository and a.commit == b.commit and a.path == b.path and same_readme(a.readme, b.readme)
+}
+
+/// Whether two READMEs are the same files.
+pub fn same_readme(a: Readme?, b: Readme?) -> bool {
+    let x = a else return b == none
+    let y = b else return false
+    if x.sha256 != y.sha256 or x.size != y.size or x.media.len() != y.media.len() {
+        return false
+    }
+    for (i, m) in x.media.enumerate() {
+        let n = y.media[i].copy()
+        if m.path != n.path or m.sha256 != n.sha256 or m.size != n.size {
+            return false
+        }
+    }
+    return true
+}
+
+/// Checks a README entry: its hashes, its images' paths, and the limits.
+pub fn check_readme(r: Readme) ! String {
+    if not valid_sha256(r.sha256.copy()) or r.size == 0 or r.size > u64(README_LIMIT) {
+        fail "a README with a bad hash or size"
+    }
+    if r.media.len() > MAX_IMAGES {
+        fail "a README shows at most {MAX_IMAGES} images"
+    }
+    var total: u64 = 0
+    var paths: List<String> = []
+    for m in r.media {
+        if not plain_path(m.path.copy()) or image_ext(m.path.copy()) == none or paths.contains(m.path) {
+            fail "a README image at a bad path: {m.path}"
+        }
+        if not valid_sha256(m.sha256.copy()) or m.size == 0 or m.size > u64(IMAGE_LIMIT) {
+            fail "a README image with a bad hash or size: {m.path}"
+        }
+        paths.push(m.path.copy())
+        total += m.size
+    }
+    if total > u64(MEDIA_LIMIT) {
+        fail "a README's images are over {MEDIA_LIMIT} bytes"
+    }
 }
 
 /// Checks every entry of `index`: names, versions, keys, hashes, sizes,
@@ -436,6 +560,9 @@ pub fn check_index(index: Index) ! String {
         }
         names.push(h.name.copy())
         _ = try hosted_manifest(h)
+        if let r = h.readme {
+            try check_readme(r)
+        }
     }
 }
 
@@ -455,6 +582,7 @@ pub fn hosted_manifest(h: Hosted) -> PluginManifest ! String {
     if not valid_sha256(h.source_sha256.copy()) {
         fail "{h.name}: invalid hash"
     }
+    try check_origin(h.name.copy(), h.repository.copy(), h.commit.copy(), h.path.copy())
     let m = try store_manifest(h.manifest.copy())
     if m.name != h.name or m.version != h.version {
         fail "{h.name}: the manifest is for {m.name} {m.version}"
@@ -480,7 +608,7 @@ pub fn hosted_manifest(h: Hosted) -> PluginManifest ! String {
 }
 
 /// An ABI 3 manifest as the store takes it: one Cinder takes, with a
-/// semantic version, a description of 1 to 200 bytes and 1 to 8 authors.
+/// semantic version, a description of 1 to 300 characters and 1 to 8 authors.
 pub fn store_manifest(text: String) -> PluginManifest ! String {
     if text.len() > MANIFEST_LIMIT {
         fail "plugin.toml is over {MANIFEST_LIMIT} bytes"
@@ -544,12 +672,18 @@ fn check_entry(e: Entry) ! String {
     if e.wasm_size == 0 or e.wasm_size > u64(MODULE_LIMIT) {
         fail "{e.name}: module size out of range"
     }
+    try check_origin(e.name.copy(), e.repository.copy(), e.commit.copy(), e.path.copy())
     _ = try runtime_manifest(e.permissions, e.menus)
 }
 
 fn check_description(text: String) ! String {
-    if text.trim().is_empty() or text.len() > 200 or text.trim() != text or not printable(text) {
-        fail "description must be one line of 1 to 200 bytes"
+    // The same limit as manifest.calx: 300 characters, not bytes.
+    var count: usize = 0
+    for _ in text.runes() {
+        count += 1
+    }
+    if text.trim().is_empty() or count > 300 or text.trim() != text or not printable(text) {
+        fail "description must be one line of 1 to 300 characters"
     }
 }
 
@@ -566,12 +700,228 @@ fn check_authors(authors: List<String>) ! String {
 
 fn printable(text: String) -> bool {
     for r in text.runes() {
-        let code = u32(r)
-        if code < 0x20 or (code >= 0x7F and code <= 0x9F) {
+        if not shown_rune(r) {
             return false
         }
     }
     return true
+}
+
+// Where sources come from, and names.
+
+/// Whether `repo` is a GitHub `OWNER/REPO`.
+pub fn valid_repo(repo: String) -> bool {
+    let (owner, name) = repo.split_once("/") else return false
+    if owner.is_empty() or owner.len() > 39 or name.is_empty() or name.len() > 100 or name == "." or name == ".." {
+        return false
+    }
+    for r in owner.runes() {
+        if not (alnum(r) or r == '-') {
+            return false
+        }
+    }
+    for r in name.runes() {
+        if not (alnum(r) or r == '-' or r == '_' or r == '.') {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `text` names one commit: a full Git SHA-1, 40 lowercase hex digits.
+pub fn valid_commit(text: String) -> bool {
+    if text.len() != 40 {
+        return false
+    }
+    for r in text.runes() {
+        if not ((r >= '0' and r <= '9') or (r >= 'a' and r <= 'f')) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The address of GitHub repository `repo` (`OWNER/REPO`).
+pub fn repository_url(repo: String) -> String {
+    return "{GITHUB}{repo}"
+}
+
+/// Checks the repository, commit and path an entry names: all empty, for
+/// entries from before sources had to come from a repository, or a GitHub
+/// repository's address, a full commit and the plugin's folder in it.
+pub fn check_origin(name: String, repository: String, commit: String, path: String) ! String {
+    if repository.is_empty() and commit.is_empty() and path.is_empty() {
+        return
+    }
+    let ok_repo = repository.starts_with(GITHUB) and valid_repo(repository[GITHUB.len()..].copy())
+    if not ok_repo or not valid_commit(commit.copy()) or (not path.is_empty() and not valid_path(path.copy())) {
+        fail "{name}: invalid repository, commit or path"
+    }
+}
+
+/// The page that shows the source at `commit`: the plugin's folder in the
+/// repository as it was then.
+pub fn source_link(repository: String, commit: String, path: String) -> String {
+    if repository.is_empty() or commit.is_empty() {
+        return String()
+    }
+    return if path.is_empty() { "{repository}/tree/{commit}" } else { "{repository}/tree/{commit}/{path}" }
+}
+
+/// Whether an entry from `repository` signed by `author_key` is one of
+/// Cinder's own: from Cinder's repository, by one of the admin keys there
+/// have been. GitHub names don't depend on case.
+pub fn official(repository: String, author_key: String, admin_keys: List<String>) -> bool {
+    return repository.to_lower_root() == OFFICIAL_REPOSITORY and admin_keys.contains(author_key)
+}
+
+/// `name` as people would read it: lower case, without `-` and `_`. Two
+/// names with the same key are the same plugin to a reader.
+pub fn name_key(name: String) -> String {
+    var out = String()
+    for r in name.to_lower_root().runes() {
+        if r != '-' and r != '_' {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+/// Whether only the admin key may publish `name`: one of Cinder's own
+/// plugins, or a name that reads the same.
+pub fn official_name(name: String) -> bool {
+    let key = name_key(name)
+    for n in OFFICIAL_NAMES {
+        if name_key(String(n)) == key {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether `text` reads as "Cinder": in any case, spaced or dotted out, with
+/// accents, or with digits and letters from other scripts that look like
+/// its letters. A plugin that says this is by Cinder, or is called Cinder
+/// something, has to be one of Cinder's own.
+pub fn claims_cinder(text: String) -> bool {
+    let folded = normalize(text.to_lower_root(), Form.NFKD)
+    // "cl" passes for "d" in many fonts.
+    return skeleton(folded.copy()).contains("cinder") or skeleton(folded.replace("cl", "d")).contains("cinder")
+}
+
+/// The Latin letters `folded` reads as, without marks, spaces or punctuation.
+fn skeleton(folded: String) -> String {
+    var out = String()
+    for r in folded.runes() {
+        if combining(r) != 0 {
+            continue
+        }
+        let c = look_alike(r)
+        if c >= 'a' and c <= 'z' {
+            out.push(c)
+        }
+    }
+    return out
+}
+
+/// The Latin letter `r` passes for, or `r`.
+fn look_alike(r: rune) -> rune {
+    let code = u32(r)
+    if r == '0' or code == 0x43E or code == 0x3BF {
+        return 'o'
+    }
+    if r == '1' or r == 'l' or r == '|' or r == '!' or code == 0x456 or code == 0x131 or code == 0x3B9 or code == 0x26A or code == 0x406 {
+        return 'i'
+    }
+    if r == '3' or code == 0x435 or code == 0x3B5 or code == 0x454 {
+        return 'e'
+    }
+    if r == '(' or r == '[' or r == '<' or code == 0x441 or code == 0xA2 or code == 0x3F2 or code == 0x2C3 {
+        return 'c'
+    }
+    if code == 0x501 or code == 0x257 {
+        return 'd'
+    }
+    if code == 0x578 or code == 0x43F or code == 0x3B7 {
+        return 'n'
+    }
+    if code == 0x433 or code == 0x280 {
+        return 'r'
+    }
+    if r == '4' or r == '@' or code == 0x430 or code == 0x3B1 {
+        return 'a'
+    }
+    if r == '5' or r == '$' or code == 0x455 {
+        return 's'
+    }
+    if r == '7' or r == '+' {
+        return 't'
+    }
+    return r
+}
+
+/// Checks that a plugin not signed by the admin key doesn't pass for one of
+/// Cinder's own: not one of their names, and no name, title or author that
+/// reads as Cinder.
+pub fn check_not_official(name: String, title: String, authors: List<String>) ! String {
+    if official_name(name.copy()) {
+        fail "{name} is the name of one of Cinder's own plugins"
+    }
+    if claims_cinder(name.copy()) or claims_cinder(title.copy()) {
+        fail "only Cinder's own plugins may be called Cinder"
+    }
+    for a in authors {
+        if claims_cinder(a.copy()) {
+            fail "only Cinder's own plugins may name Cinder as an author"
+        }
+    }
+}
+
+/// The source files under `path` of a GitHub archive (a gzipped tar with
+/// one top folder), checked as a source archive's are.
+pub fn github_files(body: List<u8>, path: String) -> List<SourceFile> ! String {
+    let plain = match decompress(body, Format.Gzip, GITHUB_INFLATED) {
+        ok(p) => p,
+        err(e) => fail "the archive isn't a gzipped tar within {GITHUB_INFLATED} bytes: {e}",
+    }
+    if compressed(plain.copy()) {
+        fail "the archive is compressed twice"
+    }
+    let t = match Tar.open(plain) {
+        ok(t) => t,
+        err(e) => fail "unreadable archive: {e}",
+    }
+    var files: List<SourceFile> = []
+    var total: usize = 0
+    for (i, e) in t.entries().enumerate() {
+        if e.kind == Kind.Other {
+            continue
+        }
+        let (_, inner) = e.name.split_once("/") else continue
+        var rel = inner.copy()
+        if not path.is_empty() {
+            let prefix = "{path}/"
+            if not rel.starts_with(prefix) {
+                continue
+            }
+            rel = rel[prefix.len()..].copy()
+        }
+        if rel.is_empty() or e.kind == Kind.Dir or not source_file(rel.copy()) {
+            continue
+        }
+        if e.kind != Kind.File {
+            fail "{rel} is a link; a source holds only regular files"
+        }
+        total += e.size
+        if total > SOURCE_LIMIT or files.len() >= MAX_FILES {
+            fail "the folder is over {SOURCE_LIMIT} bytes or {MAX_FILES} files"
+        }
+        files.push(SourceFile { name: rel, bytes: t.read(i) })
+    }
+    if files.is_empty() {
+        fail "no plugin source in {if path.is_empty() { String("the repository") } else { path.copy() }}"
+    }
+    return drop_unshown(files)
 }
 
 /// The manifest installed as `NAME.toml`, checked as Cinder checks it.
@@ -843,9 +1193,10 @@ pub fn valid_path(name: String) -> bool {
 }
 
 /// Whether a source archive may hold the file `name`: `plugin.toml` at the
-/// top, `.calx` files, `.c` and `.h` files for a native plugin, and `.md`,
-/// `.txt`, `LICENSE` or `COPYING`. The builder provides `sdk.calx` and
-/// `sdk_native.calx`, so a plugin can't bring its own.
+/// top, `.calx` files, `.c` and `.h` files for a native plugin, `.md`,
+/// `.txt`, `LICENSE` or `COPYING`, and PNG, JPEG, GIF and WebP images for
+/// its README. The builder provides `sdk.calx` and `sdk_native.calx`, so a
+/// plugin can't bring its own.
 pub fn source_file(name: String) -> bool {
     if not valid_path(name.copy()) or name == "sdk.calx" or name == "sdk_native.calx" {
         return false
@@ -857,7 +1208,69 @@ pub fn source_file(name: String) -> bool {
     if base == "plugin.toml" {
         return name == "plugin.toml"
     }
-    return base.ends_with(".calx") or c_source(name.copy()) or base.ends_with(".md") or base.ends_with(".txt") or base == "LICENSE" or base == "COPYING"
+    return base.ends_with(".calx") or c_source(name.copy()) or base.ends_with(".md") or base.ends_with(".txt") or base == "LICENSE" or base == "COPYING" or image_ext(name.copy()) != none
+}
+
+/// The README at the top of `files` and the images it shows, after checking
+/// them, or `none` when there's no README.md. Every image the source holds
+/// must be one the README shows.
+pub fn readme_of(files: List<SourceFile>) -> Readme? ! String {
+    var found: Readme? = none
+    var shown: List<String> = []
+    for f in files {
+        if f.name != README_NAME {
+            continue
+        }
+        let text = try readme_text(f.bytes.copy())
+        shown = try local_images(parse_readme(text))
+        if shown.len() > MAX_IMAGES {
+            fail "{README_NAME} shows {shown.len()} images; it may show {MAX_IMAGES}"
+        }
+        var media: List<Media> = []
+        var total: usize = 0
+        var dots: u64 = 0
+        for path in shown {
+            let image = files.find(|g| g.name == path) else fail "{README_NAME} shows {path}, which isn't in the source"
+            dots += pixels(try check_picture(path.copy(), image.bytes.copy()))
+            total += image.bytes.len()
+            media.push(Media { path: path.copy(), sha256: sha256_hex(image.bytes.copy()), size: u64(image.bytes.len()) })
+        }
+        if total > MEDIA_LIMIT {
+            fail "the images {README_NAME} shows are over {MEDIA_LIMIT / 1048576} MiB together"
+        }
+        if dots > MEDIA_PIXELS {
+            fail "the images {README_NAME} shows have {dots} pixels in all their frames together, over {MEDIA_PIXELS}; make them smaller or shorter"
+        }
+        found = some(Readme { sha256: sha256_hex(f.bytes.copy()), size: u64(f.bytes.len()), media: media })
+    }
+    for f in files {
+        if image_ext(f.name.copy()) != none and not shown.contains(f.name) {
+            fail "the source holds {f.name}, which {README_NAME} doesn't show"
+        }
+    }
+    return found
+}
+
+/// `files` without the images the README doesn't show, for a folder or a
+/// repository with images of its own.
+pub fn drop_unshown(files: List<SourceFile>) -> List<SourceFile> {
+    var shown: List<String> = []
+    for f in files {
+        if f.name == README_NAME {
+            let text = String.from_utf8(f.bytes.copy()) ?? String()
+            shown = match local_images(parse_readme(text)) {
+                ok(list) => list,
+                err(_) => [],
+            }
+        }
+    }
+    var out: List<SourceFile> = []
+    for f in files {
+        if image_ext(f.name.copy()) == none or shown.contains(f.name) {
+            out.push(f.copy())
+        }
+    }
+    return out
 }
 
 fn c_source(name: String) -> bool {
@@ -874,7 +1287,7 @@ pub fn check_files(files: List<SourceFile>) -> Source ! String {
     var entry: String? = none
     for f in files {
         if not source_file(f.name.copy()) {
-            fail "the source can't hold {f.name}: only plugin.toml, .calx, .c, .h, .md and .txt files, LICENSE and COPYING, without sdk.calx"
+            fail "the source can't hold {f.name}: only plugin.toml, .calx, .c, .h, .md and .txt files, LICENSE and COPYING, and images its README shows, without sdk.calx"
         }
         if names.contains(f.name) {
             fail "the source holds {f.name} twice"
@@ -907,6 +1320,16 @@ pub fn check_files(files: List<SourceFile>) -> Source ! String {
             }
         }
     }
+    var code_bytes: usize = 0
+    for f in files {
+        if image_ext(f.name.copy()) == none {
+            code_bytes += f.bytes.len()
+        }
+    }
+    if code_bytes > CODE_LIMIT {
+        fail "the source's files other than images are over {CODE_LIMIT / 1048576} MiB"
+    }
+    _ = try readme_of(files)
     return src
 }
 
@@ -985,7 +1408,8 @@ pub fn compressed(bytes: List<u8>) -> bool {
 }
 
 /// The files of a source archive, after checking that it's a plain tar of
-/// at most 1 MiB that holds only allowed regular files at safe paths.
+/// at most SOURCE_LIMIT bytes that holds only allowed regular files at safe
+/// paths.
 pub fn read_archive(bytes: List<u8>) -> List<SourceFile> ! String {
     if bytes.len() < 1024 or bytes.len() > SOURCE_LIMIT {
         fail "a source archive is a tar of at most {SOURCE_LIMIT} bytes"
@@ -1203,6 +1627,20 @@ fn versions() {
 }
 
 @test
+fn descriptions() ! String {
+    // Characters, as manifest.calx counts them: 300 two-byte ones pass.
+    try check_description("é".repeat(300))
+    try check_description("x".repeat(300))
+    for d in ["x".repeat(301), String(""), String(" x"), String("x "), String("a\nb")] {
+        let refused = match check_description(d.copy()) {
+            ok => false,
+            err(_) => true,
+        }
+        assert(refused, d)
+    }
+}
+
+@test
 fn keys_and_chain() ! String {
     let a = Ed25519Key.generate()
     let b = Ed25519Key.generate()
@@ -1394,5 +1832,179 @@ fn wasm_sections() ! String {
     assert(stripped == [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x07, 0x00])
     if let ok(_) = strip_wasm([0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x00]) {
         fail "accepted a truncated section"
+    }
+}
+
+@test
+fn origins_and_names() ! String {
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    assert(valid_commit(String(sha)) and not valid_commit("0123456") and not valid_commit(sha.to_upper_root()) and not valid_commit("main"))
+    assert(valid_repo("ellipog/cinder") and valid_repo("a-b/c.d_e") and not valid_repo("a/b/c") and not valid_repo("../x") and not valid_repo("a/.."))
+    try check_origin("x", "", "", "")
+    try check_origin("x", "https://github.com/ellipog/cinder", String(sha), "plugins/media_codecs")
+    for bad in [("https://github.com/ellipog/cinder", "main", ""), ("https://gitlab.com/a/b", sha, ""), ("https://github.com/a/b", sha, "../x"), ("", sha, ""), ("https://github.com/a/b/c", sha, "")] {
+        if let ok = check_origin("x", String(bad.0), String(bad.1), String(bad.2)) {
+            fail "accepted origin {bad.0} {bad.1} {bad.2}"
+        }
+    }
+    assert(source_link("https://github.com/a/b", String(sha), "plugins/x") == "https://github.com/a/b/tree/{sha}/plugins/x")
+    assert(source_link("", String(sha), "x").is_empty())
+    let admin = public_text(Ed25519Key.generate())
+    let other = public_text(Ed25519Key.generate())
+    assert(official("https://github.com/Ellipog/Cinder", admin.copy(), [admin.copy()]))
+    assert(not official("https://github.com/ellipog/cinder", other.copy(), [admin.copy()]) and not official("https://github.com/ellipog/cinder2", admin.copy(), [admin.copy()]))
+
+    // The index carries where each source came from, and clients that
+    // don't know a field pass over it.
+    let hash = sha256_hex([1u8])
+    let e = Entry { name: "hello", version: "1.0.0", description: "Says hello", authors: ["Ada"], author_key: other.copy(), permissions: [], menus: [Menu { target: "message", label: "Say hello", export: "hello" }], wasm_sha256: hash.copy(), wasm_size: 10, source_sha256: hash.copy(), approved_at: 1, repository: "https://github.com/ada/hello", commit: String(sha), path: "" }
+    let index = Index { seq: 2, generated: 1, plugins: [e.copy()], hosted: [] }
+    try check_index(index.copy())
+    let text = index_text(index)
+    assert(text.contains("\"commit\": \"{sha}\""))
+    let back = match Index.from_json_text(text.replace("\"seq\": 2", "\"seq\": 2, \"later\": [1, 2]")) {
+        ok(i) => i,
+        err(x) => fail "{x}",
+    }
+    assert(same_build(back.plugins[0].copy(), e.copy()))
+    let legacy = match Entry.from_json_text("\{\"name\":\"hello\",\"version\":\"1.0.0\",\"description\":\"Says hello\",\"authors\":[\"Ada\"],\"author_key\":\"{other}\",\"permissions\":[],\"menus\":[\{\"target\":\"message\",\"label\":\"Say hello\",\"export\":\"hello\"\}],\"wasm_sha256\":\"{hash}\",\"wasm_size\":10,\"source_sha256\":\"{hash}\",\"approved_at\":1\}") {
+        ok(x) => x,
+        err(x) => fail "{x}",
+    }
+    assert(legacy.repository.is_empty() and legacy.commit.is_empty())
+    assert(not same_build(legacy.copy(), e.copy()) and adds_origin(legacy.copy(), e.copy()) and not adds_origin(e.copy(), legacy.copy()))
+    var moved = e.copy()
+    moved.commit = "1123456789abcdef0123456789abcdef01234567"
+    assert(not same_build(moved.copy(), e.copy()) and not adds_origin(e.copy(), moved.copy()))
+    var changed = e.copy()
+    changed.wasm_sha256 = sha256_hex([2u8])
+    assert(not adds_origin(legacy.copy(), changed))
+    var bad_index = e.copy()
+    bad_index.commit = "main"
+    if let ok = check_index(Index { seq: 2, generated: 1, plugins: [bad_index], hosted: [] }) {
+        fail "accepted an index entry at a branch"
+    }
+
+    // Cinder's own names and look-alikes.
+    assert(official_name("media_codecs") and official_name("Media-Codecs") and official_name("mediacodecs") and not official_name("media_codec"))
+    assert(name_key("Media-Codecs") == name_key("media_codecs"))
+    for claim in ["Cinder", "CINDER", "C i n d e r", "the cinder team", "C1nder", "C\u{EF}nder", "\u{421}inder", "\u{FF23}\u{FF49}\u{FF4E}\u{FF44}\u{FF45}\u{FF52}", "Cincler", "C.I.N.D.3.R", "Cin\u{200D}der"] {
+        assert(claims_cinder(String(claim)), claim)
+    }
+    for fine in ["Ada", "Tinder Fan", "Elliot", "Translate", "Cindy Erikson"] {
+        assert(not claims_cinder(String(fine)), fine)
+    }
+    try check_not_official("hello", "Hello", ["Ada"])
+    for bad in [("translator", "", "Ada"), ("hello", "Cinder Hello", "Ada"), ("hello", "", "Cinder"), ("cinder_tools", "", "Ada"), ("Translator", "", "Ada")] {
+        if let ok = check_not_official(String(bad.0), String(bad.1), [String(bad.2)]) {
+            fail "took {bad.0} / {bad.1} / {bad.2} from an author key"
+        }
+    }
+
+    // Text people read can't hide or turn characters around.
+    let base = "name = \"hello\"\nversion = \"1.0.0\"\ndescription = \"Says hello\"\nauthors = [\"Ada\"]\nabi = 3\n"
+    _ = try read_source(String(base))
+    for hidden in ["\u{202E}", "\u{2066}", "\u{200B}", "\u{FEFF}", "\u{2028}", "\u{AD}", "\u{E0041}"] {
+        if let ok(_) = read_source(base.replace("Says hello", "Says{hidden} hello")) {
+            fail "took a description with a hidden character"
+        }
+        if let ok(_) = read_source(base.replace("\"Ada\"", "\"A{hidden}da\"")) {
+            fail "took an author with a hidden character"
+        }
+    }
+    _ = try read_source(base.replace("Says hello", "Says hello \u{1F44B}\u{FE0F} \u{1F468}\u{200D}\u{1F4BB}"))
+
+    // A GitHub archive: one top folder, only the plugin's folder taken, no links.
+    var w = Writer.new()
+    w.add("hello-{sha}/README.md", "# repo\n".to_bytes())
+    w.add("hello-{sha}/plugins/hello/plugin.toml", base.to_bytes())
+    w.add("hello-{sha}/plugins/hello/plugin.calx", "fn x() \{\}\n".to_bytes())
+    w.add("hello-{sha}/plugins/hello/build.sh", "rm -rf /\n".to_bytes())
+    w.add("hello-{sha}/plugins/other/plugin.calx", "fn y() \{\}\n".to_bytes())
+    let files = try github_files(w.finish_gz(6), "plugins/hello")
+    assert(files.len() == 2 and files.all(|f| f.name == "plugin.toml" or f.name == "plugin.calx"))
+    var l = Writer.new()
+    l.add("hello-{sha}/plugin.toml", base.to_bytes())
+    l.add_symlink("hello-{sha}/plugin.calx", "/etc/passwd")
+    if let ok(_) = github_files(l.finish_gz(6), "") {
+        fail "took a link from a GitHub archive"
+    }
+}
+
+/// A GIF of `frames` frames, each `w` by `h` pixels.
+fn test_gif(w: u8, h: u8, frames: usize) -> List<u8> {
+    var b: List<u8> = "GIF89a".to_bytes()
+    b.extend([w, 0, h, 0, 0, 0, 0])
+    for _ in 0..frames {
+        b.extend([0x2cu8, 0, 0, 0, 0, w, 0, h, 0, 0, 2, 0])
+    }
+    b.push(0x3b)
+    return b
+}
+
+@test
+fn readme_sources() ! String {
+    let toml = ##"
+        name = "relative_time"
+        version = "1.0.0"
+        description = "Copy relative timestamps"
+        authors = ["Cinder"]
+        abi = 2
+        permissions = []
+        [[menu]]
+        target = "user"
+        label = "Copy relative time"
+        export = "relative_time"
+        "##
+    let readme = "# Relative time\n\n![Menu](media/menu.gif)\n\n<img src=\"./shot.png\" width=300>\n\n![badge](https://img.shields.io/x.svg)\n"
+    var png: List<u8> = [0x89u8, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13]
+    png.extend("IHDR".to_bytes())
+    png.extend([0u8, 0, 2, 0, 0, 0, 1, 0x2c, 8, 6, 0, 0, 0])
+    let base: List<SourceFile> = [SourceFile { name: "plugin.toml", bytes: toml.to_bytes() }, SourceFile { name: "plugin.calx", bytes: "fn x() \{\}".to_bytes() }]
+    var files = base.copy()
+    files.push(SourceFile { name: "README.md", bytes: readme.to_bytes() })
+    files.push(SourceFile { name: "media/menu.gif", bytes: test_gif(64, 32, 4) })
+    files.push(SourceFile { name: "shot.png", bytes: png.copy() })
+    _ = try check_files(files)
+    let r = (try readme_of(files)) ?? Readme { sha256: "", size: 0 }
+    assert(r.sha256 == sha256_hex(readme.to_bytes()) and r.size == u64(readme.len()) and r.media.len() == 2)
+    assert(r.media[0].path == "media/menu.gif" and r.media[1].path == "shot.png" and r.media[1].sha256 == sha256_hex(png))
+    try check_readme(r)
+    assert(same_readme(some(r.copy()), some(r.copy())) and not same_readme(some(r.copy()), none) and same_readme(none, none))
+    // The archive keeps the images, byte for byte.
+    let back = try read_archive(pack(files))
+    assert(back.len() == 5 and (try readme_of(back)) != none)
+    // No README is fine, and nothing is listed.
+    assert((try readme_of(base)) == none)
+    // An image the README doesn't show, one it shows that isn't there, one
+    // that isn't an image, and one too big.
+    var extra = files.copy()
+    extra.push(SourceFile { name: "media/old.png", bytes: png.copy() })
+    var missing = base.copy()
+    missing.push(SourceFile { name: "README.md", bytes: readme.to_bytes() })
+    var fake = base.copy()
+    fake.push(SourceFile { name: "README.md", bytes: "![x](a.gif)".to_bytes() })
+    fake.push(SourceFile { name: "a.gif", bytes: "<svg/>".to_bytes() })
+    var huge = base.copy()
+    huge.push(SourceFile { name: "README.md", bytes: "![x](a.gif)".to_bytes() })
+    huge.push(SourceFile { name: "a.gif", bytes: test_gif(255, 255, 600) })
+    var outside = base.copy()
+    outside.push(SourceFile { name: "README.md", bytes: "![x](../a.gif)".to_bytes() })
+    for (what, bad) in [("an unshown image", extra.copy()), ("a missing image", missing), ("a fake image", fake), ("too many frames", huge), ("an image outside", outside)] {
+        if let ok(_) = check_files(bad) {
+            fail "accepted {what}"
+        }
+    }
+    assert(drop_unshown(extra).len() == 5)
+    // Too much code, with images that don't count.
+    var big = base.copy()
+    big.push(SourceFile { name: "notes.txt", bytes: [b'x'; CODE_LIMIT] })
+    if let ok(_) = check_files(big) {
+        fail "accepted too much code"
+    }
+    var bad_entry = r.copy()
+    bad_entry.media[0].path = String("../x.gif")
+    if let ok = check_readme(bad_entry) {
+        fail "accepted a README image path out of the folder"
     }
 }

@@ -139,6 +139,7 @@ Cinder draws each plugin's settings page from its settings ([ui.md](ui.md)), sav
 | `placeholder` | `text`, `list` | One line, up to 80 |
 | `max_length` | `text` | 1 to 100,000 characters. Default 1,000 |
 | `multiline` | `text` | Allows line breaks |
+| `secret` | single-line `text` | Masks the field, including while editing, with Show and Hide in plugin settings. This is display masking, not encryption. The plugin still gets the stored value. |
 | `min`, `max`, `step` | `number` | Values are kept within `min` and `max` |
 | `options` | `select` | 1 to 100 options: a string, or `{ value, label }` |
 | `multiple` | `select` | The value is a list of options |

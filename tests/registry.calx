@@ -4,13 +4,15 @@ module tests.registry
 // folders under /tmp/cinder-registry-test, and build/plugin-test/cinder as
 // the admin, two authors, a user and a developer, each with a config and a
 // cache of their own. Needs bubblewrap and prlimit for the server's builds.
-import registry.protocol.{ADMIN_KEY, AUTHOR_KEY, Hosted, Index, ReviewRequest, admin_statement, index_text, public_text, read_key, sha256_hex, sign, submit_statement}
+import registry.protocol.{ADMIN_KEY, AUTHOR_KEY, Hosted, ImportRequest, Index, OFFICIAL_NAMES, ReviewRequest, RotateRequest, SOURCE_LIMIT, admin_statement, import_statement, index_text, public_text, read_key, rotation_statement, sha256_hex, sign, submit_statement}
 import std.crypto.{Ed25519Key}
 import std.env.{variable}
 import std.fs
 import std.http
 import std.http.{Header}
 import std.http.server.{Response, Server}
+import std.image.png
+import std.json.{Json, parse as json_parse}
 import std.process.{Child, Command, Stdio}
 import std.tar.{Writer}
 import std.thread.{Task, sleep}
@@ -28,6 +30,9 @@ struct Ctx {
     url: String
     /// The platform the client says it runs on, when not this one's.
     platform: String
+    /// Where the client checks GitHub's copy of a source, when not
+    /// codeload.github.com.
+    codeload: String = ""
 }
 
 struct Ran {
@@ -75,6 +80,9 @@ fn cinder(c: Ctx, role: str, args: List<String>) -> Ran {
     var cmd = Command.new("{c.repo}/build/plugin-test/cinder").args(args).env_clear().env("HOME", home.copy()).env("PATH", "/usr/bin:/bin").env("CINDER_CONFIG", "{home}/config").env("CINDER_CACHE", "{home}/cache").env("CINDER_STORE_ROOT", c.key.copy()).env("CINDER_SDK", "{c.repo}/sdk.calx").env("CALX", c.calx.copy()).stdin(Stdio.Null).timeout(180000)
     if not c.platform.is_empty() {
         cmd = cmd.env("CINDER_STORE_PLATFORM", c.platform.copy())
+    }
+    if not c.codeload.is_empty() {
+        cmd = cmd.env("CINDER_CODELOAD", c.codeload.copy())
     }
     return match cmd.output() {
         ok(o) => Ran { ok: o.status.success(), out: String.from_utf8(o.stdout) ?? String(), err: String.from_utf8(o.stderr) ?? String() },
@@ -147,12 +155,17 @@ fn set_store_url(c: Ctx, role: str) ! String {
 
 // The server.
 
-fn start_server(c: Ctx, tag: str, codeload: String) -> Child ! String {
+/// Starts the server in `{c.root}/{tag}`. `uploads` lets it take uploaded
+/// sources, as a self-hosted store may; cinder.moe's takes only imports.
+fn start_server(c: Ctx, tag: str, codeload: String, uploads: bool) -> Child ! String {
     let dir = "{c.root}/{tag}"
     if let err(e) = fs.make_dir_all("{dir}/work") {
         fail "cannot make {dir}: {e}"
     }
     var args: List<String> = ["--listen", "127.0.0.1:0", "--db", "{dir}/registry.db", "--data", "{dir}/data", "--calx", c.calx.copy(), "--sdk", "{c.repo}/sdk.calx", "--native-sdk", c.repo.copy(), "--root", c.key.copy(), "--work", "{dir}/work"]
+    if uploads {
+        args.push("--allow-uploads")
+    }
     if not codeload.is_empty() {
         args.push("--codeload")
         args.push(codeload.copy())
@@ -244,6 +257,19 @@ fn fetch(url: String) -> (u32, String, List<u8>) {
         ok(resp) => (resp.status, resp.header("Content-Type") ?? String(), resp.body),
         err(e) => (0u32, "{e}", []),
     }
+}
+
+/// The install count the server's stats give `name`, or -1.
+fn downloads_of(c: Ctx, name: str) -> i64 ! String {
+    let (status, _, body) = fetch("{c.url}/v1/stats")
+    let text = String.from_utf8(body) ?? String()
+    try check(status == 200, "GET /v1/stats gave {status}: {text}")
+    let doc = match json_parse(text.copy()) {
+        ok(d) => d,
+        err(e) => fail "/v1/stats isn't JSON ({e}): {text}",
+    }
+    let counts = doc.get("downloads") else fail "/v1/stats has no downloads: {text}"
+    return (counts.get(String(name)) ?? Json.Null).as_i64() ?? -1
 }
 
 fn admin_headers(key: Ed25519Key, method: str, path: str, time: i64, nonce: String) -> List<Header> {
@@ -339,10 +365,19 @@ fn public_of(key: Ed25519Key) -> String {
 
 // A stand-in for codeload.github.com.
 
+/// Commits the stand-ins serve. The store takes a plugin only at a full
+/// 40-character SHA.
+const SHA_HELLO: str = "1111111111111111111111111111111111111111"
+const SHA_LINK: str = "2222222222222222222222222222222222222222"
+const SHA_RELTIME: str = "3333333333333333333333333333333333333333"
+const SHA_RELTIME_OLD: str = "4444444444444444444444444444444444444444"
+const SHA_SNAP1: str = "5555555555555555555555555555555555555555"
+const SHA_SNAP2: str = "6666666666666666666666666666666666666666"
+
+/// Serves `routes` until a request for /stop, or for ten minutes.
 struct Fake {
     routes: List<(String, List<u8>)>
     urls: Sender<String>
-    count: usize
 }
 
 impl Task for Fake {
@@ -356,10 +391,13 @@ impl Task for Fake {
         }
         server.log = false
         self.urls.send(server.url())
-        var served: usize = 0
         let start = unsafe { Instant.now() }
-        while served < self.count and unsafe { Instant.now() }.nanos_since(start) < 600000000000 {
+        while unsafe { Instant.now() }.nanos_since(start) < 600000000000 {
             let req = server.next(200) else continue
+            if req.path == "/stop" {
+                server.respond(req, Response.new(200, "text/plain", "stopping\n".to_bytes()))
+                break
+            }
             var res = Response.error(404)
             for r in self.routes {
                 if r.0 == req.path {
@@ -367,13 +405,30 @@ impl Task for Fake {
                 }
             }
             server.respond(req, res)
-            served += 1
         }
         server.shutdown(1000)
     }
 }
 
-fn github_archive(top: str, files: List<(String, String)>, link: String) -> List<u8> {
+/// The address a stand-in sent, without its last `/`.
+fn fake_url(urls: mut Receiver<String>) -> String ! String {
+    let url = urls.wait() ?? String()
+    if url.is_empty() {
+        fail "the stand-in for codeload didn't start"
+    }
+    return url[..url.len() - 1].copy()
+}
+
+/// The files of folder `dir` as `{under}/NAME`, for a stand-in's archive.
+fn repo_files(dir: String, under: str, names: List<String>) -> List<(String, String)> ! String {
+    var out: List<(String, String)> = []
+    for n in names {
+        out.push(("{under}/{n}", try read("{dir}/{n}")))
+    }
+    return out
+}
+
+fn github_archive(top: String, files: List<(String, String)>, link: String) -> List<u8> {
     var w = Writer.new()
     for f in files {
         w.add("{top}/{f.0}", f.1.to_bytes())
@@ -390,11 +445,13 @@ const HELLO_TOML: str = "name = \"hello\"\nversion = \"0.1.0\"\ndescription = \"
 
 const HELLO_CALX: str = "import sdk.\{reply\}\n\n@export_c(\"hello\")\nfn hello(_id: i64, _extra: i64) -> i64 \{\n    return reply(\"hello\")\n\}\n"
 
-/// A copy of examples/plugins/relative_time at `version`.
+/// A copy of examples/plugins/relative_time at `version`, as alice's
+/// `reltime`: relative_time is one of Cinder's own names, which only the
+/// admin key publishes.
 fn relative_time(c: Ctx, version: str) -> String ! String {
     let dir = "{c.root}/src/relative_time-{version}"
     let src = "{c.repo}/examples/plugins/relative_time"
-    let manifest = (try read("{src}/plugin.toml")).replace("version = \"1.0.0\"", "version = \"{version}\"")
+    let manifest = (try read("{src}/plugin.toml")).replace("version = \"1.0.0\"", "version = \"{version}\"").replace("name = \"relative_time\"", "name = \"reltime\"").replace("authors = [\"Cinder\"]", "authors = [\"Alice\"]")
     try write("{dir}/plugin.toml", manifest)
     try copy_file("{src}/plugin.calx", "{dir}/plugin.calx")
     try copy_file("{src}/README.md", "{dir}/README.md")
@@ -447,7 +504,71 @@ fn translate(c: Ctx) -> String ! String {
     for f in ["plugin.toml", "plugin.calx", "README.md"] {
         try copy_file("{c.repo}/examples/plugins/translate/{f}", "{dir}/{f}")
     }
+    // Its README shows a PNG and an animated GIF beside it and an image from
+    // the web; publish leaves out the image it doesn't show.
+    let text = try read("{dir}/README.md")
+    try write("{dir}/README.md", "{text}\n![Settings](shots/shot.png)\n\n<img src=\"./demo.gif\" width=\"200\">\n\n![badge](https://example.com/badge.svg)\n")
+    try write_bytes("{dir}/shots/shot.png", png.encode(4, 3, 3, [0u8; 36]))
+    try write_bytes("{dir}/demo.gif", two_frame_gif())
+    try write_bytes("{dir}/unused.png", png.encode(1, 1, 3, [0u8; 3]))
     return dir
+}
+
+/// examples/plugins/save_image as bob's `snapper` at `version`, asking for
+/// `permissions`, in the folder `snapper` of a repository.
+fn snapper_files(c: Ctx, version: str, permissions: str) -> List<(String, String)> ! String {
+    let src = "{c.repo}/examples/plugins/save_image"
+    let manifest = (try read("{src}/plugin.toml")).replace("name = \"save_image\"", "name = \"snapper\"").replace("version = \"1.0.0\"", "version = \"{version}\"").replace("authors = [\"Cinder\"]", "authors = [\"Bob\"]").replace("permissions = [\"ui.mount\", \"ui.toast\", \"files.save\"]", "permissions = {permissions}")
+    try check(manifest.contains("name = \"snapper\"") and manifest.contains("version = \"{version}\"") and manifest.contains("[\"Bob\"]") and manifest.contains("permissions = {permissions}"), "examples/plugins/save_image/plugin.toml changed; update snapper_files: {manifest}")
+    return [("snapper/plugin.toml", manifest), ("snapper/plugin.calx", try read("{src}/plugin.calx"))]
+}
+
+/// A source archive of `manifest` and HELLO_CALX, for `submit_raw`.
+fn hello_tar(manifest: String) -> List<u8> {
+    var entries = tar_entry("plugin.toml", manifest.to_bytes(), 0x30)
+    entries.extend(tar_entry("plugin.calx", HELLO_CALX.to_bytes(), 0x30))
+    return tar_end(entries)
+}
+
+/// An import request for `repo` at `git_ref`, signed by `key`.
+fn import_raw(c: Ctx, key: Ed25519Key, repo: String, git_ref: String) -> (u32, String) {
+    let time = now()
+    let sig = sign(key, import_statement(repo.copy(), git_ref.copy(), "", time))
+    let body = ImportRequest { repo: repo.copy(), git_ref: git_ref.copy(), path: "", author: public_of(key), time: time, sig: sig }
+    return raw("POST", "{c.url}/v1/import", [Header { name: "Content-Type", value: "application/json" }], body.to_json_text().to_bytes())
+}
+
+/// The TOML strings of `key` in `t`.
+fn strings_of(t: Toml, key: str) -> List<String> {
+    var out: List<String> = []
+    let v = t.get(String(key)) else return out
+    for i in 0..v.len() {
+        out.push((v.at(i) ?? Toml.Bool(false)).as_str() ?? String())
+    }
+    return out
+}
+
+fn write_bytes(path: String, bytes: List<u8>) ! String {
+    if let at = path.find_last("/") {
+        if let err(e) = fs.make_dir_all(path[..at].copy()) {
+            fail "cannot make the folder of {path}: {e}"
+        }
+    }
+    if let err(e) = fs.write(path.copy(), bytes) {
+        fail "cannot write {path}: {e}"
+    }
+}
+
+/// A 1x1 GIF of two frames.
+fn two_frame_gif() -> List<u8> {
+    var out = "GIF89a".to_bytes()
+    out.extend([1u8, 0, 1, 0, 0x80, 0, 0, 0xff, 0xff, 0xff, 0, 0, 0])
+    for _ in 0..2 {
+        out.extend([0x21u8, 0xf9, 4, 0, 10, 0, 0, 0])
+        out.extend([0x2cu8, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0])
+    }
+    out.push(0x3b)
+    return out
 }
 
 /// The index the server in `data` serves.
@@ -518,7 +639,8 @@ fn registry_end_to_end() ! String {
     try refused(c, "admin", ["admin", "init"], "already exists")
     c.key = pub_key
 
-    // A stand-in for codeload.github.com, for two imports.
+    // A stand-in for codeload.github.com: two imports, and alice's
+    // repository with reltime 1.1.0 at one commit and 1.0.0 at another.
     let hello_files: List<(String, String)> = [
         ("README.md", "# plugins\n"),
         ("plugins/hello/plugin.toml", String(HELLO_TOML)),
@@ -526,17 +648,22 @@ fn registry_end_to_end() ! String {
         ("plugins/other/other.calx", "fn other() \{\}\n"),
     ]
     let link_files: List<(String, String)> = [("plugins/hello/plugin.toml", String(HELLO_TOML))]
+    let rel_names: List<String> = ["plugin.toml", "plugin.calx", "README.md"]
+    let rel_new = try repo_files(try relative_time(c, "1.1.0"), "reltime", rel_names.copy())
+    let rel_old = try repo_files(try relative_time(c, "1.0.0"), "reltime", rel_names)
     let routes: List<(String, List<u8>)> = [
-        ("/example/plugins/tar.gz/v1", github_archive("plugins-v1", hello_files, String())),
-        ("/example/plugins/tar.gz/link", github_archive("plugins-link", link_files, "plugins/hello/plugin.calx")),
+        ("/example/plugins/tar.gz/{SHA_HELLO}", github_archive("plugins-{SHA_HELLO}", hello_files, String())),
+        ("/example/plugins/tar.gz/{SHA_LINK}", github_archive("plugins-{SHA_LINK}", link_files, "plugins/hello/plugin.calx")),
+        ("/alice/tools/tar.gz/{SHA_RELTIME}", github_archive("tools-{SHA_RELTIME}", rel_new, String())),
+        ("/alice/tools/tar.gz/{SHA_RELTIME_OLD}", github_archive("tools-{SHA_RELTIME_OLD}", rel_old, String())),
     ]
     var fake_urls = Receiver<String>()
-    let fake = unsafe { Thread.spawn(Fake { routes: routes, urls: fake_urls.sender(), count: 2 }) }
-    var codeload = fake_urls.wait() ?? String()
-    try check(not codeload.is_empty(), "the stand-in for codeload didn't start")
-    codeload = codeload[..codeload.len() - 1].copy()
+    let fake = unsafe { Thread.spawn(Fake { routes: routes, urls: fake_urls.sender() }) }
+    let codeload = try fake_url(mut fake_urls)
+    c.codeload = codeload.copy()
 
-    let server = try start_server(c, "server", codeload)
+    // This store takes uploads, as a self-hosted one may.
+    let server = try start_server(c, "server", codeload, true)
     c.url = try server_url("{c.root}/server")
     let log_path = "{c.root}/server/log"
     let data = "{c.root}/server/data"
@@ -567,7 +694,7 @@ fn registry_end_to_end() ! String {
     }
     let built1 = try wait_build(c, id1)
     try check(text_of(built1, "status") == "built", "the first build failed: {try must(c, "admin", ["admin", "log", "{id1}"])}")
-    try check(text_of(built1, "name") == "relative_time" and text_of(built1, "version") == "1.0.0", "pending lists the wrong plugin")
+    try check(text_of(built1, "name") == "reltime" and text_of(built1, "version") == "1.0.0", "pending lists the wrong plugin")
     try check(not bool_of(built1, "update") and int_of(built1, "wasm_size") > 0, "pending says {built1}")
     try check(text_of(built1, "author_key") == public_of(alice_key), "pending names the wrong author key")
     let menus = built1.get("menus") ?? Toml.Bool(false)
@@ -585,7 +712,7 @@ fn registry_end_to_end() ! String {
     // A tampered index or signature is refused.
     let good_index = try read("{data}/index.json")
     let good_sig = try read("{data}/index.sig")
-    try write("{data}/index.json", good_index.replace("relative timestamp", "relative timestamps"))
+    try write("{data}/index.json", good_index.replace("\"reltime\"", "\"changed\""))
     try refused(c, "user", ["store", "refresh"], "isn't signed")
     try write("{data}/index.json", good_index.copy())
     try write("{data}/index.sig", "{sign(Ed25519Key.generate(), good_index.copy())}\n")
@@ -593,38 +720,45 @@ fn registry_end_to_end() ! String {
     try write("{data}/index.sig", good_sig)
 
     // The user installs it, and it starts off even if a switch said on.
-    try write("{c.root}/user/config/native.toml", "[store]\nurl = \"{c.url}\"\n\n[plugins]\nrelative_time = true\n")
+    try write("{c.root}/user/config/native.toml", "[store]\nurl = \"{c.url}\"\n\n[plugins]\nreltime = true\n")
     try check((try must(c, "user", ["store", "refresh"])).contains("seq = 1"), "refresh didn't get seq 1")
     let list1 = try toml(try must(c, "user", ["store", "list"]))
-    let listed1 = row(list1, "plugin", "name", "relative_time") else fail "store list doesn't list relative_time"
+    let listed1 = row(list1, "plugin", "name", "reltime") else fail "store list doesn't list reltime"
     try check(text_of(listed1, "installed") == "" and bool_of(listed1, "available"), "store list says {listed1}")
-    try write("{c.root}/user/config/plugins/relative_time.toml", "abi = 2\n")
-    try refused(c, "user", ["store", "install", "relative_time"], "wasn't installed by the store")
-    if let err(e) = fs.remove_file("{c.root}/user/config/plugins/relative_time.toml") {
+    try check(int_of(listed1, "downloads") == 0 and (try downloads_of(c, "reltime")) == 0, "before any install, store list says {listed1}")
+    try write("{c.root}/user/config/plugins/reltime.toml", "abi = 2\n")
+    try refused(c, "user", ["store", "install", "reltime"], "wasn't installed by the store")
+    if let err(e) = fs.remove_file("{c.root}/user/config/plugins/reltime.toml") {
         fail "{e}"
     }
-    _ = try must(c, "user", ["store", "install", "relative_time"])
-    try check(plugin_files(c, "user", "relative_time") == (true, true), "install didn't write both files")
-    try check(not (try plugin_on(c, "user", "relative_time")), "a new install should start off")
-    let installed = try read("{c.root}/user/config/plugins/relative_time.toml")
+    _ = try must(c, "user", ["store", "install", "reltime"])
+    try check(plugin_files(c, "user", "reltime") == (true, true), "install didn't write both files")
+    try check(not (try plugin_on(c, "user", "reltime")), "a new install should start off")
+    let installed = try read("{c.root}/user/config/plugins/reltime.toml")
     try check(installed.starts_with("abi = 2\n") and installed.contains("export = \"relative_time\""), "the installed manifest is {installed}")
     let entry1 = match Index.from_json_text(good_index.copy()) {
         ok(i) => i.plugins[0].copy(),
         err(e) => fail "{e}",
     }
-    let wasm1 = match fs.read("{c.root}/user/config/plugins/relative_time.wasm") {
+    let wasm1 = match fs.read("{c.root}/user/config/plugins/reltime.wasm") {
         ok(b) => b,
         err(e) => fail "{e}",
     }
     try check(sha256_hex(wasm1) == entry1.wasm_sha256, "the installed module isn't the one the index names")
-    try check((try read("{c.root}/user/config/store.toml")).contains("[installed.relative_time]"), "store.toml has no record")
+
+    // A first install counts once per address and day; plain fetches don't.
+    try check((try downloads_of(c, "reltime")) == 1, "the first install wasn't counted")
+    let file1 = "{c.url}/v1/files/{entry1.wasm_sha256}.wasm"
+    try check(fetch(file1.copy()).0 == 200 and fetch("{file1}?install=1").0 == 200, "the module can't be fetched")
+    try check((try downloads_of(c, "reltime")) == 1, "a fetch counted again")
+    try check((try read("{c.root}/user/config/store.toml")).contains("[installed.reltime]"), "store.toml has no record")
     let listing = try must(c, "user", ["--list"])
-    try check(listing.contains("relative_time"), "cinder-core --list doesn't show the plugin: {listing}")
+    try check(listing.contains("reltime"), "cinder-core --list doesn't show the plugin: {listing}")
     let list2 = try toml(try must(c, "user", ["store", "list"]))
-    let listed2 = row(list2, "plugin", "name", "relative_time") else fail "store list lost relative_time"
+    let listed2 = row(list2, "plugin", "name", "reltime") else fail "store list lost reltime"
     try check(text_of(listed2, "installed") == "1.0.0" and not bool_of(listed2, "on") and not bool_of(listed2, "update"), "store list says {listed2}")
 
-    // Only alice's key can publish relative_time.
+    // Only alice's key can publish reltime.
     let v9 = try relative_time(c, "9.0.0")
     try refused(c, "mallory", ["publish", v9], "belongs to another author key")
 
@@ -633,39 +767,118 @@ fn registry_end_to_end() ! String {
     let id2 = try submitted_id(try must(c, "alice", ["publish", v2]))
     let built2 = try wait_build(c, id2)
     try check(text_of(built2, "status") == "built" and bool_of(built2, "update") and text_of(built2, "update_from") == "1.0.0", "pending says {built2}")
+    // The review says it was uploaded, and that only its version changed.
+    let changes2 = strings_of(built2, "changes")
+    try check(changes2.len() == 1 and changes2[0] == "No public source: uploaded, not from a repository", "pending's callouts for an upload: {changes2}")
+    let diff2 = strings_of(built2, "diff_files")
+    try check(diff2.len() == 1 and diff2[0] == "plugin.toml" and int_of(built2, "diff_added") == 1 and int_of(built2, "diff_removed") == 1, "pending's diff of 1.0.0 to 1.1.0: {built2}")
     _ = try must(c, "admin", ["admin", "approve", "{id2}"])
+
+    // The admin says where an uploaded plugin's source is public, after
+    // GitHub's copy there is checked to be the very source the store built.
+    let alice_repo = "alice/tools@{SHA_RELTIME}"
+    try refused(c, "admin", ["admin", "origin", "reltime", "alice/tools@{SHA_RELTIME_OLD}", "--path", "reltime"], "isn't what GitHub has")
+    try refused(c, "admin", ["admin", "origin", "reltime", "alice/tools@main", "--path", "reltime"], "40-character SHA")
+    try refused(c, "mallory", ["admin", "origin", "reltime", alice_repo.copy(), "--path", "reltime"], "admin key")
+    let origin_said = try must(c, "admin", ["admin", "origin", "reltime", alice_repo.copy(), "--path", "reltime"])
+    try check(origin_said.contains("https://github.com/alice/tools/tree/{SHA_RELTIME}/reltime"), "admin origin said {origin_said}")
+    try refused(c, "admin", ["admin", "origin", "reltime", alice_repo, "--path", "reltime"], "already names its source")
+    let (tar_status, _, tar_body) = fetch("{c.url}/v1/files/{(try served_index(data.copy())).plugins[0].source_sha256}.tar")
+    try check(tar_status == 200 and sha256_hex(tar_body) == (try served_index(data.copy())).plugins[0].source_sha256, "the reviewed source is served as {tar_status}")
     _ = try must(c, "user", ["store", "refresh"])
     let list3 = try toml(try must(c, "user", ["store", "list"]))
-    let listed3 = row(list3, "plugin", "name", "relative_time") else fail "store list lost relative_time"
+    let listed3 = row(list3, "plugin", "name", "reltime") else fail "store list lost reltime"
     try check(bool_of(listed3, "update") and text_of(listed3, "version") == "1.1.0", "store list says {listed3}")
+    try check(bool_of(listed3, "reviewed") and not bool_of(listed3, "official") and bool_of(listed3, "intact") and text_of(listed3, "source") == "https://github.com/alice/tools/tree/{SHA_RELTIME}/reltime", "store list's trust for reltime: {listed3}")
+    try check(strings_of(listed3, "adds_permissions").is_empty() and strings_of(listed3, "adds_hosts").is_empty(), "store list says the update asks for more: {listed3}")
+    try check(int_of(listed3, "downloads") == 1, "store list says {listed3}")
+    let published3 = int_of(listed3, "published")
+    try check(published3 > 0 and published3 <= int_of(listed3, "updated"), "store list says {listed3}")
     _ = try must(c, "user", ["store", "update"])
     try check((try read("{c.root}/user/config/store.toml")).contains("version = \"1.1.0\""), "update didn't record 1.1.0")
     try check((try must(c, "user", ["store", "update"])).contains("up to date"), "a second update should have nothing to do")
+    try check((try downloads_of(c, "reltime")) == 1, "an update was counted as an install")
 
-    // An ABI 3 WebAssembly plugin, with its permissions and hosts.
+    // Without the stats, the store lists everything with no counts.
+    if let err(e) = fs.remove_file("{c.root}/user/cache/store/stats.json") {
+        fail "{e}"
+    }
+    let bare = row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "reltime") else fail "store list lost reltime without stats"
+    try check(int_of(bare, "downloads") == -1 and int_of(bare, "updated") > 0, "without stats, store list says {bare}")
+
+    // An ABI 3 WebAssembly plugin, with its permissions and hosts. translate
+    // is one of Cinder's own names, so only the admin key publishes it.
     let tr = try translate(c)
-    let id_tr = try submitted_id(try must(c, "alice", ["publish", tr]))
+    try refused(c, "alice", ["publish", tr.copy()], "cannot read the admin key")
+    let id_tr = try submitted_id(try must(c, "admin", ["publish", tr]))
     let built_tr = try wait_build(c, id_tr)
     try check(text_of(built_tr, "status") == "built", "the ABI 3 build failed: {try must(c, "admin", ["admin", "log", "{id_tr}"])}")
     try check(int_of(built_tr, "abi") == 3 and text_of(built_tr, "trust") == "wasm" and text_of(built_tr, "platform") == "wasm32", "pending says {built_tr}")
     try check((built_tr.get("hosts") ?? Toml.Bool(false)).len() == 2 and (built_tr.get("permissions") ?? Toml.Bool(false)).len() == 6, "pending says {built_tr}")
+    let changes_tr = strings_of(built_tr, "changes")
+    try check(changes_tr.contains("New plugin") and not changes_tr.any(|x| x.starts_with("Passes for")), "pending's callouts for translate: {changes_tr}")
     _ = try must(c, "admin", ["admin", "approve", "{id_tr}"])
     let hosted_tr = try served_hosted(data.copy(), "translate")
-    try check(hosted_tr.builds.len() == 1 and hosted_tr.builds[0].platform == "wasm32" and hosted_tr.author_key == public_of(alice_key), "the index lists translate with {hosted_tr.builds.len()} builds")
+    try check(hosted_tr.builds.len() == 1 and hosted_tr.builds[0].platform == "wasm32" and hosted_tr.author_key == c.key, "the index lists translate with {hosted_tr.builds.len()} builds")
+
+    // Names, titles and authors that pass for Cinder's own are refused from
+    // any other key, as is a name that reads the same as someone else's.
+    let mallory_key = Ed25519Key.generate()
+    let attacks: List<(str, String, str)> = [
+        ("translate", HELLO_TOML.replace("name = \"hello\"", "name = \"translate\""), "is the name of one of Cinder's own plugins"),
+        ("trans_late", HELLO_TOML.replace("name = \"hello\"", "name = \"trans_late\""), "is the name of one of Cinder's own plugins"),
+        ("rel_time", HELLO_TOML.replace("name = \"hello\"", "name = \"rel_time\""), "reads the same as reltime"),
+        ("c1nder_tools", HELLO_TOML.replace("name = \"hello\"", "name = \"c1nder_tools\""), "may be called Cinder"),
+        ("hello", HELLO_TOML.replace("[\"Test\"]", "[\"Cinder Team\"]"), "may name Cinder as an author"),
+        ("hello", HELLO_TOML.replace("[\"Test\"]", "[\"C i n d e r\"]"), "may name Cinder as an author"),
+        ("helper", "name = \"helper\"\ntitle = \"C1nder Helper\"\nversion = \"0.1.0\"\ndescription = \"Helps.\"\nauthors = [\"Mallory\"]\nabi = 3\ntrust = \"wasm\"\npermissions = [\"ui.mount\"]\npoints = [\"menu.image\"]\n", "may be called Cinder"),
+    ]
+    for (name, manifest, why) in attacks {
+        try expect(submit_raw(c, mallory_key, name, hello_tar(manifest.copy())), 403, why, "a name, title or author that passes for Cinder's own, or for another author's")
+    }
+
+    // Its README and the two images it shows are served by hash.
+    let readme_tr = hosted_tr.readme else fail "the index lists no README for translate"
+    try check(readme_tr.media.len() == 2 and readme_tr.media[0].path == "shots/shot.png" and readme_tr.media[1].path == "demo.gif", "the index lists the README's images as {readme_tr.media.len()}")
+    let (md_status, md_type, md_body) = fetch("{c.url}/v1/files/{readme_tr.sha256}.md")
+    try check(md_status == 200 and md_type.starts_with("text/markdown") and sha256_hex(md_body.copy()) == readme_tr.sha256, "the README is served as {md_status} {md_type}")
+    let (gif_status, gif_type, gif_body) = fetch("{c.url}/v1/files/{readme_tr.media[1].sha256}.gif")
+    try check(gif_status == 200 and gif_type == "image/gif" and gif_body == two_frame_gif(), "the GIF is served as {gif_status} {gif_type}")
+    let (wrong_status, _, _) = fetch("{c.url}/v1/files/{readme_tr.media[1].sha256}.png")
+    try check(wrong_status == 404, "the GIF under another extension answered {wrong_status}")
+
     _ = try must(c, "user", ["store", "refresh"])
     let listed_tr = row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "translate") else fail "store list doesn't list translate"
     try check(int_of(listed_tr, "abi") == 3 and not bool_of(listed_tr, "native") and bool_of(listed_tr, "offered"), "store list says {listed_tr}")
+    try check(bool_of(listed_tr, "readme"), "store list says translate has no README")
+    // Uploaded, it's reviewed but not Official: that takes Cinder's own
+    // repository as well as the admin key.
+    try check(bool_of(listed_tr, "reviewed") and not bool_of(listed_tr, "official") and text_of(listed_tr, "source").is_empty(), "store list's trust for translate: {listed_tr}")
+
+    // Before it's installed, its README comes to the cache, once.
+    let cached_dir = (try must(c, "user", ["store", "readme", "translate"])).trim().copy()
+    try check(cached_dir == "{c.root}/user/cache/readme/{hosted_tr.source_sha256}", "store readme gave {cached_dir}")
+    try check(sha256_hex(try read_bytes("{cached_dir}/demo.gif")) == readme_tr.media[1].sha256 and fs.is_file("{cached_dir}/shots/shot.png") and not fs.exists("{cached_dir}/unused.png"), "the cached README folder is incomplete")
+    try check((try must(c, "user", ["store", "readme", "translate"])).trim() == cached_dir, "store readme moved the cache")
+    try check((try must(c, "user", ["store", "readme", "reltime"])).trim().is_empty(), "store readme gave a README for reltime")
     try check((listed_tr.get("hosts") ?? Toml.Bool(false)).len() == 2 and (listed_tr.get("permissions") ?? Toml.Bool(false)).len() == 6, "store list says {listed_tr}")
     _ = try must(c, "user", ["store", "install", "translate"])
     try check(plugin_files(c, "user", "translate") == (true, true), "install didn't write translate's module and manifest")
+    try check((try downloads_of(c, "translate")) == 1, "translate's install wasn't counted")
     try check(sha256_hex(try read_bytes("{c.root}/user/config/plugins/translate.wasm")) == hosted_tr.builds[0].sha256, "the installed module isn't the one the index names")
     try check(not (try plugin_on(c, "user", "translate")), "a new install should start off")
+    let installed_dir = "{c.root}/user/config/plugins/translate.readme"
+    try check(sha256_hex(try read_bytes("{installed_dir}/README.md")) == readme_tr.sha256 and fs.is_file("{installed_dir}/shots/shot.png") and fs.is_file("{installed_dir}/demo.gif"), "install didn't write translate's README and images")
+    try check((try must(c, "user", ["store", "readme", "translate"])).trim() == installed_dir, "store readme doesn't give the installed README")
+    _ = try must(c, "user", ["store", "remove", "translate"])
+    try check(not fs.exists(installed_dir.copy()) and plugin_files(c, "user", "translate") == (false, false), "remove left translate's files")
 
     // The page behind translate's share link, its preview image, and a name
     // the index doesn't have.
     let (page_status, _, page_body) = fetch("{c.url}/p/translate")
     let page = String.from_utf8(page_body) ?? String()
-    try check(page_status == 200 and page.contains("<h1>translate</h1>") and page.contains("by Cinder · 1.0.0") and page.contains("Translates messages with a LibreTranslate server"), "the share page says {page_status} {page}")
+    let summary = text_of(listed_tr, "description")
+    try check(page_status == 200 and page.contains("<h1>LibreTranslate</h1>") and page.contains("by Cinder · 1.0.0") and not summary.is_empty() and page.contains(summary), "the share page says {page_status} {page}")
     try check(page.contains("<meta property=\"og:url\" content=\"https://cinder.moe/p/translate\">") and page.contains("<meta property=\"og:image\" content=\"https://cinder.moe/p/translate.png\">") and page.contains("id=\"cmd\""), "the share page's tags: {page}")
     let (tile_status, tile_type, tile) = fetch("{c.url}/p/translate.png")
     try check(tile_status == 200 and tile_type == "image/png" and tile.len() > 100 and tile[1] == b'P', "the preview image is {tile_status} {tile_type} {tile.len()} bytes")
@@ -810,14 +1023,19 @@ fn registry_end_to_end() ! String {
     plain.extend(tar_entry("plugin.calx", HELLO_CALX.to_bytes(), 0x30))
     let wrong_sig = submit_raw(c, alice_key, "other", tar_end(plain).copy())
     try expect(wrong_sig, 401, "signature", "archive signed for another name")
+    // Over SOURCE_LIMIT, then over the twice that the HTTP server reads.
     var big: List<u8> = []
-    for _ in 0..1572864 {
+    for _ in 0..1024 {
         big.push(0)
     }
-    try expect(submit_raw(c, alice_key, "evil", big.copy()), 413, "", "1.5 MiB submit body")
+    while big.len() <= SOURCE_LIMIT + SOURCE_LIMIT / 2 {
+        let twice = big.copy()
+        big.extend(twice)
+    }
+    try expect(submit_raw(c, alice_key, "evil", big.copy()), 413, "", "submit body over SOURCE_LIMIT")
     let more = big.copy()
     big.extend(more)
-    try expect(submit_raw(c, alice_key, "evil", big), 413, "", "3 MiB submit body")
+    try expect(submit_raw(c, alice_key, "evil", big), 413, "", "submit body over twice SOURCE_LIMIT")
 
     // A build that tries to reach the network fails, and never reaches it.
     let probe = try netprobe(c)
@@ -853,17 +1071,21 @@ fn registry_end_to_end() ! String {
     try check(not (try must(c, "dev", ["dev", "list"])).contains("hello"), "dev remove left the folder")
 
     // A GitHub import, from the stand-in, of one folder of a repository.
-    let id_gh = try submitted_id(try must(c, "alice", ["publish", "--github", "example/plugins@v1", "--path", "plugins/hello"]))
+    let id_gh = try submitted_id(try must(c, "alice", ["publish", "--github", "example/plugins@{SHA_HELLO}", "--path", "plugins/hello"]))
     let built_gh = try wait_build(c, id_gh)
-    try check(text_of(built_gh, "status") == "built" and text_of(built_gh, "origin") == "github:example/plugins@v1:plugins/hello", "the import says {built_gh}")
+    try check(text_of(built_gh, "status") == "built" and text_of(built_gh, "origin") == "github:example/plugins@{SHA_HELLO}:plugins/hello", "the import says {built_gh}")
+    try check(text_of(built_gh, "repository") == "https://github.com/example/plugins" and text_of(built_gh, "commit") == SHA_HELLO and text_of(built_gh, "path") == "plugins/hello", "pending doesn't name the import's source: {built_gh}")
+    try check(text_of(built_gh, "source") == "https://github.com/example/plugins/tree/{SHA_HELLO}/plugins/hello", "pending's source link: {built_gh}")
     let gh_review = (try must(c, "admin", ["admin", "source", "{id_gh}"])).trim().copy()
     try check(fs.is_file("{gh_review}/plugin.calx") and not fs.exists("{gh_review}/README.md") and not fs.exists("{gh_review}/other.calx"), "the import took more than its folder")
-    try refused(c, "alice", ["publish", "--github", "example/plugins@link", "--path", "plugins/hello"], "is a link")
+    try refused(c, "alice", ["publish", "--github", "example/plugins@{SHA_LINK}", "--path", "plugins/hello"], "is a link")
     // Rejecting a name that was never approved lets someone else take it.
     _ = try must(c, "admin", ["admin", "reject", "{id_gh}"])
+    try refused(c, "admin", ["admin", "approve", "{id_gh}"], "isn't waiting for review")
     let id_m = try submitted_id(try must(c, "mallory", ["publish", hello]))
     _ = try wait_build(c, id_m)
     _ = try must(c, "admin", ["admin", "reject", "{id_m}", "test"])
+    _ = fetch("{codeload}/stop")
     fake.join()
 
     // Rotate the admin key, and approve with the new one.
@@ -883,7 +1105,7 @@ fn registry_end_to_end() ! String {
     try check(text_of(built3, "status") == "built", "the third build failed")
     _ = try must(c, "admin", ["admin", "approve", "{id3}"])
     _ = try must(c, "user", ["store", "refresh"])
-    _ = try must(c, "user", ["store", "update", "relative_time"])
+    _ = try must(c, "user", ["store", "update", "reltime"])
     try check((try read("{c.root}/user/config/store.toml")).contains("version = \"1.2.0\""), "update didn't record 1.2.0")
     // The native plugin the old key signed stays in the store.
     let listed_rot = row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "store_fixture") else fail "rotation dropped store_fixture"
@@ -893,20 +1115,195 @@ fn registry_end_to_end() ! String {
     try check(left.hosted.len() == 1 and left.hosted[0].name == "translate", "admin remove left {left.hosted.len()} hosted plugins")
 
     // Take it out of the store, then off the user's machine.
-    _ = try must(c, "admin", ["admin", "remove", "relative_time"])
+    _ = try must(c, "admin", ["admin", "remove", "reltime"])
     _ = try must(c, "user", ["store", "refresh"])
     let list4 = try toml(try must(c, "user", ["store", "list"]))
-    let listed4 = row(list4, "plugin", "name", "relative_time") else fail "store list should still list the installed plugin"
+    let listed4 = row(list4, "plugin", "name", "reltime") else fail "store list should still list the installed plugin"
     try check(not bool_of(listed4, "available") and text_of(listed4, "installed") == "1.2.0", "store list says {listed4}")
-    _ = try must(c, "user", ["store", "remove", "relative_time"])
-    try check(plugin_files(c, "user", "relative_time") == (false, false), "store remove left files")
-    try check(row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "relative_time") == none, "store list still lists relative_time")
+    _ = try must(c, "user", ["store", "remove", "reltime"])
+    try check(plugin_files(c, "user", "reltime") == (false, false), "store remove left files")
+    try check(row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "reltime") == none, "store list still lists reltime")
 
     let log = try read(log_path.copy())
     try check(log.contains("GET /v1/files/") and log.contains("POST /v1/review 200"), "the server log is missing request lines")
     try stop(server, log_path.copy())
     if let err(e) = fs.remove_dir_all(c.root.copy()) {
         fail "cannot remove {c.root}: {e}"
+    }
+}
+
+/// The store as cinder.moe runs it, without --allow-uploads: plugins come
+/// only from a GitHub repository at a commit, approving one checks GitHub's
+/// copy, an update that asks for more waits for the user's OK, and no
+/// request gets a plugin to users without the admin key's signature.
+@test
+fn registry_open_source_only() ! String {
+    var c = try setup()
+    println("test folder {c.root}")
+    c.key = (try must(c, "admin", ["admin", "init"])).trim().copy()
+
+    // bob's repository, with snapper 1.0.0 at one commit and 1.1.0, which
+    // also asks to save files, at the next. And a GitHub that has another
+    // source at the first commit, as if the store had built something else.
+    let routes: List<(String, List<u8>)> = [
+        ("/bob/snapper/tar.gz/{SHA_SNAP1}", github_archive("snapper-{SHA_SNAP1}", try snapper_files(c, "1.0.0", "[\"ui.mount\", \"ui.toast\"]"), String())),
+        ("/bob/snapper/tar.gz/{SHA_SNAP2}", github_archive("snapper-{SHA_SNAP2}", try snapper_files(c, "1.1.0", "[\"ui.mount\", \"ui.toast\", \"files.save\"]"), String())),
+    ]
+    var urls = Receiver<String>()
+    let fake = unsafe { Thread.spawn(Fake { routes: routes, urls: urls.sender() }) }
+    let codeload = try fake_url(mut urls)
+    let lies: List<(String, List<u8>)> = [("/bob/snapper/tar.gz/{SHA_SNAP1}", github_archive("snapper-{SHA_SNAP1}", try snapper_files(c, "1.0.0", "[\"ui.mount\", \"ui.toast\", \"files.save\"]"), String()))]
+    var liar_urls = Receiver<String>()
+    let liar = unsafe { Thread.spawn(Fake { routes: lies, urls: liar_urls.sender() }) }
+    let liar_url = try fake_url(mut liar_urls)
+    c.codeload = codeload.copy()
+
+    let server = try start_server(c, "server", codeload.copy(), false)
+    c.url = try server_url("{c.root}/server")
+    let log_path = "{c.root}/server/log"
+    let data = "{c.root}/server/data"
+    for role in ["admin", "alice", "user"] {
+        try set_store_url(c, role)
+    }
+    let stranger = Ed25519Key.generate()
+
+    // An upload is refused: what's reviewed must be public.
+    let hello = "{c.root}/src/hello"
+    try write("{hello}/plugin.toml", String(HELLO_TOML))
+    try write("{hello}/plugin.calx", String(HELLO_CALX))
+    try refused(c, "alice", ["publish", hello], "only from a public GitHub repository")
+    try expect(submit_raw(c, stranger, "hello", hello_tar(String(HELLO_TOML))), 403, "only from a public GitHub repository", "an upload")
+    // A branch or tag can move after review; a commit can't.
+    try refused(c, "alice", ["publish", "--github", "bob/snapper@main", "--path", "snapper"], "40-character SHA")
+    try expect(import_raw(c, stranger, "bob/snapper", "main"), 400, "40-character SHA", "an import at a branch")
+    try expect(import_raw(c, stranger, "bob/snapper", SHA_SNAP1.replace("5", "A")), 400, "40-character SHA", "an import at an upper-case SHA")
+    // Cinder's own repository is the admin's.
+    try expect(import_raw(c, stranger, "ellipog/cinder", SHA_SNAP1), 403, "only by its admin key", "an import from Cinder's repository by another key")
+    try expect(import_raw(c, stranger, "EllipoG/Cinder", SHA_SNAP1), 403, "only by its admin key", "an import from Cinder's repository, in other case")
+
+    // snapper 1.0.0, imported at its commit.
+    let id1 = try submitted_id(try must(c, "alice", ["publish", "--github", "bob/snapper@{SHA_SNAP1}", "--path", "snapper"]))
+    let built1 = try wait_build(c, id1)
+    try check(text_of(built1, "status") == "built", "snapper didn't build: {try must(c, "admin", ["admin", "log", "{id1}"])}")
+    let link1 = "https://github.com/bob/snapper/tree/{SHA_SNAP1}/snapper"
+    try check(text_of(built1, "repository") == "https://github.com/bob/snapper" and text_of(built1, "commit") == SHA_SNAP1 and text_of(built1, "path") == "snapper" and text_of(built1, "source") == link1, "pending doesn't name snapper's source: {built1}")
+    let changes1 = strings_of(built1, "changes")
+    try check(changes1.len() == 1 and changes1[0] == "New plugin", "pending's callouts for a new plugin: {changes1}")
+    let files1 = strings_of(built1, "diff_files")
+    try check(files1.len() == 2 and files1[0] == "+plugin.calx" and files1[1] == "+plugin.toml", "pending's files for a new plugin: {files1}")
+
+    // Until the admin approves it, nothing of it reaches anyone.
+    let wasm1 = text_of(built1, "wasm_sha256")
+    let source1 = text_of(built1, "source_sha256")
+    try check(fetch("{c.url}/v1/files/{wasm1}.wasm").0 == 404 and fetch("{c.url}/v1/files/{source1}.tar").0 == 404, "an unapproved build or source is served")
+    let source_path = "/v1/submissions/{id1}/source"
+    try expect(raw("GET", "{c.url}{source_path}", [], []), 401, "unsigned", "a submission's source, unsigned")
+    let t = now()
+    let stranger_headers: List<Header> = [Header { name: "X-Cinder-Time", value: "{t}" }, Header { name: "X-Cinder-Nonce", value: "stranger-nonce-0001" }, Header { name: "X-Cinder-Signature", value: sign(stranger, admin_statement("GET", source_path.copy(), t, "stranger-nonce-0001")) }]
+    try expect(raw("GET", "{c.url}{source_path}", stranger_headers, []), 401, "bad signature", "a submission's source, signed by another key")
+
+    // Approving checks that GitHub's copy at the commit is what the store
+    // built, so a store or GitHub that swapped it is caught.
+    c.codeload = liar_url.copy()
+    try refused(c, "admin", ["admin", "approve", "{id1}"], "isn't what GitHub has")
+    c.codeload = codeload.copy()
+    try check(not fs.exists("{data}/index.json"), "a refused approval published an index")
+    _ = try must(c, "admin", ["admin", "approve", "{id1}"])
+    let hosted1 = try served_hosted(data.copy(), "snapper")
+    try check(hosted1.repository == "https://github.com/bob/snapper" and hosted1.commit == SHA_SNAP1 and hosted1.path == "snapper" and hosted1.approved_at > 0, "the index doesn't name snapper's source: {hosted1.repository} {hosted1.commit} {hosted1.path}")
+    let (tar_status, _, tar_body) = fetch("{c.url}/v1/files/{hosted1.source_sha256}.tar")
+    try check(tar_status == 200 and sha256_hex(tar_body) == hosted1.source_sha256, "the reviewed source is served as {tar_status}")
+    let (page_status, _, page_body) = fetch("{c.url}/p/snapper")
+    let page = String.from_utf8(page_body) ?? String()
+    try check(page_status == 200 and page.contains("<p class=\"by\">Reviewed ") and page.contains("<a href=\"{link1}\">Source</a>") and not page.contains("Official ·"), "snapper's share page: {page}")
+
+    // Any other key's index or key rotation is refused: the admin key's
+    // signature is the approval.
+    let current = try read("{data}/index.json")
+    let bumped = current.replace("\"seq\": 1,", "\"seq\": 2,")
+    try check(bumped != current, "the index has no seq 1 line: {current}")
+    let other_index = ReviewRequest { index: bumped.copy(), sig: sign(stranger, bumped.copy()) }
+    try expect(raw("POST", "{c.url}/v1/review", [], other_index.to_json_text().to_bytes()), 401, "isn't signed", "an index signed by another key")
+    let rotation = RotateRequest { old: c.key.copy(), new: public_of(stranger), seq: 1, sig: sign(stranger, rotation_statement(c.key.copy(), public_of(stranger), 1)), index: bumped.copy(), index_sig: sign(stranger, bumped) }
+    try expect(raw("POST", "{c.url}/v1/keys", [], rotation.to_json_text().to_bytes()), 401, "isn't signed by the key before it", "a key rotation signed by another key")
+
+    // The user installs it. The store list says why it can be trusted, and
+    // stops saying so once its files change.
+    _ = try must(c, "user", ["store", "refresh"])
+    _ = try must(c, "user", ["store", "install", "snapper"])
+    let listed1 = row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "snapper") else fail "store list doesn't list snapper"
+    try check(bool_of(listed1, "reviewed") and not bool_of(listed1, "official") and bool_of(listed1, "intact") and text_of(listed1, "source") == link1 and text_of(listed1, "commit") == SHA_SNAP1, "store list's trust for snapper: {listed1}")
+    let wasm_path = "{c.root}/user/config/plugins/snapper.wasm"
+    let good = try read_bytes(wasm_path.copy())
+    try write_bytes(wasm_path.copy(), [0u8, 97, 115, 109])
+    let changed = row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "snapper") else fail "store list lost snapper"
+    try check(not bool_of(changed, "intact"), "store list says a changed module is intact: {changed}")
+    try write_bytes(wasm_path, good)
+
+    // 1.1.0 also asks to save files: the review says so first.
+    let id2 = try submitted_id(try must(c, "alice", ["publish", "--github", "bob/snapper@{SHA_SNAP2}", "--path", "snapper"]))
+    let built2 = try wait_build(c, id2)
+    try check(text_of(built2, "status") == "built", "snapper 1.1.0 didn't build: {try must(c, "admin", ["admin", "log", "{id2}"])}")
+    let changes2 = strings_of(built2, "changes")
+    try check(changes2.len() == 1 and changes2[0] == "Adds permission files.save", "pending's callouts for 1.1.0: {changes2}")
+    let files2 = strings_of(built2, "diff_files")
+    try check(files2.len() == 1 and files2[0] == "plugin.toml" and int_of(built2, "diff_added") == 2 and int_of(built2, "diff_removed") == 2, "pending's diff of 1.0.0 to 1.1.0: {built2}")
+    let diff_path = (try must(c, "admin", ["admin", "diff", "{id2}"])).trim().copy()
+    let diff_text = try read(diff_path.copy())
+    try check(diff_path == "{c.root}/admin/cache/review/{id2}.diff" and diff_text.contains("! Adds permission files.save") and diff_text.contains("Source: https://github.com/bob/snapper/tree/{SHA_SNAP2}/snapper"), "admin diff wrote {diff_text}")
+    try check(diff_text.contains("+permissions = [\"ui.mount\", \"ui.toast\", \"files.save\"]") and diff_text.contains("-version = \"1.0.0\""), "admin diff's diff: {diff_text}")
+    // Until it's approved, users keep 1.0.0.
+    try check(fetch("{c.url}/v1/files/{text_of(built2, "source_sha256")}.tar").0 == 404, "an unapproved source is served")
+    _ = try must(c, "user", ["store", "refresh"])
+    try check((try must(c, "user", ["store", "update", "snapper"])).contains("up to date"), "an unapproved version was offered")
+
+    // Approved, it waits on the user's machine until they take it.
+    _ = try must(c, "admin", ["admin", "approve", "{id2}"])
+    _ = try must(c, "user", ["store", "refresh"])
+    let listed2 = row(try toml(try must(c, "user", ["store", "list"])), "plugin", "name", "snapper") else fail "store list lost snapper"
+    let adds = strings_of(listed2, "adds_permissions")
+    try check(bool_of(listed2, "update") and adds.len() == 1 and adds[0] == "files.save", "store list's update for snapper: {listed2}")
+    try refused(c, "user", ["store", "update", "snapper"], "also asks for")
+    let all = try must(c, "user", ["store", "update"])
+    try check(all.contains("snapper 1.1.0 waits"), "store update didn't hold snapper back: {all}")
+    try check((try read("{c.root}/user/config/store.toml")).contains("version = \"1.0.0\""), "snapper was updated without an OK")
+    _ = try must(c, "user", ["store", "update", "snapper", "--accept"])
+    try check((try read("{c.root}/user/config/store.toml")).contains("version = \"1.1.0\""), "update --accept didn't take 1.1.0")
+
+    _ = fetch("{codeload}/stop")
+    _ = fetch("{liar_url}/stop")
+    fake.join()
+    liar.join()
+    let log = try read(log_path.copy())
+    try check(log.contains("POST /v1/submit 403") and log.contains("POST /v1/import 400") and log.contains("POST /v1/import 403"), "the server log is missing the refusals")
+    try stop(server, log_path.copy())
+    if let err(e) = fs.remove_dir_all(c.root.copy()) {
+        fail "cannot remove {c.root}: {e}"
+    }
+}
+
+/// Every plugin in Cinder's repository has a name only the admin key
+/// publishes, so no one else can take it in the store.
+@test
+fn official_names_cover_the_repository() ! String {
+    let repo = match fs.current_dir() {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    var names: List<String> = []
+    for n in OFFICIAL_NAMES {
+        names.push(String(n))
+    }
+    for top in ["plugins", "examples/plugins"] {
+        let folders = match fs.list("{repo}/{top}") {
+            ok(f) => f,
+            err(e) => fail "cannot list {repo}/{top}: {e}",
+        }
+        for f in folders {
+            if fs.is_file("{repo}/{top}/{f}/plugin.toml") and not names.contains(f) {
+                fail "{top}/{f} is one of Cinder's own plugins; add \"{f}\" to OFFICIAL_NAMES in registry/protocol.calx"
+            }
+        }
     }
 }
 
@@ -919,10 +1316,10 @@ fn registry_github_import() ! String {
     }
     var c = try setup()
     c.key = (try must(c, "admin", ["admin", "init"])).trim().copy()
-    let server = try start_server(c, "server", String())
+    let server = try start_server(c, "server", String(), false)
     c.url = try server_url("{c.root}/server")
     try set_store_url(c, "alice")
-    try refused(c, "alice", ["publish", "--github", "octocat/Hello-World@master"], "no plugin source in the repository")
+    try refused(c, "alice", ["publish", "--github", "octocat/Hello-World@7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"], "no plugin source in the repository")
     let log = try read("{c.root}/server/log")
     try stop(server, "{c.root}/server/log")
     try check(log.contains("POST /v1/import 400"), "the import wasn't logged: {log}")

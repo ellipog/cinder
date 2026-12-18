@@ -1,0 +1,2654 @@
+module plugins.dm_wallpaper.plugin
+
+// DM Wallpapers: a picture or GIF behind the messages of a DM or group DM,
+// the same for everyone in it who has the plugin. See README.md. Build it
+// from the repository root with
+// `calx build --target wasm32 -o dm_wallpaper.wasm plugins/dm_wallpaper/plugin.calx`.
+//
+// - Discord carries the wallpaper, so no other server is involved. Saving
+//   one sends a silent message to the DM, a marker: the picture as a
+//   spoilered attachment named `cinder-wallpaper.<x>-<y>-<zoom>-<opacity>.<ext>`,
+//   which says how it's cropped and faded, with the line "-# changed the
+//   chat wallpaper with [DM Wallpapers](https://cinder.moe/p/dm_wallpaper)".
+//   Removing it sends "-# removed the chat wallpaper". Markers go out only
+//   when you save or remove a wallpaper, through `files.upload` and
+//   `discord.request`, which add the token natively.
+// - The newest marker in a DM wins. Markers come live as gateway dispatches
+//   and in the history pages Discord loads. People with the plugin see each
+//   one as a status line, "<name> changed the chat wallpaper", with a small
+//   copy of the picture while it's the one shown: the plugin takes the link
+//   and the picture out before Discord sees the message, and draws its body
+//   at `ui.message_body`. People without the plugin see the line, the link
+//   (which Cinder shows as an install card) and the spoilered picture.
+// - Draw the last checked local file independently of loaded messages.
+//   On first open per session, look for changes missed while offline.
+// - Each picture is downloaded once with `media.fetch` into the plugin's
+//   files folder, checked, and drawn at `ui.chat_background` as a `files:`
+//   image with the marker's focus, zoom and opacity, so it's cropped the
+//   same way in any shape of window. Server channels have no markers, so
+//   nothing is drawn there.
+// - Picking a picture, or adjusting the one there is, opens an editor at
+//   `ui.chat_panel`, under that DM's messages: previews at four shapes of
+//   window, and steps for the zoom, the focus and the opacity. The DM's
+//   background shows the edit as it goes. Nothing is sent until Save.
+// - Pictures are checked before they're sent and before they're drawn:
+//   PNG, JPEG, GIF or WebP, at most 10 MB, at most 8192 pixels a side, and
+//   at most 64 million pixels over all of a GIF's frames.
+
+import std.bytes as bin
+import std.json.{Json}
+import sdk.{COMPOSER_CONTENT, Finished, KEEP, Node, UiEvent, add_button, after, back_button, button, call_json, chat_status, column, composer_flyout, contribute, crop_preview, event, file_list, file_read_bytes, file_write_bytes, icon, icon_button, image, info, nodes, object, parse, replace, row, segmented, set_state, setting, slider, spacer, start_call, state, storage_delete, storage_get, storage_keys, storage_set, subscribe, swatches, text, text_button, text_of, toast, toggle_row, ui_event, update_tree, warn}
+
+const CREATE: str = "gateway.receive.MESSAGE_CREATE"
+const UPDATE: str = "gateway.receive.MESSAGE_UPDATE"
+const DELETE: str = "gateway.receive.MESSAGE_DELETE"
+const RESPONSE: str = "http.response"
+const READY: str = "state.ready"
+const BACKGROUND: str = "ui.chat_background"
+const PANEL: str = "ui.chat_panel"
+const BODY: str = "ui.message_body"
+const COMPOSER: str = "ui.composer_button"
+
+/// What markers say. People without the plugin read them as they are,
+/// with the link to the plugin's page.
+pub const SET_TEXT: str = "-# changed the chat wallpaper with [DM Wallpapers](https://cinder.moe/p/dm_wallpaper)"
+pub const CLEAR_TEXT: str = "-# removed the chat wallpaper"
+/// A set marker's text once the plugin took its link and picture out.
+pub const STATUS_TEXT: str = "-# changed the chat wallpaper"
+/// What set markers said before.
+const OLD_SET_TEXT: str = "-# set a chat wallpaper"
+/// Every marker holds this, so a payload without it has none and isn't
+/// parsed. It's what the catch-up search looks for.
+pub const MARK: str = "chat wallpaper"
+/// A marker's attachment: this name, a look and an image extension, after
+/// Discord's spoiler prefix.
+const FILE_NAME: str = "cinder-wallpaper"
+const SPOILER: str = "SPOILER_"
+/// Message flags: SUPPRESS_NOTIFICATIONS, so a marker notifies nobody, and
+/// SUPPRESS_EMBEDS, so its link has no preview.
+pub const SILENT: i64 = 4096
+pub const NO_EMBEDS: i64 = 4
+/// Channel types: a DM and a group DM.
+const DM: i64 = 1
+const GROUP_DM: i64 = 3
+
+/// The biggest file: Discord's upload limit without Nitro.
+pub const MAX_BYTES: u64 = 10485760
+/// The longest side, and the most pixels over all frames: 256 MiB once
+/// GPUI has decoded them.
+pub const MAX_SIDE: u64 = 8192
+pub const MAX_PIXELS: u64 = 67108864
+/// How many times a DM's search is asked again while Discord indexes it.
+const SEARCH_TRIES: i64 = 3
+/// How many times a picture is downloaded before it's left until Discord
+/// starts again.
+const FETCH_TRIES: i64 = 3
+/// How many marker messages are kept for their status lines.
+const SEEN_MAX: usize = 64
+
+const RECENTS: usize = 5
+const TILE_GAP: i64 = 10
+const TILE_WIDTH: i64 = (COMPOSER_CONTENT - TILE_GAP * 2) / 3
+const TILE_HEIGHT: i64 = 100
+const PREVIEWS: [(str, i64, i64); 5] = [("Chat", 272, 204), ("3:4", 153, 204), ("4:3", 272, 204), ("16:9", 272, 153), ("21:9", 272, 117)]
+const EDIT_GAP: i64 = 14
+const EDIT_WIDTH: i64 = COMPOSER_CONTENT - 272 - EDIT_GAP
+/// A status line's copy of the picture.
+const THUMB_WIDTH: i64 = 24
+const THUMB_HEIGHT: i64 = 16
+
+pub const NOT_IMAGE: str = "it isn't a PNG, JPEG, GIF or WebP image"
+pub const DAMAGED: str = "the file is damaged"
+pub const TOO_BIG: str = "the file is over 10 MB"
+pub const TOO_LARGE: str = "the picture is too large"
+
+// State slots. Calx has no globals, so numbers kept between handler calls
+// live in the host's slots, which start at 0.
+/// The "Show wallpapers" setting, read at start and when it changes.
+const ENABLED: i32 = 0
+const BEFORE_READY: i32 = 1
+
+// ---------------------------------------------------------------------------
+// Looks.
+
+/// How a wallpaper is cropped and faded, the same for everyone in the DM:
+/// the point of the picture kept in view, in percent across and down; the
+/// zoom past covering the chat, in percent; and its opacity, in percent.
+pub struct Look {
+    pub x: i64
+    pub y: i64
+    pub zoom: i64
+    pub opacity: i64
+    pub edge: usize = 0
+    pub style: usize = 0
+    pub strength: i64 = 95
+    pub tint: bool = false
+    pub outside: bool = false
+    pub solid: usize = 0
+    pub start: usize = 3
+    pub end: usize = 7
+    pub blur: i64 = 50
+}
+
+// Append only: these positions are part of the shared attachment name.
+const STYLES: [str; 7] = ["none", "grouped", "separate", "sides", "rows", "fade", "glass"]
+const LABELS: [str; 7] = ["No style", "Grouped", "Separate", "Two sides", "Rows", "Fade", "Glass"]
+const COLORS: [str; 10] = ["#000000", "#ffffff", "#23252e", "#163c64", "#35758e", "#397969", "#74549d", "#cd5776", "#df9364", "#edd7b1"]
+pub const ZOOM_MIN: i64 = 10
+pub const ZOOM_MAX: i64 = 400
+pub const OPACITY_MIN: i64 = 10
+
+pub fn default_look() -> Look {
+    return Look { x: 50, y: 50, zoom: 100, opacity: 40 }
+}
+
+pub fn look_text(l: Look) -> String {
+    let crop = "{l.x}-{l.y}-{l.zoom}-{l.opacity}"
+    let extended = l.outside or l.solid != 0 or l.start != 3 or l.end != 7 or l.blur != 50
+    if not extended and l.edge == 0 and l.style == 0 and l.strength == 95 and not l.tint {
+        return crop
+    }
+    let base = "{crop}-{l.edge}-{l.style}-{l.strength}-{if l.tint { 1 } else { 0 }}"
+    return if extended { "{base}-{if l.outside { 1 } else { 0 }}-{l.solid}-{l.start}-{l.end}-{l.blur}" } else { base }
+}
+
+fn within(v: i64, lo: i64, hi: i64) -> bool {
+    return v >= lo and v <= hi
+}
+
+fn clamp(v: i64, lo: i64, hi: i64) -> i64 {
+    return if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// A look as `look_text` writes it, or none when it isn't one.
+pub fn look_from(src: String) -> Look? {
+    let parts = src.split("-")
+    if parts.len() != 4 and parts.len() != 8 and parts.len() != 13 {
+        return none
+    }
+    var v = List<i64>()
+    for p in parts {
+        if p.is_empty() or p.len() > 3 or not p.to_bytes().all(|c| c >= 0x30 and c <= 0x39) {
+            return none
+        }
+        v.push(i64.parse(p.copy()) ?? -1)
+    }
+    var l = Look { x: v[0], y: v[1], zoom: v[2], opacity: v[3] }
+    if not within(l.x, 0, 100) or not within(l.y, 0, 100) or not within(l.zoom, ZOOM_MIN, ZOOM_MAX) or not within(l.opacity, OPACITY_MIN, 100) {
+        return none
+    }
+    if v.len() >= 8 {
+        if not within(v[4], 0, 4) or usize.wrap(v[5]) >= STYLES.len() or not within(v[6], 60, 100) or not within(v[7], 0, 1) {
+            return none
+        }
+        l.edge = usize.wrap(v[4])
+        l.style = usize.wrap(v[5])
+        l.strength = v[6]
+        l.tint = v[7] == 1
+    }
+    if v.len() == 13 {
+        if not within(v[8], 0, 1) or not v[9..12].all(|n| usize.wrap(n) < COLORS.len()) or not within(v[12], 10, 100) or v[12] % 10 != 0 {
+            return none
+        }
+        l.outside = v[8] == 1
+        l.solid = usize.wrap(v[9])
+        l.start = usize.wrap(v[10])
+        l.end = usize.wrap(v[11])
+        l.blur = v[12]
+    }
+    return some(l)
+}
+
+// ---------------------------------------------------------------------------
+// Markers.
+
+/// A marker message. `set` is false for one that removes the wallpaper, and
+/// then the attachment's id, URL and extension are empty.
+pub struct Marker {
+    pub id: String
+    pub channel: String
+    pub author: String
+    /// Who sent it, as Discord shows them.
+    pub name: String
+    pub set: bool
+    pub attachment: String
+    pub url: String
+    pub ext: String
+    pub look: Look
+}
+
+pub fn is_id(s: String) -> bool {
+    if s.is_empty() or s.len() > 20 {
+        return false
+    }
+    for b in s.to_bytes() {
+        if b < 0x30 or b > 0x39 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether id `a` is newer than id `b`: Discord's ids grow with time.
+pub fn newer(a: String, b: String) -> bool {
+    return (u64.parse(a) ?? 0) > (u64.parse(b) ?? 0)
+}
+
+pub fn known_ext(ext: String) -> bool {
+    for e in ["png", "jpg", "jpeg", "gif", "webp"] {
+        if ext == e {
+            return true
+        }
+    }
+    return false
+}
+
+/// The extension and look in a marker's attachment name, or none when it
+/// isn't one: `cinder-wallpaper.<look>.<ext>`, or `cinder-wallpaper.<ext>`
+/// at the default look, after Discord's spoiler prefix.
+pub fn wall_file(name: String) -> (String, Look)? {
+    var rest = name.copy()
+    if rest.starts_with(SPOILER) {
+        rest = rest[SPOILER.len()..].copy()
+    }
+    let prefix = "{FILE_NAME}."
+    if not rest.starts_with(prefix.copy()) {
+        return none
+    }
+    let parts = rest[prefix.len()..].split(".")
+    if parts.len() == 1 and known_ext(parts[0].copy()) {
+        return some((parts[0].copy(), default_look()))
+    }
+    if parts.len() != 2 or not known_ext(parts[1].copy()) {
+        return none
+    }
+    let look = look_from(parts[0].copy()) else return none
+    return some((parts[1].copy(), look))
+}
+
+/// Whether `content` is a set marker's text, now or as it was.
+fn set_content(content: String) -> bool {
+    return content.starts_with(STATUS_TEXT) or content == OLD_SET_TEXT
+}
+
+/// Who sent message `m`, as Discord shows them.
+pub fn author_name(m: Json) -> String {
+    let a = m.get("author") ?? Json.Null
+    let shown = text_of(a, "global_name")
+    return if shown.is_empty() { text_of(a, "username") } else { shown }
+}
+
+/// Message `m` as a marker, when it's one: an ordinary message outside any
+/// server with a marker's text, and for a set one, its one attachment. A
+/// set marker the plugin made a status line isn't one any more.
+pub fn marker_of(m: Json) -> Marker? {
+    let content = text_of(m, "content")
+    let set = set_content(content.copy())
+    if not set and content != CLEAR_TEXT {
+        return none
+    }
+    if not text_of(m, "guild_id").is_empty() or ((m.get("type") ?? Json.Null).as_i64() ?? 0) != 0 {
+        return none
+    }
+    let id = text_of(m, "id")
+    let channel = text_of(m, "channel_id")
+    if not is_id(id.copy()) or not is_id(channel.copy()) {
+        return none
+    }
+    var files = List<Json>()
+    if let Json.Array(list) = m.get("attachments") ?? Json.Null {
+        files = list.copy()
+    }
+    let author = text_of(m.get("author") ?? Json.Null, "id")
+    let name = author_name(m)
+    if not set {
+        if not files.is_empty() {
+            return none
+        }
+        return some(Marker { id: id, channel: channel, author: author, name: name, set: false, attachment: String(), url: String(), ext: String(), look: default_look() })
+    }
+    if files.len() != 1 {
+        return none
+    }
+    let (ext, look) = wall_file(text_of(files[0], "filename")) else return none
+    let attachment = text_of(files[0], "id")
+    let url = text_of(files[0], "url")
+    if not is_id(attachment.copy()) or not url.starts_with("https://") {
+        return none
+    }
+    return some(Marker { id: id, channel: channel, author: author, name: name, set: true, attachment: attachment, url: url, ext: ext, look: look })
+}
+
+/// The newest of `markers`, by id.
+pub fn newest(markers: List<Marker>) -> Marker? {
+    var best: usize? = none
+    for (i, m) in markers.enumerate() {
+        if let b = best {
+            if not newer(m.id.copy(), markers[b].id.copy()) {
+                continue
+            }
+        }
+        best = some(i)
+    }
+    let b = best else return none
+    return some(markers[b].copy())
+}
+
+fn with_member(j: Json, key: str, value: own Json) -> Json {
+    var out = LinkedMap<String, Json>()
+    if let Json.Object(members) = j {
+        for (k, v) in members {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    out.insert(String(key), value)
+    return Json.Object(out)
+}
+
+/// Set marker `m` as people with the plugin get it: its status line's
+/// text, without the link or the picture.
+pub fn status_message(m: Json) -> Json {
+    let marked = with_member(m, "cinder_status", Json.Bool(true))
+    let said = with_member(marked, "content", Json.Str(String(STATUS_TEXT)))
+    let stripped = with_member(said, "attachments", Json.Array(List<Json>()))
+    return with_member(stripped, "embeds", Json.Array(List<Json>()))
+}
+
+// ---------------------------------------------------------------------------
+// Pictures.
+
+/// A picture that passed the checks.
+pub struct Picture {
+    pub ext: String
+    pub width: u64
+    pub height: u64
+    pub frames: u64
+}
+
+/// Whether `b` has the ASCII `text` at `at`.
+fn has(b: List<u8>, at: usize, word: str) -> bool {
+    let want = String(word).to_bytes()
+    if at + want.len() > b.len() {
+        return false
+    }
+    for (i, c) in want.enumerate() {
+        if b[at + i] != c {
+            return false
+        }
+    }
+    return true
+}
+
+fn be16(b: List<u8>, at: usize) -> u64 {
+    return (u64(b[at]) << 8) | u64(b[at + 1])
+}
+
+fn be32(b: List<u8>, at: usize) -> u64 {
+    return (be16(b, at) << 16) | be16(b, at + 2)
+}
+
+fn le16(b: List<u8>, at: usize) -> u64 {
+    return u64(b[at]) | (u64(b[at + 1]) << 8)
+}
+
+fn le24(b: List<u8>, at: usize) -> u64 {
+    return le16(b, at) | (u64(b[at + 2]) << 16)
+}
+
+fn le32(b: List<u8>, at: usize) -> u64 {
+    return le16(b, at) | (le16(b, at + 2) << 16)
+}
+
+/// The bytes of a GIF colour table that the packed fields `flags` announce.
+fn table_size(flags: u8) -> usize {
+    if (flags & 0x80) == 0 {
+        return 0
+    }
+    return 3 * (2 << usize(flags & 7))
+}
+
+/// Where the GIF sub-blocks from `at` end: just after the empty one.
+fn blocks_end(b: List<u8>, at: usize) -> usize? {
+    var i = at
+    while i < b.len() {
+        let n = usize(b[i])
+        if n == 0 {
+            return some(i + 1)
+        }
+        i += n + 1
+    }
+    return none
+}
+
+/// How many whole frames the GIF in `b` has, or none for none.
+pub fn gif_frames(b: List<u8>) -> u64? {
+    if b.len() < 13 {
+        return none
+    }
+    var at = 13 + table_size(b[10])
+    var frames: u64 = 0
+    while at < b.len() {
+        let kind = b[at]
+        if kind == 0x21 {
+            let end = blocks_end(b, at + 2) else break
+            at = end
+        } else if kind == 0x2c {
+            if at + 10 > b.len() {
+                break
+            }
+            let end = blocks_end(b, at + 11 + table_size(b[at + 9])) else break
+            frames += 1
+            at = end
+        } else {
+            break
+        }
+    }
+    return if frames == 0 { none } else { some(frames) }
+}
+
+/// A JPEG's width and height, from its first frame header.
+pub fn jpeg_size(b: List<u8>) -> (u64, u64)? {
+    var at: usize = 2
+    while at + 4 <= b.len() {
+        if b[at] != 0xff {
+            return none
+        }
+        let m = b[at + 1]
+        if m == 0xff {
+            at += 1
+            continue
+        }
+        if m == 0x01 or (m >= 0xd0 and m <= 0xd8) {
+            at += 2
+            continue
+        }
+        if m == 0xd9 or m == 0xda {
+            return none
+        }
+        let len = usize.wrap(be16(b, at + 2))
+        if len < 2 {
+            return none
+        }
+        if m >= 0xc0 and m <= 0xcf and m != 0xc4 and m != 0xc8 and m != 0xcc {
+            if at + 9 > b.len() {
+                return none
+            }
+            return some((be16(b, at + 7), be16(b, at + 5)))
+        }
+        at += 2 + len
+    }
+    return none
+}
+
+/// A WebP's width, height and frames.
+pub fn webp_size(b: List<u8>) -> (u64, u64, u64)? {
+    if b.len() < 30 {
+        return none
+    }
+    if has(b, 12, "VP8 ") {
+        if b[23] != 0x9d or b[24] != 0x01 or b[25] != 0x2a {
+            return none
+        }
+        return some((le16(b, 26) & 0x3fff, le16(b, 28) & 0x3fff, 1))
+    }
+    if has(b, 12, "VP8L") {
+        if b[20] != 0x2f {
+            return none
+        }
+        let bits = le32(b, 21)
+        return some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1, 1))
+    }
+    if not has(b, 12, "VP8X") {
+        return none
+    }
+    let w = le24(b, 24) + 1
+    let h = le24(b, 27) + 1
+    if (b[20] & 0x02) == 0 {
+        return some((w, h, 1))
+    }
+    // Animated: count the frame chunks.
+    var frames: u64 = 0
+    var at: usize = 12
+    while at + 8 <= b.len() {
+        let size = le32(b, at + 4)
+        if size > u64(b.len()) {
+            break
+        }
+        if has(b, at, "ANMF") {
+            frames += 1
+        }
+        let n = usize.wrap(size)
+        at += 8 + n + (n & 1)
+    }
+    return if frames == 0 { none } else { some((w, h, frames)) }
+}
+
+fn picture_of(b: List<u8>) -> Picture ! String {
+    if b.len() >= 8 and b[0] == 0x89 and has(b, 1, "PNG") and b[4] == 0x0d and b[5] == 0x0a and b[6] == 0x1a and b[7] == 0x0a {
+        if b.len() < 24 or not has(b, 12, "IHDR") {
+            fail String(DAMAGED)
+        }
+        return Picture { ext: String("png"), width: be32(b, 16), height: be32(b, 20), frames: 1 }
+    }
+    if has(b, 0, "GIF87a") or has(b, 0, "GIF89a") {
+        let frames = gif_frames(b) else fail String(DAMAGED)
+        return Picture { ext: String("gif"), width: le16(b, 6), height: le16(b, 8), frames: frames }
+    }
+    if b.len() >= 3 and b[0] == 0xff and b[1] == 0xd8 and b[2] == 0xff {
+        let (w, h) = jpeg_size(b) else fail String(DAMAGED)
+        return Picture { ext: String("jpg"), width: w, height: h, frames: 1 }
+    }
+    if has(b, 0, "RIFF") and has(b, 8, "WEBP") {
+        let (w, h, frames) = webp_size(b) else fail String(DAMAGED)
+        return Picture { ext: String("webp"), width: w, height: h, frames: frames }
+    }
+    fail String(NOT_IMAGE)
+}
+
+/// The picture in `b`, or why it can't be a wallpaper, in a few words.
+pub fn check_image(b: List<u8>) -> Picture ! String {
+    if u64(b.len()) > MAX_BYTES {
+        fail String(TOO_BIG)
+    }
+    let p = try picture_of(b)
+    if p.width == 0 or p.height == 0 {
+        fail String(DAMAGED)
+    }
+    if p.width > MAX_SIDE or p.height > MAX_SIDE or p.width * p.height * p.frames > MAX_PIXELS {
+        fail String(TOO_LARGE)
+    }
+    return p
+}
+
+pub fn content_type(ext: String) -> String {
+    if ext == "jpg" or ext == "jpeg" {
+        return String("image/jpeg")
+    }
+    return "image/{ext}"
+}
+
+/// A name for the picture in `b`, from its bytes. GPUI keeps what it loaded
+/// from a path, so a new picture never takes an old one's name.
+pub fn content_name(b: List<u8>) -> String {
+    var h: u64 = 0xcbf29ce484222325
+    for c in b {
+        h = (h ^ u64(c)) * 0x100000001b3
+    }
+    var out = List<u8>()
+    for i in 0u64..8 {
+        out.push(u8.wrap(h >> (56 - i * 8)))
+    }
+    return bin.hex(out)
+}
+
+/// The extension of file `path`.
+fn ext_of(path: String) -> String {
+    let dot = path.find_last(".") else return String()
+    return path[dot + 1..].copy()
+}
+
+// ---------------------------------------------------------------------------
+// What's kept about each DM, in storage as `wall:<channel>`.
+
+pub struct Record {
+    /// The newest marker seen, setting or removing.
+    pub marker: String
+    /// That marker's picture in the files folder, or empty for none.
+    pub file: String
+    /// Where the picture comes from.
+    pub url: String
+    /// Whether `file` is downloaded and checked.
+    pub ready: bool
+    /// `file`'s look.
+    pub look: Look
+    /// The picture drawn now, or empty for none: `file` once it's ready, and
+    /// until then the one before. Its look, width and height.
+    pub shown: String
+    pub shown_look: Look
+    pub w: i64
+    pub h: i64
+}
+
+pub fn record_text(r: Record) -> String {
+    return "{object([("marker", Json.Str(r.marker.copy())), ("file", Json.Str(r.file.copy())), ("url", Json.Str(r.url.copy())), ("ready", Json.Bool(r.ready)), ("look", Json.Str(look_text(r.look))), ("shown", Json.Str(r.shown.copy())), ("shown_look", Json.Str(look_text(r.shown_look))), ("w", Json.Int(r.w)), ("h", Json.Int(r.h))])}"
+}
+
+fn int_of(j: Json, key: str) -> i64 {
+    return (j.get(String(key)) ?? Json.Null).as_i64() ?? 0
+}
+
+pub fn record_from(src: String) -> Record {
+    let j = parse(src)
+    return Record { marker: text_of(j, "marker"), file: text_of(j, "file"), url: text_of(j, "url"), ready: (j.get("ready") ?? Json.Null).as_bool() ?? false, look: look_from(text_of(j, "look")) ?? default_look(), shown: text_of(j, "shown"), shown_look: look_from(text_of(j, "shown_look")) ?? default_look(), w: int_of(j, "w"), h: int_of(j, "h") }
+}
+
+fn no_record() -> Record {
+    return bare(String())
+}
+
+/// A record for marker `marker` with no picture.
+fn bare(marker: String) -> Record {
+    return Record { marker: marker.copy(), file: String(), url: String(), ready: false, look: default_look(), shown: String(), shown_look: default_look(), w: 0, h: 0 }
+}
+
+fn record_of(channel: String) -> Record? {
+    let src = storage_get("wall:{channel}") else return none
+    return some(record_from(src))
+}
+
+/// Keeps `r` as `channel`'s record, and has the status lines of its marker
+/// and the one before drawn again, as their picture comes or goes.
+fn keep_record(channel: String, r: Record) {
+    let before = (record_of(channel.copy()) ?? no_record()).marker
+    if let err(why) = storage_set("wall:{channel}", record_text(r.copy())) {
+        warn("couldn't keep the wallpaper of {channel}: {why}")
+    }
+    if not before.is_empty() and before != r.marker {
+        redraw_status(before)
+    }
+    if not r.marker.is_empty() {
+        redraw_status(r.marker.copy())
+    }
+}
+
+/// Whether `channel` has a wallpaper, or one coming.
+fn has_wall(channel: String) -> bool {
+    let r = record_of(channel) else return false
+    return not r.file.is_empty() or not r.shown.is_empty()
+}
+
+fn drop_file(path: String) {
+    if path.is_empty() {
+        return
+    }
+    if let err(why) = call_json("files.delete", object([("path", Json.Str(path.copy()))])) {
+        warn("couldn't delete {path}: {why}")
+    }
+}
+
+/// Whether a DM's record or edit names picture `path`. The same picture
+/// can be set in more than one DM.
+fn in_use(path: String) -> bool {
+    if recent().any(|e| e.file == path) {
+        return true
+    }
+    for k in storage_keys() {
+        let wall = k.starts_with("wall:")
+        if not wall and not k.starts_with("edit:") {
+            continue
+        }
+        let src = storage_get(k.copy()) ?? String()
+        if wall {
+            let r = record_from(src)
+            if path == r.file or path == r.shown {
+                return true
+            }
+        } else if path == edit_from(src).file {
+            return true
+        }
+    }
+    return false
+}
+
+/// Deletes `path` unless a DM still names it.
+fn drop_unused(path: String) {
+    if not path.is_empty() and not in_use(path.copy()) {
+        for i in 1i64..11 {
+            let key = blur_key(path, i * 10)
+            if storage_get("blur:{key}") == some(String("ready")) and storage_delete("blur:{key}") {
+                drop_file(blur_path(key))
+            }
+        }
+        drop_file(path)
+    }
+}
+
+/// Deletes the pictures record `old` named that nothing names any more.
+fn drop_old(old: Record) {
+    drop_unused(old.file.copy())
+    if old.shown != old.file {
+        drop_unused(old.shown.copy())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The editor's state, in storage as `edit:<channel>` while it's open.
+
+pub struct Edit {
+    /// The picture, in the files folder, and its size.
+    pub file: String
+    pub w: i64
+    pub h: i64
+    pub look: Look
+    /// Whether the picture was picked for this edit, so it goes when the
+    /// edit is cancelled.
+    pub picked: bool
+    /// Whether Save was clicked and its upload hasn't answered.
+    pub saving: bool
+    pub ratio: usize = 0
+}
+
+pub fn edit_text(e: Edit) -> String {
+    return "{object([("file", Json.Str(e.file.copy())), ("w", Json.Int(e.w)), ("h", Json.Int(e.h)), ("look", Json.Str(look_text(e.look))), ("picked", Json.Bool(e.picked)), ("saving", Json.Bool(e.saving)), ("ratio", Json.Int(i64.wrap(e.ratio)))])}"
+}
+
+pub fn edit_from(src: String) -> Edit {
+    let j = parse(src)
+    return Edit { file: text_of(j, "file"), w: int_of(j, "w"), h: int_of(j, "h"), look: look_from(text_of(j, "look")) ?? default_look(), picked: (j.get("picked") ?? Json.Null).as_bool() ?? false, saving: (j.get("saving") ?? Json.Null).as_bool() ?? false, ratio: usize.wrap(clamp(int_of(j, "ratio"), 0, 4)) }
+}
+
+fn recent() -> List<Edit> {
+    var out = List<Edit>()
+    if let Json.Array(list) = parse(storage_get("recent") ?? String("[]")) {
+        for item in list {
+            let e = edit_from(item.as_str() ?? String())
+            if e.file.starts_with("walls/") and out.len() < RECENTS {
+                out.push(e)
+            }
+        }
+    }
+    return out
+}
+
+/// Recents share picture settings, never a conversation's message settings.
+/// Apply this on selection too, since older recents contain the entire look.
+fn picture_for(item: Edit, chat: Look) -> Edit {
+    var e = item.copy()
+    e.look.style = chat.style
+    e.look.strength = chat.strength
+    e.look.tint = chat.tint
+    e.look.outside = chat.outside
+    return e
+}
+
+/// Only successful local saves enter the picker, never another person's uploads.
+fn recent_with(old: List<Edit>, e: Edit) -> String {
+    var entries = List<Json>()
+    entries.push(Json.Str(edit_text(picture_for(e, default_look()))))
+    for it in old {
+        if it.file != e.file and entries.len() < RECENTS {
+            entries.push(Json.Str(edit_text(picture_for(it, default_look()))))
+        }
+    }
+    return "{Json.Array(entries)}"
+}
+
+fn remember(e: Edit) {
+    let old = recent()
+    note("recent", recent_with(old, e))
+    if old.len() == RECENTS {
+        drop_unused(old[RECENTS - 1].file.copy())
+    }
+}
+
+fn edit_of(channel: String) -> Edit? {
+    let src = storage_get("edit:{channel}") else return none
+    return some(edit_from(src))
+}
+
+fn chat_look(channel: String, draft: Edit?) -> Look {
+    if let e = draft {
+        return e.look
+    }
+    return (record_of(channel) ?? no_record()).shown_look
+}
+
+fn keep_edit(channel: String, e: Edit) {
+    if let err(why) = storage_set("edit:{channel}", edit_text(e)) {
+        warn("couldn't keep the edit of {channel}: {why}")
+    }
+}
+
+/// Resume a private preview after a restart, but never retry an upload.
+fn resume_edits() {
+    for k in storage_keys() {
+        if not k.starts_with("edit:") {
+            continue
+        }
+        var e = edit_from(storage_get(k.copy()) ?? String())
+        if e.saving {
+            e.saving = false
+            note(k.copy(), edit_text(e))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What's drawn.
+
+fn share(percent: i64) -> f64 {
+    return f64.nearest(percent) / 100.0
+}
+
+/// The width over the height of a `w` by `h` picture, as `image` takes it,
+/// or none when the size isn't known.
+pub fn aspect(w: i64, h: i64) -> f64? {
+    if w <= 0 or h <= 0 {
+        return none
+    }
+    let a = f64.nearest(w) / f64.nearest(h)
+    return some(if a < 0.05 { 0.05 } else if a > 20.0 { 20.0 } else { a })
+}
+
+/// Picture `file`, `w` by `h` pixels, covering its box at look `l`. Without
+/// its size it's centred at zoom 1.
+pub fn wall_image(file: String, l: Look, w: i64, h: i64) -> Node {
+    let n = image("files:{file}")
+    if let a = aspect(w, h) {
+        let pic = n.cover(a, share(l.zoom), share(l.x), share(l.y))
+        if l.zoom >= 100 {
+            return pic
+        }
+        if l.edge == 4 {
+            return pic
+        }
+        if l.edge == 3 {
+            let key = blur_key(file, l.blur)
+            if storage_get("blur:{key}") == some(String("ready")) {
+                return pic.background("#101116").backdrop("files:{blur_path(key)}")
+            }
+            if storage_get("blur:{file}") == some(String("ready")) {
+                return pic.background("#101116").backdrop("files:{blur_path(file)}")
+            }
+        }
+        if l.edge >= 2 {
+            return pic.gradient(String(COLORS[l.start]), String(COLORS[l.end]))
+        }
+        return pic.background(String(COLORS[if l.edge == 1 { 1 } else { l.solid }]))
+    }
+    return n.fit("cover")
+}
+
+/// What's drawn behind a DM's messages: the picture over the whole list at
+/// its opacity.
+pub fn wall_nodes(file: String, l: Look, w: i64, h: i64) -> List<Node> {
+    var n = wall_image(file, l, w, h)
+    if l.opacity < 100 {
+        n = n.opacity(share(l.opacity))
+    }
+    if l.style > 0 {
+        n = n.message_style(String(STYLES[l.style]), share(l.strength), l.tint, names_inside: not l.outside)
+    }
+    return [n].to_list()
+}
+
+/// The tree behind `channel`'s messages, or null for nothing: the edit
+/// while the editor is open, and else the wallpaper.
+fn wall_tree(channel: String) -> Json {
+    if storage_get("panel:{channel}") != some(String("hidden")) {
+        if let e = edit_of(channel.copy()) {
+            return nodes(wall_nodes(e.file, e.look, e.w, e.h))
+        }
+    }
+    let r = record_of(channel) else return Json.Null
+    if state(ENABLED) != 1 or r.shown.is_empty() {
+        return Json.Null
+    }
+    return nodes(wall_nodes(r.shown, r.shown_look, r.w, r.h))
+}
+
+fn tile(e: Edit, active: bool) -> Node {
+    let pic = wall_image(e.file.copy(), e.look, e.w, e.h).width(Json.Int(TILE_WIDTH - 6)).height(Json.Int(TILE_HEIGHT - 6)).radius(4)
+    let frame = row([pic].to_list()).width(Json.Int(TILE_WIDTH)).height(Json.Int(TILE_HEIGHT)).align("center").justify("center").radius(6).on_click("pick.{content_key(e.file)}")
+    return if active { frame.border("#5865f2", 2) } else { frame }
+}
+
+fn content_key(file: String) -> String {
+    return file.trim_prefix("walls/").copy()
+}
+
+fn picker(channel: String) -> Node {
+    let items = recent()
+    let e = edit_of(channel.copy())
+    let current = (record_of(channel.copy()) ?? no_record()).shown
+    let selected = if let edit = e { edit.file.copy() } else { current.copy() }
+    var rows = List<Node>()
+    rows.push(text("Chat wallpaper").size("sm").weight("semibold"))
+    let empty = items.is_empty()
+    let add = add_button("set", if empty { "Add image" } else { "" }, dashed: true).tooltip("Add image").background("#8888990c").height(Json.Int(TILE_HEIGHT)).width(Json.Int(if empty { COMPOSER_CONTENT } else { TILE_WIDTH }))
+    var line = List<Node>()
+    line.push(add)
+    for item in items {
+        if line.len() == 3 {
+            rows.push(row(line).gap(TILE_GAP))
+            line = []
+        }
+        line.push(tile(item, item.file == selected))
+    }
+    rows.push(row(line).gap(TILE_GAP))
+    if not selected.is_empty() or has_wall(channel.copy()) {
+        var actions = List<Node>()
+        if not selected.is_empty() {
+            actions.push(text_button("Adjust", "adjust", compact: true))
+        }
+        actions.push(spacer())
+        if has_wall(channel.copy()) {
+            actions.push(text_button("Remove", "confirm", compact: true))
+        }
+        if let draft = e {
+            actions.push(button("Save to chat", "edit.save").size("md").loading(draft.saving))
+        }
+        rows.push(row(actions).gap(8).align("center"))
+    }
+    return composer_flyout(rows, "dismiss")
+}
+
+fn panel_tree(channel: String) -> Json {
+    let mode = storage_get("panel:{channel}") ?? String()
+    if mode == "hidden" {
+        return Json.Null
+    }
+    if mode == "remove" {
+        let actions = row([spacer(), text_button("Cancel", "back", compact: true), button("Remove", "clear").variant("critical").size("md")].to_list()).gap(8).align("center")
+        return composer_flyout([text("Remove chat wallpaper?").size("sm").weight("semibold"), actions], "dismiss").json()
+    }
+    if mode == "picker" {
+        return picker(channel).json()
+    }
+    let e = edit_of(channel) else return Json.Null
+    if mode == "styles" {
+        return styles_node(e).json()
+    }
+    return editor_node(e).json()
+}
+
+fn show_panel(channel: String, mode: str) {
+    if mode.is_empty() {
+        _ = storage_delete("panel:{channel}")
+    } else {
+        note("panel:{channel}", String(mode))
+    }
+    redraw_edit(channel)
+}
+
+fn style_choices(start: usize, e: Edit) -> Node {
+    var choices = List<(String, String)>()
+    for i in start..start + 3 {
+        choices.push(("{i}", String(LABELS[i])))
+    }
+    return segmented(choices, "{e.look.style}", "style").disabled(e.saving)
+}
+
+fn edit_footer(reset: String, busy: bool) -> Node {
+    let cancel_button = button("Cancel", "edit.cancel").variant("secondary").size("md").disabled(busy)
+    let save_button = button("Save to chat", "edit.save").size("md").loading(busy)
+    return row([text_button("Reset", reset, compact: true).disabled(busy), spacer(), cancel_button, save_button]).gap(8).align("center")
+}
+
+fn styles_node(e: Edit) -> Node {
+    let head = row([back_button("adjust"), text("Message style").size("sm").weight("semibold"), spacer(), text_button("No style", "plain", compact: true)]).gap(6).align("center")
+    var rows = [head, style_choices(1, e), style_choices(4, e)].to_list()
+    if e.look.style != 0 {
+        rows.push(slider(60.0, 100.0, f64.nearest(e.look.strength), "edit.strength").label(if e.look.style == 5 { "Fade" } else { "Opacity" }).suffix("%"))
+        if e.look.style != 5 {
+            rows.push(segmented([("in", "Names inside"), ("out", "Names outside")], if e.look.outside { "out" } else { "in" }, "names"))
+            rows.push(toggle_row("Tint my messages", e.look.tint, "tint", compact: true))
+        }
+    }
+    rows.push(edit_footer("style.reset", e.saving))
+    return composer_flyout(rows, "dismiss")
+}
+
+fn palette(value: usize, handler: String) -> Node {
+    var options = List<(String, String)>()
+    for (i, color) in COLORS.enumerate() {
+        options.push(("{i}", String(color)))
+    }
+    return swatches(options, "{value}", handler).width(Json.Int(EDIT_WIDTH))
+}
+
+pub fn editor_node(e: Edit) -> Node {
+    let head = row([back_button("back"), text("Adjust wallpaper").size("sm").weight("semibold")]).height(Json.Int(30)).gap(6).align("center")
+    let (_, w, h) = PREVIEWS[e.ratio]
+    let preview = wall_image(e.file.copy(), e.look, e.w, e.h).width(Json.Int(w)).height(Json.Int(h)).radius(7)
+    let crop = crop_preview(preview, "edit.pan", match_chat: e.ratio == 0).disabled(e.saving)
+    let canvas = row([crop].to_list()).width(Json.Int(PREVIEWS[0].1)).height(Json.Int(PREVIEWS[0].2)).background("#88889918").radius(6).justify("center").align("center")
+    var choices = List<(String, String)>()
+    for (i, shape) in PREVIEWS.enumerate() {
+        choices.push(("{i}", String(shape.0)))
+    }
+    let ratios = segmented(choices, "{e.ratio}", "ratio").width(Json.Int(PREVIEWS[0].1)).disabled(e.saving)
+    let zoom = slider(10.0, 400.0, f64.nearest(e.look.zoom), "edit.scale").width(Json.Int(EDIT_WIDTH)).label("Zoom").step(5.0).suffix("%").disabled(e.saving)
+    let opacity = slider(10.0, 100.0, f64.nearest(e.look.opacity), "edit.opacity").width(Json.Int(EDIT_WIDTH)).label("Opacity").suffix("%").disabled(e.saving)
+    var rows = [zoom, opacity, text("Edge fill").size("xs").weight("semibold").color("text-muted")].to_list()
+    var edges = List<(String, String)>()
+    if can_blur(e.file, e.w, e.h) {
+        edges.push(("3", "Blur"))
+    }
+    edges.extend([("0", "Solid"), ("2", "Gradient"), ("4", "Theme")])
+    let edge = if e.look.edge == 1 { 0usize } else { e.look.edge }
+    rows.push(segmented(edges, "{edge}", "edge").width(Json.Int(EDIT_WIDTH)).disabled(e.saving or e.look.zoom >= 100))
+    if e.look.zoom < 100 {
+        if edge == 0 {
+            rows.push(palette(if e.look.edge == 1 { 1 } else { e.look.solid }, "solid"))
+        } else if edge == 2 {
+            rows.push(palette(e.look.start, "start"))
+            rows.push(palette(e.look.end, "end"))
+        } else if edge == 3 {
+            rows.push(slider(10.0, 100.0, f64.nearest(e.look.blur), "edit.blur").width(Json.Int(EDIT_WIDTH)).label("Blur").step(10.0).suffix("%"))
+        }
+    }
+    let next = icon("ChevronRight").with("size", Json.Int(14))
+    rows.push(row([text("Message style").size("xs").weight("medium"), spacer(), text(String(LABELS[e.look.style])).size("xs").weight("medium").color("text-muted"), next]).height(Json.Int(30)).padding(5).gap(4).radius(5).align("center").on_click("styles"))
+    let pictures = column([canvas, ratios]).width(Json.Int(PREVIEWS[0].1)).gap(10)
+    let controls = column(rows).width(Json.Int(EDIT_WIDTH)).gap(10)
+    return composer_flyout([head, row([pictures, controls]).gap(EDIT_GAP).align("start"), edit_footer("edit.reset", e.saving)], "dismiss")
+}
+
+/// Antialiased glyphs at 3x for the status line.
+fn wallpaper_icons() {
+    let add = "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwBAMAAAClLOS0AAAAJ1BMVEUjl1QhllMhllMhllMhllMhllMhllMhllMhllMhllMillMhllMhllOQ+4YvAAAADHRSTlMAeLrk9VTT3pDoKvamBOOJAAAA1UlEQVQ4y2NgGLRAyOQMEnBWhImHnEEDrhBx1jMYIAAswYIp4QCWkMGUOAiW0MGUOASWsMGUOAyW8AExTRnCkCSOgCVgSpB1wiWOAukYbBIHgDQPSRI4jTqOy3Kgc4PPYJVAA+gSJzpxSARw+WCVOAh3GppEAwMDB7rEoWZoYOegSTQARRJAvMWoEscYGNhPLkCkALjELgYGrioGREzDJQQQiYwDWeIQcvKrQZKYhSyxBEkiAFmCFSaxBzMMj+BPPjqYEofwJ1GciRpnNsCZcXBntcEHAIzYxuO+vAfaAAAAAElFTkSuQmCC"
+    let remove = "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwBAMAAAClLOS0AAAAIVBMVEXbOjvaNTzZODzaNzzaNzzaNzzaNzzbODzaNzzaNzzaNzy3oZErAAAACnRSTlMAIoH095hWQNVjj+6wtQAAAPtJREFUOMutlDsKwkAQQMcIKazEXEAbi1SKoJDWC1hZWAWCIqk8guewkqhB5pQmqzs/s4043e7L22F2ZwLwzxhNuvd72W3YCSLEeQi0Soo+1lt/lFMi5Fi+SdIoJ4BSkJyUlVZmSuEsWINUYgYPCCg3AJtlCUcCY1Iubqf5Ch2ohNJmLT1AVtJrsx4QEIoGQpmqo4QSy+QolQMUKEBly/dAKKUGViFgFQZGYXDP1SUzOOtLJvBuLc5CoDZPSWBjGsaDp37KmAD1qFc8yEErkVtk1BxcvgFcvosdBhTRzVrpY0ARPWuU4lv5TOV+YZVx51QmIRAc8OAv4cd4ATteJUYwyJQrAAAAAElFTkSuQmCC"
+    for (name, data) in [("set", add), ("unset", remove)] {
+        let path = "icons/{name}.png"
+        if let err(_) = file_read_bytes(path.copy()) {
+            if let bytes = bin.from_base64(data) {
+                if let err(why) = file_write_bytes(path, bytes) {
+                    warn(why)
+                }
+            }
+        }
+    }
+}
+
+pub fn status_node(name: String, set: bool, thumb: Node?) -> Node {
+    var parts = List<Node>()
+    let glyph = if set { "set" } else { "unset" }
+    let who = if name.is_empty() { String("Someone") } else { name.copy() }
+    let said = if set { "changed the chat wallpaper." } else { "removed the chat wallpaper." }
+    parts.push(text(who).size("md").weight("semibold"))
+    parts.push(text(String(said)).size("md").color("text-muted"))
+    if let t = thumb {
+        parts.push(if set { t.copy() } else { t.copy().opacity(0.6) })
+    }
+    return chat_status(image("files:icons/{glyph}.png"), parts)
+}
+
+fn update_at(point: str, instance: String, tree: own Json) {
+    if let err(why) = update_tree(String(point), instance, tree) {
+        warn("couldn't redraw {point} {instance}: {why}")
+    }
+}
+
+/// Draws `channel`'s wallpaper as it is now.
+fn redraw(channel: String) {
+    update_at(BACKGROUND, channel.copy(), wall_tree(channel))
+}
+
+/// Draws `channel`'s editor and wallpaper as they are now.
+fn redraw_edit(channel: String) {
+    let panel = panel_tree(channel.copy())
+    update_at(PANEL, channel.copy(), panel)
+    redraw(channel)
+}
+
+/// A null update removes this plugin's contribution, it doesn't ask again.
+fn redraw_status(id: String) {
+    update_at(BODY, id, status_tree(id))
+}
+
+// ---------------------------------------------------------------------------
+// Status lines. Each marker message seen is kept as `seen:<id>`, with its
+// DM, who sent it and whether it set a wallpaper, for the newest SEEN_MAX,
+// listed in `seen`.
+
+fn seen_ids() -> List<String> {
+    var out = List<String>()
+    if let Json.Array(list) = parse(storage_get("seen") ?? String("[]")) {
+        for v in list {
+            out.push(v.as_str() ?? String())
+        }
+    }
+    return out
+}
+
+fn note_seen(m: Marker) {
+    let key = "seen:{m.id}"
+    let value = "{object([("c", Json.Str(m.channel.copy())), ("n", Json.Str(m.name.copy())), ("s", Json.Bool(m.set))])}"
+    if storage_get(key.copy()) == some(value.copy()) {
+        return
+    }
+    note(key, value)
+    var ids = seen_ids()
+    if not ids.contains(m.id.copy()) {
+        ids.push(m.id.copy())
+    }
+    while ids.len() > SEEN_MAX {
+        var oldest: usize = 0
+        for (i, id) in ids.enumerate() {
+            if newer(ids[oldest].copy(), id.copy()) {
+                oldest = i
+            }
+        }
+        forget_preview(ids[oldest])
+        _ = storage_delete("seen:{ids[oldest]}")
+        _ = ids.remove(oldest)
+    }
+    note(String("seen"), "{Json.Array(ids.map(|i| Json.Str(i.copy())))}")
+    redraw_status(m.id.copy())
+}
+
+/// Keep only a small still for past notices. Never decode a full picture
+/// in a gateway filter, or keep a removed original just for its thumbnail.
+fn save_preview(id: String, bytes: List<u8>) {
+    if storage_get("seen:{id}") == none {
+        return
+    }
+    if let ok = file_write_bytes("previews/{id}.png", bytes) {
+        note("preview:{id}", "1")
+    }
+}
+
+fn make_preview(id: String, file: String) {
+    if file.ends_with(".jpg") or file.ends_with(".jpeg") or file.ends_with(".png") {
+        _ = launch("media.thumbnail", object([("file", Json.Str(file.copy()))]), object([("op", str_of("preview")), ("id", Json.Str(id.copy()))]))
+    }
+}
+
+fn blur_key(file: String, amount: i64) -> String {
+    return if amount == 50 { file.copy() } else { "{file}.{amount}" }
+}
+
+fn blur_path(file: String) -> String {
+    return "blur/{content_key(file)}.png"
+}
+
+fn can_blur(file: String, w: i64, h: i64) -> bool {
+    return (file.ends_with(".jpg") or file.ends_with(".jpeg") or file.ends_with(".png")) and w > 0 and h > 0 and w <= 8388608 / h
+}
+
+fn prepare_blur(channel: String, file: String, l: Look, w: i64, h: i64) {
+    let key = blur_key(file, l.blur)
+    if l.edge != 3 or not can_blur(file, w, h) or storage_get("blur:{key}") != none {
+        return
+    }
+    let args = object([("file", Json.Str(file.copy())), ("blur", Json.Bool(true)), ("radius", Json.Float(share(l.blur) * 14.0))])
+    let request = object([("op", str_of("blur")), ("channel", Json.Str(channel.copy())), ("file", Json.Str(file.copy())), ("key", Json.Str(key.copy()))])
+    if launch("media.thumbnail", args, request) {
+        note("blur:{key}", "pending")
+    }
+}
+
+fn forget_preview(id: String) {
+    if storage_get("preview:{id}") != none and storage_delete("preview:{id}") {
+        drop_file("previews/{id}.png")
+    }
+}
+
+/// Marker `id`'s status line, or null for a message that isn't one.
+fn status_tree(id: String) -> Json {
+    let src = storage_get("seen:{id}") else return Json.Null
+    let s = parse(src)
+    let set = (s.get("s") ?? Json.Null).as_bool() ?? false
+    var source: Node? = none
+    if set {
+        if let r = record_of(text_of(s, "c")) {
+            if r.marker == id and r.ready and not r.shown.is_empty() {
+                source = some(wall_image(r.shown, r.shown_look, r.w, r.h))
+            }
+        }
+    }
+    if source == none and storage_get("preview:{id}") != none {
+        source = some(image("files:previews/{id}.png").fit("cover"))
+    }
+    var thumb: Node? = none
+    if let pic = source {
+        thumb = some(pic.copy().width(Json.Int(THUMB_WIDTH)).height(Json.Int(THUMB_HEIGHT)).radius(3).shrink(0))
+    }
+    return status_node(text_of(s, "n"), set, thumb).json()
+}
+
+// ---------------------------------------------------------------------------
+// Channels.
+
+/// The type of channel `channel` as the state cache has it.
+fn channel_type(channel: String) -> i64? {
+    let got = match call_json("state.get", object([("kind", Json.Str("channel")), ("id", Json.Str(channel.copy()))])) {
+        ok(j) => j,
+        err(_) => return none,
+    }
+    return ((got.get("value") ?? Json.Null).get("type") ?? Json.Null).as_i64()
+}
+
+fn dm_type(t: i64) -> bool {
+    return t == DM or t == GROUP_DM
+}
+
+/// Whether `channel` is a DM or group DM the state cache knows.
+fn is_dm(channel: String) -> bool {
+    return dm_type(channel_type(channel) ?? -1)
+}
+
+/// The account's id, from the state cache, to know your own markers.
+fn learn() {
+    let got = match call_json("state.get", object([("kind", Json.Str("user"))])) {
+        ok(u) => u,
+        err(_) => return,
+    }
+    let user = got.get("value") ?? Json.Null
+    let id = text_of(user, "id")
+    if is_id(id.copy()) {
+        let display = text_of(user, "global_name")
+        let name = if display.is_empty() { text_of(user, "username") } else { display }
+        if storage_get("my_name") != some(name.copy()) {
+            note("my_name", name)
+        }
+    }
+    if is_id(id.copy()) and storage_get("me") != some(id.copy()) {
+        note(String("me"), id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calls that answer later, kept in storage as `call:<id>` until they do.
+
+fn launch(name: str, args: Json, what: Json) -> bool {
+    let id = match start_call(String(name), args) {
+        ok(id) => id,
+        err(why) => {
+            warn("{name}: {why}")
+            return false
+        },
+    }
+    // Answers come as events, after this handler, so keeping it now is in
+    // time.
+    if let err(why) = storage_set("call:{id}", "{what}") {
+        warn("couldn't keep call {id}: {why}")
+    }
+    return true
+}
+
+fn take_call(id: i64) -> Json? {
+    let src = storage_get("call:{id}") else return none
+    _ = storage_delete("call:{id}")
+    return some(parse(src))
+}
+
+/// Calls from before a restart never answer, and downloads that failed
+/// then are tried again. `dms` and `page:` are from version 1.0.0 before
+/// markers were status lines.
+fn forget_calls() {
+    for k in storage_keys() {
+        if k.starts_with("panel:") and storage_get(k.copy()) != some(String("hidden")) {
+            _ = storage_delete(k.copy())
+        }
+        if k.starts_with("call:") or k.starts_with("uploading:") or k.starts_with("timer:") or k.starts_with("fetching:") or k.starts_with("tries:") or k.starts_with("checked:") or k == "dms" or k.starts_with("page:") {
+            _ = storage_delete(k)
+        }
+    }
+}
+
+fn str_of(s: str) -> Json {
+    return Json.Str(String(s))
+}
+
+fn note(key: String, value: String) {
+    if let err(why) = storage_set(key.copy(), value) {
+        warn("couldn't keep {key}: {why}")
+    }
+}
+
+/// An error as a toast's few words: its first line, without the
+/// capability's own prefix.
+pub fn short(why: String) -> String {
+    let lines = why.split("\n")
+    var line = if lines.is_empty() { String() } else { lines[0].copy() }
+    let prefix = "upload failed: "
+    if line.starts_with(prefix) {
+        line = line[prefix.len()..].copy()
+    }
+    if line.contains("are over") {
+        return String(TOO_BIG)
+    }
+    return line
+}
+
+fn say(line: String) {
+    if let err(why) = toast(line.copy(), "error") {
+        warn("{line} ({why})")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Picking, editing and saving.
+
+/// Whether `channel`'s editor is sending its picture.
+fn saving(channel: String) -> bool {
+    let e = edit_of(channel) else return false
+    return e.saving
+}
+
+/// Asks for a picture for `channel`. What comes next is in `on_picked`.
+fn pick(channel: String) {
+    if not is_id(channel.copy()) or not is_dm(channel.copy()) or saving(channel.copy()) {
+        return
+    }
+    var patterns = List<Json>()
+    for p in ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp"] {
+        patterns.push(str_of(p))
+    }
+    let filters = Json.Array([object([("name", str_of("Images")), ("patterns", Json.Array(patterns))])].to_list())
+    let args = object([("title", str_of("Wallpaper")), ("filters", filters), ("read", Json.Bool(true)), ("max_bytes", Json.Int(i64.wrap(MAX_BYTES)))])
+    _ = launch("files.open", args, object([("op", str_of("pick")), ("channel", Json.Str(channel.copy()))]))
+}
+
+/// A picked picture: checked, kept in the files folder, and opened in the
+/// editor at the opacity there was.
+fn on_picked(channel: String, f: Finished) {
+    if not f.error.is_empty() {
+        say("Wallpaper not set: {short(f.error.copy())}")
+        return
+    }
+    let Json.Array(files) = f.value.get("files") ?? Json.Null else return
+    if files.is_empty() or saving(channel.copy()) {
+        return
+    }
+    let data = text_of(files[0], "data")
+    let bytes = bin.from_base64(data.copy()) else {
+        say("Wallpaper not set: {DAMAGED}")
+        return
+    }
+    let p = match check_image(bytes) {
+        ok(p) => p,
+        err(why) => {
+            say("Wallpaper not set: {why}")
+            return
+        },
+    }
+    let file = "walls/{content_name(bytes)}.{p.ext}"
+    if let err(why) = call_json("files.write", object([("path", Json.Str(file.copy())), ("data", Json.Str(data)), ("base64", Json.Bool(true))])) {
+        say("Wallpaper not set: {short(why)}")
+        return
+    }
+    let before = edit_of(channel.copy())
+    var look = chat_look(channel, before)
+    look.x = 50
+    look.y = 50
+    look.zoom = 100
+    if look.edge == 3 and not can_blur(file, i64.wrap(p.width), i64.wrap(p.height)) {
+        look.edge = 2
+    }
+    keep_edit(channel.copy(), Edit { file: file.copy(), w: i64.wrap(p.width), h: i64.wrap(p.height), look: look, picked: true, saving: false })
+    prepare_blur(channel, file, look, i64.wrap(p.width), i64.wrap(p.height))
+    if let b = before {
+        if b.picked and b.file != file {
+            drop_unused(b.file)
+        }
+    }
+    show_panel(channel, "")
+}
+
+/// Opens the editor on the wallpaper `channel` has.
+fn adjust(channel: String) {
+    if edit_of(channel.copy()) != none {
+        show_panel(channel, "")
+        return
+    }
+    let r = record_of(channel.copy()) else return
+    if r.shown.is_empty() or saving(channel.copy()) {
+        return
+    }
+    keep_edit(channel.copy(), Edit { file: r.shown, w: r.w, h: r.h, look: r.shown_look, picked: false, saving: false })
+    show_panel(channel, "")
+}
+
+/// A step in the editor: `what` of the look is now `value`.
+fn change(channel: String, what: String, value: Json, dragging: bool) {
+    let got = edit_of(channel.copy()) else return
+    if got.saving {
+        return
+    }
+    var e = got
+    if what == "pan" {
+        let x = (value.get("x") ?? Json.Null).as_i64() else return
+        let y = (value.get("y") ?? Json.Null).as_i64() else return
+        e.look.x = clamp(x, 0, 100)
+        e.look.y = clamp(y, 0, 100)
+    } else {
+        let v = value.as_f64() else return
+        let n = i64.saturate(v + 0.5)
+        if what == "zoom" {
+            e.look.zoom = clamp(i64.saturate(v * 100.0 + 0.5), ZOOM_MIN, ZOOM_MAX)
+        } else if what == "scale" {
+            e.look.zoom = clamp(n, ZOOM_MIN, ZOOM_MAX)
+        } else if what == "strength" {
+            e.look.strength = clamp(n, 60, 100)
+        } else if what == "blur" {
+            e.look.blur = (clamp(n, 10, 100) + 5) / 10 * 10
+            if not dragging {
+                prepare_blur(channel, e.file, e.look, e.w, e.h)
+            }
+        } else if what == "x" {
+            e.look.x = clamp(n, 0, 100)
+        } else if what == "y" {
+            e.look.y = clamp(n, 0, 100)
+        } else if what == "opacity" {
+            e.look.opacity = clamp(n, OPACITY_MIN, 100)
+        } else {
+            return
+        }
+    }
+    // A drag always starts at the saved look. Only persist its last point.
+    if not dragging {
+        keep_edit(channel.copy(), e)
+    }
+    update_at(PANEL, channel.copy(), if what == "strength" { styles_node(e).json() } else { editor_node(e).json() })
+    update_at(BACKGROUND, channel, nodes(wall_nodes(e.file, e.look, e.w, e.h)))
+}
+
+fn cancel(channel: String) {
+    let e = edit_of(channel.copy()) else {
+        show_panel(channel, "")
+        return
+    }
+    if e.saving {
+        return
+    }
+    _ = storage_delete("edit:{channel}")
+    if e.picked {
+        drop_unused(e.file)
+    }
+    show_panel(channel, "")
+}
+
+/// Sends the edit to the DM: its picture, named for its look.
+fn save(channel: String) {
+    let got = edit_of(channel.copy()) else return
+    if got.saving or not is_dm(channel.copy()) {
+        return
+    }
+    var e = got
+    let ext = ext_of(e.file.copy())
+    let data = match call_json("files.read", object([("path", Json.Str(e.file.copy())), ("base64", Json.Bool(true))])) {
+        ok(j) => text_of(j, "data"),
+        err(why) => {
+            say("Wallpaper not saved: {short(why)}")
+            return
+        },
+    }
+    note("uploading:{channel}", e.file.copy())
+    let upload = object([("data", Json.Str(data)), ("filename", Json.Str("{FILE_NAME}.{look_text(e.look)}.{ext}")), ("content_type", Json.Str(content_type(ext))), ("spoiler", Json.Bool(true))])
+    let args = object([("channel_id", Json.Str(channel.copy())), ("files", Json.Array([upload].to_list())), ("content", str_of(SET_TEXT)), ("flags", Json.Int(SILENT | NO_EMBEDS))])
+    let what = object([("op", str_of("upload")), ("channel", Json.Str(channel.copy())), ("file", Json.Str(e.file.copy())), ("look", Json.Str(look_text(e.look))), ("w", Json.Int(e.w)), ("h", Json.Int(e.h))])
+    if not launch("files.upload", args, what) {
+        _ = storage_delete("uploading:{channel}")
+        say(String("Wallpaper not saved: the upload didn't start"))
+        return
+    }
+    e.saving = true
+    keep_edit(channel.copy(), e)
+    show_panel(channel, "")
+}
+
+fn on_uploaded(call: Json, f: Finished) {
+    let channel = text_of(call, "channel")
+    let file = text_of(call, "file")
+    _ = storage_delete("uploading:{channel}")
+    if not f.error.is_empty() {
+        if let got = edit_of(channel.copy()) {
+            var e = got
+            e.saving = false
+            keep_edit(channel.copy(), e)
+        }
+        redraw_edit(channel)
+        say("Wallpaper not saved: {short(f.error.copy())}")
+        return
+    }
+    let id = text_of(f.value, "message_id")
+    var url = String()
+    if let Json.Array(list) = f.value.get("attachments") ?? Json.Null {
+        if not list.is_empty() {
+            url = text_of(list[0], "url")
+        }
+    }
+    if is_id(id.copy()) {
+        if let edit = edit_of(channel.copy()) {
+            var saved = edit
+            saved.saving = false
+            saved.picked = false
+            if saved.file == file {
+                remember(saved)
+            }
+        }
+    }
+    _ = storage_delete("edit:{channel}")
+    let old = record_of(channel.copy()) ?? no_record()
+    // The upload answer and our gateway echo can arrive in either order.
+    let look = look_from(text_of(call, "look")) ?? default_look()
+    if is_id(id.copy()) and storage_get("seen:{id}") == none {
+        note_seen(Marker { id: id.copy(), channel: channel.copy(), author: storage_get("me") ?? String(), name: storage_get("my_name") ?? String("You"), set: true, attachment: String(), url: url.copy(), ext: ext_of(file.copy()), look: look })
+    }
+    if not is_id(id.copy()) or not newer(id.copy(), old.marker.copy()) {
+        // A newer marker came while this one uploaded.
+        drop_unused(file)
+        redraw_edit(channel)
+        return
+    }
+    keep_record(channel.copy(), Record { marker: id.copy(), file: file.copy(), url: url, ready: true, look: look, shown: file.copy(), shown_look: look, w: int_of(call, "w"), h: int_of(call, "h") })
+    drop_old(old)
+    info("set the wallpaper of {channel}")
+    redraw_edit(channel)
+    make_preview(id, file)
+}
+
+/// Removes `channel`'s wallpaper for everyone in it.
+fn clear(channel: String) {
+    if not is_id(channel.copy()) or not is_dm(channel.copy()) {
+        return
+    }
+    let args = object([("method", str_of("POST")), ("path", Json.Str("/channels/{channel}/messages")), ("json", object([("content", str_of(CLEAR_TEXT)), ("flags", Json.Int(SILENT))]))])
+    if not launch("discord.request", args, object([("op", str_of("clear")), ("channel", Json.Str(channel.copy()))])) {
+        say(String("Wallpaper not removed: the request didn't start"))
+    }
+}
+
+fn on_cleared(channel: String, f: Finished) {
+    if not f.error.is_empty() {
+        say("Wallpaper not removed: {short(f.error.copy())}")
+        return
+    }
+    let status = (f.value.get("status") ?? Json.Null).as_i64() ?? 0
+    let body = f.value.get("json") ?? Json.Null
+    let id = text_of(body, "id")
+    if status != 200 or not is_id(id.copy()) {
+        say("Wallpaper not removed: Discord answered {status}")
+        return
+    }
+    let m = Marker { id: id, channel: channel.copy(), author: storage_get("me") ?? String(), name: author_name(body), set: false, attachment: String(), url: String(), ext: String(), look: default_look() }
+    note_seen(m.copy())
+    apply(m)
+}
+
+// ---------------------------------------------------------------------------
+// Markers from others.
+
+/// Follows marker `m` when it's the newest in its DM.
+fn apply(m: Marker) {
+    let old = record_of(m.channel.copy()) ?? no_record()
+    if not newer(m.id.copy(), old.marker.copy()) {
+        return
+    }
+    _ = storage_delete("tries:{m.channel}")
+    if not m.set {
+        if old.ready and storage_get("preview:{old.marker}") != none {
+            if let ok(bytes) = file_read_bytes("previews/{old.marker}.png") {
+                save_preview(m.id, bytes)
+            }
+        }
+        keep_record(m.channel.copy(), bare(m.id.copy()))
+        drop_old(old)
+        info("the wallpaper of {m.channel} was removed")
+        redraw(m.channel.copy())
+        return
+    }
+    let file = "walls/{m.attachment}.{m.ext}"
+    keep_record(m.channel.copy(), Record { marker: m.id.copy(), file: file.copy(), url: m.url.copy(), ready: false, look: m.look, shown: old.shown.copy(), shown_look: old.shown_look, w: old.w, h: old.h })
+    drop_old(old)
+    fetch(m.channel.copy(), m.id.copy(), file, m.url.copy(), false)
+}
+
+fn tries_of(channel: String) -> i64 {
+    return i64.parse(storage_get("tries:{channel}") ?? String()) ?? 0
+}
+
+fn done_fetching(channel: String, marker: String) {
+    if storage_get("fetching:{channel}") == some(marker.copy()) {
+        _ = storage_delete("fetching:{channel}")
+    }
+}
+
+/// Downloads the picture of marker `marker`. The wallpaper drawn before
+/// stays until it's in.
+fn fetch(channel: String, marker: String, file: String, url: String, again: bool) {
+    note("tries:{channel}", "{tries_of(channel.copy()) + 1}")
+    note("fetching:{channel}", marker.copy())
+    let args = object([("url", Json.Str(url.copy())), ("max_bytes", Json.Int(i64.wrap(MAX_BYTES))), ("file", Json.Str(file.copy()))])
+    let what = object([("op", str_of("fetch")), ("channel", Json.Str(channel.copy())), ("marker", Json.Str(marker.copy())), ("file", Json.Str(file.copy())), ("again", Json.Bool(again))])
+    if not launch("media.fetch", args, what) {
+        done_fetching(channel.copy(), marker)
+        warn("the wallpaper of {channel} wasn't downloaded")
+    }
+}
+
+/// A bad replacement is not a removal. Keep the previous picture and the
+/// new marker watermark so scrolling backwards cannot resurrect older looks.
+fn give_up(channel: String, r: Record, why: String) {
+    note("tries:{channel}", "{FETCH_TRIES}")
+    if r.file != r.shown and not r.file.is_empty() {
+        drop_file(r.file.copy())
+    }
+    warn("the wallpaper of {channel} isn't shown: {why}")
+    redraw(channel)
+}
+
+fn on_fetched(call: Json, f: Finished) {
+    let channel = text_of(call, "channel")
+    let marker = text_of(call, "marker")
+    let file = text_of(call, "file")
+    done_fetching(channel.copy(), marker.copy())
+    let r = record_of(channel.copy()) ?? no_record()
+    if r.marker != marker or r.file != file {
+        // A newer marker came while this one downloaded.
+        drop_unused(file)
+        return
+    }
+    if not f.error.is_empty() {
+        // Tried again when the DM is opened next.
+        warn("the wallpaper of {channel} wasn't downloaded: {f.error}")
+        return
+    }
+    let status = (f.value.get("status") ?? Json.Null).as_i64() ?? 0
+    if status == 403 or status == 404 {
+        if (call.get("again") ?? Json.Null).as_bool() == some(true) {
+            give_up(channel, r, "Discord answered {status}")
+        } else {
+            // The attachment's link ran out: ask Discord for the message
+            // again.
+            refresh(channel, marker, file)
+        }
+        return
+    }
+    if status != 200 {
+        warn("the wallpaper of {channel} wasn't downloaded: Discord answered {status}")
+        return
+    }
+    let got = match call_json("files.read", object([("path", Json.Str(file.copy())), ("base64", Json.Bool(true))])) {
+        ok(j) => j,
+        err(why) => {
+            give_up(channel, r, why)
+            return
+        },
+    }
+    let bytes = bin.from_base64(text_of(got, "data")) ?? List<u8>()
+    let p = match check_image(bytes) {
+        ok(p) => p,
+        err(why) => {
+            give_up(channel, r, why)
+            return
+        },
+    }
+    _ = storage_delete("tries:{channel}")
+    keep_record(channel.copy(), Record { marker: r.marker.copy(), file: file.copy(), url: r.url.copy(), ready: true, look: r.look, shown: file.copy(), shown_look: r.look, w: i64.wrap(p.width), h: i64.wrap(p.height) })
+    drop_old(r)
+    info("showing the wallpaper of {channel}")
+    prepare_blur(channel, file, r.look, i64.wrap(p.width), i64.wrap(p.height))
+    redraw(channel)
+    make_preview(marker, file)
+}
+
+/// Asks Discord for marker `marker` again, for a new link to its picture.
+fn refresh(channel: String, marker: String, file: String) {
+    note("fetching:{channel}", marker.copy())
+    let args = object([("method", str_of("GET")), ("path", Json.Str("/channels/{channel}/messages")), ("query", object([("around", Json.Str(marker.copy())), ("limit", Json.Int(1))]))])
+    if not launch("discord.request", args, object([("op", str_of("refresh")), ("channel", Json.Str(channel.copy())), ("marker", Json.Str(marker.copy())), ("file", Json.Str(file.copy()))])) {
+        done_fetching(channel, marker)
+    }
+}
+
+fn on_refreshed(call: Json, f: Finished) {
+    let channel = text_of(call, "channel")
+    let marker = text_of(call, "marker")
+    done_fetching(channel.copy(), marker.copy())
+    let r = record_of(channel.copy()) ?? no_record()
+    if r.marker != marker or r.file != text_of(call, "file") {
+        return
+    }
+    let status = (f.value.get("status") ?? Json.Null).as_i64() ?? 0
+    if not f.error.is_empty() {
+        warn("the wallpaper of {channel} wasn't downloaded: {f.error}")
+        return
+    }
+    if status != 200 and status != 403 and status != 404 {
+        warn("the wallpaper of {channel} wasn't downloaded: Discord answered {status}")
+        return
+    }
+    var found: Marker? = none
+    if let Json.Array(list) = f.value.get("json") ?? Json.Null {
+        for m in list {
+            if text_of(m, "id") == marker {
+                found = marker_of(m)
+            }
+        }
+    }
+    let m = found else {
+        give_up(channel, r, String("its message is gone"))
+        return
+    }
+    if not m.set {
+        give_up(channel, r, String("its message changed"))
+        return
+    }
+    var next = r.copy()
+    next.url = m.url.copy()
+    next.ready = false
+    keep_record(channel.copy(), next)
+    fetch(channel, marker, r.file.copy(), m.url.copy(), true)
+}
+
+/// Once per opened DM per run, including DMs with a saved picture or
+/// an empty search from a previous run. Never wait on search to paint.
+fn catch_up(channel: String) {
+    if storage_get("checked:{channel}") != none {
+        return
+    }
+    let kind = channel_type(channel) else {
+        set_state(BEFORE_READY, 1)
+        return
+    }
+    if not dm_type(kind) {
+        return
+    }
+    if let err(why) = storage_set("checked:{channel}", "1") {
+        warn("couldn't note {channel} as searched: {why}")
+        return
+    }
+    search(channel, 0)
+}
+
+fn search(channel: String, tries: i64) {
+    let query = object([("content", str_of(MARK)), ("sort_by", str_of("timestamp")), ("sort_order", str_of("desc"))])
+    let args = object([("method", str_of("GET")), ("path", Json.Str("/channels/{channel}/messages/search")), ("query", query)])
+    if not launch("discord.request", args, object([("op", str_of("search")), ("channel", Json.Str(channel.copy())), ("tries", Json.Int(tries))])) {
+        _ = storage_delete("checked:{channel}")
+    }
+}
+
+/// The message a search result is for: the one marked `hit`, or its first.
+fn hit_of(group: List<Json>) -> Json {
+    for m in group {
+        if (m.get("hit") ?? Json.Null).as_bool() == some(true) {
+            return m.copy()
+        }
+    }
+    return if group.is_empty() { Json.Null } else { group[0].copy() }
+}
+
+fn on_searched(call: Json, f: Finished) {
+    let channel = text_of(call, "channel")
+    if not f.error.is_empty() {
+        _ = storage_delete("checked:{channel}")
+        return
+    }
+    let status = (f.value.get("status") ?? Json.Null).as_i64() ?? 0
+    let body = f.value.get("json") ?? Json.Null
+    if status == 202 {
+        // Discord is still indexing the DM: ask again when it says.
+        let tries = ((call.get("tries") ?? Json.Null).as_i64() ?? 0) + 1
+        let wait = (body.get("retry_after") ?? Json.Null).as_i64() ?? 5
+        if tries <= SEARCH_TRIES {
+            let id = after((if wait < 1 { 1 } else if wait > 60 { 60 } else { wait }) * 1000)
+            if id >= 0 {
+                note("timer:{id}", "{object([("channel", Json.Str(channel.copy())), ("tries", Json.Int(tries))])}")
+            }
+        }
+        return
+    }
+    if status != 200 {
+        return
+    }
+    let Json.Array(hits) = body.get("messages") ?? Json.Null else return
+    var markers = List<Marker>()
+    for hit in hits {
+        let Json.Array(group) = hit else continue
+        if let m = marker_of(hit_of(group)) {
+            if m.channel == channel {
+                note_seen(m.copy())
+                markers.push(m)
+            }
+        }
+    }
+    if let m = newest(markers) {
+        apply(m)
+    }
+}
+
+fn on_timer(id: i64) {
+    let src = storage_get("timer:{id}") else return
+    _ = storage_delete("timer:{id}")
+    let j = parse(src)
+    search(text_of(j, "channel"), (j.get("tries") ?? Json.Null).as_i64() ?? 0)
+}
+
+fn on_finished(f: Finished) {
+    let call = take_call(f.id) else return
+    let op = text_of(call, "op")
+    let channel = text_of(call, "channel")
+    if op == "pick" {
+        on_picked(channel, f)
+    } else if op == "blur" {
+        let file = text_of(call, "file")
+        let key = text_of(call, "key")
+        _ = storage_delete("blur:{key}")
+        if f.error.is_empty() and in_use(file) {
+            if let bytes = bin.from_base64(text_of(f.value, "data")) {
+                if let ok = file_write_bytes(blur_path(key), bytes) {
+                    note("blur:{key}", "ready")
+                    redraw_edit(channel)
+                }
+            }
+        }
+    } else if op == "preview" {
+        if f.error.is_empty() {
+            if let bytes = bin.from_base64(text_of(f.value, "data")) {
+                let id = text_of(call, "id")
+                save_preview(id, bytes)
+                redraw_status(id)
+            }
+        }
+    } else if op == "upload" {
+        on_uploaded(call, f)
+    } else if op == "clear" {
+        on_cleared(channel, f)
+    } else if op == "fetch" {
+        on_fetched(call, f)
+    } else if op == "refresh" {
+        on_refreshed(call, f)
+    } else if op == "search" {
+        on_searched(call, f)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discord's API.
+
+/// The parts of a URL's path after `/api/` and the version:
+/// `https://discord.com/api/v9/channels/1/messages?limit=50` gives
+/// `channels`, `1` and `messages`.
+pub fn api_path(url: String) -> List<String> {
+    let at = url.find("/api/") else return []
+    var path = url[at + 5..].copy()
+    if let q = path.find("?") {
+        path = path[..q].copy()
+    }
+    var parts = path.split("/")
+    if not parts.is_empty() and parts[0].len() >= 2 and parts[0].starts_with("v") and is_id(parts[0][1..].copy()) {
+        _ = parts.remove(0)
+    }
+    return parts
+}
+
+/// What an answer from Discord's API holds.
+pub enum Route {
+    /// `channels/<id>/messages`: a page of a channel's history.
+    History(String)
+    /// `channels/<id>/messages/search`: `{"messages": [[message]]}`.
+    Search
+    /// `channels/preload-messages`: the newest message of each DM.
+    Messages
+}
+
+pub fn route_of(method: String, url: String) -> Route? {
+    let p = api_path(url)
+    let n = p.len()
+    if n < 2 or p[0] != "channels" {
+        return none
+    }
+    if method == "POST" {
+        return if n == 2 and p[1] == "preload-messages" { some(Route.Messages) } else { none }
+    }
+    if method != "GET" or not is_id(p[1].copy()) or n < 3 or p[2] != "messages" {
+        return none
+    }
+    if n == 3 {
+        return some(Route.History(p[1].copy()))
+    }
+    if n == 4 and p[3] == "search" {
+        return some(Route.Search)
+    }
+    return none
+}
+
+/// The URL and method at the start of an `http.response` payload, read
+/// without parsing the body after them.
+pub fn head_of(source: String) -> (String, String)? {
+    let start = #"{"url":""#
+    if not source.starts_with(start) {
+        return none
+    }
+    let rest = source[start.len()..]
+    let end = rest.find("\"") else return none
+    let url = rest[..end].copy()
+    let tail = rest[end..]
+    let between = #"","method":""#
+    if not tail.starts_with(between) {
+        return none
+    }
+    let more = tail[between.len()..]
+    let close = more.find("\"") else return none
+    return some((url, more[..close].copy()))
+}
+
+/// Messages with the markers among them found, and the set ones made
+/// status lines.
+pub struct Sifted {
+    pub items: List<Json>
+    pub markers: List<Marker>
+}
+
+/// `items` with each set marker in channels `dms` made a status line.
+pub fn sift(items: List<Json>, dms: List<String>) -> Sifted {
+    var out = List<Json>()
+    var markers = List<Marker>()
+    for m in items {
+        if let found = marker_of(m) {
+            if dms.contains(found.channel.copy()) {
+                let set = found.set
+                markers.push(found)
+                if set {
+                    out.push(status_message(m))
+                    continue
+                }
+            }
+        }
+        out.push(m.copy())
+    }
+    return Sifted { items: out, markers: markers }
+}
+
+/// The DMs among the channels of the markers in `items`.
+fn marker_dms(items: List<Json>) -> List<String> {
+    var out = List<String>()
+    for m in items {
+        if let found = marker_of(m) {
+            if not out.contains(found.channel.copy()) and is_dm(found.channel.copy()) {
+                out.push(found.channel.copy())
+            }
+        }
+    }
+    return out
+}
+
+/// Notes each of `markers` for its status line, and follows the newest in
+/// each DM.
+fn follow(markers: List<Marker>) {
+    for m in markers {
+        note_seen(m.copy())
+        if not markers.any(|o| o.channel == m.channel and newer(o.id.copy(), m.id.copy())) {
+            apply(m.copy())
+        }
+    }
+}
+
+/// Body `body` of an answer on `route` with its markers made status lines,
+/// or none when it has none.
+fn answer_body(route: Route, body: Json) -> String? {
+    match route {
+        Route.History(channel) => {
+            let Json.Array(items) = body else return none
+            if not is_dm(channel.copy()) {
+                return none
+            }
+            let s = sift(items, [channel.copy()].to_list())
+            if s.markers.is_empty() {
+                return none
+            }
+            follow(s.markers)
+            return some("{Json.Array(s.items)}")
+        },
+        Route.Messages => {
+            let Json.Array(items) = body else return none
+            let s = sift(items, marker_dms(items))
+            if s.markers.is_empty() {
+                return none
+            }
+            follow(s.markers)
+            return some("{Json.Array(s.items)}")
+        },
+        Route.Search => {
+            let Json.Array(hits) = body.get("messages") ?? Json.Null else return none
+            var out = List<Json>()
+            var found = false
+            for hit in hits {
+                let Json.Array(group) = hit else {
+                    out.push(hit.copy())
+                    continue
+                }
+                let s = sift(group, marker_dms(group))
+                if not s.markers.is_empty() {
+                    found = true
+                    for m in s.markers {
+                        note_seen(m.copy())
+                    }
+                }
+                out.push(Json.Array(s.items))
+            }
+            return if found { some("{with_member(body, "messages", Json.Array(out))}") } else { none }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The filters.
+
+fn on_response(source: String) -> i32 {
+    if not source.contains(MARK) {
+        return KEEP
+    }
+    var url = String()
+    var method = String()
+    if let (u, m) = head_of(source) {
+        url = u
+        method = m
+    } else {
+        let whole = parse(source.copy())
+        url = text_of(whole, "url")
+        method = text_of(whole, "method")
+    }
+    let route = route_of(method, url) else return KEEP
+    let payload = parse(source)
+    if (payload.get("status") ?? Json.Null).as_i64() != some(200) {
+        return KEEP
+    }
+    let body = answer_body(route, parse(text_of(payload, "body"))) else return KEEP
+    return replace("{with_member(payload, "body", Json.Str(body))}")
+}
+
+/// A marker that comes live is followed, and a set one reaches Discord as
+/// a status line.
+fn on_gateway(name: String, source: String) -> i32 {
+    if name == DELETE {
+        on_delete(parse(source))
+        return KEEP
+    }
+    if not source.contains(MARK) {
+        return KEEP
+    }
+    let payload = parse(source)
+    let d = payload.get("d") ?? Json.Null
+    let m = marker_of(d) else return KEEP
+    if not dm_type(channel_type(m.channel.copy()) ?? DM) {
+        return KEEP
+    }
+    note_seen(m.copy())
+    // The echo of your own upload: its answer sets the wallpaper.
+    let mine = name == CREATE and m.set and m.author == (storage_get("me") ?? String()) and storage_get("uploading:{m.channel}") != none
+    if not mine {
+        apply(m.copy())
+    }
+    if not m.set {
+        return KEEP
+    }
+    return replace("{with_member(payload, "d", status_message(d))}")
+}
+
+/// The marker a DM's wallpaper came from was deleted: it's gone.
+fn on_delete(payload: Json) {
+    let d = payload.get("d") ?? Json.Null
+    if not text_of(d, "guild_id").is_empty() {
+        return
+    }
+    let channel = text_of(d, "channel_id")
+    let id = text_of(d, "id")
+    if is_id(id.copy()) and storage_get("seen:{id}") != none {
+        forget_preview(id)
+        _ = storage_delete("seen:{id}")
+        redraw_status(id.copy())
+    }
+    let r = record_of(channel.copy()) else return
+    if r.marker != id or (r.file.is_empty() and r.shown.is_empty()) {
+        return
+    }
+    keep_record(channel.copy(), bare(id))
+    drop_old(r)
+    info("the wallpaper of {channel} was deleted")
+    redraw(channel)
+}
+
+fn on_background(d: Json) -> i32 {
+    let channel = text_of(d, "channel_id")
+    if not is_id(channel.copy()) {
+        return KEEP
+    }
+    if state(ENABLED) == 1 {
+        catch_up(channel.copy())
+    }
+    if let r = record_of(channel.copy()) {
+        if state(ENABLED) == 1 and not r.ready and not r.file.is_empty() and storage_get("fetching:{channel}") == none and tries_of(channel.copy()) < FETCH_TRIES {
+            // Its download failed before: try again now it's open.
+            if r.url.is_empty() {
+                note("tries:{channel}", "{tries_of(channel) + 1}")
+                refresh(channel.copy(), r.marker.copy(), r.file.copy())
+            } else {
+                fetch(channel.copy(), r.marker.copy(), r.file.copy(), r.url.copy(), false)
+            }
+        }
+        if not r.shown.is_empty() {
+            prepare_blur(channel, r.shown, r.shown_look, r.w, r.h)
+        }
+    }
+    let Json.Array(list) = wall_tree(channel) else return KEEP
+    return replace("{Json.Array(list)}")
+}
+
+fn on_panel(d: Json) -> i32 {
+    let tree = panel_tree(text_of(d, "channel_id"))
+    return if tree.is_null() { KEEP } else { replace("{tree}") }
+}
+
+fn on_body(d: Json) -> i32 {
+    let id = text_of(d, "message_id")
+    if not is_id(id.copy()) {
+        return KEEP
+    }
+    let tree = status_tree(id)
+    return if tree.is_null() { KEEP } else { replace("{tree}") }
+}
+
+fn on_composer(d: Json) -> i32 {
+    let channel = text_of(d, "channel_id")
+    if not is_id(channel.copy()) or not is_dm(channel) {
+        return KEEP
+    }
+    return contribute(icon_button(String("Wallpaper"), String("Chat wallpaper"), String("menu")))
+}
+
+// ---------------------------------------------------------------------------
+// Settings.
+
+fn read_settings() {
+    let enabled = match setting("enabled") {
+        ok(v) => v.as_bool() ?? true,
+        err(_) => true,
+    }
+    set_state(ENABLED, if enabled { 1 } else { 0 })
+}
+
+/// Check names once, not the image bytes on every render. Lost files
+/// retain their marker, look and download location for exact recovery.
+fn restore_files() {
+    let names = match file_list("walls") {
+        ok(files) => files,
+        err(_) => return,
+    }
+    let blurred = match file_list("blur") {
+        ok(files) => files,
+        err(_) => List<String>(),
+    }
+    for key in storage_keys() {
+        if key.starts_with("blur:") {
+            let file = key[5..].copy()
+            if not blurred.contains("{content_key(file)}.png") {
+                _ = storage_delete(key.copy())
+            }
+        } else if key.starts_with("wall:") {
+            let channel = key[5..].copy()
+            var r = record_of(channel) else continue
+            if r.shown.starts_with("walls/") and not names.contains(content_key(r.shown)) {
+                r.ready = false
+                r.shown = String()
+                note(key.copy(), record_text(r))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The handlers.
+
+@export_c("cinder_init")
+fn init() -> i32 {
+    read_settings()
+    wallpaper_icons()
+    forget_calls()
+    restore_files()
+    resume_edits()
+    for point in [READY, CREATE, UPDATE, DELETE, RESPONSE, BACKGROUND, PANEL, BODY, COMPOSER] {
+        if let err(why) = subscribe(String(point)) {
+            warn("not subscribed to {point}: {why}")
+        }
+    }
+    learn()
+    return 0
+}
+
+@export_c("cinder_event")
+fn on_event(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if let f = e.finished() {
+        on_finished(f)
+    } else if let id = e.timer() {
+        on_timer(id)
+    } else if e.name == READY {
+        learn()
+        if state(BEFORE_READY) == 1 {
+            set_state(BEFORE_READY, 0)
+            update_at(BACKGROUND, "*", Json.Null)
+        }
+        // The first composer can render before READY fills private_channels.
+        update_at(COMPOSER, "*", Json.Null)
+    } else if e.name == "settings.changed" {
+        read_settings()
+        // Every DM's tree is asked for again.
+        update_at(BACKGROUND, String("*"), Json.Null)
+    }
+    return 0
+}
+
+@export_c("cinder_filter")
+fn on_filter(point_len: i32, json_len: i32) -> i32 {
+    let e = event(point_len, json_len)
+    if e.name == BODY {
+        return on_body(e.data())
+    }
+    if e.name == BACKGROUND {
+        return on_background(e.data())
+    }
+    if e.name == PANEL {
+        return on_panel(e.data())
+    }
+    if e.name == COMPOSER {
+        return on_composer(e.data())
+    }
+    if e.name == RESPONSE {
+        return on_response(e.json)
+    }
+    return on_gateway(e.name, e.json)
+}
+
+fn on_click(e: UiEvent) -> i32 {
+    let h = e.handler.copy()
+    let channel = text_of(e.context, "channel_id")
+    if not is_id(channel.copy()) or saving(channel.copy()) {
+        return 0
+    }
+    if h == "dismiss" {
+        show_panel(channel.copy(), if edit_of(channel.copy()) != none { "hidden" } else { "" })
+    } else if h == "menu" {
+        let mode = storage_get("panel:{channel}") ?? String()
+        if mode == "hidden" {
+            show_panel(channel, "")
+        } else if not mode.is_empty() or edit_of(channel.copy()) != none {
+            show_panel(channel.copy(), if edit_of(channel.copy()) != none { "hidden" } else { "" })
+        } else if is_dm(channel.copy()) {
+            show_panel(channel, "picker")
+        }
+    } else if h == "back" {
+        show_panel(channel, "picker")
+    } else if h.starts_with("pick.") {
+        for item in recent() {
+            if h == "pick.{content_key(item.file)}" {
+                let before = edit_of(channel.copy())
+                keep_edit(channel.copy(), picture_for(item, chat_look(channel, before)))
+                if let b = before {
+                    if b.picked {
+                        drop_unused(b.file)
+                    }
+                }
+                show_panel(channel, "picker")
+                break
+            }
+        }
+    } else if h == "styles" {
+        if edit_of(channel.copy()) != none {
+            show_panel(channel, "styles")
+        }
+    } else if h == "edge" or h == "style" or h == "plain" or h == "tint" or h == "names" or h == "solid" or h == "start" or h == "end" or h == "style.reset" {
+        var edit = edit_of(channel.copy()) else return 0
+        if h == "plain" or h == "style.reset" {
+            edit.look.style = 0
+            edit.look.tint = false
+            edit.look.outside = false
+            edit.look.strength = 95
+        } else if h == "names" {
+            edit.look.outside = e.value.as_str() == some(String("out"))
+        } else if h == "tint" {
+            let tinted = e.value.as_bool() else return 0
+            edit.look.tint = tinted
+        } else {
+            let index = usize.parse(e.value.as_str() ?? String()) else return 0
+            if h == "edge" {
+                if index > 4 or (index == 3 and not can_blur(edit.file, edit.w, edit.h)) {
+                    return 0
+                }
+                edit.look.edge = index
+                prepare_blur(channel, edit.file, edit.look, edit.w, edit.h)
+            } else if h == "style" and index < STYLES.len() {
+                edit.look.style = index
+            } else if index < COLORS.len() {
+                if h == "solid" {
+                    edit.look.edge = 0
+                    edit.look.solid = index
+                } else if h == "start" {
+                    edit.look.start = index
+                } else if h == "end" {
+                    edit.look.end = index
+                }
+            }
+        }
+        keep_edit(channel.copy(), edit)
+        redraw_edit(channel)
+    } else if h == "ratio" or h == "edit.reset" {
+        var edit = edit_of(channel.copy()) else return 0
+        if h == "edit.reset" {
+            edit.look = default_look()
+        } else {
+            let index = usize.parse(e.value.as_str() ?? String()) else return 0
+            if index >= PREVIEWS.len() {
+                return 0
+            }
+            edit.ratio = index
+        }
+        keep_edit(channel.copy(), edit)
+        redraw_edit(channel)
+    } else if h == "set" {
+        pick(channel)
+    } else if h == "adjust" {
+        adjust(channel)
+    } else if h == "confirm" {
+        show_panel(channel, "remove")
+    } else if h == "clear" and storage_get("panel:{channel}") == some(String("remove")) {
+        cancel(channel.copy())
+        clear(channel)
+    } else if h == "edit.save" {
+        save(channel)
+    } else if h == "edit.cancel" {
+        cancel(channel)
+    } else if h.starts_with("edit.") {
+        change(channel, h[5..].copy(), e.value, e.dragging())
+    }
+    return 0
+}
+
+@export_c("cinder_ui")
+fn on_ui(handler_len: i32, json_len: i32) -> i32 {
+    return on_click(ui_event(handler_len, json_len))
+}
+
+// ---------------------------------------------------------------------------
+// Tests of what doesn't need the host. tests/dm_wallpaper_e2e.calx runs the
+// plugin in the host.
+
+fn json(source: String) -> Json {
+    return parse(source)
+}
+
+fn described(m: Marker?) -> String {
+    let x = m else return String("none")
+    return "{x.id} {x.channel} {x.name} {if x.set { "set" } else { "clear" }} {x.attachment} {x.ext} {look_text(x.look)}"
+}
+
+fn set_marker(id: str, channel: str, author: str, name: str) -> String {
+    return #"{"id":"#{id}","channel_id":"#{channel}","author":{"id":"#{author}","username":"u#{author}"},"content":"#{SET_TEXT}","type":0,"attachments":[{"id":"8#{id}","filename":"#{name}","url":"https://cdn.discordapp.com/attachments/#{channel}/8#{id}/#{name}"}]}"#
+}
+
+fn clear_marker(id: str, channel: str) -> String {
+    return #"{"id":"#{id}","channel_id":"#{channel}","author":{"id":"20","username":"u20","global_name":"Friend"},"content":"-# removed the chat wallpaper","type":0,"attachments":[]}"#
+}
+
+fn msg(id: i64, channel: str) -> String {
+    return #"{"id":"#{id}","channel_id":"#{channel}","author":{"id":"20"},"content":"hi","type":0,"attachments":[]}"#
+}
+
+@test
+fn recent_pictures_do_not_transfer_chat_styles() {
+    let old = look_from("20-70-150-40-2-6-85-1-1-0-3-7-50") else panic("bad fixture")
+    let source = Edit { file: "walls/a.png", w: 1920, h: 1080, look: old, picked: false, saving: false }
+    let plain = picture_for(source, default_look())
+    assert(look_text(plain.look) == "20-70-150-40-2-0-95-0")
+    let Json.Array(saved) = parse(recent_with([], source)) else panic("no recents")
+    assert(edit_from(saved[0].as_str() ?? "").look == plain.look)
+    assert(look_text(source.look) == "20-70-150-40-2-6-85-1-1-0-3-7-50")
+}
+
+@test
+fn caps_personal_recents() {
+    var old = List<Edit>()
+    for i in 0..5 {
+        old.push(Edit { file: "walls/{i}.png", w: 1920, h: 1080, look: default_look(), picked: false, saving: false })
+    }
+    var next = old[3].copy()
+    next.look.zoom = 150
+    let Json.Array(reused) = parse(recent_with(old, next)) else panic("no list")
+    assert(reused.len() == 5 and edit_from(reused[0].as_str() ?? "").look.zoom == 150)
+    assert(edit_from(reused[4].as_str() ?? "").file == "walls/4.png")
+    next.file = "walls/5.png"
+    let Json.Array(added) = parse(recent_with(old, next)) else panic("no list")
+    assert(added.len() == 5 and edit_from(added[4].as_str() ?? "").file == "walls/3.png")
+}
+
+@test
+fn reads_looks() {
+    assert(look_text(default_look()) == "50-50-100-40")
+    let l = look_from(String("0-100-250-90")) ?? default_look()
+    assert(l.x == 0 and l.y == 100 and l.zoom == 250 and l.opacity == 90)
+    let custom = String("50-50-20-90-2-1-95-0-1-0-3-7-80")
+    assert(look_text(look_from(custom) ?? default_look()) == custom)
+    for bad in ["", "50-50-100", "50-50-100-40-1", "101-50-100-40", "50-50-9-40", "50-50-401-40", "50-50-100-9", "50-x-100-40", "50--100-40", "+5-50-100-40", "0050-50-100-40", "50-50-10-90-5-1-95-0", "50-50-10-90-3-7-95-1", "50-50-10-90-1-1-95-2", "50-50-20-90-2-1-95-0-1-0-3-10-80"] {
+        assert(look_from(String(bad)) == none)
+    }
+    let (ext, look) = wall_file(String("SPOILER_cinder-wallpaper.20-80-150-60.gif")) ?? (String(), default_look())
+    assert(ext == "gif" and look_text(look) == "20-80-150-60")
+    assert(wall_file(String("cinder-wallpaper.png")) != none)
+    assert(wall_file(String("cinder-wallpaper.20-80-150-60.svg")) == none)
+    assert(wall_file(String("cinder-wallpaper.20-80-150.png")) == none)
+    assert(wall_file(String("cinder-wallpaper.a.b.png")) == none)
+    assert(wall_file(String("cat.png")) == none)
+}
+
+@test
+fn reads_markers() {
+    assert(described(marker_of(json(set_marker("900", "500", "20", "SPOILER_cinder-wallpaper.gif")))) == "900 500 u20 set 8900 gif 50-50-100-40")
+    assert(described(marker_of(json(set_marker("901", "500", "20", "cinder-wallpaper.10-20-200-70.png")))) == "901 500 u20 set 8901 png 10-20-200-70")
+    assert(described(marker_of(json(clear_marker("902", "500")))) == "902 500 Friend clear   50-50-100-40")
+    // What set markers said before.
+    let old = set_marker("911", "500", "20", "SPOILER_cinder-wallpaper.png").replace(SET_TEXT, OLD_SET_TEXT)
+    assert(described(marker_of(json(old))) == "911 500 u20 set 8911 png 50-50-100-40")
+    // Not markers: another name or extension, a server's message, a reply,
+    // other text, two files, a removal with a file, and a set marker made a
+    // status line.
+    assert(described(marker_of(json(set_marker("903", "500", "20", "SPOILER_cat.gif")))) == "none")
+    assert(described(marker_of(json(set_marker("904", "500", "20", "cinder-wallpaper.svg")))) == "none")
+    assert(described(marker_of(json(#"{"id":"905","channel_id":"100","guild_id":"1","author":{"id":"20"},"content":"-# removed the chat wallpaper","type":0,"attachments":[]}"#))) == "none")
+    assert(described(marker_of(json(#"{"id":"906","channel_id":"500","author":{"id":"20"},"content":"-# removed the chat wallpaper","type":19,"attachments":[]}"#))) == "none")
+    assert(described(marker_of(json(msg(907, "500")))) == "none")
+    let two = #"{"id":"908","channel_id":"500","author":{"id":"20"},"content":"#{SET_TEXT}","type":0,"attachments":[{"id":"1","filename":"cinder-wallpaper.png","url":"https://cdn.discordapp.com/a"},{"id":"2","filename":"cinder-wallpaper.png","url":"https://cdn.discordapp.com/b"}]}"#
+    assert(described(marker_of(json(two))) == "none")
+    let with_file = #"{"id":"909","channel_id":"500","author":{"id":"20"},"content":"-# removed the chat wallpaper","type":0,"attachments":[{"id":"1","filename":"cinder-wallpaper.png","url":"https://cdn.discordapp.com/a"}]}"#
+    assert(described(marker_of(json(with_file))) == "none")
+    let status = status_message(json(set_marker("912", "500", "20", "cinder-wallpaper.png")))
+    assert(text_of(status, "content") == STATUS_TEXT and "{status.get("attachments") ?? Json.Null}" == "[]" and text_of(status, "id") == "912")
+    assert(described(marker_of(status)) == "none")
+    // A removal from an update, which may leave the files out.
+    assert(described(marker_of(json(#"{"id":"910","channel_id":"500","content":"-# removed the chat wallpaper"}"#))) == "910 500  clear   50-50-100-40")
+    // The newest wins.
+    var list = List<Marker>()
+    for id in ["950", "1000", "999"] {
+        if let m = marker_of(json(clear_marker(id, "500"))) {
+            list.push(m)
+        }
+    }
+    assert(described(newest(list)).starts_with("1000 ") and described(newest(List<Marker>())) == "none")
+    assert(SET_TEXT.contains(MARK) and CLEAR_TEXT.contains(MARK) and STATUS_TEXT.contains(MARK))
+    assert(SET_TEXT.contains("https://cinder.moe/p/dm_wallpaper"))
+}
+
+fn be_bytes(v: u64, n: u64) -> List<u8> {
+    var out = List<u8>()
+    for i in 0u64..n {
+        out.push(u8.wrap(v >> ((n - 1 - i) * 8)))
+    }
+    return out
+}
+
+fn le_bytes(v: u64, n: u64) -> List<u8> {
+    var out = List<u8>()
+    for i in 0u64..n {
+        out.push(u8.wrap(v >> (i * 8)))
+    }
+    return out
+}
+
+fn png(w: u64, h: u64) -> List<u8> {
+    var b: List<u8> = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13].to_list()
+    b.extend(String("IHDR").to_bytes())
+    b.extend(be_bytes(w, 4))
+    b.extend(be_bytes(h, 4))
+    b.extend([8u8, 6, 0, 0, 0, 0, 0, 0, 0])
+    return b
+}
+
+fn gif(w: u64, h: u64, frames: u64) -> List<u8> {
+    var b = String("GIF89a").to_bytes()
+    b.extend(le_bytes(w, 2))
+    b.extend(le_bytes(h, 2))
+    // A global colour table of two colours.
+    b.extend([0x80u8, 0, 0, 0, 0, 0, 255, 255, 255])
+    for _ in 0u64..frames {
+        b.extend([0x21u8, 0xf9, 4, 0, 10, 0, 0, 0])
+        b.push(0x2c)
+        b.extend(le_bytes(0, 4))
+        b.extend(le_bytes(w, 2))
+        b.extend(le_bytes(h, 2))
+        b.extend([0u8, 2, 2, 0x4c, 0x01, 0])
+    }
+    b.push(0x3b)
+    return b
+}
+
+fn jpeg(w: u64, h: u64) -> List<u8> {
+    var b: List<u8> = [0xffu8, 0xd8, 0xff, 0xe0, 0, 16].to_list()
+    b.extend(String("JFIF").to_bytes())
+    b.extend([0u8, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+    b.extend([0xffu8, 0xc0, 0, 17, 8])
+    b.extend(be_bytes(h, 2))
+    b.extend(be_bytes(w, 2))
+    b.extend([3u8, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xff, 0xd9])
+    return b
+}
+
+fn webp(w: u64, h: u64, frames: u64) -> List<u8> {
+    var body = String("WEBPVP8X").to_bytes()
+    body.extend(le_bytes(10, 4))
+    body.extend([if frames > 0 { 0x02u8 } else { 0u8 }, 0, 0, 0])
+    body.extend(le_bytes(w - 1, 3))
+    body.extend(le_bytes(h - 1, 3))
+    for _ in 0u64..frames {
+        body.extend(String("ANMF").to_bytes())
+        body.extend(le_bytes(2, 4))
+        body.extend([0u8, 0])
+    }
+    var b = String("RIFF").to_bytes()
+    b.extend(le_bytes(u64(body.len()), 4))
+    b.extend(body)
+    return b
+}
+
+fn checked(b: List<u8>) -> String {
+    return match check_image(b) {
+        ok(p) => "{p.ext} {p.width}x{p.height} {p.frames}",
+        err(why) => why,
+    }
+}
+
+@test
+fn checks_pictures() {
+    assert(checked(png(1920, 1080)) == "png 1920x1080 1")
+    assert(checked(gif(320, 240, 3)) == "gif 320x240 3")
+    assert(checked(jpeg(640, 480)) == "jpg 640x480 1")
+    assert(checked(webp(800, 600, 0)) == "webp 800x600 1")
+    assert(checked(webp(400, 300, 5)) == "webp 400x300 5")
+    // Too large: a side, or the frames together.
+    assert(checked(png(20000, 100)) == TOO_LARGE)
+    assert(checked(gif(1920, 1080, 40)) == TOO_LARGE)
+    assert(checked(gif(1920, 1080, 30)) == "gif 1920x1080 30")
+    // Too big a file, not a picture, and damaged ones.
+    var big = png(10, 10)
+    big.extend([0u8; 10485760])
+    assert(checked(big) == TOO_BIG)
+    assert(checked(String("hello there, not an image").to_bytes()) == NOT_IMAGE)
+    assert(checked(List<u8>()) == NOT_IMAGE)
+    assert(checked(png(10, 10)[..20]) == DAMAGED)
+    assert(checked(png(0, 10)) == DAMAGED)
+    assert(checked(String("GIF89a").to_bytes()) == DAMAGED)
+    let cut_gif = gif(10, 10, 1)
+    assert(checked(cut_gif[..cut_gif.len() - 3]) == DAMAGED)
+    assert(checked([0xffu8, 0xd8, 0xff, 0xda, 0, 2].to_list()) == DAMAGED)
+    assert(checked(webp(10, 10, 0)[..20]) == DAMAGED)
+    // Names from the bytes.
+    assert(content_name(png(1, 1)) == content_name(png(1, 1)) and content_name(png(1, 1)) != content_name(png(1, 2)))
+    assert(content_name(png(1, 1)).len() == 16)
+    assert(content_type(String("jpg")) == "image/jpeg" and content_type(String("gif")) == "image/gif")
+    assert(ext_of(String("walls/ab.webp")) == "webp")
+    assert(short(String("upload failed: Discord answered 413 to the upload request\nmore")) == "Discord answered 413 to the upload request")
+    assert(short(String("the files are over 10485760 bytes; raise max_bytes or read fewer")) == TOO_BIG)
+}
+
+@test
+fn draws() {
+    // Centred at zoom 1 needs no focus or zoom; the opacity fades it.
+    let plain = nodes(wall_nodes(String("walls/1.gif"), default_look(), 1600, 900))
+    assert("{plain}" == #"[{"type":"image","src":"files:walls/1.gif","fit":"cover","aspect":1.7777777777777777,"opacity":0.4}]"#)
+    let moved = nodes(wall_nodes(String("walls/1.gif"), Look { x: 20, y: 100, zoom: 150, opacity: 100 }, 1000, 1000))
+    assert("{moved}" == #"[{"type":"image","src":"files:walls/1.gif","fit":"cover","aspect":1.0,"focus":[0.2,1.0],"zoom":1.5}]"#)
+    // Without the size it's centred.
+    assert("{nodes(wall_nodes(String("walls/1.gif"), Look { x: 20, y: 100, zoom: 150, opacity: 100 }, 0, 0))}" == #"[{"type":"image","src":"files:walls/1.gif","fit":"cover"}]"#)
+    assert(aspect(100000, 1) == some(20.0) and aspect(1, 100000) == some(0.05))
+    let r = record_from(record_text(Record { marker: String("900"), file: String("walls/1.gif"), url: String("https://cdn.discordapp.com/x"), ready: false, look: Look { x: 10, y: 20, zoom: 300, opacity: 50 }, shown: String("walls/0.png"), shown_look: default_look(), w: 640, h: 480 }))
+    assert(r.marker == "900" and r.file == "walls/1.gif" and r.url == "https://cdn.discordapp.com/x" and not r.ready and r.shown == "walls/0.png")
+    assert(look_text(r.look) == "10-20-300-50" and look_text(r.shown_look) == "50-50-100-40" and r.w == 640 and r.h == 480)
+    let nothing = record_from(String("nonsense"))
+    assert(not nothing.ready and nothing.shown.is_empty() and look_text(nothing.look) == "50-50-100-40")
+    let e = edit_from(edit_text(Edit { file: String("walls/2.png"), w: 300, h: 200, look: Look { x: 0, y: 50, zoom: 100, opacity: 70 }, picked: true, saving: false }))
+    assert(e.file == "walls/2.png" and e.w == 300 and e.picked and not e.saving and look_text(e.look) == "0-50-100-70")
+    // One crop viewport, five shapes and two continuous controls.
+    let editor = "{editor_node(e).json()}"
+    assert(editor.contains(#""on_click":"edit.save""#) and editor.contains(#""on_click":"edit.cancel""#))
+    for h in ["edit.scale", "edit.pan", "edit.opacity"] {
+        assert(editor.contains(#""on_change":#{Json.Str(String(h))}"#))
+    }
+    for (label, _, _) in PREVIEWS {
+        assert(editor.contains(#""label":#{Json.Str(String(label))}"#))
+    }
+    let line = "{status_node(String("Friend"), true, none).json()}"
+    assert(line.contains(#""text":"Friend""#) and line.contains(#""text":"changed the chat wallpaper.""#))
+    assert("{status_node(String(), false, none).json()}".contains(#""text":"Someone""#))
+}
+
+fn run(from: i64, to: i64, channel: str) -> List<Json> {
+    var out = List<Json>()
+    var i = from
+    while i >= to {
+        out.push(parse(msg(i, channel)))
+        i -= 1
+    }
+    return out
+}
+
+@test
+fn sifts_pages() {
+    var page = run(1010, 1001, "500")
+    page.insert(3, json(set_marker("1007", "500", "20", "cinder-wallpaper.png")))
+    page.insert(6, json(clear_marker("1004", "500")))
+    let dm = [String("500")].to_list()
+    let s = sift(page.copy(), dm.copy())
+    // Nothing goes: the set marker is a status line, and the removal stays
+    // as it is.
+    assert(s.items.len() == 12 and s.markers.len() == 2)
+    assert(text_of(s.items[3], "content") == STATUS_TEXT and text_of(s.items[6], "content") == CLEAR_TEXT)
+    assert(described(newest(s.markers)).starts_with("1007 500 u20 set 81007 png"))
+    // Outside a DM nothing changes.
+    let other = sift(page, List<String>())
+    assert(other.markers.is_empty() and text_of(other.items[3], "content") == SET_TEXT)
+}
+
+fn route_name(method: str, url: String) -> String {
+    let r = route_of(String(method), url) else return String("none")
+    return match r {
+        Route.History(c) => "history {c}",
+        Route.Search => String("search"),
+        Route.Messages => String("messages"),
+    }
+}
+
+@test
+fn routes() {
+    let api = "https://discord.com/api/v9"
+    assert(route_name("GET", "{api}/channels/500/messages?limit=50") == "history 500")
+    assert(route_name("GET", "{api}/channels/500/messages/search?content=x") == "search")
+    assert(route_name("POST", "{api}/channels/preload-messages") == "messages")
+    assert(route_name("POST", "{api}/channels/500/messages") == "none")
+    assert(route_name("GET", "{api}/channels/500/pins") == "none")
+    assert(route_name("GET", "{api}/guilds/1/messages/search") == "none")
+    let (url, method) = head_of(String(#"{"url":"https://x/api/v9/channels/1/messages","method":"GET","status":200}"#)) ?? (String(), String())
+    assert(url == "https://x/api/v9/channels/1/messages" and method == "GET")
+}

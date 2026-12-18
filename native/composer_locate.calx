@@ -126,31 +126,9 @@ fn has_cmp(cs: List<Cmp>, disp: u64, imm: u64) -> bool {
 /// Addresses of the `call *slot(%rip)` and `jmp *slot(%rip)` instructions
 /// that go through one of `slots`.
 fn slot_branches(image: Image, slots: List<u64>) -> List<u64> {
-    var out: List<u64> = []
-    let text = image.section(".text") else return out
-    if slots.is_empty() {
-        return out
-    }
-    let start = usize.wrap(text.offset)
-    let end = start + usize.wrap(text.size) - 6
-    let base = text.addr - u64(start)
-    unsafe {
-        let p = image.bytes.as_ptr()
-        var i = start
-        while i < end {
-            if p.add(i).read() == 0xFF {
-                let b = p.add(i + 1).read()
-                if b == 0x15 or b == 0x25 {
-                    let disp = u64.wrap(i64(p.add(i + 2).cast<i32>().read()))
-                    if slots.contains(u64(i) + base + 6 + disp) {
-                        out.push(u64(i) + base)
-                    }
-                }
-            }
-            i += 1
-        }
-    }
-    return out
+    var sorted = slots.copy()
+    sorted.sort()
+    return image.slot_branches(sorted, true)
 }
 
 /// What the chat pane's composer menu needs from the Apps button's click

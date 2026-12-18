@@ -31,11 +31,14 @@ module plugins.message_logger.plugin
 import std.bytes.{base64}
 import std.json.{Json, json}
 import std.memory.{Global}
-import sdk.{DROP, Event, Finished, KEEP, Node, UiEvent, after, answer_ui, button, call_json, column, contribute, contribute_all, event, file_delete, file_list, file_read, file_write, heading, menu_item, now_ms, object, parse, render, replace, row, select, set_setting, settings, spacer, start_call, storage_delete, storage_get, storage_set, subscribe, text, text_input, text_of, toast, ui_event, unsubscribe, warn}
+import sdk.{DROP, Event, Finished, KEEP, Node, UiEvent, after, answer_ui, button, call_json, column, contribute, contribute_all, event, file_delete, file_list, file_read, file_write, heading, image, info, menu_item, message_content, now_ms, object, parse, render, replace, row, select, set_setting, settings, spacer, start_call, storage_delete, storage_get, storage_set, subscribe, text, text_input, text_of, toast, ui_event, unsubscribe, warn}
 
 const DELETE: str = "gateway.receive.MESSAGE_DELETE"
 const BULK: str = "gateway.receive.MESSAGE_DELETE_BULK"
 const CHANGES: str = "state.message"
+const HISTORY_FILE: str = "state.history_attachment"
+const HISTORY: str = "messages.local_history"
+const BODY: str = "ui.message_body"
 const ACCESSORY: str = "ui.message_accessory"
 const MESSAGE_MENU: str = "menu.message"
 const CHANNEL_MENU: str = "menu.channel"
@@ -67,9 +70,19 @@ const FETCHES: usize = 4
 const FILE_MAX: i64 = 26214400
 /// Bytes of one exported file, so its base64 fits in one call.
 const EXPORT_PART: usize = 2621440
-/// Runes of text one node shows, and a toast.
+/// Runes of text one node shows.
 const SHOWN_MAX: usize = 3900
-const TOAST_MAX: usize = 150
+/// Runes of a folded entry's one line on the settings page.
+const LINE_MAX: usize = 200
+/// Messages folded or unfolded, pictures shown and messages removed from
+/// the screen, kept in memory only: the newest of each.
+const TOGGLES_MAX: usize = 1000
+/// Your sent messages whose row has the nonce in place of the id.
+const NONCES_MAX: usize = 500
+/// The largest a deleted message's picture shows.
+const PICTURE_W: i64 = 400
+const PICTURE_H: i64 = 300
+const RED: str = "text-feedback-critical"
 const HOUR_MS: i64 = 3600000
 const DAY_MS: i64 = 86400000
 
@@ -85,6 +98,9 @@ struct File {
     proxy_url: String = ""
     content_type: String?
     size: i64 = 0
+    /// A picture's size in pixels, when Discord gives it.
+    width: i64?
+    height: i64?
     /// Bytes kept on this computer, at `media/<gen>/<id>`, or 0.
     saved: i64 = 0
 }
@@ -103,6 +119,8 @@ struct Author {
     id: String = ""
     username: String = ""
     global_name: String?
+    avatar: String?
+    discriminator: String = "0"
     bot: bool = false
 }
 
@@ -129,10 +147,30 @@ struct Record {
 }
 
 fn record_of(m: Json) -> Record? {
+    let kind = (m.get("type") ?? Json.Null).as_i64() ?? 0
+    // Discord's membership, call, channel change, pin and join notices.
+    if kind >= 1 and kind <= 7 {
+        return none
+    }
+    if (m.get("cinder_status") ?? Json.Null).as_bool() == some(true) {
+        return none
+    }
     return match Record.from_json(m) {
-        ok(r) => if snowflake(r.id) and snowflake(r.channel_id) { some(r) } else { none },
+        ok(r) => if snowflake(r.id) and snowflake(r.channel_id) and not wallpaper_notice(r) { some(r) } else { none },
         err(_) => none,
     }
+}
+
+/// Older status lines and messages seen before the wallpaper filter ran.
+/// Don't suppress ordinary subtext, links or unrelated plugin attachments.
+fn wallpaper_notice(r: Record) -> bool {
+    if r.guild_id != none or not r.content.starts_with("-# ") {
+        return false
+    }
+    if r.attachments.is_empty() {
+        return r.content == "-# changed the chat wallpaper" or r.content == "-# removed the chat wallpaper" or r.content == "-# set a chat wallpaper"
+    }
+    return r.attachments.len() == 1 and (r.content == "-# set a chat wallpaper" or r.content == "-# changed the chat wallpaper" or r.content.starts_with("-# changed the chat wallpaper with [DM Wallpapers](")) and r.attachments[0].filename.trim_prefix("SPOILER_").starts_with("cinder-wallpaper.")
 }
 
 /// A Discord id: digits only, which also keeps it safe in a file path.
@@ -297,6 +335,10 @@ fn search_text(rec: Record) -> String {
     for v in rec.edits {
         out.push_str("\n")
         out.push_str(v.content.to_lower_root())
+        for f in v.attachments {
+            out.push_str("\n")
+            out.push_str(f.filename.to_lower_root())
+        }
     }
     for f in rec.attachments {
         out.push_str("\n")
@@ -343,6 +385,8 @@ struct Log {
     slots: Deque<Slot?>
     /// Message id to sequence number.
     ids: Map<String, u64>
+    /// Deleted rows by channel and message id, independent of deletion order.
+    deleted: SortedSet<(u64, u64)> = SortedSet()
     count: usize
     bytes: usize
     segs: Map<i64, Seg>
@@ -369,6 +413,19 @@ fn line_bytes(rec: Record) -> usize {
 }
 
 impl Log {
+    fn index_deleted(mut self, rec: Record, add: bool) {
+        if rec.deleted_at == 0 {
+            return
+        }
+        let channel = u64.parse(rec.channel_id) else return
+        let id = u64.parse(rec.id) else return
+        if add {
+            self.deleted.insert((channel, id))
+        } else {
+            self.deleted.remove((channel, id))
+        }
+    }
+
     fn has(self, id: String) -> bool {
         return self.ids.contains(id)
     }
@@ -402,12 +459,14 @@ impl Log {
         let seq = self.ids.remove(id) else return none
         let i = self.at(seq)
         let s = self.slots[i].take() else return none
+        self.index_deleted(s.rec, false)
         self.forget_slot(s.seg, s.bytes, saved_bytes(s.rec))
         return some(s.rec)
     }
 
     /// Adds `rec` at the end, in segment `seg`, as a line of `bytes`.
     fn push(mut self, rec: own Record, seg: i64, bytes: usize, dirty: bool) {
+        self.index_deleted(rec, true)
         let seq = self.base + u64(self.slots.len())
         self.ids.insert(rec.id.copy(), seq)
         if let g = mut self.segs.find(seg) {
@@ -432,6 +491,7 @@ impl Log {
     /// Adds `rec`, read from segment `seg` as a line of `bytes`, in front:
     /// the log is read newest first.
     fn push_front(mut self, rec: own Record, seg: i64, bytes: usize) {
+        self.index_deleted(rec, true)
         self.base -= 1
         let seq = self.base
         self.ids.insert(rec.id.copy(), seq)
@@ -468,6 +528,10 @@ impl Log {
         let seq = self.ids.get(rec.id) else return false
         let i = self.at(seq)
         var s = self.slots[i].take() else return false
+        if s.rec.deleted_at != rec.deleted_at {
+            self.index_deleted(s.rec, false)
+            self.index_deleted(rec, true)
+        }
         let bytes = line_bytes(rec)
         self.bytes = less(self.bytes, s.bytes) + bytes
         self.media += saved_bytes(rec) - saved_bytes(s.rec)
@@ -488,6 +552,7 @@ impl Log {
         let first = self.slots.pop_first() else return none
         self.base += 1
         let s = first else return none
+        self.index_deleted(s.rec, false)
         _ = self.ids.remove(s.rec.id)
         self.forget_slot(s.seg, s.bytes, saved_bytes(s.rec))
         return some(s.rec)
@@ -548,6 +613,8 @@ struct Options {
     keep_ms: i64
     media: bool
     media_limit: i64
+    /// Whether deleted messages start folded.
+    fold: bool
 }
 
 fn texts(v: Json) -> List<String> {
@@ -586,6 +653,7 @@ fn options_of(values: Json) -> Options {
         keep_ms: if days > 0 { days * DAY_MS } else { 0 },
         media: flag(values, "attachments", true),
         media_limit: i64.round(mib(values, "attachments_limit", 512.0, 64.0, 4096.0) * 1048576.0),
+        fold: flag(values, "fold_deleted", false),
     }
 }
 
@@ -599,7 +667,7 @@ fn options() -> Options {
 /// Subscribes to what the switches ask for, so a switch that's off costs
 /// Discord nothing: an unsubscribed filter isn't even hooked.
 fn follow(o: Options) {
-    for (point, on) in [(DELETE, o.deleted), (BULK, o.deleted), (CHANGES, o.deleted or o.edits)] {
+    for (point, on) in [(DELETE, o.deleted), (BULK, o.deleted), (CHANGES, o.deleted or o.edits), (HISTORY, o.deleted), (HISTORY_FILE, o.deleted)] {
         if not on {
             unsubscribe(String(point))
         } else if let err(why) = subscribe(String(point)) {
@@ -619,7 +687,11 @@ struct Recent {
 }
 
 fn record_size(rec: Record) -> usize {
-    return rec.content.len() + 400 * (1 + rec.attachments.len())
+    var bytes = rec.content.len() + 400
+    for f in rec.attachments {
+        bytes += 160 + f.filename.len() + f.url.len() + f.proxy_url.len()
+    }
+    return bytes
 }
 
 impl Recent {
@@ -661,13 +733,14 @@ struct View {
     /// A server's id, or `@me` for direct messages.
     guild: String
     page: usize
-    /// Entries with their earlier versions shown.
+    /// Entries unfolded, and those with their earlier versions shown.
+    unfolded: List<String>
     open: List<String>
     confirm: bool
 }
 
 fn new_view() -> View {
-    return View { kind: "all", since: "any", query: String(), user: String(), user_name: String(), channel: String(), guild: String(), page: 0, open: [], confirm: false }
+    return View { kind: "all", since: "any", query: String(), user: String(), user_name: String(), channel: String(), guild: String(), page: 0, unfolded: [], open: [], confirm: false }
 }
 
 /// An attachment to download, into generation `gen`'s media.
@@ -699,14 +772,25 @@ struct Store {
     me: String
     roles: Map<String, List<String>>
     log: Log
+    restore_noted: bool = false
     recent: Recent
     view: View
     places: Map<String, Place>
     /// Messages whose accessory needs drawing again, and toasts to show.
     marks: List<String>
     toasts: List<String>
-    /// Message ids whose accessory shows the earlier versions.
+    /// Message ids that show their earlier versions.
     shown: List<String>
+    /// Deleted messages folded, or unfolded when they start folded.
+    folded: List<String>
+    /// Attachment ids of pictures clicked to show in full.
+    revealed: List<String>
+    /// Deleted messages taken out of the log, which show nothing now.
+    hidden: List<String>
+    /// Your sent messages' nonces and ids, both ways, oldest first.
+    nonces: Map<String, String>
+    nonce_of: Map<String, String>
+    sent: Deque<String>
     queue: Deque<Want>
     calls: Map<i64, Pending>
     /// An export's files still to save, and how many it has.
@@ -740,6 +824,12 @@ fn new_store(o: own Options, generation: i64) -> Store {
         marks: [],
         toasts: [],
         shown: [],
+        folded: [],
+        revealed: [],
+        hidden: [],
+        nonces: Map(),
+        nonce_of: Map(),
+        sent: Deque(),
         queue: Deque(),
         calls: Map(),
         parts: Deque(),
@@ -921,6 +1011,13 @@ fn ignored_place(s: mut Store, channel: String, guild: String) -> bool {
 }
 
 fn ignored_author(s: mut Store, rec: Record) -> bool {
+    if s.o.ignore_self {
+        _ = my_id(mut s)
+    }
+    return skip_author(s, rec)
+}
+
+fn skip_author(s: Store, rec: Record) -> bool {
     let a = rec.author else return false
     if s.o.ignore_bots and a.bot {
         return true
@@ -928,7 +1025,7 @@ fn ignored_author(s: mut Store, rec: Record) -> bool {
     if s.o.users.contains(a.id) {
         return true
     }
-    return s.o.ignore_self and a.id == my_id(mut s)
+    return s.o.ignore_self and a.id == s.me
 }
 
 // ---------------------------------------------------------------------------
@@ -941,7 +1038,7 @@ fn init() -> i32 {
     var s = new_store(o, 0)
     load(mut s)
     follow(s.o)
-    for point in [ACCESSORY, MESSAGE_MENU, CHANNEL_MENU, SERVER_MENU, USER_MENU, SETTINGS_PAGE] {
+    for point in [BODY, ACCESSORY, MESSAGE_MENU, CHANNEL_MENU, SERVER_MENU, USER_MENU, SETTINGS_PAGE] {
         if let err(why) = subscribe(String(point)) {
             warn("not subscribed to {point}: {why}")
         }
@@ -1046,6 +1143,11 @@ fn load_some(s: mut Store) -> bool {
                 continue
             },
         }
+        // Ignore legacy notices before indexing, without rewriting the
+        // user's saved segments just because the plugin started.
+        if wallpaper_notice(rec) {
+            continue
+        }
         // Read already, newer: written again later, or logged since the
         // start. This older line goes, and what only it has is kept.
         if let newer = s.log.get(rec.id) {
@@ -1102,7 +1204,9 @@ fn migrate(s: mut Store) -> bool {
             }
             if let ok(source) = file_read("log/{g}/{fields[1]}/{fields[0]}.json") {
                 if let ok(rec) = Record.from_json_text(source) {
-                    s.log.keep(rec)
+                    if not wallpaper_notice(rec) {
+                        s.log.keep(rec)
+                    }
                 }
             }
         }
@@ -1233,11 +1337,13 @@ fn want_media(s: mut Store, rec: Record) {
     for v in rec.edits {
         files.extend(v.attachments)
     }
+    var queued = List<String>()
     for f in files {
-        if f.saved > 0 or not snowflake(f.id) or f.size > FILE_MAX or f.url.is_empty() {
+        if f.saved > 0 or not snowflake(f.id) or f.size > FILE_MAX or (f.url.is_empty() and f.proxy_url.is_empty()) or queued.contains(f.id) {
             continue
         }
-        s.queue.push_last(Want { message: rec.id.copy(), file: f.id.copy(), url: f.url.copy(), proxy: f.proxy_url.copy(), tries: 0, gen: s.log.gen })
+        queued.push(f.id.copy())
+        s.queue.push_last(Want { message: rec.id.copy(), file: f.id.copy(), url: f.url.copy(), proxy: f.proxy_url.copy(), tries: if f.url.is_empty() { 1 } else { 0 }, gen: s.log.gen })
     }
 }
 
@@ -1361,6 +1467,42 @@ fn on_bulk(s: mut Store, payload: Json) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
+// Give Phoenix a separate row for each saved id. Its text and attachments
+// are still drawn locally by body_of, exactly as for a live deletion.
+fn restore_page(s: mut Store, data: Json) -> i32 {
+    let channel = text_of(data, "channel_id")
+    let cid = u64.parse(channel) else return KEEP
+    let low = u64.parse(text_of(data, "after")) else return KEEP
+    var high = u64.parse(text_of(data, "before")) ?? 0
+    if not s.o.deleted or ignored_place(mut s, channel, "") {
+        return KEEP
+    }
+    if s.o.ignore_self {
+        _ = my_id(mut s)
+    }
+    var rows = List<String>()
+    while rows.len() < 100 {
+        let key = s.log.deleted.lower((cid, high)) else break
+        if key.0 != cid or key.1 <= low {
+            break
+        }
+        high = key.1
+        let rec = s.log.get("{high}") else continue
+        let author = rec.author else continue
+        if rec.channel_id == channel and not skip_author(s, rec) {
+            rows.push(#"{"id":"#{high}","channel_id":"#{cid}","author":#{author.to_json_text()}}"#)
+        }
+    }
+    if rows.is_empty() {
+        return KEEP
+    }
+    if not s.restore_noted {
+        info("first history page with saved deletions: {rows.len()} local rows offered")
+        s.restore_noted = true
+    }
+    return replace("[{rows.join(",")}]")
+}
+
 // New messages and edits: the state cache's events.
 
 fn on_change(s: mut Store, data: Json) {
@@ -1368,6 +1510,10 @@ fn on_change(s: mut Store, data: Json) {
     let after_edit = data.get("after") ?? Json.Null
     if op == "create" {
         if let r = message_record(mut s, after_edit) {
+            let nonce = text_of(after_edit, "nonce")
+            if not nonce.is_empty() and nonce != r.id and author_id(r) == my_id(mut s) {
+                sent(mut s, nonce, r.id)
+            }
             s.recent.add(r)
         }
         return
@@ -1447,6 +1593,14 @@ fn handle_event(s: mut Store, e: Event) {
     }
     if e.name == CHANGES {
         on_change(mut s, e.data())
+    } else if e.name == HISTORY_FILE and s.o.deleted {
+        // Keep only metadata until a delete. Do not treat a loaded page
+        // as a new message, notify the user, or fetch any file here.
+        if let r = message_record(mut s, e.data()) {
+            if not skip_author(s, r) {
+                s.recent.add(r)
+            }
+        }
     } else if e.name == "settings.changed" {
         let key = text_of(e.data(), "key")
         s.o = options()
@@ -1458,6 +1612,9 @@ fn handle_event(s: mut Store, e: Event) {
             }
         } else if key == "attachments_limit" {
             soon(mut s)
+        } else if key == "fold_deleted" {
+            s.folded.clear()
+            redraw_all()
         }
     }
 }
@@ -1651,6 +1808,10 @@ fn fetched_file(s: mut Store, w: own Want, f: Finished) {
             }
         }
         if kept {
+            // The message shows the picture now.
+            if not s.marks.contains(w.message) {
+                s.marks.push(w.message.copy())
+            }
             flush_soon(mut s)
             soon(mut s)
         } else {
@@ -1821,10 +1982,6 @@ fn short(s: String, max: usize) -> String {
     return out
 }
 
-fn edits_label(n: usize) -> String {
-    return if n == 1 { String("1 edit") } else { "{n} edits" }
-}
-
 /// Where a record was: "#general, Home", or the people in a DM.
 fn place_text(rec: Record) -> String {
     if rec.guild_id == none {
@@ -1838,11 +1995,11 @@ fn files_text(files: List<File>) -> String {
     return files.map(|f| f.filename.copy()).join(", ")
 }
 
-/// One earlier version: its text, then when it was replaced.
+/// One earlier version: its text and files, then when it was replaced.
 fn version_node(v: Version, now: i64) -> Node {
     var parts = List<Node>()
     if not v.content.is_empty() {
-        parts.push(text(short(v.content, SHOWN_MAX)).size("sm").color("text-muted").markdown())
+        parts.push(text(short(v.content, SHOWN_MAX)).size("sm").color("text-muted").markdown().with("selectable", Json.Bool(true)))
     }
     if not v.attachments.is_empty() {
         parts.push(text(files_text(v.attachments)).size("xs").color("text-muted"))
@@ -1851,55 +2008,254 @@ fn version_node(v: Version, now: i64) -> Node {
     return column(parts).gap(2)
 }
 
-/// Under a logged message: "Deleted" and a button for its earlier versions,
-/// or with `open`, the versions themselves.
-fn accessory(rec: Record, open: bool, now: i64) -> Node? {
-    let deleted = rec.deleted_at != 0
-    let n = rec.edits.len()
-    if not deleted and n == 0 {
-        return none
-    }
-    var bar = List<Node>()
-    if deleted {
-        bar.push(text("Deleted").size("xs").weight("medium").color("text-muted"))
-    }
-    if n > 0 {
-        let label = if open { String("Hide edits") } else { edits_label(n) }
-        bar.push(button(label, if open { String("hide") } else { String("history") }).variant("secondary").size("xs"))
-    }
-    let line = row(bar).gap(8).align("center")
-    if not open or n == 0 {
-        return some(line)
-    }
-    var parts = rec.edits.map(|v| version_node(v, now))
-    parts.push(line)
-    return some(column(parts).gap(6))
+/// A line that opens or closes what it names, with Show or Hide after it.
+fn fold_line(label: String, color: String, open: bool, handler: String) -> Node {
+    return row([
+        text(label).size("xs").weight("medium").color(color),
+        text(if open { String("Hide") } else { String("Show") }).size("xs").color("text-muted"),
+    ]).gap(8).align("center").on_click(handler)
 }
 
-/// Sets what message `id` shows under it, from the log.
-fn show(s: Store, id: String) {
-    var tree = Json.Null
-    if let rec = s.log.get(id) {
-        if let t = accessory(rec, s.shown.contains(id), now_ms()) {
-            tree = t.json()
+/// A message's earlier versions behind a line that opens them, the newest
+/// first.
+fn history(rec: Record, open: bool, handler: String, now: i64) -> List<Node> {
+    let n = rec.edits.len()
+    var out: List<Node> = [fold_line(plural(n, "earlier version", "earlier versions"), "text-muted", open, handler)]
+    if open {
+        var i = n
+        while i > 0 {
+            i -= 1
+            out.push(version_node(rec.edits[i], now))
         }
     }
-    update_accessory(id, tree)
+    return out
 }
 
-fn update_accessory(instance: String, tree: own Json) {
-    if let err(why) = call_json("ui.update", object([("point", Json.Str(ACCESSORY)), ("instance", Json.Str(instance.copy())), ("tree", tree)])) {
+/// Whether attachment `f` is a picture.
+fn picture(f: File) -> bool {
+    let kind = f.content_type.copy() ?? String()
+    if not kind.is_empty() {
+        return kind.starts_with("image/") and kind != "image/svg+xml"
+    }
+    let name = f.filename.to_lower_root()
+    return name.ends_with(".png") or name.ends_with(".jpg") or name.ends_with(".jpeg") or name.ends_with(".gif") or name.ends_with(".webp")
+}
+
+/// The size a picture shows at: its own, made to fit in PICTURE_W by
+/// PICTURE_H.
+fn picture_size(f: File) -> (i64, i64) {
+    var w = f.width ?? 0
+    var h = f.height ?? 0
+    if w <= 0 or h <= 0 {
+        return (PICTURE_W, PICTURE_H)
+    }
+    if w > PICTURE_W {
+        h = h * PICTURE_W / w
+        w = PICTURE_W
+    }
+    if h > PICTURE_H {
+        w = w * PICTURE_H / h
+        h = PICTURE_H
+    }
+    return (if w < 1 { 1 } else { w }, if h < 1 { 1 } else { h })
+}
+
+/// Attachment `f` as a picture, from the copy kept here, when it is one
+/// and it's kept.
+fn picture_node(f: File, generation: i64) -> Node? {
+    if f.saved <= 0 or not snowflake(f.id) or not picture(f) {
+        return none
+    }
+    let (w, h) = picture_size(f)
+    return some(image("files:{media_path(generation, f.id)}").width(Json.Int(w)).height(Json.Int(h)).radius(8).with("fit", Json.Str("contain")).with("alt", Json.Str(f.filename.copy())))
+}
+
+/// The original stays on disk. GPUI draws it in grey until clicked.
+fn attachment_node(rec: Record, index: usize, f: File, generation: i64, revealed: bool) -> Node {
+    let shown = picture_node(f, generation) else return file_node(rec, index, f)
+    let (w, _) = picture_size(f)
+    let look = if revealed { shown } else { shown.with("grayscale", Json.Bool(true)) }
+    return column([look]).width(Json.Int(w)).on_click("reveal:{f.id}")
+}
+
+/// Whether deleted message `id` shows folded.
+fn is_folded(s: Store, id: String) -> bool {
+    return s.o.fold != s.folded.contains(id)
+}
+
+fn deleted_text(content: String) -> Node {
+    return text(content).color(String(RED)).markdown().with("selectable", Json.Bool(true))
+}
+
+/// Keep unresolved mentions literal. Limit lookups and nodes for a paste
+/// containing hundreds of mentions, and leave inline code alone.
+fn deleted_line(content: String) -> Node {
+    var rest = short(content, SHOWN_MAX)
+    var runs = List<Node>()
+    if not rest.contains("`") {
+        for _ in 0..12 {
+            let (left, tail) = rest.split_once("<@") else break
+            let (raw, right) = tail.split_once(">") else break
+            let id = if raw.starts_with("!") { raw[1..].copy() } else { raw.copy() }
+            if not snowflake(id) or left.ends_with("\\") {
+                break
+            }
+            let u = value_of(ask("state.get", object([("kind", Json.Str("user")), ("id", Json.Str(id.copy()))])))
+            let display = text_of(u, "global_name")
+            let name = if display.is_empty() { text_of(u, "username") } else { display }
+            if name.is_empty() {
+                break
+            }
+            if not left.is_empty() {
+                runs.push(deleted_text(left))
+            }
+            runs.push(row([text("@{name}").color("text-brand").weight("medium")]).background("#5865F233").radius(3))
+            rest = right.copy()
+        }
+    }
+    if not rest.is_empty() {
+        runs.push(deleted_text(rest))
+    }
+    runs.push(row([text("(deleted)").size("xs").color("text-muted")]).on_click("fold"))
+    return row(runs).gap(4).align("end").with("wrap", Json.Bool(true))
+}
+
+fn edit_box(rec: Record, now: i64) -> Node {
+    return column(history(rec, true, "hide", now)).gap(6).padding(8).radius(6).background("background-mod-subtle")
+}
+
+fn body_of(s: Store, rec: Record, now: i64) -> Node? {
+    if rec.deleted_at == 0 {
+        return none
+    }
+    if is_folded(s, rec.id) {
+        let line = row([text("Deleted message").color("text-muted")]).on_click("unfold")
+        if not rec.attachments.is_empty() {
+            return some(message_content([line]))
+        }
+        return some(line)
+    }
+    var parts: List<Node> = [deleted_line(rec.content.copy())]
+    for i in 0..rec.attachments.len() {
+        let f = rec.attachments[i].copy()
+        let revealed = s.revealed.contains(f.id)
+        parts.push(attachment_node(rec, i, f, s.log.gen, revealed))
+    }
+    if not rec.edits.is_empty() and s.shown.contains(rec.id) {
+        parts.push(edit_box(rec, now))
+    }
+    if not rec.attachments.is_empty() {
+        return some(message_content(parts).gap(4))
+    }
+    return some(column(parts).gap(4))
+}
+
+/// Closed history takes no space in chat. Show Edits opens it from the menu.
+fn accessory(rec: Record, open: bool, now: i64) -> Node? {
+    if not open or rec.deleted_at != 0 or rec.edits.is_empty() {
+        return none
+    }
+    return some(edit_box(rec, now))
+}
+
+/// What message `id` shows at `point`, from the log, or null for
+/// Discord's own. A deleted message taken out of the log shows nothing.
+fn tree_at(s: Store, point: String, id: String, now: i64) -> Json {
+    if let rec = s.log.get(id) {
+        let t = if point == BODY { body_of(s, rec, now) } else { accessory(rec, s.shown.contains(id), now) }
+        return match t {
+            some(n) => n.json(),
+            none => Json.Null,
+        }
+    }
+    if point == BODY and s.hidden.contains(id) {
+        return column([]).json()
+    }
+    return Json.Null
+}
+
+/// Sets what message `id` shows, from the log, in place of its body and
+/// under it, by its id and by its nonce.
+fn show(s: Store, id: String) {
+    let now = now_ms()
+    for point in [BODY, ACCESSORY] {
+        let tree = tree_at(s, String(point), id, now)
+        if let nonce = s.nonce_of.find(id) {
+            update_at(point, nonce.copy(), tree.copy())
+        }
+        update_at(point, id, tree)
+    }
+}
+
+fn update_at(point: str, instance: String, tree: own Json) {
+    if let err(why) = call_json("ui.update", object([("point", Json.Str(String(point))), ("instance", Json.Str(instance.copy())), ("tree", tree)])) {
         warn(why)
     }
 }
 
+/// Drops every tree the plugin drew at the message points, so Discord asks
+/// again as each message draws.
+fn redraw_all() {
+    for point in [BODY, ACCESSORY] {
+        update_at(point, String("*"), Json.Null)
+    }
+}
+
+/// The id the log has message `id` under: your sent message's row can
+/// have its nonce.
+fn real_id(s: Store, id: String) -> String {
+    if let real = s.nonces.find(id) {
+        return real.copy()
+    }
+    return id.copy()
+}
+
+/// Remembers that your message `id` went with `nonce`, for the newest
+/// NONCES_MAX.
+fn sent(s: mut Store, nonce: String, id: String) {
+    if let _ = s.nonces.find(nonce) {
+        return
+    }
+    s.nonces.insert(nonce.copy(), id.copy())
+    s.nonce_of.insert(id.copy(), nonce.copy())
+    s.sent.push_last(nonce.copy())
+    while s.sent.len() > NONCES_MAX {
+        let old = s.sent.pop_first() else break
+        if let was = s.nonces.remove(old) {
+            _ = s.nonce_of.remove(was)
+        }
+    }
+}
+
+/// Puts `id` in `list` or takes it out, keeping the newest TOGGLES_MAX.
+fn mark_in(list: mut List<String>, id: String, on: bool) {
+    list.retain(|x| x != id)
+    if on {
+        list.push(id.copy())
+        if list.len() > TOGGLES_MAX {
+            _ = list.remove(0)
+        }
+    }
+}
+
+fn flip(list: mut List<String>, id: String) {
+    let on = not list.contains(id)
+    mark_in(mut list, id, on)
+}
+
 fn on_message_menu(s: Store, context: Json) -> i32 {
-    let rec = s.log.get(text_of(context, "message_id")) else return KEEP
+    let id = real_id(s, text_of(context, "message_id"))
+    let rec = s.log.get(id) else return KEEP
     var items = List<Node>()
     if not rec.edits.is_empty() {
-        items.push(menu_item("Show edits", "history"))
+        let open = s.shown.contains(id)
+        items.push(menu_item(if open { String("Hide Edits") } else { String("Show Edits") }, if open { String("hide") } else { String("history") }).icon("Clock").with("before", Json.Str("copy-text")))
     }
-    items.push(menu_item("Remove from log", "forget"))
+    if rec.deleted_at != 0 {
+        let folded = is_folded(s, id)
+        items.push(menu_item(if folded { String("Show") } else { String("Hide") }, if folded { String("unfold") } else { String("fold") }).icon(if folded { "Eye" } else { "EyeSlash" }).with("deleted_message", Json.Bool(true)))
+    }
+    items.push(menu_item("Remove from Log", "forget").icon("Trash").with("danger", Json.Bool(true)).with("before", Json.Str("message-details")))
     return contribute_all(items)
 }
 
@@ -1921,6 +2277,9 @@ fn on_filter(point_len: i32, json_len: i32) -> i32 {
 }
 
 fn filter(s: mut Store, e: Event) -> i32 {
+    if e.name == HISTORY {
+        return restore_page(mut s, e.data())
+    }
     if e.name == DELETE {
         return on_delete(mut s, e.data())
     }
@@ -1928,11 +2287,9 @@ fn filter(s: mut Store, e: Event) -> i32 {
         return on_bulk(mut s, e.data())
     }
     let context = e.data()
-    if e.name == ACCESSORY {
-        let id = text_of(context, "message_id")
-        let rec = s.log.get(id) else return KEEP
-        let tree = accessory(rec, s.shown.contains(id), now_ms()) else return KEEP
-        return contribute(tree)
+    if e.name == BODY or e.name == ACCESSORY {
+        let tree = tree_at(s, e.name, real_id(s, text_of(context, "message_id")), now_ms())
+        return if tree.is_null() { KEEP } else { replace("{tree}") }
     }
     if e.name == MESSAGE_MENU {
         return on_message_menu(s, context)
@@ -2062,9 +2419,13 @@ fn when_text(rec: Record, now: i64) -> String {
 /// An attachment of an entry, with Save.
 fn file_node(rec: Record, index: usize, f: File) -> Node {
     let size = if f.saved > 0 { f.saved } else { f.size }
-    var parts: List<Node> = [text("{f.filename}, {size_text(size)}").size("xs").color("text-muted")]
-    parts.push(button("Save", "save:{rec.id}.{index}").variant("secondary").size("xs"))
-    return row(parts).gap(8).align("center")
+    let missing = picture(f) and f.saved <= 0
+    let color = if rec.deleted_at != 0 and not missing { String(RED) } else { String("text-muted") }
+    var parts: List<Node> = [text(f.filename.copy()).size("sm").color(color), text(size_text(size)).size("xs").color("text-muted")]
+    if f.saved > 0 or not f.url.is_empty() or not f.proxy_url.is_empty() {
+        parts.push(button("Save", "save:{rec.id}.{index}").variant("secondary").size("xs"))
+    }
+    return row(parts).gap(8).align("center").padding(8).radius(6).background("background-mod-subtle")
 }
 
 /// Every attachment of `rec`, its versions' too, numbered as `save:` reads
@@ -2077,36 +2438,47 @@ fn all_files(rec: Record) -> List<File> {
     return out
 }
 
-/// A record in the log: who, where and when, its earlier versions when
-/// open, its text and files, and what can be done with it.
-fn entry(v: View, rec: Record, now: i64) -> Node {
-    let open = v.open.contains(rec.id)
-    var parts = List<Node>()
-    parts.push(row([
+/// A record in the log. Folded: who, where, when and its text's first
+/// line, and a click unfolds it. Unfolded: its text, files and earlier
+/// versions, and what can be done with it. A deleted message's text is red.
+fn entry(v: View, rec: Record, generation: i64, now: i64) -> Node {
+    let deleted = rec.deleted_at != 0
+    let ink = if deleted { String(RED) } else { String("text-default") }
+    let head = row([
         text(author_name(rec)).size("sm").weight("semibold"),
         text(place_text(rec)).size("xs").color("text-muted"),
         spacer(),
-        text(when_text(rec, now)).size("xs").color("text-muted"),
-    ]).gap(6).align("center"))
-    if open {
-        for e in rec.edits {
-            parts.push(version_node(e, now))
+        text(when_text(rec, now)).size("xs").color(if deleted { String(RED) } else { String("text-muted") }),
+    ]).gap(6).align("center")
+    if not v.unfolded.contains(rec.id) {
+        var parts: List<Node> = [head]
+        let line = if rec.content.is_empty() { files_text(all_files(rec)) } else { short(rec.content, LINE_MAX) }
+        if not line.is_empty() {
+            parts.push(text(line).size("sm").color(ink).with("truncate", Json.Bool(true)))
         }
+        return column(parts).gap(2).on_click("unfold:{rec.id}")
     }
+    let open = v.open.contains(rec.id)
+    var parts: List<Node> = [head.on_click("fold:{rec.id}")]
     if not rec.content.is_empty() {
-        parts.push(text(short(rec.content, SHOWN_MAX)).size("sm").markdown().with("selectable", Json.Bool(true)))
+        parts.push(text(short(rec.content, SHOWN_MAX)).size("sm").color(ink).markdown().with("selectable", Json.Bool(true)))
     }
     let files = all_files(rec)
     for i in 0..files.len() {
+        if i < rec.attachments.len() {
+            if let p = picture_node(files[i], generation) {
+                parts.push(p)
+            }
+        }
         if i < rec.attachments.len() or open {
             parts.push(file_node(rec, i, files[i]))
         }
     }
+    if not rec.edits.is_empty() {
+        parts.extend(history(rec, open, "edits:{rec.id}", now))
+    }
     var actions = List<Node>()
     actions.push(button("Jump", "jump:{rec.id}").variant("secondary").size("xs"))
-    if not rec.edits.is_empty() {
-        actions.push(button(if open { String("Hide edits") } else { edits_label(rec.edits.len()) }, "edits:{rec.id}").variant("secondary").size("xs"))
-    }
     let who = author_id(rec)
     if v.user.is_empty() and snowflake(who) {
         actions.push(button("More from {author_name(rec)}", "user:{who}").variant("secondary").size("xs"))
@@ -2121,7 +2493,7 @@ fn entry(v: View, rec: Record, now: i64) -> Node {
             }
         }
     }
-    actions.push(button("Remove", "forget:{rec.id}").variant("secondary").size("xs"))
+    actions.push(button("Remove", "forget:{rec.id}").variant("critical-secondary").size("xs"))
     parts.push(row(actions).gap(6).with("wrap", Json.Bool(true)))
     return column(parts).gap(4)
 }
@@ -2186,7 +2558,7 @@ fn page(s: mut Store) -> Node {
         parts.push(text(if n == 0 { String("No messages") } else { String("No matches") }).size("sm").color("text-muted"))
     }
     for r in records {
-        parts.push(entry(s.view, r, now))
+        parts.push(entry(s.view, r, s.log.gen, now))
     }
     if total > PAGE {
         let last = if skip + PAGE > total { total } else { skip + PAGE }
@@ -2230,35 +2602,51 @@ fn set_ignored(s: mut Store, key: str, id: String, ignore: bool) {
     }
 }
 
-/// Takes message `id` out of the log, and its mark off the message.
+/// Takes message `id` out of the log. A deleted one then shows nothing,
+/// and an edited one Discord's own body.
 fn forget(s: mut Store, id: String) {
     let rec = s.log.take(id) else return
+    if rec.deleted_at != 0 {
+        mark_in(mut s.hidden, id, true)
+    }
     drop_media(mut s, rec)
-    s.shown.retain(|x| x != id)
-    update_accessory(id, Json.Null)
+    mark_in(mut s.shown, id, false)
+    show(s, id)
     flush_soon(mut s)
     soon(mut s)
 }
 
-/// Starts a new generation: the log empties at once, every message's mark
-/// goes, and the sweep deletes the old files.
+/// Starts a new generation: the log empties at once, the newest deleted
+/// messages on screen go with it, and the sweep deletes the old files.
 fn clear(s: mut Store) {
     let next = s.log.gen + 1
     if let err(why) = storage_set("gen", "{next}") {
         warn("the log couldn't be cleared: {why}")
         return
     }
+    var i = s.log.slots.len()
+    var gone = List<String>()
+    while i > 0 and gone.len() + s.hidden.len() < TOGGLES_MAX {
+        i -= 1
+        if let slot = s.log.slots[i] {
+            if slot.rec.deleted_at != 0 {
+                gone.push(slot.rec.id.copy())
+            }
+        }
+    }
+    s.hidden.extend(gone)
     s.log = new_log(next)
     s.loading.clear()
     s.lines.clear()
     s.queue.clear()
     s.shown.clear()
+    s.folded.clear()
+    s.revealed.clear()
     s.marks.clear()
     s.view.page = 0
+    s.view.unfolded.clear()
     s.view.open.clear()
-    if let err(why) = call_json("ui.update", object([("point", Json.Str(ACCESSORY)), ("instance", Json.Str("*")), ("tree", Json.Null)])) {
-        warn(why)
-    }
+    redraw_all()
     sweep_soon(mut s)
 }
 
@@ -2294,7 +2682,7 @@ fn save(s: mut Store, which: String) {
     if f.saved > 0 {
         args.push(("file", Json.Str(media_path(s.log.gen, f.id))))
     } else {
-        args.push(("url", Json.Str(f.url.copy())))
+        args.push(("url", Json.Str(if f.url.is_empty() { f.proxy_url.copy() } else { f.url.copy() })))
     }
     match start_call("files.save", object(args)) {
         ok(call) => s.calls.insert(call, Pending { kind: "save", want: none, name: f.filename.copy() }),
@@ -2384,33 +2772,43 @@ fn on_click(s: mut Store, e: UiEvent) -> i32 {
         }
         return 0
     }
-    let id = text_of(e.context, "message_id")
+    return on_message_click(mut s, e)
+}
+
+/// A click on what a message shows, or on its menu's items.
+fn on_message_click(s: mut Store, e: UiEvent) -> i32 {
+    let id = real_id(s, text_of(e.context, "message_id"))
+    let h = e.handler.copy()
+    let (verb, arg) = h.split_once(":") ?? (h.copy(), String())
     let rec = s.log.get(id) else return 0
-    if h == "forget" {
+    if verb == "forget" {
         forget(mut s, id)
         return toast_answer("Removed from the log")
     }
-    let open = h == "history"
-    if not open and h != "hide" {
+    if verb == "save" {
+        save(mut s, arg)
         return 0
     }
-    s.shown.retain(|x| x != id)
-    if open {
-        s.shown.push(id.copy())
-    }
-    let tree = accessory(rec, open, now_ms()) else return 0
-    if e.point == ACCESSORY {
-        return render(tree)
-    }
-    // From the message's menu: open it under the message, and say the text
-    // before the last edit in a toast.
-    update_accessory(id, tree.json())
-    let n = rec.edits.len()
-    if n == 0 {
+    if verb == "history" or verb == "hide" {
+        mark_in(mut s.shown, id, verb == "history")
+        // Opened from the menu, a folded deleted message unfolds too.
+        if verb == "history" and rec.deleted_at != 0 and is_folded(s, id) {
+            flip(mut s.folded, id)
+        }
+    } else if verb == "fold" or verb == "unfold" {
+        if (verb == "fold") != is_folded(s, id) {
+            flip(mut s.folded, id)
+        }
+    } else if verb == "reveal" {
+        flip(mut s.revealed, arg)
+    } else {
         return 0
     }
-    let before = rec.edits[n - 1].content.copy()
-    return toast_answer("Before the edit: {short(if before.is_empty() { String("(no text)") } else { before }, TOAST_MAX)}")
+    if e.point == BODY or e.point == ACCESSORY {
+        return answer_ui([("render", tree_at(s, e.point, id, now_ms()))])
+    }
+    show(s, id)
+    return 0
 }
 
 fn on_page(s: mut Store, e: UiEvent) -> i32 {
@@ -2452,11 +2850,9 @@ fn on_page(s: mut Store, e: UiEvent) -> i32 {
     } else if verb == "older" {
         s.view.page += 1
     } else if verb == "edits" {
-        let was = s.view.open.contains(arg)
-        s.view.open.retain(|x| x != arg)
-        if not was {
-            s.view.open.push(arg.copy())
-        }
+        flip(mut s.view.open, arg)
+    } else if verb == "fold" or verb == "unfold" {
+        mark_in(mut s.view.unfolded, arg, verb == "unfold")
     } else if verb == "jump" {
         jump(mut s, arg)
     } else if verb == "save" {
@@ -2510,6 +2906,15 @@ const MESSAGE: str = #"{"id":"500","channel_id":"200","guild_id":"1","content":"
 
 fn sample(source: String) -> Record {
     return record_of(parse(source)) ?? panic("not a message")
+}
+
+@test
+fn status_notices_are_not_messages() {
+    assert(record_of(parse(#"{"id":"1","channel_id":"2","type":3}"#)) == none)
+    assert(record_of(parse(#"{"id":"1","channel_id":"2","content":"-# changed the chat wallpaper with [DM Wallpapers](https://cinder.moe/p/dm_wallpaper)","attachments":[{"filename":"SPOILER_cinder-wallpaper.50-50-100-40.png"}]}"#)) == none)
+    assert(record_of(parse(#"{"id":"1","channel_id":"2","type":19,"content":"-# changed the chat wallpaper yesterday"}"#)) != none)
+    assert(record_of(parse(#"{"id":"1","channel_id":"2","guild_id":"3","content":"-# removed the chat wallpaper"}"#)) != none)
+    assert(record_of(parse(#"{"id":"1","channel_id":"2","content":"-# changed the chat wallpaper","attachments":[{"filename":"notes.txt"}]}"#)) != none)
 }
 
 @test
@@ -2714,16 +3119,78 @@ fn what_messages_show() {
     assert(plural(1, "message", "messages") == "1 message" and plural(1200, "message", "messages") == "1,200 messages")
     assert(short("héllo", 2) == "hé..." and short("hi", 2) == "hi" and short("", 3) == "")
     assert(file_name("/home/me/Downloads/a.png") == "a.png" and file_name("C:\\x\\b.png") == "b.png" and file_name("c") == "c")
-    assert(accessory(sample(MESSAGE), false, now) == none)
-    let deleted = with_delete(sample(MESSAGE), 1, "")
-    assert("{(accessory(deleted, false, now) ?? panic("none")).json()}" == #"{"type":"row","children":[{"type":"text","text":"Deleted","size":"xs","weight":"medium","color":"text-muted"}],"gap":8,"align":"center"}"#)
+    assert(picture_size(sample(MESSAGE).attachments[0]) == (PICTURE_W, PICTURE_H))
+    var pic = sample(MESSAGE).attachments[0].copy()
+    for (w, h, fw, fh) in [(800i64, 600i64, 400i64, 300i64), (100, 1000, 30, 300), (10, 10, 10, 10), (4000, 10, 400, 1)] {
+        pic.width = some(w)
+        pic.height = some(h)
+        assert(picture_size(pic) == (fw, fh))
+    }
+    var notes = pic.copy()
+    notes.filename = String("a.txt")
+    var typed = pic.copy()
+    typed.content_type = some(String("text/plain"))
+    assert(picture(pic) and not picture(notes) and not picture(typed))
+
+    // A message that wasn't deleted or edited keeps Discord's body.
+    var s = new_store(options_of(Json.Null), 3)
+    assert(body_of(s, sample(MESSAGE), now) == none and accessory(sample(MESSAGE), false, now) == none)
+    // The marker folds the message; an uncached picture has a file card.
+    var deleted = with_delete(sample(MESSAGE), now - 300000, "")
+    assert(accessory(deleted, false, now) == none)
+    let body = "{(body_of(s, deleted, now) ?? panic("none")).json()}"
+    assert(body.contains("(deleted)") and body.contains(#""on_click":"fold""#) and body.contains("a.png") and body.contains("background-mod-subtle"))
+    assert(body.contains(#"{"type":"text","text":"Hello","color":"text-feedback-critical","markdown":true,"selectable":true}"#) and body.contains(#""on_click":"save:500.0""#) and not body.contains("image"))
+    // The same file shows in grey until clicked.
+    deleted.attachments[0].saved = 10
+    deleted.attachments[0].width = some(800)
+    deleted.attachments[0].height = some(600)
+    let grey = "{(body_of(s, deleted, now) ?? panic("none")).json()}"
+    assert(grey.contains(#""grayscale":true"#) and grey.contains(#""on_click":"reveal:9""#))
+    s.revealed.push(String("9"))
+    let full = "{(body_of(s, deleted, now) ?? panic("none")).json()}"
+    assert(full.contains(#""src":"files:media/3/9""#) and not full.contains("grayscale"))
+    // Folded, only the line.
+    mark_in(mut s.folded, String("500"), true)
+    let folded = body_of(s, deleted, now) ?? panic("none")
+    let folded_tree = "{folded.json()}"
+    assert(folded_tree.contains(#""role":"message_content""#) and folded_tree.contains(#""on_click":"unfold""#) and not folded_tree.contains("a.png"))
+    // Folding by default turns the toggles around.
+    s.o.fold = true
+    assert(not is_folded(s, String("500")) and is_folded(s, String("501")))
+    s.o.fold = false
+
+    // Closed edits leave the row alone.
     let edited = with_edit(sample(MESSAGE), sample(MESSAGE), sample(MESSAGE.replace("Hello", "hi")), now - 120000)
-    let closed = "{(accessory(edited, false, now) ?? panic("none")).json()}"
-    assert(closed.contains(#""label":"1 edit","on_click":"history""#) and not closed.contains("Deleted"))
+    assert(body_of(s, edited, now) == none)
+    assert(accessory(edited, false, now) == none)
     let open = "{(accessory(edited, true, now) ?? panic("none")).json()}"
-    assert(open.contains(#""text":"Hello""#) and open.contains("Edited 2 min ago") and open.contains(#""label":"Hide edits","on_click":"hide""#))
-    // Nothing red: the marks are Discord's muted text.
-    assert(not open.contains("critical") and not closed.contains("critical"))
+    assert(open.contains(#""text":"Hello""#) and open.contains("Edited 2 min ago") and open.contains(#""text":"Hide""#) and open.contains(#""on_click":"hide""#))
+    assert(not open.contains("critical") and open.contains("background-mod-subtle"))
+    // Deleted after an edit, the versions open inside the body.
+    s.shown.push(String("500"))
+    mark_in(mut s.folded, String("500"), false)
+    let both = "{(body_of(s, with_delete(edited.copy(), now - 1000, ""), now) ?? panic("none")).json()}"
+    assert(both.contains("(deleted)") and both.contains(#""text":"Hello""#) and both.contains(#""text":"hi","color":"text-feedback-critical""#))
+
+    // A deleted message taken out of the log shows nothing, and a sent
+    // message's nonce finds its id.
+    mark_in(mut s.hidden, String("77"), true)
+    assert("{tree_at(s, String(BODY), String("77"), now)}" == #"{"type":"column","children":[]}"# and tree_at(s, String(ACCESSORY), String("77"), now).is_null())
+    sent(mut s, String("n0"), String("500"))
+    assert(real_id(s, String("n0")) == "500" and real_id(s, String("500")) == "500")
+    for i in 1..NONCES_MAX + 1 {
+        sent(mut s, "n{i}", "{1000 + i}")
+    }
+    assert(real_id(s, String("n0")) == "n0" and real_id(s, String("n1")) == "1001" and s.sent.len() == NONCES_MAX and s.nonces.len() == NONCES_MAX and s.nonce_of.len() == NONCES_MAX)
+    var some_ids = List<String>()
+    for i in 0..TOGGLES_MAX + 5 {
+        mark_in(mut some_ids, "{i}", true)
+    }
+    assert(some_ids.len() == TOGGLES_MAX and some_ids[0] == "5")
+    flip(mut some_ids, String("5"))
+    assert(not some_ids.contains(String("5")))
+
     var r = deleted.copy()
     assert(place_text(r) == "#unknown")
     r.channel_name = String("general")
@@ -2732,6 +3199,12 @@ fn what_messages_show() {
     r.guild_id = none
     r.channel_name = String("Ada")
     assert(place_text(r) == "a DM with Ada")
-    let shown = "{entry(new_view(), deleted, now).json()}"
+    // In the log, an entry is one line until it's clicked.
+    let line = "{entry(new_view(), deleted, 3, now).json()}"
+    assert(line.contains(#""on_click":"unfold:500""#) and line.contains(#""text":"Hello","size":"sm","color":"text-feedback-critical","truncate":true"#) and not line.contains("jump:500"))
+    var v = new_view()
+    v.unfolded.push(String("500"))
+    let shown = "{entry(v, deleted, 3, now).json()}"
+    assert(shown.contains(#""on_click":"fold:500""#) and shown.contains(#""src":"files:media/3/9""#) and not shown.contains("opacity"))
     assert(shown.contains(#""on_click":"jump:500""#) and shown.contains(#""on_click":"user:20""#) and shown.contains(#""on_click":"save:500.0""#) and shown.contains(#""on_click":"forget:500""#))
 }

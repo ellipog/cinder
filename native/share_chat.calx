@@ -1,0 +1,681 @@
+module native.share_chat
+
+// What Cinder reads from chat for share links (native/share_link.calx), and
+// the card it draws under a message that has one. Everything here is plain
+// data in and out; native/share_card.calx runs it inside Discord. A card's
+// text and its Install button come only from the store's signed index, as
+// `store list` gives it, never from the message.
+import native.host_perms
+import native.host_perms.{Risk}
+import native.settings_model.{Listed, only_for}
+import native.settings_model.{trust_of, update_adds}
+import native.share_link.{link_name, mentions_share, shared_names, SHARE_MOST}
+import native.tile_art.{tile_letter, tile_look}
+import native.ui_tree.{read_contribution}
+import std.json.{Json, parse}
+
+/// A message as a payload had it: its id and the plugins its share links
+/// name, which may be none (a message edited to drop its link). `nonce` is
+/// the id your client gave a message you sent, which Discord keeps drawing
+/// it under, or empty.
+pub struct Seen {
+    pub id: String
+    pub names: List<String>
+    pub nonce: String = ""
+}
+
+/// The `nonce` of message `v` when it's a snowflake other than its id, as
+/// Discord's client sends it: a string, or a number from other clients.
+fn nonce_of(v: Json, id: String) -> String {
+    let n = v.get("nonce") ?? Json.Null
+    var text = n.as_str() ?? String()
+    if let i = n.as_i64() {
+        text = "{i}"
+    }
+    if text.len() < 17 or text.len() > 20 or text == id or not text.to_bytes().all(|b| b >= b'0' and b <= b'9') {
+        return String()
+    }
+    return text
+}
+
+/// What a payload held, and what to pass on in its place when Discord's own
+/// preview of a share link was taken out of it, or none to keep it.
+pub struct Scan {
+    pub seen: List<Seen>
+    pub changed: String?
+}
+
+/// How deep in a payload messages are looked for. Search results nest a
+/// message three deep; replies and forwards a level or two more.
+const DEPTH: usize = 12
+
+fn nothing() -> Scan {
+    return Scan { seen: [], changed: none }
+}
+
+/// Whether embed `e` is Discord's preview of a share link.
+fn share_embed(e: Json) -> bool {
+    let url = (e.get("url") ?? Json.Null).as_str() ?? String()
+    return not url.is_empty() and link_name(url) != none
+}
+
+/// The plugins a forwarded message's copies name, for the message that
+/// forwards them.
+fn forwarded(m: Json) -> List<String> {
+    var out: List<String> = []
+    let snaps = m.get("message_snapshots") else return out
+    match snaps {
+        Array(xs) => {
+            for s in xs {
+                let text = ((s.get("message") ?? Json.Null).get("content") ?? Json.Null).as_str() ?? String()
+                for n in shared_names(text) {
+                    if not out.contains(n) {
+                        out.push(n.copy())
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return out
+}
+
+/// Looks through `v` for messages, an object with a text `id` and
+/// `content`, and adds each to `seen`. Takes share link previews out of
+/// every `embeds` list. Gives the changed value, or none when nothing
+/// changed.
+fn walk(v: Json, seen: mut List<Seen>, depth: usize) -> Json? {
+    if depth > DEPTH {
+        return none
+    }
+    match v {
+        Object(m) => {
+            var out = LinkedMap<String, Json>()
+            var changed = false
+            for (k, x) in m {
+                if k == "embeds" {
+                    match x {
+                        Array(es) => {
+                            let kept = es.filter(|e| not share_embed(e))
+                            if kept.len() != es.len() {
+                                changed = true
+                            }
+                            out.insert(k.copy(), Json.Array(kept))
+                            continue
+                        },
+                        _ => {},
+                    }
+                }
+                match walk(x, mut seen, depth + 1) {
+                    some(n) => {
+                        out.insert(k.copy(), n)
+                        changed = true
+                    },
+                    none => out.insert(k.copy(), x.copy()),
+                }
+            }
+            let id = (v.get("id") ?? Json.Null).as_str() ?? String()
+            if let text = (v.get("content") ?? Json.Null).as_str() {
+                if not id.is_empty() {
+                    var names = shared_names(text)
+                    for n in forwarded(v) {
+                        if names.len() < SHARE_MOST and not names.contains(n) {
+                            names.push(n.copy())
+                        }
+                    }
+                    seen.push(Seen { id: id.copy(), names: names, nonce: nonce_of(v, id) })
+                }
+            }
+            return if changed { some(Json.Object(out)) } else { none }
+        },
+        Array(xs) => {
+            var out: List<Json> = []
+            var changed = false
+            for x in xs {
+                match walk(x, mut seen, depth + 1) {
+                    some(n) => {
+                        out.push(n)
+                        changed = true
+                    },
+                    none => out.push(x.copy()),
+                }
+            }
+            return if changed { some(Json.Array(out)) } else { none }
+        },
+        _ => return none,
+    }
+}
+
+/// Reads a `gateway.receive` payload, `{"t","s","op","d"}`. Only one that
+/// mentions a share link is parsed, unless `always`: an edit can take a
+/// link away, and the card with it.
+pub fn scan_gateway(text: String, always: bool) -> Scan {
+    if not always and not mentions_share(text) {
+        return nothing()
+    }
+    let o = match parse(text) {
+        ok(j) => j,
+        err(_) => return nothing(),
+    }
+    let d = o.get("d") else return nothing()
+    var seen: List<Seen> = []
+    let changed = walk(d, mut seen, 0)
+    var out = Scan { seen: seen, changed: none }
+    if let nd = changed {
+        match o {
+            Object(m) => {
+                var back = LinkedMap<String, Json>()
+                for (k, x) in m {
+                    back.insert(k.copy(), if k == "d" { nd.copy() } else { x.copy() })
+                }
+                out.changed = some("{Json.Object(back)}")
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
+/// Whether `url` is Discord's API, where messages come from.
+fn discord_api(url: String) -> bool {
+    for host in ["https://discord.com/api/", "https://canary.discord.com/api/", "https://ptb.discord.com/api/", "https://discordapp.com/api/"] {
+        if url.starts_with(host) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Reads an `http.response` payload, `{"url","method","status","body"}`:
+/// history, a search, pins, a message just sent.
+pub fn scan_response(payload: String) -> Scan {
+    if not mentions_share(payload) {
+        return nothing()
+    }
+    let o = match parse(payload) {
+        ok(j) => j,
+        err(_) => return nothing(),
+    }
+    let url = (o.get("url") ?? Json.Null).as_str() ?? String()
+    let status = (o.get("status") ?? Json.Null).as_i64() ?? 0
+    if not discord_api(url) or status < 200 or status > 299 {
+        return nothing()
+    }
+    let body_text = (o.get("body") ?? Json.Null).as_str() else return nothing()
+    let body = match parse(body_text) {
+        ok(j) => j,
+        err(_) => return nothing(),
+    }
+    var seen: List<Seen> = []
+    let changed = walk(body, mut seen, 0)
+    var out = Scan { seen: seen, changed: none }
+    if let nb = changed {
+        match o {
+            Object(m) => {
+                var back = LinkedMap<String, Json>()
+                for (k, x) in m {
+                    back.insert(k.copy(), if k == "body" { Json.Str("{nb}") } else { x.copy() })
+                }
+                out.changed = some("{Json.Object(back)}")
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The card
+
+/// Installing or updating, for the button.
+pub const IDLE: u8 = 0
+pub const INSTALLING: u8 = 1
+pub const UPDATING: u8 = 2
+
+/// What Cinder knows about a plugin on this machine, beyond the index.
+pub struct Here {
+    /// A plugin with that name is installed, from the store or not.
+    pub installed: bool
+    pub busy: u8
+    /// Install was clicked and the card asks first.
+    pub confirm: bool
+    /// What turning it on said, such as that it starts when Discord
+    /// restarts.
+    pub said: String
+    /// Why the last install failed.
+    pub failed: String
+}
+
+pub fn here() -> Here {
+    return Here { installed: false, busy: IDLE, confirm: false, said: String(), failed: String() }
+}
+
+/// What one card shows.
+pub struct Card {
+    pub name: String
+    pub title: String
+    /// "by A, B · 1.0.0".
+    pub by: String
+    pub description: String
+    pub label: String
+    /// What a click on the button does, or empty when it can't be clicked.
+    pub handler: String
+    pub primary: bool
+    /// One line under the description, or empty.
+    pub note: String
+    /// The note says what went wrong.
+    pub bad: bool
+    /// While it asks first: what the plugin may do that needs a yes.
+    pub asks: List<String>
+    /// How the store vouches for it, as on the Plugins page.
+    pub trust: String = ""
+    /// While it asks first about an update: the yes button's label and
+    /// handler, in place of Install and `confirm:`.
+    pub yes: String = ""
+    pub yes_handler: String = ""
+}
+
+fn find(listed: List<Listed>, name: String) -> Listed? {
+    for p in listed {
+        if p.name == name {
+            return some(p.copy())
+        }
+    }
+    return none
+}
+
+/// Whether installing `s` asks first, as turning it on does on the Plugins
+/// page: it's native, or it has a high-risk permission.
+pub fn asks_first(s: Listed) -> bool {
+    return not ask_lines(s).is_empty()
+}
+
+/// What the card lists before `s` installs: running outside the sandbox for
+/// a native plugin, and each high-risk permission.
+fn ask_lines(s: Listed) -> List<String> {
+    var out: List<String> = []
+    for a in host_perms.asked(s.permissions.copy(), s.native, []) {
+        if a.risk == Risk.High {
+            out.push(host_perms.text(a, s.hosts.copy()))
+        }
+    }
+    return out
+}
+
+/// The card for plugin `name`, from the store's listing, or none when the
+/// store doesn't have it (and it isn't installed from there).
+pub fn card_of(name: String, listed: List<Listed>, h: Here) -> Card? {
+    let s = find(listed, name.copy()) else return none
+    let from_store = not s.installed.is_empty()
+    if not s.available and not from_store and not h.installed {
+        return none
+    }
+    var c = Card {
+        name: name.copy(),
+        title: if s.title.is_empty() { name.copy() } else { s.title.copy() },
+        by: if s.authors.is_empty() { s.version.copy() } else { "by {s.authors.join(", ")} · {s.version}" },
+        description: s.description.copy(),
+        label: String("Install"),
+        handler: String(),
+        primary: false,
+        note: String(),
+        bad: false,
+        asks: [],
+        trust: trust_of(listed.copy(), name.copy(), from_store or h.installed),
+    }
+    if h.busy == INSTALLING {
+        c.label = String("Installing…")
+    } else if h.busy == UPDATING {
+        c.label = String("Updating…")
+    } else if from_store and s.update and s.available and s.offered {
+        c.label = String("Update")
+        // An update that asks for more says what first, as the Plugins
+        // page does.
+        if h.confirm and not update_adds(s.copy()).is_empty() {
+            c.asks = update_adds(s.copy())
+            c.yes = String("Update")
+            c.yes_handler = "accept:{name}"
+        } else {
+            c.handler = "update:{name}"
+            c.primary = true
+        }
+    } else if from_store or h.installed {
+        c.label = String("Installed")
+        if not s.available {
+            c.note = String("No longer in the store")
+        }
+    } else if not s.offered {
+        c.note = only_for(s.platforms.copy())
+    } else if h.confirm {
+        c.asks = ask_lines(s)
+    } else {
+        c.handler = "install:{name}"
+        c.primary = true
+    }
+    if not h.failed.is_empty() {
+        c.note = h.failed.copy()
+        c.bad = true
+    } else if not h.said.is_empty() {
+        c.note = h.said.copy()
+    }
+    return some(c)
+}
+
+fn str_node(text: own String) -> Json {
+    return Json.Str(text)
+}
+
+fn node(fields: List<(str, Json)>) -> Json {
+    var o = LinkedMap<String, Json>()
+    for (k, v) in fields {
+        o.insert(String(k), v.copy())
+    }
+    return Json.Object(o)
+}
+
+fn text_node(key: str, text: String, size: str, color: str, extra: List<(str, Json)>) -> Json {
+    var fields: List<(str, Json)> = [("type", str_node(String("text"))), ("key", str_node(String(key))), ("text", str_node(text.copy())), ("size", str_node(String(size))), ("color", str_node(String(color)))]
+    fields.extend(extra.copy())
+    return node(fields)
+}
+
+/// A Mana button: green (`active`, Discord's Join) when it's what the card
+/// is for, gray otherwise, and disabled without a handler.
+fn button_node(key: str, label: String, handler: String, go: bool) -> Json {
+    var fields: List<(str, Json)> = [("type", str_node(String("button"))), ("key", str_node(String(key))), ("label", str_node(label.copy())), ("variant", str_node(String(if go { "active" } else { "secondary" }))), ("size", str_node(String("sm")))]
+    if handler.is_empty() {
+        fields.push(("disabled", Json.Bool(true)))
+    } else {
+        fields.push(("on_click", str_node(handler.copy())))
+    }
+    return node(fields)
+}
+
+/// Where the tile for `name` is in the card's files folder: the same art
+/// as on the Plugins page (native/tile_art.calx).
+pub fn tile_file(name: String) -> String {
+    return "tile/{tile_letter(name.copy())}-{tile_look(name)}.svg"
+}
+
+/// The plugin's tile, 40 pixels square, with its letter as the alt text.
+fn tile_node(name: String) -> Json {
+    var letter = tile_letter(name.copy()).to_upper_root()
+    if letter == "-" {
+        for c in name.chars() {
+            letter = "{c}".to_upper_root()
+            break
+        }
+    }
+    return node([("type", str_node(String("image"))), ("key", str_node(String("tile"))), ("src", str_node("files:{tile_file(name.copy())}")), ("alt", str_node(letter)), ("width", Json.Int(40)), ("height", Json.Int(40)), ("shrink", Json.Int(0))])
+}
+
+/// One card as a UI node (docs/plugins/ui.md), laid out as Discord's
+/// invite card: the tile beside the name and who made it, the
+/// description, then the button across the bottom.
+pub fn card_node(c: Card) -> Json {
+    let meta = if c.trust.is_empty() { c.by.copy() } else if c.by.is_empty() { c.trust.copy() } else { "{c.by} · {c.trust}" }
+    let words = node([
+        ("type", str_node(String("column"))),
+        ("key", str_node(String("words"))),
+        ("grow", Json.Int(1)),
+        ("min_width", Json.Int(0)),
+        ("gap", Json.Int(2)),
+        ("children", Json.Array([text_node("title", c.title.copy(), "md", "text-strong", [("weight", str_node(String("semibold"))), ("truncate", Json.Bool(true))]), text_node("by", meta, "xs", "text-muted", [("truncate", Json.Bool(true))])])),
+    ])
+    var children: List<Json> = [node([("type", str_node(String("row"))), ("key", str_node(String("head"))), ("gap", Json.Int(10)), ("align", str_node(String("center"))), ("children", Json.Array([tile_node(c.name.copy()), words]))])]
+    if not c.description.is_empty() {
+        children.push(text_node("about", c.description.copy(), "sm", "text-default", [("truncate", Json.Int(3))]))
+    }
+    if not c.note.is_empty() {
+        children.push(text_node("note", c.note.copy(), "xs", if c.bad { "text-feedback-critical" } else { "text-muted" }, []))
+    }
+    if c.asks.is_empty() {
+        children.push(button_node("button", c.label.copy(), c.handler.copy(), c.primary))
+    } else {
+        var lines: List<Json> = []
+        for a in c.asks {
+            lines.push(str_node(a.copy()))
+        }
+        children.push(node([("type", str_node(String("column"))), ("key", str_node(String("asks"))), ("gap", Json.Int(4)), ("children", Json.Array(lines))]))
+        let yes = if c.yes.is_empty() { String("Install") } else { c.yes.copy() }
+        let yes_handler = if c.yes_handler.is_empty() { "confirm:{c.name}" } else { c.yes_handler.copy() }
+        let buttons: List<Json> = [button_node("confirm", yes, yes_handler, true), button_node("cancel", String("Cancel"), "cancel:{c.name}", false)]
+        children.push(node([("type", str_node(String("row"))), ("key", str_node(String("choice"))), ("gap", Json.Int(8)), ("children", Json.Array(buttons))]))
+    }
+    return node([
+        ("type", str_node(String("column"))),
+        ("key", str_node(c.name.copy())),
+        ("gap", Json.Int(10)),
+        ("padding", Json.Int(12)),
+        ("radius", Json.Int(8)),
+        ("background", str_node(String("#F2F3F5FF"))),
+        ("border", node([("width", Json.Int(1)), ("color", str_node(String("#80848E40")))])),
+        ("max_width", Json.Int(240)),
+        ("children", Json.Array(children)),
+    ])
+}
+
+/// The tree for one message's cards, or none when it has none.
+pub fn cards_tree(cards: List<Card>) -> Json? {
+    if cards.is_empty() {
+        return none
+    }
+    var nodes: List<Json> = []
+    for c in cards {
+        nodes.push(card_node(c))
+    }
+    return some(node([("type", str_node(String("column"))), ("key", str_node(String("cinder-share"))), ("gap", Json.Int(8)), ("children", Json.Array(nodes))]))
+}
+
+/// What a click on a card asks for: install, update, confirm, accept (an
+/// update that asks for more) or cancel, and the plugin.
+pub fn read_handler(handler: String) -> (String, String)? {
+    let (what, name) = handler.split_once(":") else return none
+    if what != "install" and what != "update" and what != "confirm" and what != "accept" and what != "cancel" {
+        return none
+    }
+    if name.is_empty() {
+        return none
+    }
+    return some((what.copy(), name.copy()))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+const CREATE: str = #"{"t":"MESSAGE_CREATE","s":42,"op":0,"d":{"id":"1100000000000000002","channel_id":"1100000000000000001","content":"try https://cinder.moe/p/translate","embeds":[{"type":"article","url":"https://cinder.moe/p/translate","title":"Translate"},{"type":"link","url":"https://example.com/"}],"author":{"id":"9"}}}"#
+
+@test
+fn gateway_messages() {
+    let s = scan_gateway(String(CREATE), false)
+    assert(s.seen.len() == 1 and s.seen[0].id == "1100000000000000002" and s.seen[0].names == [String("translate")])
+    let changed = s.changed ?? String()
+    assert(changed == #"{"t":"MESSAGE_CREATE","s":42,"op":0,"d":{"id":"1100000000000000002","channel_id":"1100000000000000001","content":"try https://cinder.moe/p/translate","embeds":[{"type":"link","url":"https://example.com/"}],"author":{"id":"9"}}}"#)
+
+    // Nothing to read: not even parsed, unless an edit may have taken a link away.
+    let plain = String(#"{"t":"MESSAGE_UPDATE","s":43,"op":0,"d":{"id":"5","content":"no link now"}}"#)
+    let skipped = scan_gateway(plain.copy(), false)
+    assert(skipped.seen.is_empty() and skipped.changed == none)
+    let edited = scan_gateway(plain, true)
+    assert(edited.seen.len() == 1 and edited.seen[0].id == "5" and edited.seen[0].names.is_empty() and edited.changed == none)
+
+    // Discord's preview arrives later, as an update with only the embeds.
+    let unfurl = scan_gateway(String(#"{"t":"MESSAGE_UPDATE","s":44,"op":0,"d":{"id":"6","channel_id":"1","embeds":[{"url":"https://www.cinder.moe/p/x/"}]}}"#), false)
+    assert(unfurl.seen.is_empty())
+    assert(unfurl.changed == some(String(#"{"t":"MESSAGE_UPDATE","s":44,"op":0,"d":{"id":"6","channel_id":"1","embeds":[]}}"#)))
+
+    // A link in code is only text, and another site's preview stays.
+    let code = scan_gateway(String(#"{"t":"MESSAGE_CREATE","s":45,"op":0,"d":{"id":"7","content":"`https://cinder.moe/p/a`","embeds":[{"url":"https://cinder.moe.example/p/a"}]}}"#), false)
+    assert(code.seen.len() == 1 and code.seen[0].names.is_empty() and code.changed == none)
+
+    // A message you sent carries the nonce Discord draws it under.
+    let mine = scan_gateway(String(#"{"t":"MESSAGE_CREATE","s":46,"op":0,"d":{"id":"1583199109781426186","nonce":"1583199106753363968","content":"https://cinder.moe/p/a"}}"#), false)
+    assert(mine.seen.len() == 1 and mine.seen[0].nonce == "1583199106753363968")
+    let number = scan_gateway(String(#"{"t":"MESSAGE_CREATE","s":47,"op":0,"d":{"id":"1583199109781426186","nonce":1583199106753363968,"content":"https://cinder.moe/p/a"}}"#), false)
+    assert(number.seen[0].nonce == "1583199106753363968")
+    let odd = scan_gateway(String(#"{"t":"MESSAGE_CREATE","s":48,"op":0,"d":{"id":"1583199109781426186","nonce":"abc","content":"https://cinder.moe/p/a"}}"#), false)
+    assert(odd.seen[0].nonce.is_empty())
+}
+
+fn response(url: str, status: i64, body: str) -> String {
+    var o = LinkedMap<String, Json>()
+    o.insert("url", Json.Str(String(url)))
+    o.insert("method", Json.Str(String("GET")))
+    o.insert("status", Json.Int(status))
+    o.insert("body", Json.Str(String(body)))
+    return "{Json.Object(o)}"
+}
+
+@test
+fn history_and_search() {
+    let page = #"[{"id":"12","content":"see https://cinder.moe/p/b and https://cinder.moe/p/a","embeds":[{"url":"https://cinder.moe/p/b"}],"referenced_message":{"id":"11","content":"https://cinder.moe/p/c","embeds":[]}},{"id":"10","content":"hi","embeds":[]}]"#
+    let s = scan_response(response("https://discord.com/api/v9/channels/1/messages?limit=50", 200, page))
+    assert(s.seen.len() == 3)
+    assert(s.seen[0].id == "11" and s.seen[0].names == [String("c")])
+    assert(s.seen[1].id == "12" and s.seen[1].names == [String("b"), String("a")])
+    assert(s.seen[2].id == "10" and s.seen[2].names.is_empty())
+    let changed = s.changed ?? String()
+    let body = ((match parse(changed) { ok(j) => j, err(_) => Json.Null }).get("body") ?? Json.Null).as_str() ?? String()
+    assert(body == #"[{"id":"12","content":"see https://cinder.moe/p/b and https://cinder.moe/p/a","embeds":[],"referenced_message":{"id":"11","content":"https://cinder.moe/p/c","embeds":[]}},{"id":"10","content":"hi","embeds":[]}]"#)
+
+    // Search results nest each message in a list of its own.
+    let found = scan_response(response("https://canary.discord.com/api/v9/guilds/1/messages/search?content=x", 200, #"{"total_results":1,"messages":[[{"id":"20","content":"https://cinder.moe/p/d"}]]}"#))
+    assert(found.seen.len() == 1 and found.seen[0].names == [String("d")] and found.changed == none)
+
+    // A forward: the copy's links count for the message that forwards it.
+    let fwd = scan_response(response("https://discord.com/api/v9/channels/1/messages", 200, #"[{"id":"30","content":"","message_snapshots":[{"message":{"content":"https://cinder.moe/p/e","embeds":[{"url":"https://cinder.moe/p/e"}]}}]}]"#))
+    assert(fwd.seen.len() == 1 and fwd.seen[0].id == "30" and fwd.seen[0].names == [String("e")] and fwd.changed != none)
+
+    // Not Discord's API, or not a success: left alone.
+    assert(scan_response(response("https://example.com/api/v9/x", 200, page)).seen.is_empty())
+    assert(scan_response(response("https://discord.com/api/v9/x", 404, page)).seen.is_empty())
+    assert(scan_response(response("https://discord.com/api/v9/x", 200, "not json https://cinder.moe/p/a")).seen.is_empty())
+}
+
+fn fixture(name: str, native: bool, permissions: List<String>) -> Listed {
+    return Listed { name: String(name), title: String("Translate"), version: String("1.2.0"), description: String("Translates messages."), authors: [String("Cinder")], installed: String(), update: false, available: true, native: native, offered: true, permissions: permissions.copy(), hosts: [], platforms: [] }
+}
+
+@test
+fn card_states() ! String {
+    let plain = fixture("translate", false, [String("ui.mount")])
+    var store: List<Listed> = [plain.copy()]
+    assert(card_of(String("other"), store.copy(), here()) == none)
+
+    let c = card_of(String("translate"), store.copy(), here()) else fail "no card"
+    assert(c.title == "Translate" and c.by == "by Cinder · 1.2.0" and c.label == "Install" and c.handler == "install:translate" and c.primary and c.note.is_empty())
+    assert(not asks_first(plain.copy()))
+
+    var h = here()
+    h.busy = INSTALLING
+    let busy = card_of(String("translate"), store.copy(), h) else fail "no card"
+    assert(busy.label == "Installing…" and busy.handler.is_empty())
+
+    h = here()
+    h.said = String("Starts when Discord restarts")
+    h.installed = true
+    let done = card_of(String("translate"), store.copy(), h) else fail "no card"
+    assert(done.label == "Installed" and done.handler.is_empty() and done.note == "Starts when Discord restarts" and not done.bad)
+
+    h = here()
+    h.failed = String("Couldn't install it")
+    let failed = card_of(String("translate"), store.copy(), h) else fail "no card"
+    assert(failed.label == "Install" and failed.note == "Couldn't install it" and failed.bad)
+
+    var newer = plain.copy()
+    newer.installed = String("1.1.0")
+    newer.update = true
+    let update = card_of(String("translate"), [newer.copy()], here()) else fail "no card"
+    assert(update.label == "Update" and update.handler == "update:translate")
+
+    // Removed from the store but still installed from it.
+    var gone = plain.copy()
+    gone.installed = String("1.1.0")
+    gone.available = false
+    let kept = card_of(String("translate"), [gone.copy()], here()) else fail "no card"
+    assert(kept.label == "Installed" and kept.note == "No longer in the store")
+    gone.installed = String()
+    assert(card_of(String("translate"), [gone], here()) == none)
+
+    // A native plugin with no build here.
+    var elsewhere = fixture("codec", true, [])
+    elsewhere.offered = false
+    elsewhere.platforms = [String("windows-x86_64")]
+    let other = card_of(String("codec"), [elsewhere], here()) else fail "no card"
+    assert(other.label == "Install" and other.handler.is_empty() and other.note == "Only for Windows")
+
+    // Native, or a high-risk permission: asks first.
+    let native = fixture("codec", true, [])
+    assert(asks_first(native.copy()))
+    h = here()
+    h.confirm = true
+    let asking = card_of(String("codec"), [native], h) else fail "no card"
+    assert(asking.asks.len() == 1 and asking.asks[0].starts_with("Run outside the sandbox"))
+    store.push(fixture("reader", false, [String("messages.read")]))
+    let reader = card_of(String("reader"), store.copy(), h) else fail "no card"
+    assert(reader.asks.len() == 1)
+
+    assert(read_handler(String("install:translate")) == some((String("install"), String("translate"))))
+    assert(read_handler(String("confirm:a")) != none and read_handler(String("drop:a")) == none and read_handler(String("install:")) == none)
+}
+
+@test
+fn card_trees() ! String {
+    let store: List<Listed> = [fixture("translate", false, []), fixture("codec", true, [])]
+    var h = here()
+    h.confirm = true
+    let first = card_of(String("translate"), store.copy(), here()) else fail "no card"
+    let second = card_of(String("codec"), store.copy(), h) else fail "no card"
+    let cards: List<Card> = [first, second]
+    let tree = cards_tree(cards) else fail "no tree"
+    let text = "{tree}"
+    // Every card is a tree the message accessory takes.
+    let nodes = try read_contribution(String("ui.message_accessory"), text.copy())
+    assert(nodes.len() == 1)
+    assert(nodes[0].children.len() == 2)
+    for card in nodes[0].children {
+        assert((card.background.rgba & 0xff) == 0xff)
+    }
+    assert(text.contains(#""on_click":"install:translate""#) and text.contains(#""on_click":"confirm:codec""#) and text.contains(#""on_click":"cancel:codec""#))
+    assert(text.contains(#""text":"Translates messages.","size":"sm","color":"text-default","truncate":3"#))
+    // Install is Discord's green button; the tile is the Plugins page's art.
+    assert(text.contains(#""label":"Install","variant":"active","size":"sm","on_click":"install:translate""#))
+    assert(text.contains(#""label":"Cancel","variant":"secondary","size":"sm","on_click":"cancel:codec""#))
+    assert(tile_file(String("translate")).starts_with("tile/t-") and tile_file(String("translate")).ends_with(".svg"))
+    assert(text.contains("\"type\":\"image\",\"key\":\"tile\",\"src\":\"files:{tile_file(String("translate"))}\",\"alt\":\"T\""))
+    assert(cards_tree([]) == none)
+}
+
+@test
+fn card_trust_and_update_asks() ! String {
+    // The trust line comes from the index's word only, as on the Plugins page.
+    var reviewed = fixture("translate", false, [])
+    reviewed.reviewed = true
+    reviewed.official = true
+    let c = card_of(String("translate"), [reviewed.copy()], here()) else fail "no card"
+    assert(c.trust == "Official" and c.by == "by Cinder · 1.2.0")
+    let tree = "{cards_tree([c]) ?? Json.Null}"
+    assert(tree.contains(#""text":"by Cinder · 1.2.0 · Official""#))
+    // A plugin of that name installed some other way isn't the reviewed one.
+    var h = here()
+    h.installed = true
+    let other = card_of(String("translate"), [reviewed.copy()], h) else fail "no card"
+    assert(other.trust == "Not reviewed")
+    let plain = card_of(String("translate"), [fixture("translate", false, [])], here()) else fail "no card"
+    assert(plain.trust == "Not reviewed")
+
+    // An update that asks for more says what before it runs.
+    var more = reviewed.copy()
+    more.installed = String("1.1.0")
+    more.update = true
+    more.adds_permissions = [String("discord.request")]
+    let first = card_of(String("translate"), [more.copy()], here()) else fail "no card"
+    assert(first.label == "Update" and first.handler == "update:translate" and first.asks.is_empty())
+    h = here()
+    h.confirm = true
+    let asking = card_of(String("translate"), [more.copy()], h) else fail "no card"
+    assert(asking.asks == [String("Make requests to Discord as you, such as sending messages")] and asking.yes == "Update" and asking.yes_handler == "accept:translate")
+    let asked = "{cards_tree([asking]) ?? Json.Null}"
+    assert(asked.contains(#""label":"Update","variant":"active","size":"sm","on_click":"accept:translate""#) and asked.contains(#""on_click":"cancel:translate""#))
+    assert(read_handler(String("accept:translate")) == some((String("accept"), String("translate"))))
+}

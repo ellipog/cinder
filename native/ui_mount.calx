@@ -8,21 +8,26 @@ module native.ui_mount
 // The main thread only tries the lock, so a frame never waits on a worker;
 // workers hold it only to read or write the state, never across a bus call.
 
-import native.app.{current_channel}
+import native.app.{search_input}
+import native.assets.{TRANSLATE_ON_PATH, TRANSLATE_PATH, WALLPAPER_PATH}
 import native.bus
 import native.composer.{FROM_COMPOSER, PLUGIN_RC_DATA, PluginItem, PluginMenu, composer_close_items, composer_drop_weak, composer_insert, composer_menu_pane, composer_open_items, composer_plugin_rc}
 import native.discord.{ButtonSpec, Element, Gpui, Menu, PAYLOAD_WORDS, Scratch, Text, call3, call4}
-import native.dispatch.{MainPoster, main_poster}
+import native.dispatch.{CALL, MainJob, MainPoster, main_poster}
 import native.hook.{Statics, peek}
+import native.inspect_files.{cache_root}
 import native.media_target.{MediaOffsets, MenuTarget, menu_targets, read_media_offsets}
-import native.ui_render.{ID_STRIDE, Kit, MAGIC, paint_items, paint_layers}
+import native.message_show.{Ask, Shower, read_show, read_shower, show_now}
+import native.theme.{chat_palette, plain_backing, redraw_windows}
+import native.ui_render.{ChatSurface, ID_STRIDE, Kit, MAGIC, paint_items, paint_layers, surface_hsl, track_fraction}
 import native.ui_settings.{SETTINGS_PLUGIN, setting_change, settings_page_text}
-import native.ui_state.{Clicking, HANDLERS, Handler, Item, NEW, READY, Toast, Ui, answer, clicking, compose, event_value, fixture_items, fixture_reply, mount_key, new_ui, read_fixture}
-import native.ui_tree.{EV_CLICK, Kind, Node, event_json, read_contribution, read_value}
+import native.ui_state.{Clicking, HANDLERS, Handler, HitBox as Rect, Item, NEW, PICKER, PanelHover, Picker, READY, Toast, Ui, answer, clicking, compose, event_value, fixture_items, fixture_reply, mount_key, new_ui, read_fixture}
+import native.ui_tree.{EV_CHANGE, EV_CLICK, EV_CLOSE, Kind, MessageStyle, Node, event_json, find, read_contribution, read_value}
 import std.env.{variable}
+import std.fs
 import std.fs.{append_text, read_text}
 import std.json.{Json, parse}
-import std.thread.{Task}
+import std.thread.{Task, sleep}
 import std.time.{Instant}
 import std.toml.{Toml}
 
@@ -32,12 +37,14 @@ extern "C" {
     fn cinder_ui_try_take() -> u64
     fn cinder_ui_give(at: u64)
     fn cinder_ui_start(at: u64)
+    fn cinder_ui_relax()
 }
 
 extern "C" fn cinder_ptr(addr: u64) -> *u8
 
 /// Every point this area offers, all behind `ui.mount`.
-pub const POINTS: [str; 15] = [
+pub const POINTS: [str; 17] = [
+    "ui.message_body",
     "ui.message_accessory",
     "ui.message_toolbar",
     "ui.composer_button",
@@ -45,6 +52,7 @@ pub const POINTS: [str; 15] = [
     "ui.user_popout",
     "ui.member_list",
     "ui.chat_background",
+    "ui.chat_panel",
     "ui.settings",
     "menu.message",
     "menu.user",
@@ -55,8 +63,14 @@ pub const POINTS: [str; 15] = [
     "menu.attachment",
 ]
 
-/// The point drawn behind the chat's messages, for the channel shown.
+/// The points drawn behind and under the chat's messages, for the channel
+/// shown.
 const CHAT_BACKGROUND: str = "ui.chat_background"
+const CHAT_PANEL: str = "ui.chat_panel"
+
+/// How long `draw` waits for the state while a worker holds it, so a
+/// render isn't drawn without the plugins' UI.
+const HOLD_WAIT_NS: u64 = 2000000
 
 /// How `draw` lays out a mount's nodes.
 const ROW: u8 = 0
@@ -70,6 +84,9 @@ const LOTTIE: [str; 12] = ["AppsIcon", "EndCall", "Gif", "Gift", "Headphones", "
 /// How long a click waits on the main thread for the plugin's answer, so
 /// its toast and new tree show at once. Later answers still apply.
 const CLICK_WAIT_NS: u64 = 250000000
+
+/// How long `messages.show` waits for the main thread.
+const SHOW_WAIT_NS: u64 = 2000000000
 
 /// Toast kind Discord's "Copied" toast uses.
 const TOAST_KIND: u32 = 1
@@ -111,6 +128,7 @@ struct Mounts {
     targets: List<MenuTarget>
     /// A chat pane's entity, redrawn so a toast can show from its render.
     chat: u64
+    chat_channel: u64 = 0
     /// Where a chat pane keeps its channel id, from the plan's `[composer]`.
     channel_at: u64
     started: Instant
@@ -123,6 +141,29 @@ struct Mounts {
     pane_vtable: u64
     /// The composer click a plugin is answering now.
     clicking: Clicking?
+    /// The chat pane whose `side: "start"` buttons the Gift slot drew this
+    /// frame, or 0. The Apps slot, drawn after it, draws them otherwise.
+    first_drawn: u64
+    /// The first word of the Apps slot's props, what Discord's buttons are
+    /// made with. The Gift slot draws only when its props start with it.
+    button_context: u64
+    controls: Map<usize, Rect> = Map()
+    hover_frames: Sender<u8>
+    caret_due: u64 = 0
+    dragged: usize? = none
+    flyout: Flyout? = none
+    dismissed: String = String()
+    /// Where menu items keep their id, found from the first item Cinder
+    /// placed (`Menu.id_offset`), or 0 before then.
+    menu_id_at: u64
+    menu_drop: u64
+    /// Phoenix's local MESSAGE_UPDATE (native/message_show.calx), or none
+    /// on a build without it.
+    shower: Shower?
+    /// Gives Phoenix's client, the `&Arc` native/experiments_rt.c keeps.
+    client: fn() -> u64
+    /// What plugins asked `messages.show` to show, for the main thread.
+    shows: List<Ask>
 }
 
 /// Where a click in a composer came from, so what the plugin asks of the
@@ -143,6 +184,7 @@ struct Pane {
 /// A mount's trees to ask plugins for.
 struct Fetch {
     key: String
+    asked: u64
     point: String
     instance: String
     context: String
@@ -189,6 +231,23 @@ fn hold(wait: bool) -> Box<Mounts>? {
     return some(unsafe { cinder_ptr(at).cast<Mounts>().to_box() })
 }
 
+/// As `hold(false)`, but waits up to HOLD_WAIT_NS while a worker has the
+/// state: workers hold it only for a moment. The main thread holding it
+/// already still gets none, after the wait.
+fn hold_soon() -> Box<Mounts>? {
+    if let b = hold(false) {
+        return some(b)
+    }
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(start) < HOLD_WAIT_NS {
+        unsafe { cinder_ui_relax() }
+        if let b = hold(false) {
+            return some(b)
+        }
+    }
+    return hold(false)
+}
+
 fn put_back(b: own Box<Mounts>) {
     unsafe {
         let p = b.into_ptr()
@@ -200,9 +259,50 @@ fn put_back(b: own Box<Mounts>) {
 // Start-up
 
 /// Makes the plugin UI's state from the plan, with what inject.calx made:
+const ARROW_LEFT: [u8; 272] = embed("assets/arrow-left.png")
+const TRANSLATE: [u8; 2557] = embed("assets/Translate.png")
+const CHECK: [u8; 654] = embed("assets/Check.png")
+const GEAR: [u8; 1953] = embed("assets/Settings.png")
+const CHEVRON: [u8; 583] = embed("assets/ChevronRight.png")
+const SEND: [u8; 1410] = embed("assets/Send.png")
+const READ: [u8; 1184] = embed("assets/Read.png")
+const STAR: [u8; 2149] = embed("assets/Star.png")
+const SEARCH: [u8; 2142] = embed("assets/Search.png")
+const CLOSE: [u8; 857] = embed("assets/Close.png")
+const OFF: [u8; 2404] = embed("assets/Off.png")
+const SELECTED: [u8; 684] = embed("assets/Selected.png")
+
+fn glyph_files() -> Map<String, String> {
+    var paths = Map<String, String>()
+    let root = cache_root() else return paths
+    for (name, data) in [("Translate", TRANSLATE.to_list()), ("Check", CHECK.to_list()), ("Settings", GEAR.to_list()), ("ChevronRight", CHEVRON.to_list()), ("Send", SEND.to_list()), ("Read", READ.to_list()), ("Star", STAR.to_list()), ("Search", SEARCH.to_list()), ("Close", CLOSE.to_list()), ("Off", OFF.to_list()), ("Selected", SELECTED.to_list())] {
+        let path = "{root}/glyph-{name}-v1.png"
+        if not fs.is_file(path.copy()) {
+            if let err(_) = fs.write(path.copy(), data.copy()) {
+                continue
+            }
+        }
+        paths.insert(String(name), path)
+    }
+    return paths
+}
+
+/// GPUI's image loader needs a file. Materialize the shared icon once,
+/// outside the draw path and without requiring plugin file permissions.
+fn arrow_file() -> String {
+    let root = cache_root() else return String()
+    let path = "{root}/arrow-left-v1.png"
+    if not fs.is_file(path.copy()) {
+        if let err(_) = fs.write(path.copy(), ARROW_LEFT.to_list()) {
+            return String()
+        }
+    }
+    return path
+}
+
 /// GPUI's functions, Discord's menu functions, the dispatch for posting to
 /// the main thread. Starts its workers. Gives what's missing, if anything.
-pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, composer: u64, log: String) ! String {
+pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, composer: u64, client: fn() -> u64, log: String) ! String {
     let g = table(plan, "gpui")
     let st = table(plan, "settings")
     let m = table(plan, "menu")
@@ -297,6 +397,7 @@ pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, c
         background: word(u, "style_background"),
         opacity: word(u, "style_opacity"),
         overflow: word(u, "style_overflow"),
+        aspect_ratio: word(u, "style_aspect_ratio"),
         element_id: address(base, word(g, "element_id")),
         div_id: address(base, word(st, "div_id")),
         clicks: word(st, "clicks"),
@@ -309,6 +410,7 @@ pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, c
         click_vtable: click_vtable,
         change_vtable: change_vtable,
         ids: ids_at,
+        occlude: word(table(plan, "views"), "occlude"),
     }
     // Composer button icons, as inject.calx's make_button makes Cinder's.
     let segments = base + word(g, "icon_segments")
@@ -320,10 +422,20 @@ pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, c
         lotties.push((String(name), try statics.words([p, u64(path.len()), segments, segment_count])))
     }
     var cinder_icon: u64 = 0
-    if word(table(plan, "assets"), "loader") != 0 {
+    if word(table(plan, "assets"), "asset_loader") != 0 {
         let path = "cinder/icon.json".to_bytes()
         let p = try statics.put(path.copy())
         cinder_icon = try statics.words([p, u64(path.len()), segments, segment_count])
+        // Cinder's own composer icons, from the same loader.
+        let translate = TRANSLATE_PATH.to_bytes()
+        let t = try statics.put(translate.copy())
+        lotties.push((String("Translate"), try statics.words([t, u64(translate.len()), segments, segment_count])))
+        let active = TRANSLATE_ON_PATH.to_bytes()
+        let on = try statics.put(active.copy())
+        lotties.push((String("TranslateOn"), try statics.words([on, u64(active.len()), segments, segment_count])))
+        let wallpaper = WALLPAPER_PATH.to_bytes()
+        let w = try statics.put(wallpaper.copy())
+        lotties.push((String("Wallpaper"), try statics.words([w, u64(wallpaper.len()), segments, segment_count])))
     }
     var icons = Map<String, u64>()
     if let Toml.Table(all) = table(plan, "icons") {
@@ -349,18 +461,23 @@ pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, c
     }
     let fetch_jobs = Receiver<Fetch>()
     let event_jobs = Receiver<Event>()
+    let hover_jobs = Receiver<u8>()
+    var ui = new_ui(log.copy(), fixture)
+    ui.arrow_left = arrow_file()
+    ui.glyphs = glyph_files()
     let state = Mounts {
         log: log.copy(),
         kit: kit,
         gpui: gpui,
         menu: item_menu,
-        ui: new_ui(log.copy(), fixture),
+        ui: ui,
         dispatch: dispatch,
         notify: base + word(st, "notify"),
         toast: if word(c, "toast") == 0 { 0 } else { base + word(c, "toast") },
         poster: none,
         fetch: fetch_jobs.sender(),
         events: event_jobs.sender(),
+        hover_frames: hover_jobs.sender(),
         labels: Map(),
         statics: statics,
         lotties: lotties,
@@ -377,12 +494,20 @@ pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, c
         composer: composer,
         pane_vtable: pane_vtable,
         clicking: none,
+        first_drawn: 0,
+        button_context: 0,
+        menu_id_at: 0,
+        menu_drop: address(base, word(m, "item_drop")),
+        shower: read_shower(plan, base),
+        client: client,
+        shows: [],
     }
     unsafe {
         let p = Box(state).into_ptr()
         cinder_ui_start(u64(p.addr()))
         _ = Thread.spawn(Fetcher { jobs: fetch_jobs, log: log.copy() })
         _ = Thread.spawn(Teller { jobs: event_jobs, log: log.copy() })
+        _ = Thread.spawn(HoverFrames { jobs: hover_jobs })
     }
 }
 
@@ -396,15 +521,17 @@ pub fn start_ui() {
     _ = bus.provide("ui.toast", "ui.toast", ui_toast)
     _ = bus.provide("composer.open_menu", "ui.mount", composer_call)
     _ = bus.provide("composer.insert", "ui.mount", composer_call)
+    _ = bus.provide("messages.show", "messages.show", messages_show)
 }
 
 // ---------------------------------------------------------------------------
 // Workers
 
-/// A message accessory's context with the `channel_id` the state cache
-/// holds the message in, when views could give only the message's id.
+/// A message body's or accessory's context with the `channel_id` the
+/// state cache holds the message in, when views could give only the
+/// message's id.
 fn with_channel(point: String, context: own String) -> String {
-    if point != "ui.message_accessory" or context.contains(#""channel_id""#) {
+    if (point != "ui.message_accessory" and point != "ui.message_body" and point != "ui.message_toolbar") or context.contains(#""channel_id""#) {
         return context
     }
     let v = match parse(context.copy()) {
@@ -456,20 +583,32 @@ impl Task for Fetcher {
                 }
             }
             var entity: u64 = 0
+            var section = false
+            var target = PanelTarget {}
             var poster: MainPoster? = none
             if let b = hold(true) {
                 var m = b
                 for it in fixture_items(m.value.ui, job.point.copy(), mut notes) {
                     items.push(it.copy())
                 }
-                entity = m.value.ui.answered(job.key.copy(), items)
+                if m.value.ui.active_section(job.point, job.instance) {
+                    if let old = m.value.ui.mounts.find(job.key) {
+                        section = old.asked == job.asked and (not items.is_empty() or not old.items.is_empty())
+                    }
+                }
+                entity = m.value.ui.fetched(job.key.copy(), job.asked, items)
+                if section and job.point == CHAT_PANEL {
+                    target = panel_target(m.value)
+                }
                 poster = m.value.poster.copy()
                 put_back(m)
             }
             for n in notes {
                 log_line(self.log.copy(), n)
             }
-            if entity != 0 {
+            if section {
+                target.refresh()
+            } else if entity != 0 {
                 if let p = poster {
                     var pp = p
                     _ = pp.refresh(entity)
@@ -506,6 +645,8 @@ impl Task for Teller {
             var notes: List<String> = []
             let reply = answer(ev.point.copy(), text, mut notes)
             var redraw: List<u64> = []
+            var section = false
+            var target = PanelTarget {}
             var poster: MainPoster? = none
             if let r = reply {
                 if let b = hold(true) {
@@ -513,6 +654,10 @@ impl Task for Teller {
                     if r.has_render {
                         let nodes: List<Node>? = if r.render.is_empty() { none } else { some(r.render.copy()) }
                         redraw = m.value.ui.update(ev.plugin.copy(), ev.point.copy(), ev.instance.copy(), nodes)
+                        section = m.value.ui.active_section(ev.point, ev.instance)
+                        if section and ev.point == CHAT_PANEL {
+                            target = panel_target(m.value)
+                        }
                     }
                     if not r.toast.is_empty() {
                         if let t = read_toast(r.toast.copy()) {
@@ -529,7 +674,9 @@ impl Task for Teller {
             for n in notes {
                 log_line(self.log.copy(), "ui: {ev.plugin}: {n}")
             }
-            if let p = poster {
+            if section {
+                target.refresh()
+            } else if let p = poster {
                 var pp = p
                 for e in redraw {
                     _ = pp.refresh(e)
@@ -661,9 +808,21 @@ fn ui_update(c: bus.Call) -> bus.Reply {
     let b = hold(true) else return bus.Reply.Failed("Cinder's UI isn't running")
     var m = b
     let redraw = m.value.ui.update(c.plugin.copy(), point, instance, nodes)
+    let section = m.value.ui.active_section(point, instance)
+    let target = if section and point == CHAT_PANEL { panel_target(m.value) } else { PanelTarget {} }
+    if section and point == CHAT_PANEL and nodes == none {
+        if let flyout = m.value.flyout.copy() {
+            if flyout.plugin == c.plugin {
+                m.value.flyout = none
+                m.value.ui.hover = PanelHover {}
+            }
+        }
+    }
     let poster = m.value.poster.copy()
     put_back(m)
-    if let p = poster {
+    if section {
+        target.refresh()
+    } else if let p = poster {
         var pp = p
         for e in redraw {
             _ = pp.refresh(e)
@@ -687,6 +846,74 @@ fn ui_toast(c: bus.Call) -> bus.Reply {
         }
     }
     return bus.Reply.Done("\{\}")
+}
+
+/// `messages.show`: a message shows other text on this client only,
+/// through Phoenix's client on the main thread (native/message_show.calx).
+fn messages_show(c: bus.Call) -> bus.Reply {
+    let s = match read_show(c.json.copy()) {
+        ok(v) => v,
+        err(e) => return bus.Reply.Failed(e),
+    }
+    let b = hold(true) else return bus.Reply.Failed("Cinder's UI isn't running")
+    var m = b
+    if m.value.shower == none {
+        put_back(m)
+        return bus.Reply.Failed("Cinder can't change how messages show on this Discord build")
+    }
+    let poster = m.value.poster.copy() else {
+        put_back(m)
+        return bus.Reply.Failed("Discord hasn't finished starting")
+    }
+    var r: Receiver<String> = Receiver()
+    m.value.shows.push(Ask { show: s, reply: r.sender() })
+    put_back(m)
+    var p = poster
+    let f: extern "C" fn(u64) -> u64 = run_shows
+    if not p.post(MainJob { kind: CALL, entity: unsafe { u64(f.addr()) }, tries: 0 }) {
+        return bus.Reply.Failed("can't reach Discord's main thread")
+    }
+    let said = unsafe { r.wait_for(SHOW_WAIT_NS) } else return bus.Reply.Failed("Discord's main thread didn't answer")
+    if not said.is_empty() {
+        return bus.Reply.Failed(said)
+    }
+    return bus.Reply.Done("\{\}")
+}
+
+/// The main thread's job (native/dispatch.calx's `CALL`): shows what
+/// plugins asked, with no Cinder state held while Phoenix runs.
+@export_c("cinder_ui_show", on_panic: 0)
+fn run_shows(app: u64) -> u64 {
+    _ = app
+    let b = hold_soon() else return 0
+    var m = b
+    let asks = m.value.shows.copy()
+    m.value.shows = []
+    let shower = m.value.shower
+    let get = m.value.client
+    var say = m.value.ui.first_time("messages.show")
+    let log = m.value.log.copy()
+    put_back(m)
+    let client = get()
+    for a in asks {
+        var reply = a.reply.copy()
+        let result = if let sh = shower {
+            match show_now(sh, client, a.show.copy()) {
+                ok => String(),
+                err(e) => e,
+            }
+        } else {
+            String("Cinder can't change how messages show on this Discord build")
+        }
+        if not result.is_empty() {
+            log_line(log.copy(), "ui: messages.show: {result}")
+        } else if say {
+            log_line(log.copy(), "ui: messages.show: shown through Discord's client")
+            say = false
+        }
+        reply.send(result)
+    }
+    return 0
 }
 
 /// `composer.open_menu` and `composer.insert`: kept with the click the
@@ -769,8 +996,8 @@ fn compose_after(p: Pane, window: u64, app: u64) {
 
 /// Fires the handler in `slot` with Discord's `checked` (switches), on the
 /// main thread, and waits a moment for the answer.
-fn fire(slot: usize, checked: u8?, window: u64, app: u64, pane: Pane?) {
-    let b = hold(false) else return
+fn fire(slot: usize, checked: u8?, window: u64, app: u64, pane: Pane?, event: u64 = 0) {
+    let b = hold_soon() else return
     var m = b
     if m.value.poster == none {
         m.value.poster = main_poster(m.value.dispatch, app, m.value.notify)
@@ -780,6 +1007,32 @@ fn fire(slot: usize, checked: u8?, window: u64, app: u64, pane: Pane?) {
         return
     }
     let h = m.value.ui.handlers[slot].copy()
+    if h.event == PICKER {
+        if let sheet = m.value.flyout.copy() {
+            if sheet.plugin == h.plugin and sheet.mount == h.mount and m.value.ui.picker.owner == "{h.mount}\n{h.plugin}\n{h.path}" {
+                m.value.ui.picker.focus()
+                if m.value.ui.picker.focused() {
+                    show_caret(mut m.value)
+                }
+            }
+        }
+        let target = panel_target(m.value)
+        put_back(m)
+        target.refresh()
+        return
+    }
+    if h.event == EV_CHANGE and m.value.dragged == some(slot) {
+        // MouseUp already delivered the final position, even outside the track.
+        m.value.dragged = none
+        put_back(m)
+        return
+    }
+    // An outside press on the opener is a toggle, not a close then reopen.
+    if pane != none and h.plugin == m.value.dismissed and h.mount.starts_with("ui.composer_button\n") {
+        m.value.dismissed = String()
+        put_back(m)
+        return
+    }
     var point = String()
     var instance = String()
     var context = Json.Null
@@ -791,7 +1044,15 @@ fn fire(slot: usize, checked: u8?, window: u64, app: u64, pane: Pane?) {
             err(_) => Json.Null,
         }
     }
-    let json = event_json(point.copy(), instance.copy(), context, h.path.copy(), h.event, event_value(h, checked))
+    var value = event_value(h, checked)
+    if point == CHAT_PANEL and event != 0 and h.event == EV_CHANGE and h.value.is_empty() {
+        value = panel_gesture(m.value, slot, h, event)
+        if value.is_null() {
+            put_back(m)
+            return
+        }
+    }
+    let json = event_json(point.copy(), instance.copy(), context, h.path.copy(), h.event, value)
     // A click in a composer: what the plugin asks of it while it answers
     // is kept for after (`composer_call`). An answer that comes later
     // can't ask any more.
@@ -806,7 +1067,14 @@ fn fire(slot: usize, checked: u8?, window: u64, app: u64, pane: Pane?) {
     let log = m.value.log.copy()
     put_back(m)
     var done = Receiver<u8>()
+    // messages.show itself needs the main thread to service its request.
+    let asynchronous = point == CHAT_PANEL or point == "ui.message_accessory" or point == "ui.message_toolbar" or point == "menu.message"
     events.send(Event { plugin: h.plugin.copy(), handler: h.handler.copy(), json: json, point: point, instance: instance, done: done.sender() })
+    // Panel updates already schedule their own repaint. No composer action
+    // needs the result of a panel click on this input stack.
+    if asynchronous {
+        return
+    }
     if unsafe { done.wait_for(CLICK_WAIT_NS) } == none {
         log_line(log, "ui: {h.plugin} is still answering {h.handler}")
     }
@@ -827,10 +1095,456 @@ fn slot_of(data: u64) -> usize? {
 /// A plugin button was clicked (a Mana button or a composer button).
 @export_c("cinder_ui_click", on_panic: 0)
 fn ui_click(data: u64, event: u64, window: u64, app: u64) -> i32 {
-    _ = event
     let slot = slot_of(data) else return 0
-    fire(slot, none, window, app, none)
+    fire(slot, none, window, app, none, event)
     return 0
+}
+
+/// A panel is laid out inside the composer. Notify that view only when
+/// it still belongs to the active channel. Backgrounds have no such owner.
+struct PanelTarget {
+    poster: MainPoster? = none
+    entity: u64 = 0
+}
+
+fn panel_target(m: Mounts) -> PanelTarget {
+    if m.chat != 0 and m.chat_channel != 0 and m.ui.active_section(CHAT_PANEL, "{m.chat_channel}") {
+        return PanelTarget { poster: m.poster.copy(), entity: m.chat }
+    }
+    return PanelTarget {}
+}
+
+impl PanelTarget {
+    fn refresh(self, final_frame: bool = true) {
+        if let p = self.poster {
+            var poster = p.copy()
+            if poster.refresh(self.entity) {
+                return
+            }
+        }
+        // Without an owner, paint the final state once, never a full
+        // window redraw for every intermediate animation step.
+        if final_frame {
+            redraw_windows()
+        }
+    }
+}
+
+const CARET_NS: u64 = 530000000
+
+fn show_caret(m: mut Mounts) {
+    m.ui.picker.caret = true
+    if m.caret_due == 0 {
+        m.hover_frames.send(1)
+    }
+    m.caret_due = unsafe { Instant.now() }.nanos_since(m.started) + CARET_NS
+}
+
+/// Share the hover worker with the caret. An idle focused field wakes
+/// only for a blink or new hover, and a blurred field has no timer.
+struct HoverFrames {
+    jobs: Receiver<u8>
+}
+
+impl Task for HoverFrames {
+    fn run(own self) {
+        var jobs = self.jobs
+        var wait_ns: u64 = 0
+        loop {
+            if wait_ns == 0 {
+                if jobs.wait() == none {
+                    return
+                }
+            } else {
+                _ = unsafe { jobs.wait_for(wait_ns) }
+            }
+            var last = unsafe { Instant.now() }
+            loop {
+                unsafe { sleep(15000000) }
+                // Skip a busy tick rather than spinning against the renderer.
+                // Elapsed time includes skipped ticks, so fades stay on time.
+                var m = hold(false) else continue
+                let now = unsafe { Instant.now() }
+                let elapsed = now.nanos_since(m.value.started)
+                wait_ns = 0
+                var blink = false
+                if m.value.ui.picker.focused() and m.value.flyout != none {
+                    if elapsed >= m.value.caret_due {
+                        m.value.ui.picker.caret = not m.value.ui.picker.caret
+                        m.value.caret_due = elapsed + CARET_NS
+                        blink = true
+                    }
+                    wait_ns = m.value.caret_due - elapsed
+                } else {
+                    m.value.caret_due = 0
+                }
+                let ms = f32.nearest(now.nanos_since(last)) / 1000000.0
+                let target = panel_target(m.value)
+                let request = m.value.ui.hover.running and m.value.ui.hover.tick(ms, target.poster != none)
+                last = now
+                let more = m.value.ui.hover.running
+                put_back(m)
+                if request or blink {
+                    target.refresh(request and not more)
+                }
+                if not more {
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn animate(m: mut Mounts) {
+    if not m.ui.hover.running {
+        m.ui.hover.running = true
+        m.hover_frames.send(1)
+    }
+}
+
+pub fn panel_motion(input: u64, leave: bool) {
+    var m = hold(false) else return
+    let area = if let sheet = m.value.flyout { some(sheet.bounds) } else { none }
+    if let rect = area {
+        let p = if leave { (-1.0f32, -1.0f32) } else { position(input + 4) }
+        if m.value.ui.hover.moved(if not leave and rect.contains(p) { some(p) } else { none }) {
+            animate(mut m.value)
+        }
+    }
+    put_back(m)
+}
+
+struct Flyout {
+    plugin: String
+    mount: String
+    bounds: Rect
+}
+
+/// Remove the visible tree before Discord handles the same press. The
+/// plugin receives only a close event and can keep an unfinished draft.
+fn close_event(ui: Ui, flyout: Flyout, press: (f32, f32)?) -> Event? {
+    if let p = press {
+        if flyout.bounds.contains(p) {
+            return none
+        }
+    }
+    let mount = ui.mounts.find(flyout.mount) else return none
+    let instance = mount.instance.copy()
+    if not ui.active_section(CHAT_PANEL, instance) {
+        return none
+    }
+    for item in mount.items {
+        if item.plugin != flyout.plugin or item.nodes.len() != 1 or item.nodes[0].role != "flyout" {
+            continue
+        }
+        let handler = item.nodes[0].on_close.copy()
+        if handler.is_empty() {
+            return none
+        }
+        let context = match parse(mount.context.copy()) {
+            ok(j) => j,
+            err(_) => return none,
+        }
+        let json = event_json(CHAT_PANEL, instance, context, item.nodes[0].path, EV_CLOSE, Json.Null)
+        let done = Receiver<u8>()
+        return some(Event { plugin: flyout.plugin.copy(), handler: handler, json: json, point: CHAT_PANEL, instance: instance, done: done.sender() })
+    }
+    return none
+}
+
+fn close_flyout(m: mut Mounts, press: (f32, f32)?) -> bool {
+    let flyout = m.flyout.copy() else return false
+    let event = close_event(m.ui, flyout, press) else return false
+    m.flyout = none
+    m.ui.hover = PanelHover {}
+    m.ui.picker = Picker {}
+    if press != none {
+        m.dismissed = flyout.plugin.copy()
+    }
+    _ = m.ui.update(flyout.plugin, CHAT_PANEL, event.instance, none)
+    var events = m.events.copy()
+    events.send(event)
+    return true
+}
+
+/// Keep the original crop and bounds for the whole gesture. Each frame
+/// is relative to the press, not to the last frame's updated focus.
+pub struct PanelDrag {
+    window: u64
+    slot: usize
+    handler: Handler
+    node: Node
+    rect: Rect
+    down: (f32, f32)
+    last: Instant?
+    value: Json
+}
+
+fn start_drag(m: Mounts, window: u64, down: (f32, f32)) -> PanelDrag? {
+    let sheet = m.flyout else return none
+    if not sheet.bounds.contains(down) {
+        return none
+    }
+    let mount = m.ui.mounts.find(sheet.mount) else return none
+    for (slot, r) in m.controls {
+        if not r.contains(down) or slot >= m.ui.handlers.len() {
+            continue
+        }
+        let h = m.ui.handlers[slot].copy()
+        if h.mount != sheet.mount or h.plugin != sheet.plugin or h.event != EV_CHANGE or not h.value.is_empty() {
+            continue
+        }
+        for it in mount.items {
+            if it.plugin == h.plugin {
+                let n = find(it.nodes, h.path) else return none
+                if n.disabled or n.on_change != h.handler {
+                    return none
+                }
+                if n.kind != Kind.Slider and not n.is_crop() {
+                    continue
+                }
+                return some(PanelDrag { window: window, slot: slot, handler: h, node: n, rect: r, down: down, last: none, value: Json.Null })
+            }
+        }
+    }
+    return none
+}
+
+fn picker_key(picker: mut Picker, input: u64, source: u64) -> bool {
+    if not picker.accepts(source) {
+        return false
+    }
+    let value = search_input(input, picker.query) else return false
+    if value != picker.query {
+        picker.query = value
+        // A fresh GPUI scroll identity starts filtered results at the top.
+        picker.alternate = not picker.alternate
+    }
+    return true
+}
+
+pub fn panel_search(input: u64, source: u64) -> bool {
+    var m = hold_soon() else return false
+    let handled = m.value.flyout != none and picker_key(mut m.value.ui.picker, input, source)
+    if handled {
+        show_caret(mut m.value)
+    }
+    let target = if handled { panel_target(m.value) } else { PanelTarget {} }
+    put_back(m)
+    if handled {
+        target.refresh()
+    }
+    return handled
+}
+
+pub fn panel_press(input: u64, source: u64) -> PanelDrag? {
+    var m = hold_soon() else return none
+    let blurred = m.value.ui.picker.focused()
+    m.value.ui.picker.press(source)
+    m.value.dismissed = String()
+    m.value.dragged = none
+    let down = position(input + 8)
+    let closed = close_flyout(mut m.value, some(down))
+    // GPUI's MouseButton::Left in the MouseDown payload.
+    let drag = if not closed and m.value.flyout != none and (peek(input + 24) & 0xff) == 2 { start_drag(m.value, source, down) } else { none }
+    let target = if closed or blurred { panel_target(m.value) } else { PanelTarget {} }
+    put_back(m)
+    if closed or blurred {
+        target.refresh()
+    }
+    return drag
+}
+
+impl PanelDrag {
+    pub fn motion(mut self, input: u64, window: u64, release: bool) -> bool {
+        if window != self.window {
+            return false
+        }
+        let p = position(input + (if release { 8u64 } else { 4u64 }))
+        let now = unsafe { Instant.now() }
+        if let last = self.last {
+            if not release and now.nanos_since(last) < 16000000 {
+                return true
+            }
+        } else if p == self.down and not release {
+            return true
+        } else if release and self.rect.contains(p) {
+            // A plain click is handled by GPUI, including keyboard activation.
+            return false
+        }
+        let value = gesture(self.node, self.rect, self.down, p)
+        if value.is_null() or (not release and value == self.value) {
+            return not release
+        }
+        var m = hold_soon() else return not release
+        let h = self.handler.copy()
+        let (instance, context) = drag_context(m.value, h, not release) else {
+            put_back(m)
+            return false
+        }
+        if release {
+            m.value.dragged = some(self.slot)
+        }
+        var events = m.value.events.copy()
+        put_back(m)
+        let json = event_json(CHAT_PANEL, instance, context, h.path, EV_CHANGE, value)
+        let done = Receiver<u8>()
+        events.send(Event { plugin: h.plugin.copy(), handler: h.handler.copy(), json: json, point: CHAT_PANEL, instance: instance, done: done.sender() })
+        self.value = value
+        self.last = some(now)
+        return not release
+    }
+}
+
+fn drag_context(m: Mounts, h: Handler, preview: bool) -> (String, Json)? {
+    let sheet = m.flyout else return none
+    if sheet.mount != h.mount or sheet.plugin != h.plugin {
+        return none
+    }
+    let mount = m.ui.mounts.find(h.mount) else return none
+    if not m.ui.active_section(CHAT_PANEL, mount.instance) {
+        return none
+    }
+    for item in mount.items {
+        if item.plugin == h.plugin {
+            let node = find(item.nodes, h.path) else return none
+            if node.disabled or node.on_change != h.handler {
+                return none
+            }
+            let ok(Json.Object(original)) = parse(mount.context.copy()) else return none
+            var fields = original
+            fields.insert("dragging", Json.Bool(preview))
+            return some((mount.instance.copy(), Json.Object(fields)))
+        }
+    }
+    return none
+}
+
+pub fn dismiss_panel() -> bool {
+    var m = hold_soon() else return false
+    let closed = close_flyout(mut m.value, none)
+    let target = if closed { panel_target(m.value) } else { PanelTarget {} }
+    put_back(m)
+    if closed {
+        target.refresh()
+    }
+    return closed
+}
+
+pub fn panel_bounds(id: String, x: f32, y: f32, w: f32, h: f32) {
+    if id == "chat-pane" and w > 0.0 and h > 0.0 {
+        var m = hold(false) else return
+        m.value.ui.chat_aspect = w / h
+        put_back(m)
+    } else if id.starts_with("cinder-ui-") {
+        let slot = usize.parse(id[10..].copy()) else return
+        var m = hold_soon() else return
+        if slot < m.value.ui.handlers.len() and m.value.ui.handlers[slot].mount.starts_with("ui.chat_panel\n") {
+            let event = m.value.ui.handlers[slot].event
+            let rect = Rect { x: x, y: y, w: w, h: h }
+            if event == EV_CLOSE and w > 0.0 and h > 0.0 {
+                m.value.flyout = some(Flyout { plugin: m.value.ui.handlers[slot].plugin.copy(), mount: m.value.ui.handlers[slot].mount.copy(), bounds: rect })
+            } else if event == EV_CHANGE and m.value.ui.handlers[slot].value.is_empty() {
+                m.value.controls.insert(slot, rect)
+            }
+            if event == PICKER and m.value.ui.picker.viewport == some(slot) {
+                m.value.ui.hover.clip = some(rect)
+            } else if m.value.ui.hover.bounds(slot, rect) {
+                animate(mut m.value)
+            }
+            if not m.value.ui.fixture.is_null() and m.value.ui.first_time("panel control {slot}") {
+                log_line(m.value.log.copy(), "ui: fixture control {slot} at {x} {y} {w} {h}")
+            }
+        }
+        put_back(m)
+    }
+}
+
+fn pan(focus: f32, delta: f32, excess: f32) -> i64 {
+    let pos = if excess.abs() > 0.5 { focus - delta / excess } else { focus }
+    return i64.saturate(100.0 * pos.max(0.0).min(1.0) + 0.5)
+}
+
+fn gesture(n: Node, r: Rect, down: (f32, f32), up: (f32, f32)) -> Json {
+    if not r.contains(down) or not (up.0.is_finite() and up.1.is_finite()) {
+        return Json.Null
+    }
+    if n.kind == Kind.Slider {
+        let fraction = track_fraction(n, up.0 - r.x)
+        let steps = (fraction * (n.max - n.min) / n.step + 0.5).floor()
+        return Json.Float((n.min + steps * n.step).min(n.max))
+    }
+    if n.children.len() != 1 or not n.is_crop() {
+        return Json.Null
+    }
+    let pic = n.children[0].copy()
+    if pic.aspect <= 0.0 {
+        return Json.Null
+    }
+    let w = r.w.max(r.h * pic.aspect) * pic.zoom
+    var pos = LinkedMap<String, Json>()
+    pos.insert("x", Json.Int(pan(pic.focus_x, up.0 - down.0, w - r.w)))
+    pos.insert("y", Json.Int(pan(pic.focus_y, up.1 - down.1, w / pic.aspect - r.h)))
+    return Json.Object(pos)
+}
+
+fn position(at: u64) -> (f32, f32) {
+    let xy = peek(at)
+    return (f32.from_bits(u32.wrap(xy)), f32.from_bits(u32.wrap(xy >> 32)))
+}
+
+/// Read only the press and release of a click on this control, not global input.
+fn panel_gesture(m: Mounts, slot: usize, h: Handler, event: u64) -> Json {
+    let rect = m.controls.get(slot) else return Json.Null
+    let mount = m.ui.mounts.find(h.mount) else return Json.Null
+    for it in mount.items {
+        if it.plugin == h.plugin {
+            let node = find(it.nodes, h.path) else return Json.Null
+            if node.disabled or node.on_change != h.handler {
+                return Json.Null
+            }
+            let result = gesture(node, rect, position(event + 8), position(event + 32))
+            if not result.is_null() {
+                return result
+            }
+            // Some GPUI builds put position before click_count.
+            return gesture(node, rect, position(event), position(event + 24))
+        }
+    }
+    return Json.Null
+}
+
+/// Message Logger emits an empty body column only for a forgotten
+/// deletion. A null body, in contrast, leaves the original message alone.
+fn forgotten(ui: Ui, id: String) -> bool {
+    let mount = ui.mounts.find(mount_key("ui.message_body", id)) else return false
+    for item in mount.items {
+        if item.plugin == "message_logger" and item.nodes.len() == 1 {
+            return item.nodes[0].kind == Kind.Column and item.nodes[0].children.is_empty()
+        }
+    }
+    return false
+}
+
+pub fn forgotten_row(id: String) -> bool {
+    let m = hold_soon() else return false
+    let gone = forgotten(m.value.ui, id)
+    put_back(m)
+    return gone
+}
+
+pub fn body_role(id: String, role: str) -> bool {
+    return single_role("ui.message_body", id, role)
+}
+
+pub fn single_role(point: String, id: String, role: str) -> bool {
+    let m = hold_soon() else return false
+    var status = false
+    if let mount = m.value.ui.mounts.find(mount_key(point, id)) {
+        status = mount.items.len() == 1 and mount.items[0].nodes.len() == 1 and mount.items[0].nodes[0].role == role
+    }
+    put_back(m)
+    return status
 }
 
 /// A plugin's composer button was clicked. `data` holds its slot, the
@@ -951,10 +1665,134 @@ pub fn draw_mount_column(point: String, instance: String, context: String, entit
     return draw(point, instance, context, entity, window, if cx == 0 { 0 } else { peek(cx) }, out, COLUMN)
 }
 
+/// Main-thread copy of the last passive background. Keep the source nodes,
+/// never GPUI elements, which only live for the frame they were made in.
+pub struct Background {
+    key: String = String()
+    pub kit: Kit? = none
+    pub surface: ChatSurface? = none
+    surface_window: u64 = 0
+    palette_index: u64? = none
+    treatment: MessageStyle? = none
+    items: List<Item> = []
+    window: u64 = 0
+}
+
+impl Background {
+    fn previewing(self, ui: Ui) -> bool {
+        let channel = self.key.trim_prefix("ui.chat_background\n")
+        let panel = ui.mounts.find(mount_key(CHAT_PANEL, channel.copy())) else return false
+        return panel.items.any(|item| item.nodes.any(|node| node.role == "flyout"))
+    }
+
+    /// The pane lays out before the composer. Check the queued flyout tree,
+    /// not the previous frame's hitbox, including on the first open frame.
+    pub fn keep_surface(self, window: u64) -> bool {
+        if self.surface_window != window or self.surface == none or self.key.is_empty() {
+            return false
+        }
+        let m = hold(false) else return true
+        let keep = self.previewing(m.value.ui)
+        put_back(m)
+        return keep
+    }
+
+    /// Cached layouts may omit the parent. Re-read the window's matched
+    /// tokens even then so edits to the active theme take effect.
+    pub fn set_surface(mut self, window: u64, fills: List<u32>, ink: u32?) {
+        if window != self.surface_window {
+            self.surface_window = window
+            self.palette_index = none
+            self.surface = none
+        }
+        if let p = chat_palette(fills, ink, self.palette_index) {
+            self.palette_index = some(p.index)
+            if let b = hold(false) {
+                var m = b
+                m.value.ui.dark = surface_hsl(p.chat).2 < 0.5
+                put_back(m)
+            }
+            let raised = if let c = p.raised { some(surface_hsl(c)) } else { none }
+            self.surface = some(ChatSurface { base: surface_hsl(p.chat), raised: raised, border: p.border })
+            return
+        }
+        for c in fills {
+            if not plain_backing(c) {
+                self.palette_index = none
+                self.surface = some(ChatSurface { base: surface_hsl(c) })
+                return
+            }
+        }
+        // Without theme data, use a bare backing only for the first paint.
+        if self.surface == none and not fills.is_empty() {
+            self.surface = some(ChatSurface { base: surface_hsl(fills[0]) })
+        }
+    }
+
+    fn remember(mut self, key: String, items: own List<Item>) {
+        self.key = key.copy()
+        self.items.clear()
+        self.treatment = none
+        for it in items {
+            for n in it.nodes {
+                if n.kind != Kind.Image {
+                    self.treatment = none
+                    return
+                }
+                if let style = n.message_style {
+                    self.treatment = some(style.copy())
+                }
+            }
+        }
+        self.items = items
+    }
+
+    fn available(self, key: String) -> bool {
+        return key == self.key and not self.items.is_empty()
+    }
+
+    fn covers(self, window: u64, channel: String) -> bool {
+        return window != 0 and window == self.window and self.available(mount_key(CHAT_BACKGROUND, channel))
+    }
+
+    pub fn styled(self) -> bool {
+        return self.window != 0 and self.treatment != none
+    }
+
+    pub fn style_for(self, window: u64, channel: u64) -> MessageStyle? {
+        if channel != 0 and self.styled() and self.covers(window, "{channel}") {
+            return self.treatment.copy()
+        }
+        return none
+    }
+
+    /// The composer can lay out again while the pane is cached.
+    pub fn behind_composer(self, window: u64) -> bool {
+        if window == 0 or self.window != window or self.items.is_empty() {
+            return false
+        }
+        let spot = mount_spot(CHAT_BACKGROUND, "", "") else return false
+        return self.covers(window, spot.0)
+    }
+
+    fn repaint(self, key: String, out: u64) -> bool {
+        if not self.available(key) or out == 0 {
+            return false
+        }
+        let k = self.kit else return false
+        var scratch = new_ui("", Json.Null)
+        return paint_layers(k, mut scratch, key, self.items, out, self.surface).0
+    }
+}
+
 /// As `draw_mount`, with each node covering the whole Div, later ones over
 /// earlier ones, and nothing drawn outside it: for behind a view's content.
-pub fn draw_mount_layers(point: String, instance: String, context: String, entity: u64, window: u64, cx: u64, out: u64) -> bool {
-    return draw(point, instance, context, entity, window, if cx == 0 { 0 } else { peek(cx) }, out, LAYERS)
+pub fn draw_mount_layers(point: String, instance: String, context: String, entity: u64, window: u64, cx: u64, out: u64, background: mut Background) -> bool {
+    let drawn = draw_at(point, instance, context, entity, window, if cx == 0 { 0 } else { peek(cx) }, out, LAYERS, mut background)
+    if point == CHAT_BACKGROUND {
+        background.window = if drawn { window } else { 0 }
+    }
+    return drawn
 }
 
 /// Draws what `plugin` adds to its settings at `ui.settings` into `out`,
@@ -985,32 +1823,73 @@ pub fn draw_settings_page(plugin: String, entity: u64, app: u64, out: u64) -> bo
 }
 
 /// The instance and context a mount is drawn and asked for with: those of
-/// the place it's drawn at, except `ui.chat_background`, which is for the
-/// channel Discord shows. None when there's no channel yet.
+/// the place it's drawn at, except `ui.chat_background` and
+/// `ui.chat_panel`, which are for the channel Discord shows (the app
+/// area's `nav.location`). None when there's no channel yet.
 fn mount_spot(point: String, instance: String, context: String) -> (String, String)? {
-    if point != CHAT_BACKGROUND {
+    if point != CHAT_BACKGROUND and point != CHAT_PANEL {
         return some((instance.copy(), context.copy()))
     }
-    let channel = current_channel()
-    if channel == 0 {
+    let text = match bus.call("nav.location", String("\{\}")) {
+        ok(t) => t,
+        err(_) => return none,
+    }
+    let channel = chat_channel(text) else return none
+    return some((channel.copy(), #"{"instance": #{Json.Str(channel.copy())}, "channel_id": #{Json.Str(channel)}}"#))
+}
+
+/// The channel in a `nav.location` answer, when it's an id.
+fn chat_channel(location: String) -> String? {
+    let v = match parse(location) {
+        ok(j) => j,
+        err(_) => return none,
+    }
+    let c = (v.get("channel") ?? Json.Null).as_str() ?? String()
+    if c.is_empty() or c.len() > 20 {
         return none
     }
-    return some(("{channel}", #"{"instance": "#{channel}", "channel_id": "#{channel}"}"#))
+    for b in c.to_bytes() {
+        if b < 0x30 or b > 0x39 {
+            return none
+        }
+    }
+    return some(c)
 }
 
 fn draw(point: String, place_instance: String, place_context: String, entity: u64, window: u64, app: u64, out: u64, layout: u8) -> bool {
-    // Before the lock: the channel comes from the app area's own lock.
+    var unused = Background {}
+    return draw_at(point, place_instance, place_context, entity, window, app, out, layout, mut unused)
+}
+
+fn draw_at(point: String, place_instance: String, place_context: String, entity: u64, window: u64, app: u64, out: u64, layout: u8, background: mut Background) -> bool {
+    // Before the lock: the channel comes from the app area.
     let (instance, context) = mount_spot(point, place_instance, place_context) else return false
-    let b = hold(false) else return false
+    let key = mount_key(point, instance)
+    let b = hold_soon() else {
+        if point == CHAT_BACKGROUND and background.repaint(key, out) {
+            return true
+        }
+        // A missed frame can be cached indefinitely when the pointer leaves.
+        // Rebuild on the main thread without waiting for another scroll.
+        if point == CHAT_BACKGROUND or point == CHAT_PANEL or (entity != 0 and (point == "ui.message_body" or point == "ui.message_accessory" or point == "ui.message_toolbar")) {
+            redraw_windows()
+        }
+        return false
+    }
     var m = b
     if m.value.poster == none and app != 0 {
         m.value.poster = main_poster(m.value.dispatch, app, m.value.notify)
     }
     m.value.ui.frame += 1
-    let key = mount_key(point, instance)
     if m.value.ui.touch(point, instance, context, entity) {
         var f = m.value.fetch.copy()
-        f.send(Fetch { key: key.copy(), point: point.copy(), instance: instance.copy(), context: context.copy() })
+        f.send(Fetch { key: key.copy(), asked: m.value.ui.frame, point: point.copy(), instance: instance.copy(), context: context.copy() })
+    }
+    if out == 0 {
+        // A deferred row only needs a presence check before layout.
+        let needed = if let mount = m.value.ui.mounts.find(key) { not mount.items.is_empty() } else { false }
+        put_back(m)
+        return needed
     }
     var drawn = false
     var stand_ins: List<String> = []
@@ -1019,9 +1898,22 @@ fn draw(point: String, place_instance: String, place_context: String, entity: u6
     if let mount = m.value.ui.mounts.find(key.copy()) {
         items = mount.items.copy()
     }
+    if point == CHAT_PANEL {
+        m.value.controls.clear()
+        m.value.ui.hover.layout()
+        if not items.any(|it| it.nodes.any(|root| root.role == "flyout" and root.children.any(|c| c.role == "search_picker"))) {
+            m.value.ui.picker = Picker {}
+        }
+        if let flyout = m.value.flyout.copy() {
+            if flyout.mount != key or items.is_empty() {
+                m.value.flyout = none
+                m.value.ui.hover = PanelHover {}
+            }
+        }
+    }
     if not items.is_empty() {
         let kit = m.value.kit
-        let r = if layout == LAYERS { paint_layers(kit, mut m.value.ui, key.copy(), items, out) } else { paint_items(kit, mut m.value.ui, key.copy(), items, layout == COLUMN, 8.0, out) }
+        let r = if layout == LAYERS { paint_layers(kit, mut m.value.ui, key.copy(), items, out, background.surface) } else { paint_items(kit, mut m.value.ui, key.copy(), items, layout == COLUMN or point == CHAT_PANEL, 8.0, out) }
         drawn = r.0
         stand_ins = r.1
     }
@@ -1031,6 +1923,10 @@ fn draw(point: String, place_instance: String, place_context: String, entity: u6
         }
     }
     let has_toasts = not m.value.ui.toasts.is_empty()
+    if point == CHAT_BACKGROUND {
+        background.kit = some(m.value.kit)
+        background.remember(key, items)
+    }
     put_back(m)
     if has_toasts {
         show_toasts(window, app)
@@ -1105,7 +2001,16 @@ pub fn menu_built(role: String, vec: u64, id: u64, extra: u64) {
                 err(e) => notes.push("ui: {c.plugin} at {ask.0}: {e}"),
             }
         }
-        let b = hold(false) else return
+        var owner = String()
+        if ask.0 == "menu.message" {
+            for it in items {
+                if it.nodes.any(|n| n.deleted_message and not n.hidden) and bus.holds(it.plugin.copy(), "gateway.intercept") {
+                    owner = it.plugin.copy()
+                    break
+                }
+            }
+        }
+        let b = hold_soon() else return
         var m = b
         for it in fixture_items(m.value.ui, ask.0.copy(), mut notes) {
             items.push(it.copy())
@@ -1113,13 +2018,25 @@ pub fn menu_built(role: String, vec: u64, id: u64, extra: u64) {
         let key = mount_key(ask.0.copy(), ask.1.copy())
         _ = m.value.ui.touch(ask.0.copy(), ask.1.copy(), ask.2.copy(), 0)
         _ = m.value.ui.answered(key.copy(), items.copy())
+        let deleted = not owner.is_empty() and m.value.menu_drop != 0
+        var filtered = false
         for it in items {
+            let compact = it.plugin == owner and deleted
+            if deleted and not compact {
+                continue
+            }
+            var start = peek(vec + 16)
+            var danger = u64.MAX
+            var complete = true
             for n in it.nodes {
                 if n.hidden {
                     continue
                 }
-                if first {
+                // An item placed before one of Discord's needs no separator.
+                let placed = not compact and n.kind == Kind.MenuItem and not n.before.is_empty()
+                if first and not placed {
                     mm.push_separator(vec)
+                    start = peek(vec + 16)
                     first = false
                 }
                 if n.kind == Kind.MenuSeparator {
@@ -1139,11 +2056,33 @@ pub fn menu_built(role: String, vec: u64, id: u64, extra: u64) {
                 } else if not n.icon.is_empty() {
                     icon = m.value.icons.get(n.icon.copy())
                 }
+                if compact and n.danger {
+                    danger = peek(vec + 16)
+                }
                 let pushed = unsafe { mm.push_action(vec, Text { ptr: u64(label.as_ptr().addr()), len: u64(label.len()) }, id_text, icon, [MAGIC, u64(slot), 0, 0]) }
                 if not pushed {
+                    complete = false
                     notes.push("ui: Discord's allocator failed")
                     break
                 }
+                if compact and m.value.menu_id_at == 0 {
+                    let last = peek(vec + 16) - 1
+                    m.value.menu_id_at = mm.id_offset(peek(vec + 8) + last * mm.item_size, id_text) ?? 0
+                }
+                if placed and not place_item(mm, vec, n.before.copy(), id_text, mut m.value, mut notes) and first {
+                    // Not in this menu: at the end after a separator, as
+                    // the other items go.
+                    mm.push_separator(vec)
+                    mm.move_last(vec, peek(vec + 16) - 2)
+                    first = false
+                }
+            }
+            if compact and complete {
+                filtered = mm.deleted_actions(vec, m.value.menu_id_at, m.value.menu_drop, start, danger)
+                if m.value.ui.first_time("deleted menu {filtered}") {
+                    notes.push(if filtered { "ui: deleted message menu filtered" } else { "ui: unknown menu layout, kept original actions" })
+                }
+                break
             }
         }
         let log = m.value.log.copy()
@@ -1155,7 +2094,32 @@ pub fn menu_built(role: String, vec: u64, id: u64, extra: u64) {
         if said {
             log_line(log.copy(), "ui: {ask.0} items added")
         }
+        if filtered {
+            return
+        }
     }
+}
+
+/// Moves the item just pushed at the end of the menu at `vec`, made with
+/// id `id`, before Discord's item `before`. False when the menu has no
+/// such item, or this build's items keep their id where Cinder can't see.
+fn place_item(mm: Menu, vec: u64, before: String, id: Text, m: mut Mounts, notes: mut List<String>) -> bool {
+    let len = peek(vec + 16)
+    if len < 2 {
+        return false
+    }
+    if m.menu_id_at == 0 {
+        let at = mm.id_offset(peek(vec + 8) + (len - 1) * mm.item_size, id) else {
+            if m.ui.first_time("menu ids") {
+                notes.push("ui: menu items keep their id where Cinder can't find it, placed items go last")
+            }
+            return false
+        }
+        m.menu_id_at = at
+    }
+    let k = mm.find_action(vec, m.menu_id_at, before, len - 1) else return false
+    mm.move_last(vec, k)
+    return true
 }
 
 /// Whether the test fixture has trees for `point`.
@@ -1188,16 +2152,27 @@ fn static_label(m: mut Mounts, text: String) -> (u64, u64) {
     return t
 }
 
-/// After a composer slot rendered into `out`: adds every plugin's composer
-/// buttons after it, with Discord's own button component. The slot's
-/// arguments: `pane` the chat pane, `props` what the slot's button was
-/// made with, `window`, and `cx` the chat pane's `Context`. Gives how many
-/// buttons it added.
+/// After the Apps slot rendered into `out`: adds plugins' composer buttons
+/// after it, with Discord's own button component. The slot's arguments:
+/// `pane` the chat pane, `props` what the slot's button was made with,
+/// `window`, and `cx` the chat pane's `Context`. Gives how many buttons it
+/// added. Buttons with `side: "start"` go first, from the Gift slot
+/// (`composer_first_buttons`), or before Apps when that slot didn't draw.
 pub fn composer_buttons(out: u64, pane: u64, props: u64, window: u64, cx: u64) -> u64 {
+    return slot_buttons(out, pane, props, window, cx, false)
+}
+
+/// After the Gift slot, the first of the composer's buttons, rendered into
+/// `out`: adds the buttons with `side: "start"` before it.
+pub fn composer_first_buttons(out: u64, pane: u64, props: u64, window: u64, cx: u64) -> u64 {
+    return slot_buttons(out, pane, props, window, cx, true)
+}
+
+fn slot_buttons(out: u64, pane: u64, props: u64, window: u64, cx: u64, first: bool) -> u64 {
     if cx == 0 or pane == 0 {
         return 0
     }
-    let b = hold(false) else return 0
+    let b = hold_soon() else return 0
     var m = b
     if m.value.ui.first_time("composer args") {
         log_line(m.value.log.copy(), "ui: composer slot args {out:x} {pane:x} {props:x} {window:x} {cx:x}")
@@ -1213,22 +2188,44 @@ pub fn composer_buttons(out: u64, pane: u64, props: u64, window: u64, cx: u64) -
         return 0
     }
     let entity = peek(cx + 8)
-    m.value.chat = entity
-    m.value.ui.frame += 1
+    let made_with = peek(props)
     let point = String("ui.composer_button")
     let instance = "{channel}"
-    let context = #"{"instance": "#{channel}", "channel_id": "#{channel}"}"#
     let key = mount_key(point, instance)
-    if bus.wants(point.copy()) or (m.value.ui.fixture.get("contributions") ?? Json.Null).get(point.copy()) != none {
-        if m.value.ui.touch(point, instance, context, entity) {
-            var f = m.value.fetch.copy()
-            f.send(Fetch { key: key.copy(), point: point.copy(), instance: instance.copy(), context: context.copy() })
+    // Discord draws the Gift slot before the Apps slot, so the start side
+    // goes with Gift. The Apps slot draws it when Gift didn't for this pane,
+    // and keeps the frame count and the fetches.
+    if first {
+        if made_with == 0 or made_with != m.value.button_context {
+            if m.value.button_context != 0 and m.value.ui.first_time("composer gift") {
+                log_line(m.value.log.copy(), "ui: the Gift slot's props aren't the Apps slot's, start buttons go before Apps")
+            }
+            put_back(m)
+            return 0
+        }
+        m.value.first_drawn = entity
+    } else {
+        m.value.chat = entity
+        m.value.chat_channel = channel
+        m.value.button_context = made_with
+        m.value.ui.frame += 1
+        let context = #"{"instance": "#{channel}", "channel_id": "#{channel}"}"#
+        if bus.wants(point.copy()) or (m.value.ui.fixture.get("contributions") ?? Json.Null).get(point.copy()) != none {
+            if m.value.ui.touch(point.copy(), instance.copy(), context, entity) {
+                var f = m.value.fetch.copy()
+                f.send(Fetch { key: key.copy(), asked: m.value.ui.frame, point: point.copy(), instance: instance.copy(), context: context.copy() })
+            }
         }
     }
+    let leads = first or m.value.first_drawn != entity
+    if not first {
+        m.value.first_drawn = 0
+    }
+    var leading: List<Element> = []
     var buttons: List<Element> = []
     var items: List<Item> = []
     if let mount = m.value.ui.mounts.find(key.copy()) {
-        if mount.state == READY {
+        if mount.state == READY or not mount.items.is_empty() {
             items = mount.items.copy()
         }
     }
@@ -1239,6 +2236,10 @@ pub fn composer_buttons(out: u64, pane: u64, props: u64, window: u64, cx: u64) -
                 continue
             }
             count += 1
+            let start = n.side == 1
+            if (start and not leads) or (not start and first) {
+                continue
+            }
             let slot = m.value.ui.handler(Handler { mount: key.copy(), plugin: it.plugin.copy(), handler: n.on_click.copy(), path: n.path.copy(), event: EV_CLICK, value: String(), used: 0 })
             let tip = static_label(mut m.value, if n.tooltip.is_empty() { n.label.copy() } else { n.tooltip.copy() })
             var icon = m.value.cinder_icon
@@ -1264,32 +2265,196 @@ pub fn composer_buttons(out: u64, pane: u64, props: u64, window: u64, cx: u64) -
                 }
             }
             let spec = ButtonSpec { id: id, element_id: id, label: Text { ptr: tip.0, len: tip.1 }, icon: icon, rc: rc, vtable: vtable }
-            if let e = gpui.composer_button(spec, peek(props)) {
-                buttons.push(e)
+            if let e = gpui.composer_button(spec, made_with) {
+                if m.value.ui.first_time("composer button {it.plugin}") {
+                    log_line(m.value.log.copy(), "ui: composer button drawn for {it.plugin}")
+                }
+                if start {
+                    leading.push(e)
+                } else {
+                    buttons.push(e)
+                }
             } else if held != 0 {
                 composer_drop_weak(m.value.composer, held + 40)
             }
         }
     }
-    let has_toasts = not m.value.ui.toasts.is_empty()
+    let has_toasts = not first and not m.value.ui.toasts.is_empty()
     put_back(m)
     // Toasts from answers that came after their click waited show here,
     // since the worker redraws this pane for them.
     if has_toasts {
         show_toasts(window, peek(cx))
     }
-    if buttons.is_empty() {
+    if buttons.is_empty() and leading.is_empty() {
         return 0
     }
-    var all: List<Element> = []
+    let n = u64(leading.len() + buttons.len())
+    var all = leading
     if peek(out) != 0 {
         all.push(Element.read(out))
     }
-    let n = u64(buttons.len())
     all.extend(buttons)
     let row = gpui.row(all, gpui.button_gap())
     row.write(out)
     return n
+}
+
+@test
+fn forgetting_a_deletion_suppresses_its_independent_card() ! String {
+    var ui = new_ui("", Json.Null)
+    let body = String("ui.message_body")
+    let accessory = String("ui.message_accessory")
+    let card = try read_contribution(accessory, #"{"type":"text","text":"Media Codecs"}"#)
+    let empty = try read_contribution(body, #"{"type":"column","children":[]}"#)
+    for id in ["70", "71"] {
+        _ = ui.touch(body, String(id), "", 5)
+        _ = ui.update("share_card", accessory, String(id), some(card.copy()))
+        assert(not forgotten(ui, String(id)))
+    }
+    _ = ui.update("message_logger", body, "70", some(empty.copy()))
+    _ = ui.update("share_card", accessory, "70", some(card))
+    assert(forgotten(ui, "70") and not forgotten(ui, "71"))
+    _ = ui.update("message_logger", body, "70", none)
+    _ = ui.update("another_plugin", body, "70", some(empty))
+    assert(not forgotten(ui, "70"))
+}
+
+@test
+fn picker_consumes_typing_only_from_its_input_closure() {
+    var picker = Picker {}
+    picker.press(23)
+    picker.focus()
+    for key in ["f", "r", "backspace", "enter"] {
+        let bytes = key.to_bytes()
+        let ptr = unsafe { u64(bytes.as_ptr().addr()) }
+        let n = u64(bytes.len())
+        let event: List<u64> = [7, n, ptr, n, 0, 0, 0, 0]
+        let input = unsafe { u64(event.as_ptr().addr()) }
+        let old = picker.query.copy()
+        assert(not picker_key(mut picker, input, 24) and picker.query == old)
+        assert(picker_key(mut picker, input, 23))
+        assert(picker.query == if key == "r" { "fr" } else { "f" })
+        picker.press(23)
+        assert(not picker_key(mut picker, input, 23))
+        picker.focus()
+    }
+}
+
+@test
+fn flyout_dismisses_outside_only_in_its_own_channel() ! String {
+    var ui = new_ui("", Json.Null)
+    let key = mount_key(CHAT_PANEL, "50")
+    let sheet = try read_contribution(CHAT_PANEL, #"{"type":"column","key":"chat-flyout","on_close":"dismiss"}"#)
+    _ = ui.touch(CHAT_PANEL, "50", #"{"channel_id":"50"}"#, 0)
+    _ = ui.answered(key, [Item { plugin: "wall", nodes: sheet }])
+    let flyout = Flyout { plugin: "wall", mount: key, bounds: Rect { x: 60.0, y: 20.0, w: 322.0, h: 110.0 } }
+    assert(close_event(ui, flyout, some((60.0, 20.0))) == none)
+    assert(close_event(ui, flyout, some((381.0, 129.0))) == none)
+    let close = close_event(ui, flyout, some((200.0, 136.0))) else fail "GIF button left the picker open"
+    assert(close.handler == "dismiss" and close.instance == "50" and close.json.contains(#""event":"close""#))
+    assert(close_event(ui, flyout, none) != none)
+    _ = ui.touch(CHAT_PANEL, "51", #"{"channel_id":"51"}"#, 0)
+    assert(close_event(ui, flyout, none) == none)
+}
+
+@test
+fn moves_crop_and_clamps_tracks() ! String {
+    assert(pan(0.5, 25.0, -100.0) == 75 and pan(0.5, 25.0, 100.0) == 25)
+    assert(pan(0.5, 25.0, -0.1) == 50)
+    let nodes = try read_contribution(CHAT_PANEL, #"[{"type":"row","role":"crop","key":"preview","on_change":"pan","children":[{"type":"image","src":"files:lake.png","aspect":2,"zoom":2}]},{"type":"slider","min":100,"max":400,"step":5,"value":125}]"#)
+    let rect = Rect { x: 50.0, y: 35.0, w: 296.0, h: 100.0 }
+    assert("{gesture(nodes[0], rect, (125.0, 60.0), (199.0, 109.0))}" == #"{"x":25,"y":25}"#)
+    assert(gesture(nodes[1], rect, (150.0, 48.0), (210.0, 48.0)).as_f64() == some(250.0))
+    assert(gesture(nodes[1], rect, (150.0, 48.0), (345.0, 48.0)).as_f64() == some(400.0))
+    // Only the press needs to be inside. Dragging off the ends commits
+    // the nearest limit, even after the pointer leaves the row vertically.
+    assert(gesture(nodes[1], rect, (150.0, 48.0), (-8.0, 302.0)).as_f64() == some(100.0))
+    assert(gesture(nodes[1], rect, (150.0, 48.0), (550.0, 4.0)).as_f64() == some(400.0))
+    assert("{gesture(nodes[0], rect, (125.0, 60.0), (-40.0, 202.0))}" == #"{"x":100,"y":0}"#)
+    assert(gesture(nodes[1], rect, (0.0, 0.0), (210.0, 48.0)).is_null())
+    let wide = try read_contribution(CHAT_PANEL, #"{"type":"slider","width":530,"min":0,"max":100,"step":1,"value":50}"#)
+    let line = Rect { x: 10.0, w: 530.0, h: 22.0 }
+    assert(gesture(wide[0], line, (91.0, 10.0), (287.0, 10.0)).as_f64() == some(50.0))
+    assert(gesture(wide[0], line, (287.0, 10.0), (483.0, 10.0)).as_f64() == some(100.0))
+}
+
+@test
+fn editor_redraws_keep_the_original_chat_surface() ! String {
+    var ui = new_ui("", Json.Null)
+    var cache = Background {}
+    let key = mount_key(CHAT_BACKGROUND, "50")
+    let sheet = try read_contribution(CHAT_PANEL, #"{"type":"column","role":"flyout","on_close":"dismiss"}"#)
+    cache.remember(key, [])
+    cache.set_surface(3, [0x283436ff], none)
+    let original = cache.surface
+    _ = ui.update("wall", CHAT_PANEL, "50", some(sheet))
+    for paint in [0x163c64ffu32, 0x000000ff, 0x5865f2ff] {
+        if not cache.previewing(ui) {
+            cache.set_surface(3, [paint], none)
+        }
+        assert(cache.surface == original)
+    }
+    cache.remember(mount_key(CHAT_BACKGROUND, "51"), [])
+    assert(not cache.previewing(ui))
+    cache.remember(key, [])
+    _ = ui.update("wall", CHAT_PANEL, "50", none)
+    assert(not cache.previewing(ui))
+    cache.set_surface(3, [0xf8f9f7ff], none)
+    assert(cache.surface == some(ChatSurface { base: surface_hsl(0xf8f9f7ff) }))
+}
+
+@test
+fn backing_changes_are_not_theme_changes() {
+    var cache = Background {}
+    let dark = some(ChatSurface { base: surface_hsl(0x19292bff) })
+    cache.set_surface(1, [0xffffffff, 0x19292bff], none)
+    assert(cache.surface == dark)
+    for _ in 0..30 {
+        cache.set_surface(1, [0x000000ff], none)
+        assert(cache.surface == dark)
+        cache.set_surface(1, [0xffffffff], none)
+        assert(cache.surface == dark)
+    }
+    cache.set_surface(1, [0x000000ff, 0xf4f8f7ff], none)
+    assert(cache.surface == some(ChatSurface { base: surface_hsl(0xf4f8f7ff) }))
+    cache.set_surface(2, [0x000000ff], none)
+    assert(cache.surface == some(ChatSurface { base: surface_hsl(0x000000ff) }))
+    cache.set_surface(2, [0xffffffff], none)
+    assert(cache.surface == some(ChatSurface { base: surface_hsl(0x000000ff) }))
+}
+
+@test
+fn cached_background_is_scoped_and_clearable() ! String {
+    var cache = Background {}
+    let first = mount_key(CHAT_BACKGROUND, "50")
+    let next = mount_key(CHAT_BACKGROUND, "51")
+    let pic = try read_contribution(CHAT_BACKGROUND, #"{"type":"image","src":"files:a.jpg","message_style":{"mode":"rows"}}"#)
+    let wall = Item { plugin: "p", nodes: pic }
+    cache.remember(first, [wall.copy()])
+    assert(cache.available(first) and not cache.available(next))
+    assert(not cache.covers(3, "50"))
+    cache.window = 3
+    assert(cache.covers(3, "50") and not cache.covers(4, "50") and not cache.covers(3, "51"))
+    assert(cache.style_for(3, 50) != none and cache.style_for(4, 50) == none and cache.style_for(3, 51) == none)
+    assert(cache.style_for(3, 0) == none)
+    let plain = try read_contribution(CHAT_BACKGROUND, #"{"type":"image","src":"files:a.jpg"}"#)
+    cache.remember(next, [Item { plugin: "p", nodes: plain }])
+    assert(cache.style_for(3, 51) == none and cache.style_for(3, 50) == none)
+    cache.remember(first, [wall.copy()])
+    assert(cache.style_for(3, 50) != none)
+    cache.set_surface(3, [0x19292bff], none)
+    cache.set_surface(3, [], none)
+    assert(cache.surface == some(ChatSurface { base: surface_hsl(0x19292bff) }))
+    cache.set_surface(3, [0xf8f9f7ff], none)
+    assert(cache.surface == some(ChatSurface { base: surface_hsl(0xf8f9f7ff) }))
+    cache.set_surface(4, [], none)
+    assert(cache.surface == none)
+    cache.remember(first, [])
+    assert(not cache.available(first) and not cache.covers(3, "50") and cache.style_for(3, 50) == none)
+    let controls = try read_contribution(CHAT_BACKGROUND, #"{"type":"button","label":"go","on_click":"go"}"#)
+    cache.remember(first, [wall, Item { plugin: "q", nodes: controls }])
+    assert(not cache.available(first))
 }
 
 @test

@@ -187,11 +187,16 @@ pub fn is_location(image: Image, slot: u64) -> bool {
 /// The first function that loads the address of `text` in .rodata.
 pub fn function_loading(image: Image, text: String) -> Range? {
     let hits = image.find_bytes(".rodata", text.to_bytes())
+    if hits.is_empty() {
+        return none
+    }
+    let refs = image.rip_refs(hits)
     for h in hits {
-        let refs = image.rip_refs([h])
         for r in refs {
-            if let f = image.function(r.1) {
-                return some(f)
+            if r.0 == h {
+                if let f = image.function(r.1) {
+                    return some(f)
+                }
             }
         }
     }
@@ -230,9 +235,9 @@ pub fn functions_at(image: Image, path: String) -> List<Range> {
     return out
 }
 
-/// The functions that load the `Location` naming `path:line:col`, where
+/// The `Location` slots in `.data.rel.ro` naming `path:line:col`, where
 /// `path` is the end of the source path.
-pub fn functions_at_line(image: Image, path: String, line: u32, col: u32) -> List<Range> {
+pub fn location_slots_at_line(image: Image, path: String, line: u32, col: u32) -> List<u64> {
     var slots: List<u64> = []
     let n = u64(path.to_bytes().len())
     for h in image.find_bytes(".rodata", path.to_bytes()) {
@@ -246,6 +251,13 @@ pub fn functions_at_line(image: Image, path: String, line: u32, col: u32) -> Lis
         }
     }
     slots.sort()
+    return slots
+}
+
+/// The functions that load the `Location` naming `path:line:col`, where
+/// `path` is the end of the source path.
+pub fn functions_at_line(image: Image, path: String, line: u32, col: u32) -> List<Range> {
+    let slots = location_slots_at_line(image, path, line, col)
     var out: List<Range> = []
     for r in image.rip_refs(slots) {
         if let f = image.function(r.1) {
@@ -481,6 +493,19 @@ pub fn locate_composer(image: Image, found: mut Found, hooks: mut List<String>) 
     found.lines.push("icon_segments = {hexs(image.u64_at(icon + 16))}")
     found.lines.push("icon_segment_count = {image.u64_at(icon + 24)}")
     hooks.push("[[hook]]\nname = \"composer_apps\"\nrole = \"composer_slot\"\noffset = {hexs(f.start)}\nstack_args = 8\n")
+    // The Gift button's render, the composer's first slot, takes the same
+    // arguments. Buttons with `side: "start"` go before it.
+    var gift: Range? = none
+    for g in functions_at(image, "discord-desktop-premium/src/composer_gift_button.rs") {
+        if let _k = loads_text(image, steps_in(image, g), "gift-button-mount") {
+            gift = some(g)
+        }
+    }
+    if let g = gift {
+        hooks.push("[[hook]]\nname = \"composer_gift\"\nrole = \"composer_start\"\noffset = {hexs(g.start)}\nstack_args = 8\n")
+    } else {
+        found.problems.push("composer: Gift button render not found, start buttons go before Apps")
+    }
     if not locate_button_gap(image, mut found) {
         found.problems.push("composer: gap between the composer's buttons not found")
     }

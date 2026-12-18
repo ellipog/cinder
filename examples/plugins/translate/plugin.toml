@@ -1,7 +1,8 @@
 name = "translate"
+title = "LibreTranslate"
 version = "1.0.0"
 authors = ["Cinder"]
-description = "Translates messages with a LibreTranslate server, per conversation, both what you receive and what you send."
+description = "Automatically translate conversations using your own server."
 abi = 3
 permissions = ["network.fetch", "gateway.intercept", "http.intercept", "discord.request", "ui.mount", "ui.toast"]
 points = ["gateway.receive.MESSAGE_CREATE", "gateway.receive.MESSAGE_UPDATE", "http.response", "http.request", "menu.message", "menu.channel", "ui.message_accessory", "ui.settings"]
@@ -11,7 +12,7 @@ hosts = ["localhost", "127.0.0.1"]
 key = "server"
 type = "text"
 label = "LibreTranslate server"
-description = "Its host must be in hosts in translate.toml."
+description = "The plugin needs permission to contact this server."
 placeholder = "http://localhost:5000"
 default = "http://localhost:5000"
 
@@ -65,4 +66,4 @@ label = "Translate every conversation"
 key = "outgoing"
 type = "switch"
 label = "Translate what I send"
-description = "In each conversation you translate, unless you turn it off there."
+description = "Applies to translated chats unless you turn it off for a specific chat."

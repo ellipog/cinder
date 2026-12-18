@@ -1,0 +1,208 @@
+module native.message_show
+
+// `messages.show`: a message shows other text on this client only, the way
+// Phoenix's own Translate shows a translation. Phoenix's client takes a
+// local MESSAGE_UPDATE with the message's id, its channel and the new
+// content, keeps the content and redraws the message with Discord's own
+// markdown. Nothing goes to Discord. The next real edit of the message,
+// or Discord loading the channel again, shows what was sent.
+//
+// The plan's `[messages]` table, found where Phoenix fetches a message
+// again and hands it to its client as a local MESSAGE_UPDATE:
+// - `local_dispatch`: dispatches an event to the client without the
+//   gateway, made with (out, client, name, name_len, json, json_len,
+//   &source). `out` gets the client's effects, three words, or -1 first
+//   when the client refused the event.
+// - `dispatch_effects`: hands those effects to the UI, made with
+//   (client, &effects). It frees them.
+// - `message_update`: Phoenix's own "MESSAGE_UPDATE" text.
+// The client is the `&Arc` native/experiments_rt.c keeps.
+
+import native.discord.{Scratch}
+import native.elf.{Image}
+import native.hook.{peek, poke}
+import native.locate.{CALL, LEA_RIP, LOAD, MOV_IMM, RCX, RDI, RDX, RSI, Found, Step, hexs, next_call, steps_in}
+import std.json.{Json, parse}
+import std.toml.{Toml}
+
+extern "C" fn cinder_ptr(addr: u64) -> *u8
+
+pub const EVENT: str = "MESSAGE_UPDATE"
+
+/// The longest text a message can be shown with, in bytes.
+pub const MAX_CONTENT: usize = 16384
+
+/// Phoenix's local MESSAGE_UPDATE, at absolute addresses.
+pub struct Shower {
+    pub dispatch: u64
+    pub effects: u64
+    pub name: u64
+}
+
+/// What a plugin asked to show.
+pub struct Show {
+    pub channel: u64
+    pub message: u64
+    pub content: String
+}
+
+/// A show waiting for the main thread, and where its result goes: "" when
+/// it was shown, or why not.
+pub struct Ask {
+    pub show: Show
+    pub reply: Sender<String>
+}
+
+// ---------------------------------------------------------------------------
+// Locating
+
+/// The last `mov reg, [base+disp]` into `reg` before step `k`, back to the
+/// call before it, as (base, disp).
+fn load_before(ss: List<Step>, k: usize, reg: u8) -> (u8, u64)? {
+    var j = k
+    while j > 0 {
+        j -= 1
+        if ss[j].kind == CALL {
+            return none
+        }
+        if ss[j].kind == LOAD and ss[j].reg == reg {
+            return some((ss[j].base, ss[j].disp))
+        }
+    }
+    return none
+}
+
+/// Whether `mov ecx, n` comes between steps `from` and `to`.
+fn sets_rcx(ss: List<Step>, from: usize, to: usize, n: u64) -> bool {
+    for j in from..to {
+        if ss[j].kind == MOV_IMM and ss[j].reg == RCX and ss[j].disp == n {
+            return true
+        }
+    }
+    return false
+}
+
+/// The site's (dispatch, effects) when it is a local dispatch of the text
+/// at step `k`: `lea rdx, "MESSAGE_UPDATE"`, `mov ecx, 14`, the dispatch
+/// with the client in rsi, then the effects with the same client in rdi.
+fn site(ss: List<Step>, k: usize) -> (u64, u64)? {
+    let c1 = next_call(ss, k) else return none
+    if not sets_rcx(ss, k, c1, u64(EVENT.len())) {
+        return none
+    }
+    let client = load_before(ss, c1, RSI) else return none
+    let c2 = next_call(ss, c1) else return none
+    let arg = load_before(ss, c2, RDI) else return none
+    if arg.0 != client.0 or arg.1 != client.1 {
+        return none
+    }
+    return some((ss[c1].target, ss[c2].target))
+}
+
+/// The plan's `[messages]` table.
+pub fn locate_messages(image: Image, found: mut Found) -> bool {
+    let texts = image.find_bytes(".rodata", String(EVENT).to_bytes())
+    var seen: List<u64> = []
+    for r in image.rip_refs(texts.copy()) {
+        let f = image.function(r.1) else continue
+        if seen.contains(f.start) {
+            continue
+        }
+        seen.push(f.start)
+        let ss = steps_in(image, f)
+        for k in 0..ss.len() {
+            if ss[k].kind != LEA_RIP or ss[k].reg != RDX or not texts.contains(ss[k].target) {
+                continue
+            }
+            let s = site(ss, k) else continue
+            if image.is_function_start(s.0) and image.is_function_start(s.1) {
+                found.lines.push("local_dispatch = {hexs(s.0)}")
+                found.lines.push("dispatch_effects = {hexs(s.1)}")
+                found.lines.push("message_update = {hexs(ss[k].target)}")
+                return true
+            }
+        }
+    }
+    found.problems.push("messages: Phoenix's local MESSAGE_UPDATE wasn't found, so messages.show is off")
+    return false
+}
+
+fn word(t: Toml, key: str) -> u64 {
+    let v = t.get(key) else return 0
+    return u64.wrap(v.as_i64() ?? 0)
+}
+
+/// The plan's `[messages]` table at `base`, or none when this build
+/// doesn't have it.
+pub fn read_shower(plan: Toml, base: u64) -> Shower? {
+    let t = plan.get("messages") else return none
+    let d = word(t, "local_dispatch")
+    let e = word(t, "dispatch_effects")
+    let n = word(t, "message_update")
+    if d == 0 or e == 0 or n == 0 {
+        return none
+    }
+    return some(Shower { dispatch: base + d, effects: base + e, name: base + n })
+}
+
+// ---------------------------------------------------------------------------
+// Showing
+
+fn snowflake(j: Json, key: str) -> u64 {
+    let s = (j.get(key) ?? Json.Null).as_str() ?? String()
+    return u64.parse(s) ?? 0
+}
+
+/// A `messages.show` argument: `{ "channel_id", "message_id", "content" }`.
+pub fn read_show(text: String) -> Show ! String {
+    let j = match parse(text) {
+        ok(v) => v,
+        err(_) => fail "messages.show takes an object",
+    }
+    let channel = snowflake(j, "channel_id")
+    let message = snowflake(j, "message_id")
+    if channel == 0 or message == 0 {
+        fail "messages.show needs channel_id and message_id"
+    }
+    let content = (j.get("content") ?? Json.Null).as_str() else fail "messages.show needs content"
+    if content.to_bytes().len() > MAX_CONTENT {
+        fail "content is longer than {MAX_CONTENT} bytes"
+    }
+    return Show { channel: channel, message: message, content: content }
+}
+
+/// The event Phoenix's client gets, as its own Translate makes it.
+pub fn update_json(s: Show) -> String {
+    return #"{"id":"#{s.message}","channel_id":"#{s.channel}","content":#{Json.Str(s.content.copy())}}"#
+}
+
+/// Shows `s` through Phoenix's client at `client`. Main thread only, with
+/// no Cinder state held, since Phoenix may call hooked functions on the way.
+pub fn show_now(sh: Shower, client: u64, s: Show) ! String {
+    if client == 0 {
+        fail "Discord hasn't handed Cinder its client yet"
+    }
+    let json = update_json(s.copy()).to_bytes()
+    // The event's source, as Phoenix's callers fill it: the channel, then
+    // the kind of change.
+    var source = Scratch.new(32)
+    let at = source.at()
+    poke(at, 1)
+    poke(at + 8, s.channel)
+    poke(at + 0x18, 0xb)
+    var out = Scratch.new(24)
+    let o = out.at()
+    unsafe {
+        let f = cinder_ptr(sh.dispatch).to_fn<extern "C" fn(u64, u64, u64, u64, u64, u64, u64) -> u64>()
+        _ = f(o, client, sh.name, u64(EVENT.len()), u64(json.as_ptr().addr()), u64(json.len()), at)
+    }
+    if peek(o) == u64.MAX {
+        fail "Discord's client didn't take the new text"
+    }
+    unsafe {
+        let g = cinder_ptr(sh.effects).to_fn<extern "C" fn(u64, u64) -> u64>()
+        _ = g(client, o)
+    }
+    // Phoenix's callers free the event's text after its effects.
+    _ = json.len()
+}

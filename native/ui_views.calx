@@ -9,8 +9,12 @@ import native.views
 /// Each point and the place it's drawn at. A view's points get views'
 /// context (`view` and `instance`) until each view's ids are read; a
 /// part's get the ids its arguments hold, and a row's the id its element
-/// holds.
-const PLACES: [(str, str); 4] = [("ui.member_list", "view.MemberListView/before"), ("ui.user_popout", "view.ProfileView/inside"), ("ui.channel_header", "part.channel_header/after"), ("ui.message_accessory", "row.message/after")]
+/// holds. `ui.message_body` draws instead of a message's body when a
+/// plugin draws something for it, and `ui.message_accessory` under it.
+/// Phoenix can rebuild the list without calling MessagesView's render
+/// wrapper on hover. The panel belongs in the composer's flow, not after
+/// the list, which already occupies the full height of its section.
+const PLACES: [(str, str); 8] = [("ui.member_list", "view.MemberListView/before"), ("ui.user_popout", "view.ProfileView/inside"), ("ui.channel_header", "part.channel_header/after"), ("ui.message_body", "part.message_body/replace"), ("ui.message_accessory", "part.message_body/after"), ("ui.message_toolbar", "part.message_body/after"), ("ui.chat_background", "element.chat-pane/back"), ("ui.chat_panel", "element.composer-area/before")]
 
 /// Mounts the view points. After start_ui, which offers them, and after
 /// views started (in start_hooks).

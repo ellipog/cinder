@@ -53,7 +53,7 @@ make test-registry   # needs bwrap and prlimit
    journalctl -u cinder-registry -f
    ```
 
-4. Put a TLS reverse proxy in front of `127.0.0.1:8080`. It must allow request bodies of 2 MiB and set `X-Forwarded-For`, since `--trust-proxy` takes the client address from its last entry for the rate limits. Without a proxy, leave out `--trust-proxy`.
+4. Put a TLS reverse proxy in front of `127.0.0.1:8080`. It must allow request bodies of 20 MiB and set `X-Forwarded-For`, since `--trust-proxy` takes the client address from its last entry for the rate limits. Without a proxy, leave out `--trust-proxy`.
 
 5. Point clients at it in `~/.config/cinder/native.toml`:
 
@@ -76,6 +76,7 @@ make test-registry   # needs bwrap and prlimit
 | `--trust-proxy` | Take the client address from `X-Forwarded-For` |
 | `--work DIR` | Where builds run. Default a new folder in the system's temporary folder |
 | `--codeload URL` | A stand-in for `https://codeload.github.com`, for tests |
+| `--allow-uploads` | Take source archives (`POST /v1/submit`) as well as GitHub imports. Their source isn't public, and the review says so. cinder.moe runs without it |
 
 The server logs one line per request to standard error: time, client address, method, target, status and body size. SIGTERM or SIGINT stops it after killing a running build.
 
@@ -90,6 +91,7 @@ DIR/builds/SHA256.wasm   each successful build, with its custom sections strippe
 DIR/builds/SHA256.so     each successful native build
 DIR/files/SHA256.wasm    the modules the index names, served to clients
 DIR/files/SHA256.so      the native libraries the index names, served to clients
+DIR/files/SHA256.tar     the sources the index names, served to anyone
 ```
 
 Back up `DIR` and the database together.
@@ -106,10 +108,13 @@ A native plugin (`trust = "native"`) builds for the server's platform, linux-x86
 
 ## Limits
 
-- A source archive is a plain tar of at most 1 MiB and 64 files: `plugin.toml`, `.calx` files, `.md` and `.txt` files, `LICENSE` and `COPYING`, at relative paths without `..`, and no links. A native plugin's may hold `.c` and `.h` files too. The server provides `sdk.calx` and `sdk_native.calx`.
+- A source archive is a plain tar of at most 10 MiB and 64 files: `plugin.toml`, `.calx` files, `.md` and `.txt` files, `LICENSE` and `COPYING`, and the images `README.md` shows, at relative paths without `..`, and no links. Its files other than images are at most 1 MiB together. A native plugin's may hold `.c` and `.h` files too. The server provides `sdk.calx` and `sdk_native.calx`.
+- `README.md` and its images keep to the limits in [docs/plugins/README.md](../docs/plugins/README.md#readme), and each image is a PNG, JPEG, GIF or WebP file by its first bytes. A submission over one gets 400.
 - A native plugin is taken only when the store's current admin key signs the submission or import (`X-Cinder-Author` is that key). Others get 403.
+- An import is taken only at a full 40-character commit SHA, never a branch or tag. Imports from github.com/ellipog/cinder are taken only from an admin key.
+- Only an admin key may submit or import the names of Cinder's own plugins (`OFFICIAL_NAMES` in `protocol.calx`) or names that read the same, or a name, title or author that reads as "Cinder". A name that reads the same as another author key's is refused too. Others get 403 ([docs/security.md](../docs/security.md#reserved-names)).
 - 20 submissions an hour from one address, 10 an hour from one author key, 60 submit or import attempts an hour from one address, 5 submissions waiting for review per author key and 200 in all.
-- A GitHub archive is at most 8 MiB, 32 MiB unpacked, and is fetched in 30 s. Four imports run at once at most.
+- A GitHub archive is at most 16 MiB, 32 MiB unpacked, and is fetched in 30 s. Four imports run at once at most.
 - Signed requests must be within 5 minutes of the server's clock. Admin request nonces are kept for 10 minutes.
 
 ## HTTP
@@ -119,14 +124,18 @@ A native plugin (`trust = "native"`) builds for the server's platform, linux-x86
 | `GET /v1/keys` | The key chain, JSON |
 | `GET /v1/index.json`, `GET /v1/index.sig` | The index and its signature. 404 until the first approval |
 | `GET /v1/files/SHA256.wasm`, `GET /v1/files/SHA256.so` | A module or native library the index names, cached for a year |
-| `POST /v1/submit` | A source tar, with `X-Cinder-Author` (public key), `X-Cinder-Time` (Unix seconds) and `X-Cinder-Signature` over `cinder-submit-v1\nNAME\nVERSION\nSHA256\nTIME`. 202 with `{id, name, version, status}` |
-| `POST /v1/import` | `{repo, git_ref, path, author, time, sig}`, with `sig` over `cinder-import-v1\nREPO\nREF\nPATH\nTIME`. The server fetches `https://codeload.github.com/REPO/tar.gz/REF` and takes the folder `path`. 202 as for a submit |
-| `POST /v1/review` | `{index, sig}`: a new index signed by the current admin key. Its seq must be higher, and each new or changed entry must match a built submission by the name's owner |
+| `GET /v1/files/SHA256.md`, `.png`, `.jpg`, `.gif`, `.webp` | A README or README image the index names, cached for a year. The server takes them from the approved source when it starts and when an index is published |
+| `GET /v1/files/SHA256.tar` | A source the index names, as the store built it |
+| `POST /v1/submit` | A source tar, with `X-Cinder-Author` (public key), `X-Cinder-Time` (Unix seconds) and `X-Cinder-Signature` over `cinder-submit-v1\nNAME\nVERSION\nSHA256\nTIME`. 202 with `{id, name, version, status}`. 403 without `--allow-uploads` |
+| `POST /v1/import` | `{repo, git_ref, path, author, time, sig}`, with `sig` over `cinder-import-v1\nREPO\nREF\nPATH\nTIME`. `git_ref` is a commit SHA. The server fetches `https://codeload.github.com/REPO/tar.gz/REF`, takes the folder `path`, and records the repository, commit and folder with the submission. 202 as for a submit |
+| `POST /v1/review` | `{index, sig}`: a new index signed by the current admin key. Its seq must be higher, and each new or changed entry must match a built submission by the name's owner. Without `--allow-uploads`, a new version must come from a repository. An entry that only gains `repository`, `commit` and `path` is the admin recording where an older plugin came from (`cinder admin origin`) |
 | `POST /v1/keys` | `{old, new, seq, sig, index, index_sig}`: a rotation signed by the current key, with the index signed again by the new key at a higher seq |
 | `GET /v1/pending` | Submissions waiting for review, JSON, with each one's `abi`, `trust`, `platform`, `hosts` and, for ABI 3, `manifest`. Admin-signed |
 | `GET /v1/submissions/ID/source` | The source tar. Admin-signed |
 | `GET /v1/submissions/ID/log` | The build log. Admin-signed |
 | `POST /v1/submissions/ID/reject` | `{reason}`. Admin-signed |
+| `GET /p/NAME` | The share page for an approved plugin: its tile, title, authors, version, description and how to get Cinder, with Open Graph tags for link previews. A plain 404 page for a name the index doesn't have. Caddy sends `https://cinder.moe/p/*` here |
+| `GET /p/NAME.png` | The plugin's tile as a 256 px PNG, for the preview |
 
 An admin-signed request has `X-Cinder-Time`, `X-Cinder-Nonce` (16 to 64 letters, digits, `-` or `_`) and `X-Cinder-Signature` over `cinder-admin-v1\nMETHOD\nPATH\nTIME\nNONCE`. Errors are `{"error": "..."}`.
 
@@ -134,7 +143,7 @@ The first author key to submit a name owns it. If the name was never approved, i
 
 ## Index
 
-`index.json` holds `seq`, `generated` (Unix seconds), `plugins` and `hosted`. Menu plugins (ABI 2) are in `plugins`, each with `name`, `version`, `description`, `authors`, `author_key`, `permissions`, `menus`, `wasm_sha256`, `wasm_size`, `source_sha256` and `approved_at`. ABI 3 plugins are in `hosted`, which clients from before ABI 3 pass over:
+`index.json` holds `seq`, `generated` (Unix seconds), `plugins` and `hosted`. Menu plugins (ABI 2) are in `plugins`, each with `name`, `version`, `description`, `authors`, `author_key`, `permissions`, `menus`, `wasm_sha256`, `wasm_size`, `source_sha256`, `approved_at`, `repository`, `commit` and `path`. ABI 3 plugins are in `hosted`, which clients from before ABI 3 pass over:
 
 ```json
 {
@@ -144,8 +153,15 @@ The first author key to submit a name owns it. If the name was never approved, i
   "manifest": "the source's plugin.toml",
   "builds": [{"platform": "linux-x86_64", "sha256": "...", "size": 321456}],
   "source_sha256": "...",
-  "approved_at": 1797465600
+  "approved_at": 1797465600,
+  "repository": "https://github.com/ellipog/cinder",
+  "commit": "8475ef033fbe2fe7fae237cb9abe2f0b47862e99",
+  "path": "plugins/media_codecs"
 }
 ```
 
+`repository`, `commit` and `path` say where the source is public: a GitHub repository, a full commit and the plugin's folder in it. They're empty for an uploaded plugin, and older clients pass over them. A plugin is Official when its repository is github.com/ellipog/cinder and its `author_key` is an admin key.
+
 A WebAssembly plugin has one build, for `wasm32`. A native one has one for each platform it was built for; clients on other platforms list it as not offered and won't install it. Clients take a native entry only when its `author_key` is the root key or a key the chain rotated to, and check each download's size and SHA-256 against its build. The client installs `manifest` as `NAME.toml` next to `NAME.wasm` or `NAME.so`.
+
+An entry whose source has a `README.md` also has `readme`: `{"sha256", "size", "media": [{"path", "sha256", "size"}]}`, `media` being the images it shows at their paths next to it. Clients fetch them from `/v1/files/` with the extension of their path (`.md` for the README, `.jpg` for `.jpeg`), check each size and SHA-256, and keep them in `NAME.readme/` when they install the plugin. Older clients pass over `readme`.

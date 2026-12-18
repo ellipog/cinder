@@ -2,11 +2,11 @@ name = "message_logger"
 title = "Message Logger"
 version = "2.0.0"
 authors = ["Cinder"]
-description = "Keeps deleted messages on screen, every earlier version of edited ones and their attachments, with a log you can search. Saved on this computer only."
+description = "Search deleted messages, earlier edits and ghost pings on this device."
 abi = 3
 memory = 512
 permissions = ["gateway.intercept", "messages.read", "state.read", "ui.mount", "ui.toast", "nav.open", "files.save", "media.fetch"]
-points = ["gateway.receive.MESSAGE_DELETE", "gateway.receive.MESSAGE_DELETE_BULK", "state.message", "ui.message_accessory", "menu.message", "menu.channel", "menu.server", "menu.user", "ui.settings"]
+points = ["gateway.receive.MESSAGE_DELETE", "gateway.receive.MESSAGE_DELETE_BULK", "state.message", "state.history_attachment", "messages.local_history", "ui.message_body", "ui.message_accessory", "menu.message", "menu.channel", "menu.server", "menu.user", "ui.settings"]
 
 [[settings]]
 type = "section"
@@ -17,6 +17,12 @@ key = "deleted"
 type = "switch"
 label = "Keep deleted messages"
 default = true
+
+[[settings]]
+key = "fold_deleted"
+type = "switch"
+label = "Fold deleted messages"
+default = false
 
 [[settings]]
 key = "edits"

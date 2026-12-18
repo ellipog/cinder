@@ -6,6 +6,7 @@ module native.media
 // same name (native/host_perms.calx). Providers run on the calling plugin's
 // worker thread, so a dialog or a download may block there.
 
+import manifest.{bounded_read}
 import native.bus
 import native.bus.{Call, Reply}
 import native.config.{config_dir}
@@ -15,6 +16,7 @@ import std.bytes.{base64, from_base64}
 import std.env.{variable}
 import std.fs.{copy, exists, make_dir_all, metadata, read, remove_file, write}
 import std.http.{Header, Version, get, get_to_file, put, request}
+import std.image.{Filter as ImageFilter, Image}
 import std.json.{Json, parse}
 import std.http.server.{Response, Server}
 import std.thread.{Task}
@@ -42,6 +44,7 @@ pub fn start_media() {
     _ = bus.provide("clipboard.read", "clipboard.read", read_clipboard)
     _ = bus.provide("clipboard.write", "clipboard.write", write_clipboard)
     _ = bus.provide("media.fetch", "media.fetch", fetch_media)
+    _ = bus.provide("media.thumbnail", "media.fetch", thumbnail)
     // The network area's request hook runs this filter for media hosts.
     _ = bus.offer("media.image", "media.display")
 }
@@ -299,6 +302,35 @@ fn clipboard_in(json: String) ! String {
     let data = text_of(a, "image") else fail "give text or image"
     let bytes = from_base64(data) else fail "image isn't base64"
     try set_clip_image(text_of(a, "type") ?? String("image/png"), bytes)
+}
+
+/// A small local still. Keep the decode off the plugin's filter thread by
+/// calling through host.start, and bound both the input and decoded size.
+pub fn thumbnail(c: Call) -> Reply {
+    let args = match object(c.json) {
+        ok(a) => a,
+        err(e) => return Reply.Failed(e),
+    }
+    let file = text_of(args, "file") else return Reply.Failed("file is missing")
+    let path = match plugin_file(c.plugin, file) {
+        ok(p) => p,
+        err(e) => return Reply.Failed(e),
+    }
+    let bytes = match bounded_read(path, 10485760) {
+        ok(b) => b,
+        err(_) => return Reply.Failed("cannot read thumbnail source"),
+    }
+    let pic = match Image.decode(bytes, 8388608) {
+        ok(p) => p,
+        err(e) => return Reply.Failed(e),
+    }
+    let blur = (args.get("blur") ?? Json.Null).as_bool() ?? false
+    let radius = (args.get("radius") ?? Json.Float(7.0)).as_f64() ?? 7.0
+    if blur and not (radius >= 0.0 and radius <= 16.0) {
+        return Reply.Failed("blur radius must be between 0 and 16")
+    }
+    let small = if blur { pic.thumbnail(160, 160, ImageFilter.Box).blur(radius) } else { pic.thumbnail(48, 32, ImageFilter.Box) }
+    return Reply.Done(#"{"data":"#{base64(small.encode_png())}"}"#)
 }
 
 // --- media.fetch ----------------------------------------------------------------

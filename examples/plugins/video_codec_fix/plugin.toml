@@ -1,7 +1,8 @@
 name = "video_codec_fix"
+title = "Call Video Codecs"
 version = "1.0.0"
 authors = ["Cinder"]
-description = "Stops Discord offering the video codecs you pick in calls, so others send you one your computer decodes well."
+description = "Choose which video codecs Discord can send or receive in calls."
 abi = 3
 trust = "wasm"
 permissions = ["video.codecs"]

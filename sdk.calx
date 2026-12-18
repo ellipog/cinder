@@ -410,6 +410,13 @@ pub struct UiEvent {
     pub value: Json
 }
 
+impl UiEvent {
+    /// Preview this change without persisting it. A click or release is final.
+    pub fn dragging(self) -> bool {
+        return self.kind == "change" and ((self.context.get("dragging") ?? Json.Null).as_bool() ?? false)
+    }
+}
+
 /// Reads `cinder_ui`'s inputs.
 pub fn ui_event(handler_len: i32, json_len: i32) -> UiEvent {
     let e = event(handler_len, json_len)
@@ -777,6 +784,10 @@ impl Node {
         return self.with("grow", Json.Int(share))
     }
 
+    pub fn shrink(own self, share: i64) -> Node {
+        return self.with("shrink", Json.Int(share))
+    }
+
     pub fn align(own self, how: String) -> Node {
         return self.with("align", Json.Str(how.copy()))
     }
@@ -801,8 +812,60 @@ impl Node {
         return self.with("background", Json.Str(color.copy()))
     }
 
+    /// A second local picture behind a zoomed-out cover, clipped to its frame.
+    pub fn backdrop(own self, src: String) -> Node {
+        return self.with("backdrop", Json.Str(src.copy()))
+    }
+
+    /// Two RGB stops behind a zoomed-out image.
+    pub fn gradient(own self, start: String, end: String) -> Node {
+        return self.with("gradient", Json.Array([Json.Str(start.copy()), Json.Str(end.copy())]))
+    }
+
+    /// Message treatment on a ui.chat_background image. Strength is 0 through 1.
+    pub fn message_style(own self, mode: String, strength: f64 = 0.95, tint: bool = false, names_inside: bool = true) -> Node {
+        return self.with("message_style", object([("mode", Json.Str(mode.copy())), ("strength", Json.Float(strength)), ("tint", Json.Bool(tint)), ("names_inside", Json.Bool(names_inside))]))
+    }
+
     pub fn radius(own self, px: i64) -> Node {
         return self.with("radius", Json.Int(px))
+    }
+
+    pub fn border(own self, color: String, width: i64) -> Node {
+        return self.with("border", object([("width", Json.Int(width)), ("color", Json.Str(color.copy()))]))
+    }
+
+    pub fn opacity(own self, fraction: f64) -> Node {
+        return self.with("opacity", Json.Float(fraction))
+    }
+
+    pub fn label(own self, label: String) -> Node {
+        return self.with("label", Json.Str(label.copy()))
+    }
+
+    pub fn step(own self, amount: f64) -> Node {
+        return self.with("step", Json.Float(amount))
+    }
+
+    pub fn suffix(own self, unit: String) -> Node {
+        return self.with("suffix", Json.Str(unit.copy()))
+    }
+
+    pub fn loading(own self, busy: bool) -> Node {
+        return self.with("loading", Json.Bool(busy))
+    }
+
+    pub fn fit(own self, mode: String) -> Node {
+        return self.with("fit", Json.Str(mode.copy()))
+    }
+
+    /// Scale past cover, keeping the normalized focus point in view.
+    pub fn cover(own self, aspect: f64, zoom: f64 = 1.0, x: f64 = 0.5, y: f64 = 0.5) -> Node {
+        var pic = self.fit("cover").with("aspect", Json.Float(aspect))
+        if x != 0.5 or y != 0.5 {
+            pic = pic.with("focus", Json.Array([Json.Float(x), Json.Float(y)].to_list()))
+        }
+        return if zoom == 1.0 { pic } else { pic.with("zoom", Json.Float(zoom)) }
     }
 
     pub fn tooltip(own self, content: String) -> Node {
@@ -841,6 +904,10 @@ impl Node {
         return self.with("on_change", Json.Str(handler.copy()))
     }
 
+    pub fn on_close(own self, handler: String) -> Node {
+        return self.with("on_close", Json.Str(handler.copy()))
+    }
+
     pub fn on_submit(own self, handler: String) -> Node {
         return self.with("on_submit", Json.Str(handler.copy()))
     }
@@ -866,6 +933,80 @@ pub fn column(children: own List<Node>) -> Node {
     return node("column").with("children", list_of(children))
 }
 
+/// Replacement for both the caption and attachment stack at ui.message_body.
+pub fn message_content(children: own List<Node>) -> Node {
+    return column(children).with("role", Json.Str("message_content"))
+}
+
+/// Beside short message text, below it when the layout cannot fit a tag.
+pub fn inline_accessory(children: own List<Node>, on_click: String) -> Node {
+    return row(children).with("role", Json.Str("inline_accessory")).align("center").gap(3).padding(2).radius(4).on_click(on_click)
+}
+
+/// Floating root for ui.chat_panel. Escape and outside presses send close.
+pub fn flyout(children: own List<Node>, on_close: String) -> Node {
+    let sheet = column(children).with("role", Json.Str("flyout")).on_close(on_close)
+    return sheet.gap(9).padding(12).width(Json.Int(322)).radius(6).background("#ffffff").border("#e0e1e5", 1)
+}
+
+/// Inner width of Discord's composer picker, excluding its inset and border.
+pub const COMPOSER_CONTENT: i64 = 530
+
+fn fills_composer(n: Node) -> bool {
+    if n.props.contains("width") {
+        return false
+    }
+    let kind = n.props.find("type") else return false
+    if kind == Json.Str("slider") or kind == Json.Str("segmented") {
+        return true
+    }
+    let role = n.props.find("role") else return false
+    return role == Json.Str("search_picker")
+}
+
+pub fn composer_flyout(children: own List<Node>, on_close: String) -> Node {
+    var rows = children
+    for i in 0..rows.len() {
+        if fills_composer(rows[i]) {
+            rows[i].props.insert("width", Json.Int(COMPOSER_CONTENT))
+        }
+    }
+    return flyout(rows, on_close).width(Json.Int(COMPOSER_CONTENT + 26)).gap(9).radius(6).border("#e2e2e4", 1)
+}
+
+pub fn flyout_header(title: String, back: String, close: String, compact: bool = false) -> Node {
+    let label = text(title).size(if compact { String("sm") } else { String("md") }).weight("semibold")
+    return row([back_button(back), label, spacer(), icon_button("Close", "Close", close)]).align("center").gap(if compact { 6 } else { 10 }).height(Json.Int(30))
+}
+
+/// A submenu opener. The entire row is one click target.
+pub fn choice_row(symbol: String, label: String, value: String, on_click: String, compact: bool = false) -> Node {
+    let choice = row([text(value).size(if compact { String("xs") } else { String("sm") }).weight("medium").color("text-muted"), icon("ChevronRight").with("size", Json.Int(14))]).align("center").gap(3)
+    let glyph = icon(symbol).with("size", Json.Int(if compact { 16 } else { 18 }))
+    return row([glyph, text(label).size(if compact { "xs" } else { "sm" }).weight("medium"), spacer(), choice]).height(Json.Int(if compact { 30 } else { 38 })).padding(5).align("center").gap(if compact { 6 } else { 10 }).on_click(on_click)
+}
+
+/// A single-line label and an unlabelled trailing switch.
+pub fn toggle_row(label: String, checked: bool, on_change: String, compact: bool = false) -> Node {
+    let line = row([text(label).size(if compact { "xs" } else { "sm" }).weight("medium"), spacer(), toggle("", checked, on_change)]).align("center").with("role", Json.Str("toggle_row"))
+    return if compact { line.height(Json.Int(30)).padding(5) } else { line.height(Json.Int(38)) }
+}
+
+/// A draggable cover image. The image's dimensions bound the preview.
+/// Change values are {x, y} percentages. `match_chat` fits the current chat.
+pub fn crop_preview(picture: own Node, on_change: String, match_chat: bool = false) -> Node {
+    return row([picture].to_list()).with("role", Json.Str(if match_chat { "chat_crop" } else { "crop" })).on_change(on_change)
+}
+
+/// Compact ui.message_body replacement with a gutter icon and message time.
+pub fn chat_status(glyph: own Node, children: own List<Node>) -> Node {
+    let gutter = Json.Array([Json.Int(0), Json.Int(16), Json.Int(0), Json.Int(-35)].to_list())
+    var parts = List<Node>()
+    parts.push(glyph.width(Json.Int(16)).height(Json.Int(16)).with("margin", gutter).shrink(0))
+    parts.extend(children)
+    return row(parts).with("role", Json.Str("chat_status")).gap(3).align("center").with("wrap", Json.Bool(true))
+}
+
 pub fn spacer() -> Node {
     return node("spacer")
 }
@@ -881,6 +1022,32 @@ pub fn heading(content: String, level: i64) -> Node {
 
 pub fn button(label: String, on_click: String) -> Node {
     return node("button").with("label", Json.Str(label.copy())).on_click(on_click)
+}
+
+pub fn text_button(label: String, on_click: String, compact: bool = false) -> Node {
+    let action = row([text(label).size(if compact { "xs" } else { "sm" }).weight("semibold")].to_list()).padding(4).align("center").justify("center").on_click(on_click)
+    return if compact { action.height(Json.Int(30)).padding(7).radius(5) } else { action }
+}
+
+/// A centered plus, optionally in a dashed upload tile.
+pub fn add_button(on_click: String, caption: String = "", dashed: bool = false) -> Node {
+    let side: i64 = if dashed { 18 } else { 24 }
+    let stroke: i64 = if dashed { 2 } else { 4 }
+    let ink = if dashed { String("#858997") } else { String("#424550") }
+    let stem = row([]).width(Json.Int(stroke)).height(Json.Int((side - stroke) / 2)).background(ink.copy())
+    let bar = row([]).width(Json.Int(side)).height(Json.Int(stroke)).background(ink).radius(2)
+    let plus = column([stem.copy(), bar, stem]).width(Json.Int(side)).height(Json.Int(side)).align("center")
+    var parts = List<Node>()
+    parts.push(plus)
+    if not caption.is_empty() {
+        parts.push(text(caption).size(if dashed { "xs" } else { "sm" }).weight("semibold"))
+    }
+    let tile = row(parts).gap(8).align("center").justify("center").on_click(on_click)
+    return if dashed { tile.with("role", Json.Str("add_tile")).radius(6) } else { tile }
+}
+
+pub fn back_button(on_click: String) -> Node {
+    return row([icon("ArrowLeft")].to_list()).width(Json.Int(26)).height(Json.Int(26)).radius(6).align("center").justify("center").on_click(on_click)
 }
 
 /// `label` is the tooltip, and what screen readers say.
@@ -900,6 +1067,11 @@ pub fn text_input(value: String, on_change: String) -> Node {
     return node("text_input").with("value", Json.Str(value.copy())).on_change(on_change)
 }
 
+/// Mask a text field on screen. This does not encrypt its stored value.
+pub fn password_input(value: String, on_change: String) -> Node {
+    return text_input(value, on_change).with("password", Json.Bool(true))
+}
+
 pub fn text_area(value: String, on_change: String) -> Node {
     return node("text_area").with("value", Json.Str(value.copy())).on_change(on_change)
 }
@@ -917,12 +1089,54 @@ pub fn select(options: own List<(String, String)>, value: String, on_change: Str
     return node("select").with("options", options_of(options)).with("value", Json.Str(value.copy())).on_change(on_change)
 }
 
+/// A flyout list. Filtering and scrolling stay local; only a selection fires change.
+pub fn search_picker(options: own List<(String, String, String)>, value: String, on_change: String, placeholder: String = "Search") -> Node {
+    var choices = List<Json>()
+    for (code, label, detail) in options {
+        choices.push(object([("value", Json.Str(code.copy())), ("label", Json.Str(label.copy())), ("description", Json.Str(detail.copy()))]))
+    }
+    return node("select").with("role", Json.Str("search_picker")).with("options", Json.Array(choices)).with("value", Json.Str(value.copy())).with("placeholder", Json.Str(placeholder.copy())).on_change(on_change)
+}
+
+pub struct PickerOption {
+    pub value: String
+    pub label: String
+    pub detail: String = String()
+    pub section: String = String()
+    pub prefix: String = String()
+    pub icon: String = String()
+}
+
+/// Adjacent options with the same section share a heading. Each value is unique.
+pub fn grouped_picker(options: own List<PickerOption>, value: String, on_change: String, placeholder: String = "Search", compact: bool = false) -> Node {
+    var choices = List<Json>()
+    for c in options {
+        choices.push(object([("value", Json.Str(c.value.copy())), ("label", Json.Str(c.label.copy())), ("description", Json.Str(c.detail.copy())), ("section", Json.Str(c.section.copy())), ("prefix", Json.Str(c.prefix.copy())), ("icon", Json.Str(c.icon.copy()))]))
+    }
+    let picker = search_picker([], value, on_change, placeholder).with("options", Json.Array(choices))
+    return if compact { picker.size("sm") } else { picker }
+}
+
 pub fn radio_group(options: own List<(String, String)>, value: String, on_change: String) -> Node {
     return node("radio_group").with("options", options_of(options)).with("value", Json.Str(value.copy())).on_change(on_change)
 }
 
 pub fn tabs(items: own List<(String, String)>, value: String, on_change: String) -> Node {
     return node("tabs").with("tabs", options_of(items)).with("value", Json.Str(value.copy())).on_change(on_change)
+}
+
+/// One selected value, one change handler for every (value, label) pair.
+pub fn segmented(options: own List<(String, String)>, value: String, on_change: String) -> Node {
+    return node("segmented").with("options", options_of(options)).with("value", Json.Str(value.copy())).on_change(on_change)
+}
+
+/// A palette of (value, hex color) pairs with one string change handler.
+pub fn swatches(options: own List<(String, String)>, value: String, on_change: String) -> Node {
+    var out = List<Json>()
+    for (key, color) in options {
+        out.push(object([("value", Json.Str(key.copy())), ("label", Json.Str(color.copy())), ("swatch", Json.Str(color.copy()))]))
+    }
+    return node("segmented").with("options", Json.Array(out)).with("value", Json.Str(value.copy())).on_change(on_change)
 }
 
 pub fn slider(min: f64, max: f64, value: f64, on_change: String) -> Node {
@@ -945,6 +1159,14 @@ pub fn icon(name: String) -> Node {
 
 pub fn divider() -> Node {
     return node("divider")
+}
+
+pub fn tooltip(child: own Node, content: String) -> Node {
+    return node("tooltip").with("child", child.json()).with("text", Json.Str(content.copy()))
+}
+
+pub fn popover(child: own Node, content: own Node, open: bool, on_close: String) -> Node {
+    return node("popover").with("child", child.json()).with("content", content.json()).with("open", Json.Bool(open)).on_close(on_close)
 }
 
 pub fn spinner() -> Node {
@@ -986,7 +1208,12 @@ pub fn toast(message: String, kind: String) ! String {
 /// Replaces what the plugin shows at `point` for `instance` ("*" for every
 /// instance). Needs `ui.mount`.
 pub fn update(point: String, instance: String, tree: Node) ! String {
-    _ = try call_json("ui.update", object([("point", Json.Str(point.copy())), ("instance", Json.Str(instance.copy())), ("tree", tree.json())]))
+    try update_tree(point, instance, tree.json())
+}
+
+/// Like update, also accepts nodes(list) or Json.Null to clear the mount.
+pub fn update_tree(point: String, instance: String, tree: own Json) ! String {
+    _ = try call_json("ui.update", object([("point", Json.Str(point.copy())), ("instance", Json.Str(instance.copy())), ("tree", tree)]))
 }
 
 /// Opens `items` (menu items) as a menu at the plugin's composer button in

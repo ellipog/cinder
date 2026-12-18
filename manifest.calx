@@ -375,6 +375,7 @@ pub struct Setting {
     pub max_length: i64
     /// `text`: a text area rather than one line.
     pub multiline: bool
+    pub secret: bool = false
     /// `list`: the most items.
     pub max_items: i64
 }
@@ -447,13 +448,30 @@ pub fn reserved_name(name: String) -> bool {
 fn plain_line(text: String, most: usize) -> bool {
     var count: usize = 0
     for r in text.runes() {
-        let code = u32(r)
-        if code < 0x20 or (code >= 0x7F and code <= 0x9F) {
+        if not shown_rune(r) {
             return false
         }
         count += 1
     }
     return count <= most and text.trim() == text
+}
+
+/// Whether `r` may be in a line people read: not a control character, nor
+/// one that's invisible or turns text around, so text can't look different
+/// from what it is. Zero-width joiners, which emoji and some scripts need,
+/// and variation selectors stay.
+pub fn shown_rune(r: rune) -> bool {
+    let code = u32(r)
+    if code < 0x20 or (code >= 0x7F and code <= 0x9F) or code == 0xAD or code == 0x34F or code == 0x61C {
+        return false
+    }
+    if code == 0x115F or code == 0x1160 or code == 0x17B4 or code == 0x17B5 or code == 0x180E or code == 0x3164 or code == 0xFFA0 {
+        return false
+    }
+    if code == 0x200B or code == 0x200E or code == 0x200F or (code >= 0x2028 and code <= 0x202E) or (code >= 0x2060 and code <= 0x206F) {
+        return false
+    }
+    return code != 0xFEFF and not (code >= 0xFFF9 and code <= 0xFFFB) and not (code >= 0xE0000 and code <= 0xE0FFF)
 }
 
 /// `<area>.<rest>` as native/bus.calx's valid_name reads it. Kept here so
@@ -612,9 +630,13 @@ fn json_of(value: Toml) -> Json {
 
 fn setting_of(table: Toml, at: usize) -> Setting ! Error {
     let what = "settings[{at}]"
-    try only_keys(table, ["key", "type", "label", "description", "default", "options", "multiple", "min", "max", "step", "placeholder", "max_length", "multiline", "max_items"], what)
+    try only_keys(table, ["key", "type", "label", "description", "default", "options", "multiple", "min", "max", "step", "placeholder", "max_length", "multiline", "secret", "max_items"], what)
     let kind = try text_of(table, "type", "")
     var s = Setting { key: try text_of(table, "key", ""), kind: kind.copy(), label: try text_of(table, "label", ""), description: try text_of(table, "description", ""), default: Json.Null, options: [], multiple: try bool_of(table, "multiple"), min: try number_of(table, "min"), max: try number_of(table, "max"), step: try number_of(table, "step"), placeholder: try text_of(table, "placeholder", ""), max_length: try int_of(table, "max_length", 1000, 1, 100000), multiline: try bool_of(table, "multiline"), max_items: try int_of(table, "max_items", 50, 1, 1000) }
+    s.secret = try bool_of(table, "secret")
+    if s.secret and (kind != "text" or s.multiline) {
+        fail "{what}: secret needs a single-line text setting"
+    }
     if not plain_line(s.label, 80) or s.label.is_empty() {
         fail "{what}: label must be 1 to 80 characters on one line"
     }
@@ -811,6 +833,9 @@ pub fn setting_json(s: Setting) -> Json {
     }
     if s.kind == "text" {
         o.insert("multiline", Json.Bool(s.multiline))
+        if s.secret {
+            o.insert("secret", Json.Bool(true))
+        }
     }
     if s.kind == "list" {
         o.insert("max_items", Json.Int(s.max_items))

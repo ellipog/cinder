@@ -212,6 +212,7 @@ int32_t cinder_wasm_text(const uint8_t *bytes, size_t len, int64_t memory_bytes,
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 
 #define FUNCS(X)                                                                                   \
@@ -272,7 +273,7 @@ static int beside_cinder(char *out, size_t cap) {
 
 /* The interface version native/host_wasm.calx checks before it calls
  * anything else. Raise both together when a function here changes. */
-int32_t cinder_wasm_version(void) { return 3; }
+int32_t cinder_wasm_version(void) { return 4; }
 
 /* Opens libwasmtime at `path` (UTF-8, under 4 KiB), or with `len` 0 the one
  * beside libcinder, and finds its functions. Gives 0 once it's open, 12 if
@@ -310,13 +311,70 @@ int32_t cinder_wasm_open(const uint8_t *path, size_t len) {
 
 struct engine {
     wasm_engine_t *engine;
+    /* Shared linker with all ABI 3 host imports defined once. */
+    wasmtime_linker_t *linker;
     /* Counts epoch ticks as Wasmtime's own epoch does, since the C API can't
      * read that one. */
     _Atomic uint64_t ticks;
+    /* Idle-aware ticker synchronization: zero wakeups when no Wasm runs. */
+    _Atomic int32_t active_calls;
+    _Atomic int32_t sleeping;
+    _Atomic int32_t stop;
+#ifdef _WIN32
+    CRITICAL_SECTION wake_mu;
+    CONDITION_VARIABLE wake_cv;
+#else
+    pthread_mutex_t wake_mu;
+    pthread_cond_t wake_cv;
+#endif
 };
 
+static void engine_wake(struct engine *e) {
+#ifdef _WIN32
+    EnterCriticalSection(&e->wake_mu);
+    WakeAllConditionVariable(&e->wake_cv);
+    LeaveCriticalSection(&e->wake_mu);
+#else
+    pthread_mutex_lock(&e->wake_mu);
+    pthread_cond_broadcast(&e->wake_cv);
+    pthread_mutex_unlock(&e->wake_mu);
+#endif
+}
+
+static inline void engine_enter(struct engine *e) {
+    atomic_fetch_add_explicit(&e->active_calls, 1, memory_order_acq_rel);
+    if (atomic_load_explicit(&e->sleeping, memory_order_acquire) != 0)
+        engine_wake(e);
+}
+
+static inline void engine_leave(struct engine *e) {
+    atomic_fetch_sub_explicit(&e->active_calls, 1, memory_order_release);
+}
+
+static wasm_valtype_vec_t kinds(const char *spec);
+static wasm_trap_t *host_import(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t nargs,
+                                wasmtime_val_t *results, size_t nresults);
+
+/* Forward-declared table used to build the shared linker in cinder_wasm_engine. */
+struct import {
+    const char *name;
+    const char *params;
+    char result;
+};
+
+static const struct import imports[] = {
+    {"input", "ii", 'i'},         {"reply", "ii", 'i'},       {"subscribe", "ii", 'i'},
+    {"unsubscribe", "ii", 'i'},   {"emit", "iiii", 'i'},      {"call", "iiii", 'I'},
+    {"result", "i", 'i'},         {"log", "iii", 'i'},        {"storage_get", "ii", 'I'},
+    {"storage_set", "iiii", 'i'}, {"storage_delete", "ii", 'i'}, {"timer", "Ii", 'I'},
+    {"cancel", "I", 'i'},         {"now_ms", "", 'I'},        {"random", "ii", 'i'},
+    {"state_get", "i", 'I'},      {"state_set", "iI", 'i'},   {"provide", "ii", 'i'},
+    {"monotonic_ns", "", 'I'},
+};
+#define IMPORTS (sizeof imports / sizeof imports[0])
+
 /* An engine whose code checks an epoch deadline, or 0. One serves every
- * plugin: engines and modules are shared between threads, stores aren't. */
+ * plugin: engines, linkers and modules are shared between threads, stores aren't. */
 uint64_t cinder_wasm_engine(void) {
     if (atomic_load(&opened) != 1) return 0;
     wasm_config_t *config = W(wasm_config_new)();
@@ -324,16 +382,90 @@ uint64_t cinder_wasm_engine(void) {
     W(wasmtime_config_epoch_interruption_set)(config, true);
     W(wasmtime_config_consume_fuel_set)(config, false);
     W(wasmtime_config_wasm_threads_set)(config, false);
-    W(wasmtime_config_parallel_compilation_set)(config, false);
+    W(wasmtime_config_parallel_compilation_set)(config, true);
     wasm_engine_t *engine = W(wasm_engine_new_with_config)(config);
     if (!engine) return 0;
+    wasmtime_linker_t *linker = W(wasmtime_linker_new)(engine);
+    if (!linker) {
+        W(wasm_engine_delete)(engine);
+        return 0;
+    }
+    for (size_t i = 0; i < IMPORTS; i++) {
+        wasm_valtype_vec_t params = kinds(imports[i].params);
+        char result[2] = {imports[i].result, 0};
+        wasm_valtype_vec_t results = kinds(result);
+        wasm_functype_t *type = W(wasm_functype_new)(&params, &results);
+        wasmtime_error_t *error = W(wasmtime_linker_define_func)(linker, "cinder", 6, imports[i].name,
+                                                                 strlen(imports[i].name), type, host_import,
+                                                                 (void *)(intptr_t)i, NULL);
+        W(wasm_functype_delete)(type);
+        if (error) {
+            W(wasmtime_error_delete)(error);
+            W(wasmtime_linker_delete)(linker);
+            W(wasm_engine_delete)(engine);
+            return 0;
+        }
+    }
     struct engine *e = calloc(1, sizeof *e);
     if (!e) {
+        W(wasmtime_linker_delete)(linker);
         W(wasm_engine_delete)(engine);
         return 0;
     }
     e->engine = engine;
+    e->linker = linker;
+#ifdef _WIN32
+    InitializeCriticalSection(&e->wake_mu);
+    InitializeConditionVariable(&e->wake_cv);
+#else
+    pthread_mutex_init(&e->wake_mu, NULL);
+    pthread_cond_init(&e->wake_cv, NULL);
+#endif
     return (uint64_t)(uintptr_t)e;
+}
+
+/* Whether any plugin call or instantiation is currently executing on `engine`. */
+int32_t cinder_wasm_ticker_active(uint64_t engine) {
+    struct engine *e = (struct engine *)(uintptr_t)engine;
+    return e && atomic_load_explicit(&e->active_calls, memory_order_acquire) > 0 ? 1 : 0;
+}
+
+/* Blocks until a Wasm call begins or cinder_wasm_ticker_stop is called.
+ * Returns 1 when work is active, 0 when stopping. */
+int32_t cinder_wasm_ticker_wait(uint64_t engine) {
+    struct engine *e = (struct engine *)(uintptr_t)engine;
+    if (!e) return 0;
+#ifdef _WIN32
+    EnterCriticalSection(&e->wake_mu);
+    atomic_store_explicit(&e->sleeping, 1, memory_order_release);
+    while (!atomic_load_explicit(&e->stop, memory_order_acquire) &&
+           atomic_load_explicit(&e->active_calls, memory_order_acquire) == 0) {
+        SleepConditionVariableCS(&e->wake_cv, &e->wake_mu, INFINITE);
+    }
+    atomic_store_explicit(&e->sleeping, 0, memory_order_release);
+    int32_t alive = !atomic_load_explicit(&e->stop, memory_order_acquire);
+    LeaveCriticalSection(&e->wake_mu);
+    return alive;
+#else
+    pthread_mutex_lock(&e->wake_mu);
+    atomic_store_explicit(&e->sleeping, 1, memory_order_release);
+    while (!atomic_load_explicit(&e->stop, memory_order_acquire) &&
+           atomic_load_explicit(&e->active_calls, memory_order_acquire) == 0) {
+        pthread_cond_wait(&e->wake_cv, &e->wake_mu);
+    }
+    atomic_store_explicit(&e->sleeping, 0, memory_order_release);
+    int32_t alive = !atomic_load_explicit(&e->stop, memory_order_acquire);
+    pthread_mutex_unlock(&e->wake_mu);
+    return alive;
+#endif
+}
+
+/* Wakes a sleeping ticker so it can exit cleanly. */
+void cinder_wasm_ticker_stop(uint64_t engine) {
+    struct engine *e = (struct engine *)(uintptr_t)engine;
+    if (!e) return;
+    atomic_store_explicit(&e->stop, 1, memory_order_release);
+    engine_wake(e);
 }
 
 /* One epoch tick. The host's ticker thread calls it every millisecond. */
@@ -397,34 +529,34 @@ void cinder_wasm_module_drop(uint64_t module) {
 extern int64_t cinder_wasm_import(uint64_t ctx, int32_t op, const int64_t *args, size_t nargs, uint64_t memory,
                                   uint64_t size, int32_t *refuse);
 
-/* ABI 3's host imports, module "cinder": parameter kinds (i = i32,
- * I = i64) and the result's. The order is native/host_wasm.calx's. */
-struct import {
-    const char *name;
-    const char *params;
-    char result;
+/* Cached standard ABI 3 exports, looked up once at instantiation. */
+#define CACHED_EXPORTS 5
+static const char *const cached_names[CACHED_EXPORTS] = {
+    "cinder_init", "cinder_event", "cinder_filter", "cinder_ui", "cinder_capability",
 };
+static const size_t cached_lens[CACHED_EXPORTS] = {11, 12, 13, 9, 17};
 
-static const struct import imports[] = {
-    {"input", "ii", 'i'},         {"reply", "ii", 'i'},       {"subscribe", "ii", 'i'},
-    {"unsubscribe", "ii", 'i'},   {"emit", "iiii", 'i'},      {"call", "iiii", 'I'},
-    {"result", "i", 'i'},         {"log", "iii", 'i'},        {"storage_get", "ii", 'I'},
-    {"storage_set", "iiii", 'i'}, {"storage_delete", "ii", 'i'}, {"timer", "Ii", 'I'},
-    {"cancel", "I", 'i'},         {"now_ms", "", 'I'},        {"random", "ii", 'i'},
-    {"state_get", "i", 'I'},      {"state_set", "iI", 'i'},   {"provide", "ii", 'i'},
-    {"monotonic_ns", "", 'I'},
-};
-#define IMPORTS (sizeof imports / sizeof imports[0])
+static int cached_slot(const uint8_t *name, size_t len) {
+    for (int i = 0; i < CACHED_EXPORTS; i++) {
+        if (len == cached_lens[i] && memcmp(name, cached_names[i], len) == 0)
+            return i;
+    }
+    return -1;
+}
 
 struct instance {
     struct engine *engine;
     wasmtime_store_t *store;
-    wasmtime_linker_t *linker;
     wasmtime_instance_t instance;
     uint64_t host_ctx;
     /* The tick the running call must end by, or 0 between calls. */
     uint64_t deadline;
     int32_t refused;
+    /* Cached exported linear memory and standard ABI 3 entry points. */
+    int32_t has_memory;
+    wasmtime_memory_t memory;
+    uint8_t cached_present[CACHED_EXPORTS];
+    wasmtime_func_t cached_funcs[CACHED_EXPORTS];
 };
 
 static wasm_trap_t *host_import(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t nargs,
@@ -433,13 +565,18 @@ static wasm_trap_t *host_import(void *env, wasmtime_caller_t *caller, const wasm
     wasmtime_context_t *ctx = W(wasmtime_caller_context)(caller);
     struct instance *in = W(wasmtime_context_get_data)(ctx);
     uint64_t base = 0, size = 0;
-    wasmtime_extern_t item;
-    if (W(wasmtime_caller_export_get)(caller, "memory", 6, &item)) {
-        if (item.kind == WASMTIME_EXTERN_MEMORY) {
-            base = (uint64_t)(uintptr_t)W(wasmtime_memory_data)(ctx, &item.of.memory);
-            size = (uint64_t)W(wasmtime_memory_data_size)(ctx, &item.of.memory);
+    if (in->has_memory) {
+        base = (uint64_t)(uintptr_t)W(wasmtime_memory_data)(ctx, &in->memory);
+        size = (uint64_t)W(wasmtime_memory_data_size)(ctx, &in->memory);
+    } else {
+        wasmtime_extern_t item;
+        if (W(wasmtime_caller_export_get)(caller, "memory", 6, &item)) {
+            if (item.kind == WASMTIME_EXTERN_MEMORY) {
+                base = (uint64_t)(uintptr_t)W(wasmtime_memory_data)(ctx, &item.of.memory);
+                size = (uint64_t)W(wasmtime_memory_data_size)(ctx, &item.of.memory);
+            }
+            W(wasmtime_extern_delete)(&item);
         }
-        W(wasmtime_extern_delete)(&item);
     }
     int64_t values[8] = {0};
     for (size_t i = 0; i < nargs && i < 8; i++)
@@ -494,7 +631,6 @@ void cinder_wasm_drop(uint64_t instance) {
     struct instance *in = (struct instance *)(uintptr_t)instance;
     if (!in) return;
     if (in->store) W(wasmtime_store_delete)(in->store);
-    if (in->linker) W(wasmtime_linker_delete)(in->linker);
     free(in);
 }
 
@@ -511,36 +647,21 @@ uint64_t cinder_wasm_instantiate(uint64_t engine, uint64_t module, int64_t memor
     in->engine = e;
     in->host_ctx = ctx;
     in->store = W(wasmtime_store_new)(e->engine, in, NULL);
-    in->linker = W(wasmtime_linker_new)(e->engine);
     *status = 2;
-    if (!in->store || !in->linker) {
+    if (!in->store) {
         cinder_wasm_drop((uint64_t)(uintptr_t)in);
         return 0;
     }
     W(wasmtime_store_limiter)(in->store, memory_bytes, 65536, 1, 1, 1);
-    for (size_t i = 0; i < IMPORTS; i++) {
-        wasm_valtype_vec_t params = kinds(imports[i].params);
-        char result[2] = {imports[i].result, 0};
-        wasm_valtype_vec_t results = kinds(result);
-        wasm_functype_t *type = W(wasm_functype_new)(&params, &results);
-        wasmtime_error_t *error = W(wasmtime_linker_define_func)(in->linker, "cinder", 6, imports[i].name,
-                                                                 strlen(imports[i].name), type, host_import,
-                                                                 (void *)(intptr_t)i, NULL);
-        W(wasm_functype_delete)(type);
-        if (error) {
-            W(wasmtime_error_delete)(error);
-            cinder_wasm_drop((uint64_t)(uintptr_t)in);
-            *status = 6;
-            return 0;
-        }
-    }
     wasmtime_context_t *context = W(wasmtime_store_context)(in->store);
+    engine_enter(e);
     in->deadline = atomic_load(&e->ticks) + ticks;
     W(wasmtime_context_set_epoch_deadline)(context, ticks);
     wasm_trap_t *trap = NULL;
-    wasmtime_error_t *error = W(wasmtime_linker_instantiate)(in->linker, context,
+    wasmtime_error_t *error = W(wasmtime_linker_instantiate)(e->linker, context,
                                                             (wasmtime_module_t *)(uintptr_t)module, &in->instance, &trap);
     in->deadline = 0;
+    engine_leave(e);
     if (error) {
         W(wasmtime_error_delete)(error);
         cinder_wasm_drop((uint64_t)(uintptr_t)in);
@@ -551,6 +672,24 @@ uint64_t cinder_wasm_instantiate(uint64_t engine, uint64_t module, int64_t memor
         cinder_wasm_drop((uint64_t)(uintptr_t)in);
         return 0;
     }
+    /* Cache exported linear memory and standard ABI 3 exports once. */
+    wasmtime_extern_t item;
+    if (W(wasmtime_instance_export_get)(context, &in->instance, "memory", 6, &item)) {
+        if (item.kind == WASMTIME_EXTERN_MEMORY) {
+            in->memory = item.of.memory;
+            in->has_memory = 1;
+        }
+        W(wasmtime_extern_delete)(&item);
+    }
+    for (int i = 0; i < CACHED_EXPORTS; i++) {
+        if (W(wasmtime_instance_export_get)(context, &in->instance, cached_names[i], cached_lens[i], &item)) {
+            if (item.kind == WASMTIME_EXTERN_FUNC) {
+                in->cached_funcs[i] = item.of.func;
+                in->cached_present[i] = 1;
+            }
+            W(wasmtime_extern_delete)(&item);
+        }
+    }
     *status = 0;
     return (uint64_t)(uintptr_t)in;
 }
@@ -559,6 +698,8 @@ uint64_t cinder_wasm_instantiate(uint64_t engine, uint64_t module, int64_t memor
 int32_t cinder_wasm_has(uint64_t instance, const uint8_t *name, size_t len) {
     struct instance *in = (struct instance *)(uintptr_t)instance;
     if (!in) return 0;
+    int slot = cached_slot(name, len);
+    if (slot >= 0) return in->cached_present[slot];
     wasmtime_extern_t item;
     wasmtime_context_t *context = W(wasmtime_store_context)(in->store);
     if (!W(wasmtime_instance_export_get)(context, &in->instance, (const char *)name, len, &item)) return 0;
@@ -575,11 +716,20 @@ int32_t cinder_wasm_call(uint64_t instance, const uint8_t *name, size_t len, con
     struct instance *in = (struct instance *)(uintptr_t)instance;
     if (!in || nargs > 8) return 12;
     wasmtime_context_t *context = W(wasmtime_store_context)(in->store);
-    wasmtime_extern_t item;
-    if (!W(wasmtime_instance_export_get)(context, &in->instance, (const char *)name, len, &item)) return 3;
-    if (item.kind != WASMTIME_EXTERN_FUNC) {
+    wasmtime_func_t fn;
+    int slot = cached_slot(name, len);
+    if (slot >= 0) {
+        if (!in->cached_present[slot]) return 3;
+        fn = in->cached_funcs[slot];
+    } else {
+        wasmtime_extern_t item;
+        if (!W(wasmtime_instance_export_get)(context, &in->instance, (const char *)name, len, &item)) return 3;
+        if (item.kind != WASMTIME_EXTERN_FUNC) {
+            W(wasmtime_extern_delete)(&item);
+            return 3;
+        }
+        fn = item.of.func;
         W(wasmtime_extern_delete)(&item);
-        return 3;
     }
     wasmtime_val_t values[8];
     for (size_t i = 0; i < nargs; i++) {
@@ -594,12 +744,13 @@ int32_t cinder_wasm_call(uint64_t instance, const uint8_t *name, size_t len, con
     wasmtime_val_t ret;
     size_t nret = result ? 1 : 0;
     in->refused = 0;
+    engine_enter(in->engine);
     in->deadline = atomic_load(&in->engine->ticks) + ticks;
     W(wasmtime_context_set_epoch_deadline)(context, ticks);
     wasm_trap_t *trap = NULL;
-    wasmtime_error_t *error = W(wasmtime_func_call)(context, &item.of.func, values, nargs, &ret, nret, &trap);
+    wasmtime_error_t *error = W(wasmtime_func_call)(context, &fn, values, nargs, &ret, nret, &trap);
     in->deadline = 0;
-    W(wasmtime_extern_delete)(&item);
+    engine_leave(in->engine);
     if (error) {
         W(wasmtime_error_delete)(error);
         return 3;

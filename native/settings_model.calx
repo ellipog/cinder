@@ -8,7 +8,8 @@ import manifest.{Setting}
 import native.host_perms
 import native.host_perms.{Permission, Risk}
 import native.settings_kit.{PRIMARY, SECONDARY}
-import native.settings_pages.{Asks, Btn, Card, Detail, Review}
+import native.settings_pages.{Asks, Btn, Card, Detail, Review, SORT_DOWNLOADS, SORT_NEWEST, SORT_UPDATED}
+import std.time.{Timestamp}
 import std.toml.{Toml, parse}
 
 /// The longest error shown.
@@ -35,6 +36,26 @@ pub struct Listed {
     pub hosts: List<String>
     /// The systems a native plugin has builds for, as linux-x86_64.
     pub platforms: List<String>
+    /// How many installed it from the store, or -1 when the store didn't say.
+    pub downloads: i64 = -1
+    /// When its version was approved and when its first one was, in Unix
+    /// seconds, or 0 when not known.
+    pub updated: i64 = 0
+    pub published: i64 = 0
+    /// From the store's signed index only: its version was reviewed and
+    /// approved, at `approved` in Unix seconds, from the public source at
+    /// `source`; `official` for one of Cinder's own, from Cinder's
+    /// repository and signed with the admin key.
+    pub reviewed: bool = false
+    pub approved: i64 = 0
+    pub source: String = ""
+    pub official: bool = false
+    /// The files the store installed are still as it wrote them.
+    pub intact: bool = true
+    /// What its update asks for that the installed version doesn't.
+    pub adds_permissions: List<String> = []
+    pub adds_hosts: List<String> = []
+    pub adds_native: bool = false
 }
 
 /// What `store list` gives: the plugins, the store's address and whether
@@ -63,6 +84,15 @@ pub struct Submission {
     pub trust: String
     pub platform: String
     pub hosts: List<String>
+    /// Its public source at the commit it was built from, or empty when it
+    /// was uploaded.
+    pub source: String = ""
+    /// What the reviewer must look at first (`admin pending`'s `changes`),
+    /// and how much of its code changed since the approved version.
+    pub changes: List<String> = []
+    pub diff_files: i64 = 0
+    pub diff_added: i64 = 0
+    pub diff_removed: i64 = 0
 }
 
 /// A development folder as `dev list` gives it.
@@ -172,6 +202,19 @@ pub fn read_listing(text: String) -> Listing ! String {
             permissions: strings(t, "permissions"),
             hosts: strings(t, "hosts"),
             platforms: strings(t, "platforms"),
+            downloads: (t.get("downloads") ?? Toml.Int(-1)).as_i64() ?? -1,
+            updated: number(t, "updated"),
+            published: number(t, "published"),
+            reviewed: flag(t, "reviewed"),
+            approved: number(t, "approved"),
+            // The repository at the reviewed commit, or else the reviewed
+            // source the store serves by its hash.
+            source: if field(t, "source").is_empty() { field(t, "archive") } else { field(t, "source") },
+            official: flag(t, "official"),
+            intact: (t.get("intact") ?? Toml.Bool(true)).as_bool() ?? true,
+            adds_permissions: strings(t, "adds_permissions"),
+            adds_hosts: strings(t, "adds_hosts"),
+            adds_native: flag(t, "adds_native"),
         })
     }
     return Listing { plugins: plugins, url: field(doc, "url"), admin: flag(doc, "admin") }
@@ -204,6 +247,11 @@ pub fn read_pending(text: String) -> List<Submission> ! String {
             trust: field(t, "trust"),
             platform: field(t, "platform"),
             hosts: strings(t, "hosts"),
+            source: field(t, "source"),
+            changes: strings(t, "changes"),
+            diff_files: i64.wrap(strings(t, "diff_files").len()),
+            diff_added: number(t, "diff_added"),
+            diff_removed: number(t, "diff_removed"),
         })
     }
     return out
@@ -386,13 +434,106 @@ fn confirm_lines(p: Local) -> List<String> {
     return out
 }
 
-/// The store's update for installed plugin `name`, as a button, if there's one.
+/// The store's update for installed plugin `name`, as a button, if there's
+/// one. An update that asks for more than the installed version does waits
+/// for a yes in the plugin's dialog first.
 fn update_button(listed: List<Listed>, name: String) -> Btn? {
     let s = find(listed, name.copy()) else return none
     if s.installed.is_empty() or not s.update {
         return none
     }
+    if not update_adds(s.copy()).is_empty() {
+        return some(button("Update to {s.version}", "ask update {name}", String(), PRIMARY))
+    }
     return some(button("Update to {s.version}", "store update {name}", "Updating {seen_name(s.title.copy(), name.copy())} to {s.version}", PRIMARY))
+}
+
+// Why a plugin can be trusted, said only from the store's signed index:
+// nothing a plugin's own files say counts.
+
+/// One of Cinder's own: from Cinder's repository, signed with the admin key.
+pub const OFFICIAL: str = "Official"
+/// Reviewed and approved by the store's admin, from public source.
+pub const REVIEWED: str = "Reviewed"
+/// Anything else: built on this computer, put in the plugins folder by
+/// hand, changed since the store installed it, or taken out of the store.
+pub const NOT_REVIEWED: str = "Not reviewed"
+
+/// What the store vouches for plugin `name` as it is here. `here` says a
+/// plugin of that name is installed, from the store or not: then it counts
+/// only when the store installed it and its files are still those.
+pub fn trust_of(listed: List<Listed>, name: String, here: bool) -> String {
+    let s = find(listed, name) else return String(NOT_REVIEWED)
+    if not s.reviewed or not s.available {
+        return String(NOT_REVIEWED)
+    }
+    if here and (s.installed.is_empty() or not s.intact) {
+        return String(NOT_REVIEWED)
+    }
+    return String(if s.official { OFFICIAL } else { REVIEWED })
+}
+
+/// `at`, Unix seconds, as "17 December 2026", in UTC.
+pub fn day_label(at: i64) -> String {
+    let text = Timestamp { unix_ms: at * 1000 }.format("%d %B %Y", 0)
+    return text.trim_prefix("0").copy()
+}
+
+/// "1.2.0, 17 December 2026": the version the store reviewed and when, or
+/// "" when it doesn't vouch for `name` as it is here.
+fn reviewed_line(listed: List<Listed>, name: String, here: bool) -> String {
+    if trust_of(listed.copy(), name.copy(), here) == NOT_REVIEWED {
+        return String()
+    }
+    let s = find(listed, name) else return String()
+    return if s.approved > 0 { "{s.version}, {day_label(s.approved)}" } else { s.version.copy() }
+}
+
+/// The command that opens `name`'s reviewed source, or "".
+fn source_cmd(listed: List<Listed>, name: String) -> String {
+    let s = find(listed, name) else return String()
+    if not s.reviewed or not s.source.starts_with("https://") {
+        return String()
+    }
+    return "open {s.source}"
+}
+
+/// What `s`'s update asks for that the installed version doesn't, as the
+/// plugin's dialog lists it.
+pub fn update_adds(s: Listed) -> List<String> {
+    var out: List<String> = []
+    for a in host_perms.asked(s.adds_permissions.copy(), s.adds_native, []) {
+        out.push(host_perms.text(a, s.adds_hosts.copy()))
+    }
+    // New hosts for a permission it had already.
+    if not s.adds_hosts.is_empty() and not s.adds_permissions.contains("network.fetch") {
+        out.push("Connect to {s.adds_hosts.join(", ")}")
+    }
+    return out
+}
+
+/// Dialog `d` asking whether to take the plugin's update, when `asking`
+/// and the update asks for more: what it adds, with Update and Cancel in
+/// place of its Update button.
+pub fn with_update_ask(d: own Detail, listed: List<Listed>, asking: bool) -> Detail {
+    var out = d
+    if not asking {
+        return out
+    }
+    let s = find(listed, out.name.copy()) else return out
+    if s.installed.is_empty() or not s.update {
+        return out
+    }
+    out.adds = update_adds(s.copy())
+    out.adds_to = s.version.copy()
+    var kept: List<Btn> = []
+    for b in out.buttons {
+        if not b.cmd.starts_with("ask update ") {
+            kept.push(b.copy())
+        }
+    }
+    out.buttons = kept
+    return out
 }
 
 /// The installed plugins' rows. A row opens the plugin's dialog; its
@@ -421,6 +562,7 @@ pub fn installed_cards(locals: List<Local>, listed: List<Listed>) -> List<Card> 
             buttons: buttons,
             open: "show {p.name}",
             installed: true,
+            trust: trust_of(listed.copy(), p.name.copy(), true),
         })
     }
     return out
@@ -450,6 +592,8 @@ pub fn discover_cards(listed: List<Listed>, locals: List<Local>) -> List<Card> {
             buttons: if installed { [] } else { [install_button(p)] },
             open: "show {p.name}",
             installed: installed,
+            downloads: downloads_label(p.downloads),
+            trust: trust_of(listed.copy(), p.name.copy(), installed),
         })
     }
     return out
@@ -525,6 +669,9 @@ pub fn detail_of(name: String, locals: List<Local>, listed: List<Listed>, confir
             remove: remove,
             settings: if sound { p.schema.copy() } else { [] },
             has_settings: p.settings and sound,
+            trust: trust_of(listed.copy(), p.name.copy(), true),
+            reviewed: reviewed_line(listed.copy(), p.name.copy(), true),
+            source: if trust_of(listed.copy(), p.name.copy(), true) == NOT_REVIEWED { String() } else { source_cmd(listed.copy(), p.name.copy()) },
         })
     }
     let s = find(listed, name.copy()) else return none
@@ -550,6 +697,9 @@ pub fn detail_of(name: String, locals: List<Local>, listed: List<Listed>, confir
         remove: String(),
         settings: [],
         has_settings: false,
+        trust: trust_of(listed.copy(), name.copy(), false),
+        reviewed: reviewed_line(listed.copy(), name.copy(), false),
+        source: source_cmd(listed.copy(), name.copy()),
     })
 }
 
@@ -566,6 +716,61 @@ pub fn with_share(d: own Detail, listed: List<Listed>, copied: bool) -> Detail {
     var buttons: List<Btn> = [button(if copied { String("Link copied") } else { String("Share") }, "share {out.name}", String(), SECONDARY)]
     buttons.extend(out.buttons.copy())
     out.buttons = buttons
+    return out
+}
+
+/// Dialog `d` with how many installed the plugin from the store, when the
+/// store said.
+pub fn with_downloads(d: own Detail, listed: List<Listed>) -> Detail {
+    var out = d
+    if let s = find(listed, out.name.copy()) {
+        out.downloads = downloads_label(s.downloads)
+    }
+    return out
+}
+
+/// How many installed a plugin, as its row and dialog say it: "1 download",
+/// "940 downloads", "1.2k downloads". Empty when the store didn't say.
+pub fn downloads_label(n: i64) -> String {
+    if n < 0 {
+        return String()
+    }
+    if n == 1 {
+        return String("1 download")
+    }
+    if n < 1000 {
+        return "{n} downloads"
+    }
+    if n < 1000000 {
+        return "{scaled(n, 1000)}k downloads"
+    }
+    return "{scaled(n, 1000000)}M downloads"
+}
+
+/// `n` in `unit`s, with a tenth below ten of them. Cut, not rounded, so
+/// 999 never reads as 1k.
+fn scaled(n: i64, unit: i64) -> String {
+    let whole = n / unit
+    let tenth = n % unit * 10 / unit
+    if whole >= 10 or tenth == 0 {
+        return "{whole}"
+    }
+    return "{whole}.{tenth}"
+}
+
+/// The store's plugins in the Discover list's order `by`: most installed,
+/// newest, last updated or by name. Ties, and plugins the store gave no
+/// count or date for, go by name.
+pub fn sort_listed(listed: List<Listed>, by: String) -> List<Listed> {
+    var out = listed.copy()
+    out.sort_by(|a, b| seen_name(a.title.copy(), a.name.copy()).to_lower_root().cmp(seen_name(b.title.copy(), b.name.copy()).to_lower_root()))
+    if by == SORT_DOWNLOADS {
+        out.sort_by_key(|p| -p.downloads)
+    } else if by == SORT_NEWEST {
+        out.sort_by_key(|p| -p.published)
+    } else if by == SORT_UPDATED {
+        out.sort_by_key(|p| -p.updated)
+    }
     return out
 }
 
@@ -656,9 +861,23 @@ pub fn review_queue(subs: List<Submission>) -> List<Review> {
             source: "admin source {s.id} --open",
             approve: "admin approve {s.id}",
             reject: "admin reject {s.id}",
+            changes: s.changes.copy(),
+            diff_said: diff_said(s.copy()),
+            diff: "admin diff {s.id} --open",
+            repo: if s.source.starts_with("https://") { "open {s.source}" } else { String() },
         })
     }
     return out
+}
+
+/// How much of a submission's code changed since the approved version, as
+/// "3 files changed, 40 lines added, 12 removed".
+fn diff_said(s: Submission) -> String {
+    if s.diff_files == 0 {
+        return String("No files changed")
+    }
+    let files = if s.diff_files == 1 { String("1 file changed") } else { "{s.diff_files} files changed" }
+    return "{files}, {s.diff_added} lines added, {s.diff_removed} removed"
 }
 
 /// The last part of `path`.
@@ -702,6 +921,7 @@ pub fn dev_cards(folders: List<Folder>, listed: List<Listed>, home: String) -> L
             buttons: buttons,
             open: if built { "show {name}" } else { String() },
             installed: false,
+            trust: String(NOT_REVIEWED),
         })
     }
     return out
@@ -890,6 +1110,53 @@ fn share_buttons() {
 }
 
 @test
+fn downloads_and_sorting() ! String {
+    // `store list` with the store's counts and dates, and without them.
+    let listing = try read_listing("[[plugin]]\nname = \"a\"\nversion = \"1.0.0\"\navailable = true\nupdated = 300\npublished = 100\ndownloads = 1234\n\n[[plugin]]\nname = \"b\"\nversion = \"1.0.0\"\navailable = true\n")
+    assert(listing.plugins[0].downloads == 1234 and listing.plugins[0].updated == 300 and listing.plugins[0].published == 100)
+    assert(listing.plugins[1].downloads == -1 and listing.plugins[1].updated == 0)
+    assert(downloads_label(-1) == "" and downloads_label(0) == "0 downloads" and downloads_label(1) == "1 download" and downloads_label(999) == "999 downloads")
+    assert(downloads_label(1000) == "1k downloads" and downloads_label(1299) == "1.2k downloads" and downloads_label(9999) == "9.9k downloads")
+    assert(downloads_label(12345) == "12k downloads" and downloads_label(999999) == "999k downloads" and downloads_label(2500000) == "2.5M downloads")
+    // Cards and dialogs say it; without counts they say nothing.
+    let cards = discover_cards(listing.plugins.copy(), [])
+    assert(cards[0].downloads == "1.2k downloads" and cards[1].downloads.is_empty())
+    let d = with_downloads(detail_of(String("a"), [], listing.plugins.copy(), String()) ?? panic("no a"), listing.plugins.copy())
+    assert(d.downloads == "1.2k downloads")
+    let mine = with_downloads(detail_of(String("Probe"), [local("Probe", false, true, false)], listing.plugins.copy(), String()) ?? panic("no Probe"), listing.plugins.copy())
+    assert(mine.downloads.is_empty())
+    // Each order, with ties and unknowns by name, whatever the case.
+    var zed = in_store("zed", "1.0.0", "", false)
+    zed.downloads = 5
+    zed.updated = 50
+    zed.published = 10
+    var apple = in_store("Apple", "1.0.0", "", false)
+    apple.downloads = 5
+    apple.updated = 20
+    apple.published = 20
+    var mango = in_store("mango", "1.0.0", "", false)
+    mango.downloads = 40
+    mango.updated = 30
+    mango.published = 5
+    let unknown = in_store("berry", "1.0.0", "", false)
+    let store: List<Listed> = [zed, apple, mango, unknown]
+    assert(order(store.copy(), SORT_DOWNLOADS) == "mango Apple zed berry")
+    assert(order(store.copy(), SORT_NEWEST) == "Apple zed mango berry")
+    assert(order(store.copy(), SORT_UPDATED) == "zed mango Apple berry")
+    assert(order(store.copy(), "name") == "Apple berry mango zed")
+    assert(order(store.copy(), "anything else") == "Apple berry mango zed")
+}
+
+/// The names of `store` in order `by`, for the tests.
+fn order(store: List<Listed>, by: str) -> String {
+    var names: List<String> = []
+    for p in sort_listed(store, String(by)) {
+        names.push(p.name.copy())
+    }
+    return names.join(" ")
+}
+
+@test
 fn permissions_in_dialogs() {
     var fetcher = local("Fetcher", false, false, false)
     fetcher.asks = host_perms.asked(["ui.mount", "network.fetch", "discord.request"], false, [])
@@ -935,4 +1202,116 @@ fn review_and_dev() {
     assert(d[0].by == "0.1.0, not published" and d[0].body == "~/code/my_plugin" and d[0].mono and d[0].toggle == "toggle my_plugin")
     assert(d[0].buttons.len() == 2 and d[0].buttons[0].label == "Reload" and d[0].buttons[1].cmd == "publish /home/a/code/my_plugin")
     assert(d[0].open == "show my_plugin")
+}
+
+@test
+fn trust_from_the_index() ! String {
+    // `store list`'s trust lines, and a tool from before them.
+    let listing = try read_listing("[[plugin]]\nname = \"a\"\nversion = \"1.2.0\"\navailable = true\nreviewed = true\napproved = 1797465600\nsource = \"https://github.com/o/r/tree/0123456789abcdef0123456789abcdef01234567/plugins/a\"\narchive = \"https://store.test/v1/files/ab.tar\"\nofficial = true\nintact = false\nadds_permissions = [\"messages.read\"]\nadds_hosts = [\"api.example.com\"]\nadds_native = true\n\n[[plugin]]\nname = \"b\"\nversion = \"1.0.0\"\navailable = true\nreviewed = true\nsource = \"\"\narchive = \"https://store.test/v1/files/cd.tar\"\n\n[[plugin]]\nname = \"c\"\nversion = \"1.0.0\"\navailable = true\n")
+    let a = listing.plugins[0].copy()
+    assert(a.reviewed and a.approved == 1797465600 and a.official and not a.intact and a.adds_native)
+    assert(a.source.starts_with("https://github.com/o/r/tree/") and a.adds_permissions == [String("messages.read")] and a.adds_hosts == [String("api.example.com")])
+    // No repository: the reviewed source the store serves by its hash.
+    assert(listing.plugins[1].source == "https://store.test/v1/files/cd.tar" and listing.plugins[1].intact)
+    assert(not listing.plugins[2].reviewed and not listing.plugins[2].official)
+
+    assert(day_label(0) == "1 January 1970" and day_label(951782400) == "29 February 2000")
+    assert(day_label(1797465600) == "17 December 2026" and day_label(1769817600) == "31 January 2026")
+
+    var reviewed = in_store("Reviewed", "1.2.0", "", false)
+    reviewed.reviewed = true
+    reviewed.approved = 1797465600
+    reviewed.source = String("https://github.com/o/r/tree/0123456789abcdef0123456789abcdef01234567")
+    var official = reviewed.copy()
+    official.name = String("Official")
+    official.official = true
+    var installed = reviewed.copy()
+    installed.name = String("Installed")
+    installed.installed = String("1.2.0")
+    var changed = installed.copy()
+    changed.name = String("Changed")
+    changed.intact = false
+    var gone = installed.copy()
+    gone.name = String("Gone")
+    gone.available = false
+    // The same name as a store plugin, but not installed from the store.
+    var lookalike = reviewed.copy()
+    lookalike.name = String("Lookalike")
+    let store: List<Listed> = [reviewed.copy(), official.copy(), installed.copy(), changed.copy(), gone.copy(), lookalike.copy(), in_store("Unvouched", "1.0.0", "", false)]
+    assert(trust_of(store.copy(), String("Reviewed"), false) == REVIEWED)
+    assert(trust_of(store.copy(), String("Official"), false) == OFFICIAL)
+    assert(trust_of(store.copy(), String("Installed"), true) == REVIEWED)
+    assert(trust_of(store.copy(), String("Changed"), true) == NOT_REVIEWED)
+    assert(trust_of(store.copy(), String("Gone"), true) == NOT_REVIEWED)
+    assert(trust_of(store.copy(), String("Lookalike"), true) == NOT_REVIEWED)
+    assert(trust_of(store.copy(), String("Unvouched"), false) == NOT_REVIEWED)
+    assert(trust_of(store.copy(), String("Nowhere"), true) == NOT_REVIEWED)
+
+    // Rows and dialogs say it, with when and where the source is.
+    let locals: List<Local> = [local("Installed", true, false, false), local("Changed", true, false, false), local("Lookalike", true, false, false), local("Mine", true, false, false)]
+    let rows = installed_cards(locals.copy(), store.copy())
+    assert(rows[0].trust == REVIEWED and rows[1].trust == NOT_REVIEWED and rows[2].trust == NOT_REVIEWED and rows[3].trust == NOT_REVIEWED)
+    let found = discover_cards(store.copy(), [])
+    assert(found[0].trust == REVIEWED and found[1].trust == OFFICIAL)
+    let o = detail_of(String("Official"), [], store.copy(), String()) ?? panic("no Official")
+    assert(o.trust == OFFICIAL and o.reviewed == "1.2.0, 17 December 2026" and o.source == "open https://github.com/o/r/tree/0123456789abcdef0123456789abcdef01234567")
+    let i = detail_of(String("Installed"), locals.copy(), store.copy(), String()) ?? panic("no Installed")
+    assert(i.trust == REVIEWED and i.reviewed == "1.2.0, 17 December 2026" and not i.source.is_empty())
+    let l = detail_of(String("Lookalike"), locals.copy(), store.copy(), String()) ?? panic("no Lookalike")
+    assert(l.trust == NOT_REVIEWED and l.reviewed.is_empty() and l.source.is_empty())
+    let m = detail_of(String("Mine"), locals.copy(), store.copy(), String()) ?? panic("no Mine")
+    assert(m.trust == NOT_REVIEWED and m.reviewed.is_empty() and m.source.is_empty())
+    let f = Folder { path: String("/home/a/code/x"), name: String("x"), version: String("0.1.0"), installed: String(), on: false, problem: String() }
+    assert(dev_cards([f], [], String("/home/a"))[0].trust == NOT_REVIEWED)
+    // Only a web address opens.
+    var odd = reviewed.copy()
+    odd.source = String("file:///etc/passwd")
+    let x = detail_of(String("Reviewed"), [], [odd], String()) ?? panic("no Reviewed")
+    assert(x.source.is_empty())
+}
+
+@test
+fn updates_that_ask_for_more() {
+    var plain = in_store("Plain", "1.1.0", "1.0.0", true)
+    plain.reviewed = true
+    var more = plain.copy()
+    more.name = String("More")
+    more.adds_permissions = [String("messages.read")]
+    more.adds_hosts = [String("api.example.com")]
+    var fetch = plain.copy()
+    fetch.name = String("Fetch")
+    fetch.adds_permissions = [String("network.fetch")]
+    fetch.adds_hosts = [String("api.example.com")]
+    var native = plain.copy()
+    native.name = String("Native")
+    native.adds_native = true
+    let store: List<Listed> = [plain.copy(), more.copy(), fetch.copy(), native.copy()]
+    let locals: List<Local> = [local("Plain", true, false, false), local("More", true, false, false), local("Fetch", true, false, false), local("Native", true, false, false)]
+    // Nothing more: it updates straight away.
+    let rows = installed_cards(locals.copy(), store.copy())
+    assert(rows[0].buttons[0].cmd == "store update Plain")
+    // More: the button opens the dialog's ask.
+    assert(rows[1].buttons[0].cmd == "ask update More" and rows[1].buttons[0].label == "Update to 1.1.0")
+    assert(update_adds(more.copy()) == [String("Read the messages your client receives, including edited and deleted ones"), String("Connect to api.example.com")])
+    assert(update_adds(fetch.copy()) == [String("Connect to the websites its manifest lists: api.example.com")])
+    assert(update_adds(native.copy()) == [String("Run outside the sandbox, with Discord's full access to your account and computer")])
+    assert(update_adds(plain.copy()).is_empty())
+    let d = detail_of(String("More"), locals.copy(), store.copy(), String()) ?? panic("no More")
+    let closed = with_update_ask(d.copy(), store.copy(), false)
+    assert(closed.adds.is_empty() and closed.buttons.any(|b| b.cmd == "ask update More"))
+    let asking = with_update_ask(d.copy(), store.copy(), true)
+    assert(asking.adds.len() == 2 and asking.adds_to == "1.1.0" and not asking.buttons.any(|b| b.cmd.starts_with("ask update ")))
+    // An update with nothing more never asks.
+    let p = with_update_ask(detail_of(String("Plain"), locals.copy(), store.copy(), String()) ?? panic("no Plain"), store.copy(), true)
+    assert(p.adds.is_empty() and p.buttons[0].cmd == "store update Plain")
+}
+
+@test
+fn review_callouts() ! String {
+    let subs = try read_pending("[[submission]]\nid = 9\nname = \"a\"\nversion = \"1.1.0\"\nstatus = \"built\"\nupdate_from = \"1.0.0\"\nauthors = [\"sana\"]\nauthor_key = \"0123456789abcdef\"\npermissions = [\"messages.read\"]\nmenus = []\nwasm_size = 100\nsource_size = 100\nsource = \"https://github.com/o/r/tree/0123456789abcdef0123456789abcdef01234567/a\"\nchanges = [\"Adds permission messages.read\", \"Repository changes from https://github.com/o/r to https://github.com/x/r\"]\ndiff_files = [\"src/a.calx\", \"+plugin.toml\"]\ndiff_added = 40\ndiff_removed = 12\n\n[[submission]]\nid = 10\nname = \"b\"\nversion = \"1.0.0\"\nstatus = \"built\"\nupdate_from = \"\"\nauthor_key = \"0123456789abcdef\"\nsource = \"\"\n")
+    let q = review_queue(subs)
+    assert(q[0].changes.len() == 2 and q[0].changes[0] == "Adds permission messages.read")
+    assert(q[0].diff_said == "2 files changed, 40 lines added, 12 removed" and q[0].diff == "admin diff 9 --open")
+    assert(q[0].repo == "open https://github.com/o/r/tree/0123456789abcdef0123456789abcdef01234567/a")
+    assert(q[1].repo.is_empty() and q[1].diff_said == "No files changed" and q[1].changes.is_empty())
 }

@@ -6,14 +6,19 @@ module store
 import manifest.{MODULE_LIMIT, MODULE_LIMIT_V3, PluginManifest, plugin_manifest}
 import native.config.{config_dir, plugin_on, set_plugin}
 import registry.protocol.{
-    ADMIN_KEY, AUTHOR_KEY, Build, Chain, Entry, Hosted, ImportRequest, Index, Menu, Pending, Problem, RejectRequest,
-    ReviewRequest, RotateRequest, SOURCE_LIMIT, SourceFile, Submitted, WASM, admin_statement, build_ext, chain_extends,
-    chain_key, check_files, check_index, compare_versions, create_key, hosted_manifest, import_statement, index_text, pack,
-    public_text, read_archive, read_key, read_source, rotation_statement, runtime_manifest, sha256_hex, sign, source_file,
-    strip_wasm, submit_statement, valid_path, valid_public, verifies, write_source,
+    ADMIN_KEY, AUTHOR_KEY, Build, Chain, Entry, GITHUB, Hosted, ImportRequest, Index, Menu, OFFICIAL_REPOSITORY, Pending,
+    Problem, RejectRequest, ReviewRequest, RotateRequest, SOURCE_LIMIT, SourceFile, Submitted, WASM, admin_statement,
+    build_ext, chain_extends, chain_key, check_files, check_index, check_not_official, compare_versions, create_key,
+    github_files, hosted_manifest, import_statement, index_text, official, pack, public_text, read_archive, read_key,
+    read_source, repository_url, rotation_statement, runtime_manifest, sha256_hex, sign, source_file, source_link,
+    strip_wasm, submit_statement, valid_commit, valid_path, valid_public, valid_repo, verifies, write_source,
 }
+import registry.protocol.{drop_unshown, valid_sha256}
+import readme.{IMAGE_LIMIT, README_LIMIT, README_NAME, binary_line, image_ext, parse as parse_readme, plain_path, remote_images}
+import registry.protocol.{Source}
 import std.crypto.{Ed25519Key}
 import std.env.{arch, os, variable}
+import std.diff
 import std.fs
 import std.http
 import std.http.{Header}
@@ -35,6 +40,11 @@ const TIMEOUT_MS: u32 = 30000
 const CONNECT_MS: u32 = 10000
 /// The longest a GitHub import may take: the server fetches the archive first.
 const IMPORT_TIMEOUT_MS: u32 = 90000
+/// Where the admin fetches a source from GitHub to check it before
+/// approving it; CINDER_CODELOAD replaces it in tests.
+const CODELOAD: str = "https://codeload.github.com"
+/// The largest GitHub archive fetched.
+const GITHUB_LIMIT: usize = 16 * 1048576
 const INDEX_LIMIT: usize = 4194304
 const KEYS_LIMIT: usize = 1048576
 const ANSWER_LIMIT: usize = 65536
@@ -44,7 +54,7 @@ const STATS_TIMEOUT_MS: u32 = 10000
 /// The longest a local build may run, in milliseconds.
 const DEV_BUILD_MS: u64 = 120000
 
-const USAGE: str = "usage:\n  cinder store refresh | list | install NAME | update [NAME] | remove NAME\n  cinder publish [DIR]\n  cinder publish --github OWNER/REPO@REF [--path DIR]\n  cinder admin init [PATH] | rotate NEW_PATH | pending | log ID\n  cinder admin source ID [--open] | approve ID | reject ID [REASON] | remove NAME\n  cinder dev add DIR | remove DIR | list | build DIR"
+const USAGE: str = "usage:\n  cinder store refresh | list | install NAME | update [NAME [--accept]] | remove NAME | readme NAME\n  cinder publish [DIR]\n  cinder publish --github OWNER/REPO@COMMIT [--path DIR]\n  cinder admin init [PATH] | rotate NEW_PATH | pending | log ID\n  cinder admin source ID [--open] | diff ID [--open] | approve ID | reject ID [REASON] | remove NAME\n  cinder admin origin NAME OWNER/REPO@COMMIT [--path DIR]\n  cinder dev add DIR | remove DIR | list | build DIR"
 
 /// Whether `argv` is one of the store's commands.
 pub fn is_store_command(argv: List<String>) -> bool {
@@ -570,6 +580,246 @@ fn pick_build(h: Hosted, m: PluginManifest) -> Build? {
     return none
 }
 
+// Where plugins came from, and what they ask for.
+
+/// The admin keys there have been: the chain's root and each rotation's new key.
+fn admin_keys(chain: Chain) -> List<String> {
+    var keys: List<String> = [chain.root.copy()]
+    for r in chain.rotations {
+        keys.push(r.new.copy())
+    }
+    return keys
+}
+
+/// What a plugin may do: its permissions, the hosts it may reach, and
+/// whether it's native code.
+struct Grants {
+    permissions: List<String>
+    hosts: List<String>
+    native: bool
+}
+
+fn no_grants() -> Grants {
+    return Grants { permissions: [], hosts: [], native: false }
+}
+
+/// What the index's version of `name` asks for.
+fn index_grants(v: Verified, name: String) -> Grants? {
+    if let e = find_entry(v, name.copy()) {
+        return some(Grants { permissions: e.permissions.copy(), hosts: [], native: false })
+    }
+    let h = find_hosted(v, name) else return none
+    return match hosted_manifest(h) {
+        ok(m) => some(Grants { permissions: m.permissions.copy(), hosts: m.hosts.copy(), native: m.trust == "native" }),
+        err(_) => none,
+    }
+}
+
+/// Where the index's version of `name` came from: repository, commit and
+/// folder, all empty for a plugin from before sources had to be public.
+fn index_origin(v: Verified, name: String) -> (String, String, String) {
+    if let e = find_entry(v, name.copy()) {
+        return (e.repository.copy(), e.commit.copy(), e.path.copy())
+    }
+    if let h = find_hosted(v, name) {
+        return (h.repository.copy(), h.commit.copy(), h.path.copy())
+    }
+    return (String(), String(), String())
+}
+
+/// The hash of the source the index's version of `name` was built from.
+fn index_source(v: Verified, name: String) -> String? {
+    if let e = find_entry(v, name.copy()) {
+        return some(e.source_sha256)
+    }
+    let h = find_hosted(v, name) else return none
+    return some(h.source_sha256)
+}
+
+fn toml_list(doc: Toml, key: str) -> List<String> {
+    var out: List<String> = []
+    let items = doc.get(String(key)) else return out
+    for i in 0..items.len() {
+        if let s = (items.at(i) ?? Toml.Bool(false)).as_str() {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+/// What the installed copy of `rec` may do, from the manifest the store
+/// wrote for it. A manifest changed since then counts as allowing nothing,
+/// so whatever the store's version asks for is asked again.
+fn installed_grants(rec: Record) -> Grants {
+    let path = "{plugins_dir()}/{rec.name}.toml"
+    if file_sha(path.copy()) != rec.manifest_sha256 {
+        return no_grants()
+    }
+    let text = read_text_small(path, 65536) else return no_grants()
+    let doc = match parse(text) {
+        ok(d) => d,
+        err(_) => return no_grants(),
+    }
+    let trust = (doc.get("trust") ?? Toml.Str(String())).as_str() ?? String()
+    return Grants { permissions: toml_list(doc, "permissions"), hosts: toml_list(doc, "hosts"), native: trust == "native" }
+}
+
+/// What `new` asks for that `old` doesn't.
+fn added(old: Grants, new: Grants) -> Grants {
+    var out = Grants { permissions: [], hosts: [], native: new.native and not old.native }
+    for p in new.permissions {
+        if not old.permissions.contains(p) {
+            out.permissions.push(p.copy())
+        }
+    }
+    for h in new.hosts {
+        if not old.hosts.contains(h) {
+            out.hosts.push(h.copy())
+        }
+    }
+    return out
+}
+
+fn asks_nothing(g: Grants) -> bool {
+    return g.permissions.is_empty() and g.hosts.is_empty() and not g.native
+}
+
+fn grants_text(g: Grants) -> String {
+    var parts: List<String> = []
+    if g.native {
+        parts.push("native code with Discord's full access")
+    }
+    for p in g.permissions {
+        parts.push(p.copy())
+    }
+    for h in g.hosts {
+        parts.push("the host {h}")
+    }
+    return parts.join(", ")
+}
+
+/// What updating installed plugin `rec` to the index's version adds to what
+/// it may do.
+fn update_adds(v: Verified, rec: Record) -> Grants {
+    let new = index_grants(v, rec.name.copy()) else return no_grants()
+    return added(installed_grants(rec), new)
+}
+
+/// The lines of a `store list` row that say why a plugin in the index can
+/// be trusted, all from the signed index: reviewed, when, from which public
+/// source, and whether it's one of Cinder's own. Then whether the installed
+/// files are still the reviewed ones, and what an update would add.
+fn trust_row(v: Verified, records: List<Record>, url: String, name: String, key: String, approved_at: i64, source_sha256: String) -> String {
+    let (repository, commit, path) = index_origin(v, name.copy())
+    let link = source_link(repository.copy(), commit.copy(), path.copy())
+    let mine = official(repository.copy(), key, admin_keys(v.chain))
+    var out = "reviewed = true\napproved = {approved_at}\nrepository = {Toml.Str(repository)}\ncommit = {Toml.Str(commit)}\npath = {Toml.Str(path)}\n"
+    out.push_str("source = {Toml.Str(link)}\narchive = {Toml.Str("{url}/v1/files/{source_sha256}.tar")}\nofficial = {mine}\n")
+    var intact = true
+    var adds = no_grants()
+    if let r = find_record(records, name.copy()) {
+        if r.source == "store" {
+            let dir = plugins_dir()
+            intact = file_sha("{dir}/{name}.{module_ext(r)}") == r.wasm_sha256 and file_sha("{dir}/{name}.toml") == r.manifest_sha256
+            adds = update_adds(v, r)
+        }
+    }
+    out.push_str("intact = {intact}\nadds_permissions = {toml_strings(adds.permissions)}\nadds_hosts = {toml_strings(adds.hosts)}\nadds_native = {adds.native}\n")
+    return out
+}
+
+/// `OWNER/REPO` of a GitHub remote's address, in any of the forms Git takes.
+fn github_repo(url: String) -> String? {
+    var rest = String()
+    for prefix in ["https://github.com/", "http://github.com/", "git@github.com:", "ssh://git@github.com/", "git://github.com/"] {
+        if url.starts_with(prefix) {
+            rest = url[prefix.len()..].copy()
+        }
+    }
+    while rest.ends_with("/") {
+        rest = rest[..rest.len() - 1].copy()
+    }
+    if rest.ends_with(".git") {
+        rest = rest[..rest.len() - 4].copy()
+    }
+    return if valid_repo(rest.copy()) { some(rest) } else { none }
+}
+
+/// What `git -C dir ARGS` prints, trimmed, or none if it fails.
+fn git(dir: String, args: List<String>) -> String? {
+    var all: List<String> = ["-C", dir.copy()]
+    all.extend(args)
+    let out = match Command.new("git").args(all).stdin(Stdio.Null).timeout(30000).output() {
+        ok(o) => o,
+        err(_) => return none,
+    }
+    if not out.status.success() {
+        return none
+    }
+    return some((String.from_utf8(out.stdout) ?? String()).trim().copy())
+}
+
+/// Where the plugin in `dir` is on GitHub, when `dir` is in a Git checkout
+/// whose origin is on GitHub: `OWNER/REPO`, the commit checked out, and the
+/// folder in the repository. Fails when the folder has source changes not
+/// committed or the commit isn't pushed, since the store takes the plugin
+/// as GitHub has it.
+fn github_checkout(dir: String) -> (String, String, String)? ! String {
+    if git(dir.copy(), ["rev-parse", "--show-toplevel"]) == none {
+        return none
+    }
+    let url = git(dir.copy(), ["remote", "get-url", "origin"]) else return none
+    let repo = github_repo(url) else return none
+    let commit = git(dir.copy(), ["rev-parse", "HEAD"]) else fail "{dir} has no commit yet"
+    let prefix = git(dir.copy(), ["rev-parse", "--show-prefix"]) ?? String()
+    let path = if prefix.ends_with("/") { prefix[..prefix.len() - 1].copy() } else { prefix }
+    var changed: List<String> = []
+    for line in (git(dir.copy(), ["status", "--porcelain", "--untracked-files=all", "--", "."]) ?? String()).split("\n") {
+        if line.len() < 4 {
+            continue
+        }
+        var file = line[3..].copy()
+        if let at = file.find(" -> ") {
+            file = file[at + 4..].copy()
+        }
+        let rel = if not path.is_empty() and file.starts_with("{path}/") { file[path.len() + 1..].copy() } else { file }
+        if source_file(rel.copy()) {
+            changed.push(rel)
+        }
+    }
+    if not changed.is_empty() {
+        fail "commit and push these first, as the store takes the plugin as GitHub has it: {changed.join(", ")}"
+    }
+    if (git(dir.copy(), ["branch", "-r", "--contains", commit.copy()]) ?? String()).is_empty() {
+        fail "push {commit} to GitHub first, as the store takes the plugin as GitHub has it"
+    }
+    return some((repo, commit, path))
+}
+
+/// Fetches the plugin's folder from GitHub at `commit` and checks it packs
+/// to `want`, the source the store says it built from. A store that showed
+/// one source and built another, or a repository changed after review, is
+/// caught before anything is signed.
+fn verify_github(repository: String, commit: String, path: String, want: String) ! String {
+    if not repository.starts_with(GITHUB) or not valid_commit(commit.copy()) {
+        fail "{repository} at {commit} isn't a GitHub repository at a commit"
+    }
+    let repo = repository[GITHUB.len()..].copy()
+    var base = variable("CINDER_CODELOAD") ?? String()
+    if base.is_empty() {
+        base = String(CODELOAD)
+    }
+    let url = "{base}/{repo}/tar.gz/{commit}"
+    let a = try call("GET", url.copy(), [], [], GITHUB_LIMIT, IMPORT_TIMEOUT_MS)
+    if a.status != 200 {
+        fail "{url} answered {a.status}"
+    }
+    let files = try github_files(a.body, path.copy())
+    if sha256_hex(pack(files)) != want {
+        fail "the source the store built from isn't what GitHub has for {repo} at {commit}; refusing it"
+    }
+}
+
 // What the store installed.
 
 /// A plugin `store install` or `dev build` put in the plugins folder, with
@@ -584,6 +834,8 @@ struct Record {
     dev_dir: String
     /// The module's extension: `wasm`, or `so` for a native plugin.
     ext: String
+    /// The README files written to its README folder, each as `SHA256 PATH`.
+    readme: List<String> = []
 }
 
 /// The extension of the module `r` wrote.
@@ -618,6 +870,7 @@ fn read_records() -> List<Record> ! String {
             manifest_sha256: field(t, "manifest_sha256"),
             dev_dir: field(t, "dev_dir"),
             ext: field(t, "module"),
+            readme: toml_list(t, "readme"),
         })
     }
     return out
@@ -641,6 +894,9 @@ fn write_records(list: List<Record>) ! String {
         text.push_str("manifest_sha256 = {Toml.Str(r.manifest_sha256.copy())}\n")
         text.push_str("dev_dir = {Toml.Str(r.dev_dir.copy())}\n")
         text.push_str("module = {Toml.Str(module_ext(r))}\n")
+        if not r.readme.is_empty() {
+            text.push_str("readme = {toml_strings(r.readme)}\n")
+        }
     }
     try write_atomic(records_path(), text.to_bytes())
 }
@@ -720,8 +976,144 @@ fn take_plugin(rec: Record) ! String {
             fail "cannot remove {path}: {e}"
         }
     }
+    try take_readme(readme_dir(rec.name.copy()), rec.readme)
     try write_records(without(try read_records(), rec.name.copy()))
     try set_plugin(rec.name.copy(), false)
+}
+
+// READMEs
+
+/// The folder the store puts the README of the installed plugin `name` in,
+/// with the images it shows at their paths.
+fn readme_dir(name: String) -> String {
+    return "{plugins_dir()}/{name}.readme"
+}
+
+/// The README of `h` and the images it shows, from the store, each checked
+/// against the index.
+fn download_readme(s: Settings, h: Hosted) -> List<SourceFile> ! String {
+    var out: List<SourceFile> = []
+    let r = h.readme else return out
+    out.push(SourceFile { name: String(README_NAME), bytes: try fetch_file(s, r.sha256.copy(), r.size, String("md"), README_LIMIT) })
+    for m in r.media {
+        let ext = image_ext(m.path.copy()) else fail "the index lists {m.path} for {h.name}, which isn't an image"
+        out.push(SourceFile { name: m.path.copy(), bytes: try fetch_file(s, m.sha256.copy(), m.size, String(ext), IMAGE_LIMIT) })
+    }
+    return out
+}
+
+/// The served file `sha`.`ext`, checked against its hash and size.
+fn fetch_file(s: Settings, sha: String, size: u64, ext: String, limit: usize) -> List<u8> ! String {
+    let url = "{s.url}/v1/files/{sha}.{ext}"
+    let a = try call("GET", url.copy(), [], [], limit, TIMEOUT_MS)
+    if a.status != 200 {
+        fail "{url} answered {problem(a)}"
+    }
+    if u64(a.body.len()) != size or sha256_hex(a.body.copy()) != sha {
+        fail "{url} doesn't match the index; refusing it"
+    }
+    return a.body
+}
+
+/// Writes `files` to the README folder `dir` after taking out the files
+/// `old` lists, and gives back the list to record.
+fn put_readme(dir: String, old: List<String>, files: List<SourceFile>) -> List<String> ! String {
+    try take_readme(dir.copy(), old)
+    var out: List<String> = []
+    for f in files {
+        if not plain_path(f.name.copy()) {
+            fail "{f.name} isn't a path the store writes"
+        }
+        try write_atomic("{dir}/{f.name}", f.bytes.copy())
+        out.push("{sha256_hex(f.bytes.copy())} {f.name}")
+    }
+    return out
+}
+
+/// Deletes the files `list` names in the README folder `dir` that are still
+/// as written, then the folders that leaves empty.
+fn take_readme(dir: String, list: List<String>) ! String {
+    var folders: List<String> = []
+    for x in list {
+        let (sha, rel) = x.split_once(" ") else continue
+        if not plain_path(rel.copy()) {
+            continue
+        }
+        let parts = rel.split("/")
+        for i in 1..parts.len() {
+            let up = parts[..i].copy().join("/")
+            if not folders.contains(up) {
+                folders.push(up)
+            }
+        }
+        let path = "{dir}/{rel}"
+        if not fs.exists(path.copy()) {
+            continue
+        }
+        if file_sha(path.copy()) != sha {
+            eprintln("left {path} in place: it changed since it was installed")
+            continue
+        }
+        if let err(e) = fs.remove_file(path.copy()) {
+            fail "cannot remove {path}: {e}"
+        }
+    }
+    // Deepest first; a folder with something else in it stays.
+    folders.sort_by(|a, b| b.len().cmp(a.len()))
+    for f in folders {
+        if let err(_) = fs.remove_dir("{dir}/{f}") {}
+    }
+    if not list.is_empty() {
+        if let err(_) = fs.remove_dir(dir) {}
+    }
+}
+
+/// Prints the folder holding the README of `name` and the images it shows:
+/// the installed copy's, else the store's, fetched to the cache if it isn't
+/// there. Prints nothing for a plugin with no README.
+fn show_readme(name: String) ! String {
+    if let r = find_record(try read_records(), name.copy()) {
+        if r.source == "dev" {
+            if fs.is_file("{r.dev_dir}/{README_NAME}") {
+                println(r.dev_dir)
+            }
+            return
+        }
+        let dir = readme_dir(name.copy())
+        if not r.readme.is_empty() and fs.is_file("{dir}/{README_NAME}") {
+            println(dir)
+            return
+        }
+    }
+    let v = try load_cache()
+    let h = find_hosted(v, name.copy()) else return
+    let r = h.readme else return
+    let cache = "{try cache_dir()}/readme"
+    let dir = "{cache}/{h.source_sha256}"
+    var whole = file_sha("{dir}/{README_NAME}") == r.sha256
+    for m in r.media {
+        whole = whole and file_sha("{dir}/{m.path}") == m.sha256
+    }
+    if not whole {
+        for f in try download_readme(try settings(), h) {
+            try write_atomic("{dir}/{f.name}", f.bytes.copy())
+        }
+    }
+    // Forgets the READMEs of versions the index no longer lists.
+    if let index = v.index {
+        let entries = match fs.list(cache.copy()) {
+            ok(x) => x,
+            err(_) => List<String>(),
+        }
+        for entry in entries {
+            if valid_sha256(entry.copy()) and not index.hosted.any(|x| x.source_sha256 == entry) {
+                if let err(e) = fs.remove_dir_all("{cache}/{entry}") {
+                    eprintln("cannot remove {cache}/{entry}: {e}")
+                }
+            }
+        }
+    }
+    println(dir)
 }
 
 // store
@@ -737,11 +1129,15 @@ fn store(args: List<String>) ! String {
     } else if args.len() == 1 and args[0] == "list" {
         try store_list()
     } else if args.len() == 2 and args[0] == "install" {
-        try install(args[1].copy(), false)
+        try install(args[1].copy(), false, false)
+    } else if args.len() == 2 and args[0] == "readme" {
+        try show_readme(args[1].copy())
     } else if args.len() == 1 and args[0] == "update" {
         try update_all()
     } else if args.len() == 2 and args[0] == "update" {
-        try install(args[1].copy(), true)
+        try install(args[1].copy(), true, false)
+    } else if args.len() == 3 and args[0] == "update" and args[2] == "--accept" {
+        try install(args[1].copy(), true, true)
     } else if args.len() == 2 and args[0] == "remove" {
         let rec = find_record(try read_records(), args[1].copy()) else fail "{args[1]} wasn't installed by the store"
         if rec.source != "store" {
@@ -783,6 +1179,7 @@ fn store_list() ! String {
         for e in index.plugins {
             out.push_str(listed_row(records, e.name.copy(), String(), e.version.copy(), e.description.copy(), e.authors.copy(), 2, false, true, e.permissions.copy(), [], []))
             out.push_str(stats_row(stats, e.name.copy(), e.approved_at))
+            out.push_str(trust_row(v, records, s.url.copy(), e.name.copy(), e.author_key.copy(), e.approved_at, e.source_sha256.copy()))
             listed.push(e.name.copy())
         }
         for h in index.hosted {
@@ -799,7 +1196,9 @@ fn store_list() ! String {
                 }
             }
             out.push_str(listed_row(records, h.name.copy(), m.title.copy(), h.version.copy(), m.description.copy(), m.authors.copy(), 3, m.trust == "native", offered, m.permissions.copy(), m.hosts.copy(), platforms))
+            out.push_str("readme = {h.readme != none}\n")
             out.push_str(stats_row(stats, h.name.copy(), h.approved_at))
+            out.push_str(trust_row(v, records, s.url.copy(), h.name.copy(), h.author_key.copy(), h.approved_at, h.source_sha256.copy()))
             listed.push(h.name.copy())
         }
     }
@@ -810,7 +1209,7 @@ fn store_list() ! String {
         out.push_str("\n[[plugin]]\nname = {Toml.Str(r.name.copy())}\nversion = {Toml.Str(r.version.copy())}\n")
         out.push_str("description = \"\"\nauthors = []\n")
         out.push_str("installed = {Toml.Str(r.version.copy())}\nupdate = false\non = {plugin_on(r.name.copy())}\navailable = false\n")
-        out.push_str("native = {module_ext(r) != "wasm"}\n")
+        out.push_str("native = {module_ext(r) != "wasm"}\nreadme = {not r.readme.is_empty()}\n")
     }
     print(out)
 }
@@ -832,8 +1231,10 @@ fn listed_row(records: List<Record>, name: String, title: String, version: Strin
     return out
 }
 
-/// Installs or updates `name` from the cached index.
-fn install(name: String, update: bool) ! String {
+/// Installs or updates `name` from the cached index. An update that lets
+/// the plugin do more than the installed version (new permissions, hosts,
+/// or native code) waits until `accept` says the user agreed to it.
+fn install(name: String, update: bool, accept: bool) ! String {
     let s = try settings()
     let v = try load_cache()
     if v.index == none {
@@ -850,6 +1251,10 @@ fn install(name: String, update: bool) ! String {
             println("{name} {r.version} is up to date")
             return
         }
+        let adds = update_adds(v, r)
+        if not asks_nothing(adds) and not accept {
+            fail "{name} {version} also asks for {grants_text(adds)}; to update it anyway, run cinder store update {name} --accept"
+        }
     } else if update {
         fail "{name} isn't installed; install it with cinder store install {name}"
     }
@@ -857,9 +1262,10 @@ fn install(name: String, update: bool) ! String {
     var manifest = String()
     var record = Record { name: name.copy(), version: version.copy(), source: "store", wasm_sha256: "", manifest_sha256: "", dev_dir: "", ext: "wasm" }
     var native = false
+    var readme: List<SourceFile> = []
     if let e = find_entry(v, name.copy()) {
         try check_replace(name.copy(), rec, "wasm")
-        bytes = try download(s, name.copy(), version.copy(), e.wasm_sha256.copy(), e.wasm_size, "wasm")
+        bytes = try download(s, name.copy(), version.copy(), e.wasm_sha256.copy(), e.wasm_size, "wasm", rec == none)
         manifest = try runtime_manifest(e.permissions, e.menus)
         record.wasm_sha256 = e.wasm_sha256.copy()
     } else {
@@ -869,12 +1275,26 @@ fn install(name: String, update: bool) ! String {
         let b = pick_build(h, m) else fail "{name} is a native plugin with no build for {platform()}"
         let ext = build_ext(b.platform.copy())
         try check_replace(name.copy(), rec, ext.copy())
-        bytes = try download(s, name.copy(), version.copy(), b.sha256.copy(), b.size, ext.copy())
+        bytes = try download(s, name.copy(), version.copy(), b.sha256.copy(), b.size, ext.copy(), rec == none)
         manifest = h.manifest.copy()
         record.wasm_sha256 = b.sha256.copy()
         record.ext = ext
+        // The plugin works without its README, so a README that fails to
+        // download is left out.
+        readme = match download_readme(s, h) {
+            ok(files) => files,
+            err(e) => {
+                eprintln("left out the README of {name}: {e}")
+                []
+            },
+        }
     }
     record.manifest_sha256 = sha256_hex(manifest.to_bytes())
+    let old_readme = match rec {
+        some(r) => r.readme.copy(),
+        none => [],
+    }
+    record.readme = try put_readme(readme_dir(name.copy()), old_readme, readme)
     let fresh = rec == none
     try put_plugin(record, bytes, manifest, fresh)
     if fresh {
@@ -886,9 +1306,12 @@ fn install(name: String, update: bool) ! String {
 }
 
 /// The build `sha`.`ext` of `name`, checked against its hash and size.
-fn download(s: Settings, name: String, version: String, sha: String, size: u64, ext: String) -> List<u8> ! String {
+/// `first` says this installs a plugin that wasn't installed, which the
+/// store counts; updates aren't counted.
+fn download(s: Settings, name: String, version: String, sha: String, size: u64, ext: String, first: bool) -> List<u8> ! String {
     let url = "{s.url}/v1/files/{sha}.{ext}"
-    let a = try call("GET", url.copy(), [], [], MODULE_LIMIT_V3, TIMEOUT_MS)
+    let query = if first { "?install=1" } else { "" }
+    let a = try call("GET", "{url}{query}", [], [], MODULE_LIMIT_V3, TIMEOUT_MS)
     if a.status != 200 {
         fail "{url} answered {problem(a)}"
     }
@@ -909,9 +1332,15 @@ fn update_all() ! String {
             continue
         }
         if let version = index_version(v, r.name.copy()) {
-            if compare_versions(version, r.version.copy()) > 0 {
-                try install(r.name.copy(), true)
+            if compare_versions(version.copy(), r.version.copy()) > 0 {
                 any = true
+                // Never more access without asking.
+                let adds = update_adds(v, r)
+                if not asks_nothing(adds) {
+                    println("{r.name} {version} waits: it also asks for {grants_text(adds)}; run cinder store update {r.name} --accept to take it")
+                    continue
+                }
+                try install(r.name.copy(), true, false)
             }
         }
     }
@@ -966,11 +1395,26 @@ fn collect(dir: String) -> List<SourceFile> ! String {
             fail "{rel} isn't a regular file; the store takes no links"
         }
         let data = read_small(e.path.copy(), SOURCE_LIMIT) else fail "{rel} is over {SOURCE_LIMIT} bytes or unreadable"
-        total += data.len()
+        files.push(SourceFile { name: rel, bytes: data })
+    }
+    // Images go in only when the README shows them.
+    let kept = drop_unshown(files)
+    for f in files {
+        if not kept.any(|k| k.name == f.name) {
+            skipped.push(f.name.copy())
+        }
+    }
+    for f in kept {
+        total += f.bytes.len()
         if total > SOURCE_LIMIT {
             fail "the source is over {SOURCE_LIMIT} bytes"
         }
-        files.push(SourceFile { name: rel, bytes: data })
+        if f.name == README_NAME {
+            let remote = remote_images(parse_readme(String.from_utf8(f.bytes.copy()) ?? String()))
+            if not remote.is_empty() {
+                eprintln("{README_NAME} shows images from the web, which Cinder doesn't load: {remote.join(", ")}")
+            }
+        }
     }
     if not skipped.is_empty() {
         var shown = skipped[..skipped.len().min(5)].copy().join(", ")
@@ -979,7 +1423,7 @@ fn collect(dir: String) -> List<SourceFile> ! String {
         }
         eprintln("left out what the store doesn't take: {shown}")
     }
-    return files
+    return kept
 }
 
 fn publish(args: List<String>) ! String {
@@ -992,13 +1436,19 @@ fn publish(args: List<String>) ! String {
         try usage()
     }
     let dir = if args.is_empty() { String(".") } else { args[0].copy() }
-    let files = try collect(dir)
+    let files = try collect(dir.copy())
     let src = try check_files(files)
+    // In a checkout of a GitHub repository, the store takes the folder as
+    // GitHub has it at this commit, so anyone can read what was reviewed.
+    if let gh = try github_checkout(dir) {
+        try import_github(s, gh.0, gh.1, gh.2, src.trust == "native")
+        return
+    }
     let archive = pack(files)
     if archive.len() > SOURCE_LIMIT {
         fail "the packed source is over {SOURCE_LIMIT} bytes"
     }
-    let author = try signing_key(s, src.name.copy(), src.trust == "native")
+    let author = try signing_key(s, src.copy())
     let time = now()
     let sha = sha256_hex(archive.copy())
     let sig = sign(author, submit_statement(src.name.copy(), src.version.copy(), sha, time))
@@ -1012,15 +1462,23 @@ fn publish(args: List<String>) ! String {
     try print_submitted(a)
 }
 
-/// The key a source is signed with: author.key, or for a native plugin the
-/// store's current admin key, since the store takes native plugins only from
-/// its admin.
-fn signing_key(s: Settings, name: String, native: bool) -> Ed25519Key ! String {
-    if not native {
+/// The key a source is signed with: author.key, or the store's current admin
+/// key for a native plugin or one of Cinder's own (a reserved name, or
+/// Cinder as its author), which the store takes only from its admin.
+fn signing_key(s: Settings, src: Source) -> Ed25519Key ! String {
+    let title = match plugin_manifest(src.manifest.copy()) {
+        ok(m) => m.title,
+        err(_) => String(),
+    }
+    let anyones = match check_not_official(src.name.copy(), title, src.authors.copy()) {
+        ok => true,
+        err(_) => false,
+    }
+    if src.trust != "native" and anyones {
         return try author_key()
     }
     let key = try current_admin(s, try refresh(s))
-    eprintln("{name} is native, so it's signed with the admin key {s.admin_key}")
+    eprintln("{src.name} is {if src.trust == "native" { "native" } else { "one of Cinder's own" }}, so it's signed with the admin key {s.admin_key}")
     return key
 }
 
@@ -1040,15 +1498,33 @@ fn publish_github(s: Settings, args: List<String>) ! String {
     if args.len() != 2 and not (args.len() == 4 and args[2] == "--path") {
         try usage()
     }
-    let (repo, git_ref) = args[1].split_once("@") else fail "--github takes OWNER/REPO@REF"
+    let (repo, git_ref) = args[1].split_once("@") else fail "--github takes OWNER/REPO@COMMIT"
     let path = if args.len() == 4 { args[3].copy() } else { String() }
     if not path.is_empty() and not valid_path(path.copy()) {
         fail "--path takes a folder inside the repository, such as plugins/name"
     }
-    let author = try author_key()
+    try import_github(s, repo, git_ref, path, false)
+}
+
+/// Asks the store to import `path` of GitHub repository `repo` at `commit`.
+/// Signed with author.key, or with the admin key for a native plugin or one
+/// from Cinder's own repository, which only the admin publishes.
+fn import_github(s: Settings, repo: String, commit: String, path: String, native: bool) ! String {
+    if not valid_repo(repo.copy()) {
+        fail "--github takes OWNER/REPO@COMMIT"
+    }
+    if not valid_commit(commit.copy()) {
+        fail "the store takes a plugin at one commit: give its full 40-character SHA (git rev-parse HEAD), not {commit}"
+    }
+    let cinders = repository_url(repo.copy()).to_lower_root() == OFFICIAL_REPOSITORY
+    let author = if native or cinders { try current_admin(s, try refresh(s)) } else { try author_key() }
+    if native or cinders {
+        eprintln("{repo} {if native { "is native" } else { "is Cinder's own" }}, so it's signed with the admin key {s.admin_key}")
+    }
+    eprintln("importing {source_link(repository_url(repo.copy()), commit.copy(), path.copy())}")
     let time = now()
-    let sig = sign(author, import_statement(repo.copy(), git_ref.copy(), path.copy(), time))
-    let body = ImportRequest { repo: repo, git_ref: git_ref, path: path, author: public_text(author), time: time, sig: sig }
+    let sig = sign(author, import_statement(repo.copy(), commit.copy(), path.copy(), time))
+    let body = ImportRequest { repo: repo.copy(), git_ref: commit.copy(), path: path.copy(), author: public_text(author), time: time, sig: sig }
     let a = try call("POST", "{s.url}/v1/import", json_headers(), body.to_json_text().to_bytes(), ANSWER_LIMIT, IMPORT_TIMEOUT_MS)
     try print_submitted(a)
 }
@@ -1087,7 +1563,17 @@ fn admin(args: List<String>) ! String {
         try admin_rotate(s, args[1].copy())
     } else if cmd == "pending" and args.len() == 1 {
         let key = try admin_key(s)
-        print(pending_toml(try fetch_pending(s, key)))
+        let list = try fetch_pending(s, key)
+        let v = try refresh(s)
+        var notes: List<String> = []
+        for p in list {
+            notes.push(review_toml(s, key, v, p))
+        }
+        print(pending_toml(list, notes))
+    } else if cmd == "diff" and (args.len() == 2 or (args.len() == 3 and args[2] == "--open")) {
+        try admin_diff(s, try submission_id(args[1].copy()), args.len() == 3)
+    } else if cmd == "origin" and (args.len() == 3 or (args.len() == 5 and args[3] == "--path")) {
+        try admin_origin(s, args[1].copy(), args[2].copy(), if args.len() == 5 { args[4].copy() } else { String() })
     } else if cmd == "log" and args.len() == 2 {
         let id = try submission_id(args[1].copy())
         let key = try admin_key(s)
@@ -1187,10 +1673,11 @@ fn menu_toml(m: Menu) -> String {
     return "\{ target = {Toml.Str(m.target.copy())}, label = {Toml.Str(m.label.copy())}, export = {Toml.Str(m.export.copy())} \}"
 }
 
-/// The submissions waiting for review, as TOML.
-fn pending_toml(list: List<Pending>) -> String {
+/// The submissions waiting for review, as TOML, each followed by the line
+/// of `notes` at its place.
+fn pending_toml(list: List<Pending>, notes: List<String>) -> String {
     var out = String()
-    for p in list {
+    for (i, p) in list.enumerate() {
         if not out.is_empty() {
             out.push_str("\n")
         }
@@ -1212,9 +1699,258 @@ fn pending_toml(list: List<Pending>) -> String {
         out.push_str("abi = {p.abi}\ntrust = {Toml.Str(p.trust.copy())}\nplatform = {Toml.Str(p.platform.copy())}\nhosts = {toml_strings(p.hosts)}\n")
         out.push_str("wasm_size = {p.wasm_size}\nwasm_sha256 = {Toml.Str(p.wasm_sha256.copy())}\n")
         out.push_str("source_size = {p.source_size}\nsource_sha256 = {Toml.Str(p.source_sha256.copy())}\n")
-        out.push_str("origin = {Toml.Str(p.origin.copy())}\ncreated = {Toml.Str(created)}\n")
+        out.push_str("origin = {Toml.Str(p.origin.copy())}\ncreated = {Toml.Str(created)}\nreadme = {p.readme != none}\n")
+        if i < notes.len() {
+            out.push_str(notes[i].copy())
+        }
     }
     return out
+}
+
+/// What the reviewer of `p` must see first, as TOML lines: where its source
+/// is, what it changes in what the plugin may do, and how much of its code
+/// changed since the version the index has.
+fn review_toml(s: Settings, key: Ed25519Key, v: Verified, p: Pending) -> String {
+    let link = source_link(p.repository.copy(), p.commit.copy(), p.path.copy())
+    var out = "repository = {Toml.Str(p.repository.copy())}\ncommit = {Toml.Str(p.commit.copy())}\npath = {Toml.Str(p.path.copy())}\nsource = {Toml.Str(link)}\n"
+    var changes = review_changes(v, p)
+    if p.source_sha256.is_empty() {
+        out.push_str("changes = {toml_strings(changes)}\n")
+        return out
+    }
+    match source_changes(s, key, v, p) {
+        ok(c) => out.push_str("diff_files = {toml_strings(c.files)}\ndiff_added = {c.added}\ndiff_removed = {c.removed}\n"),
+        err(e) => changes.push("Couldn't compare it with the approved version: {e}"),
+    }
+    out.push_str("changes = {toml_strings(changes)}\n")
+    return out
+}
+
+/// What `p` changes that a reviewer must look at first: new permissions,
+/// hosts or native code, a source that isn't public, a new repository, or
+/// a name, title or author that passes for Cinder.
+fn review_changes(v: Verified, p: Pending) -> List<String> {
+    var out: List<String> = []
+    if p.repository.is_empty() {
+        out.push("No public source: uploaded, not from a repository")
+    }
+    if not admin_keys(v.chain).contains(p.author_key) {
+        let title = match plugin_manifest(p.manifest.copy()) {
+            ok(m) => m.title,
+            err(_) => String(),
+        }
+        if let err(e) = check_not_official(p.name.copy(), title, p.authors.copy()) {
+            out.push("Passes for Cinder's own: {e}")
+        }
+    }
+    let new = Grants { permissions: p.permissions.copy(), hosts: p.hosts.copy(), native: p.trust == "native" }
+    let old = index_grants(v, p.name.copy()) else {
+        out.push("New plugin")
+        if new.native {
+            out.push("Native code with Discord's full access")
+        }
+        return out
+    }
+    let more = added(old.copy(), new.copy())
+    let less = added(new, old)
+    if more.native {
+        out.push("Becomes native code with Discord's full access")
+    }
+    if less.native {
+        out.push("No longer native code")
+    }
+    for x in more.permissions {
+        out.push("Adds permission {x}")
+    }
+    for x in less.permissions {
+        out.push("Drops permission {x}")
+    }
+    for x in more.hosts {
+        out.push("Adds host {x}")
+    }
+    for x in less.hosts {
+        out.push("Drops host {x}")
+    }
+    let (repo, _, path) = index_origin(v, p.name.copy())
+    if repo != p.repository {
+        out.push("Repository changes from {if repo.is_empty() { String("none") } else { repo }} to {if p.repository.is_empty() { String("none") } else { p.repository.copy() }}")
+    } else if path != p.path {
+        out.push("Folder changes from {path} to {p.path}")
+    }
+    return out
+}
+
+/// The files of the source `sha`: from the review cache, or fetched from
+/// `url` and checked against the hash before they're kept.
+fn source_files(url: String, headers: List<Header>, sha: String) -> List<SourceFile> ! String {
+    let path = "{try cache_dir()}/review/sources/{sha}.tar"
+    if let data = read_small(path.copy(), SOURCE_LIMIT) {
+        if sha256_hex(data.copy()) == sha {
+            return try read_archive(data)
+        }
+    }
+    let a = try call("GET", url.copy(), headers, [], SOURCE_LIMIT, TIMEOUT_MS)
+    if a.status != 200 {
+        fail "{url} answered {problem(a)}"
+    }
+    if sha256_hex(a.body.copy()) != sha {
+        fail "the source from {url} doesn't match its hash"
+    }
+    try write_atomic(path, a.body.copy())
+    return try read_archive(a.body)
+}
+
+/// How a submission's source differs from the version the index has.
+struct Changes {
+    /// Each file added, removed or changed, as `+name`, `-name` or `name`.
+    files: List<String>
+    added: i64
+    removed: i64
+    /// The unified diff of every changed file.
+    text: String
+}
+
+fn file_text(files: List<SourceFile>, name: String) -> String? {
+    for f in files {
+        if f.name == name {
+            if let text = String.from_utf8(f.bytes.copy()) {
+                return some(text)
+            }
+            // An image the README shows, say, by what it is and its hash.
+            return some(binary_line(f.bytes))
+        }
+    }
+    return none
+}
+
+fn source_changes(s: Settings, key: Ed25519Key, v: Verified, p: Pending) -> Changes ! String {
+    let new_path = "/v1/submissions/{p.id}/source"
+    let new = try source_files("{s.url}{new_path}", admin_headers(key, "GET", new_path.copy()), p.source_sha256.copy())
+    var old: List<SourceFile> = []
+    if let sha = index_source(v, p.name.copy()) {
+        old = try source_files("{s.url}/v1/files/{sha}.tar", [], sha.copy())
+    }
+    var names: List<String> = []
+    for f in old {
+        names.push(f.name.copy())
+    }
+    for f in new {
+        if not names.contains(f.name) {
+            names.push(f.name.copy())
+        }
+    }
+    names.sort()
+    var out = Changes { files: [], added: 0, removed: 0, text: String() }
+    for name in names {
+        let a = file_text(old, name.copy())
+        let b = file_text(new, name.copy())
+        if a == b {
+            continue
+        }
+        let a_name = if a == none { String("/dev/null") } else { "a/{name}" }
+        let b_name = if b == none { String("/dev/null") } else { "b/{name}" }
+        out.files.push(if a == none { "+{name}" } else if b == none { "-{name}" } else { name.copy() })
+        let d = diff.unified(a ?? String(), b ?? String(), a_name: a_name, b_name: b_name)
+        for (i, line) in d.split("\n").enumerate() {
+            if i < 2 {
+                continue
+            }
+            if line.starts_with("+") {
+                out.added += 1
+            } else if line.starts_with("-") {
+                out.removed += 1
+            }
+        }
+        out.text.push_str(d)
+    }
+    return out
+}
+
+/// Writes how submission `id` differs from the version the index has to a
+/// file, starting with what it changes in what the plugin may do.
+fn admin_diff(s: Settings, id: i64, open: bool) ! String {
+    let key = try admin_key(s)
+    let v = try refresh(s)
+    var found: Pending? = none
+    for p in try fetch_pending(s, key) {
+        if p.id == id {
+            found = some(p.copy())
+        }
+    }
+    let p = found else fail "submission {id} isn't waiting for review"
+    let c = try source_changes(s, key, v, p)
+    var text = "{p.name} {if p.update_from.is_empty() { String("(new)") } else { p.update_from.copy() }} to {p.version}\n"
+    let link = source_link(p.repository.copy(), p.commit.copy(), p.path.copy())
+    text.push_str("Source: {if link.is_empty() { String("uploaded, not public") } else { link }}\n")
+    for x in review_changes(v, p) {
+        text.push_str("! {x}\n")
+    }
+    text.push_str("{c.files.len()} files changed, {c.added} lines added, {c.removed} removed\n")
+    for f in c.files {
+        text.push_str("  {f}\n")
+    }
+    text.push_str("\n")
+    text.push_str(c.text)
+    let path = "{try cache_dir()}/review/{id}.diff"
+    try write_atomic(path.copy(), text.to_bytes())
+    println(path)
+    if open {
+        match Command.new("xdg-open").arg(path.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn() {
+            ok(_) => {},
+            err(e) => fail "cannot run xdg-open: {e}",
+        }
+    }
+}
+
+/// Records where `name`, published before sources had to come from a
+/// repository, came from: `OWNER/REPO@COMMIT` and the folder. GitHub's copy
+/// at that commit must pack to the very source the index names.
+fn admin_origin(s: Settings, name: String, at: String, path: String) ! String {
+    let v = try refresh(s)
+    let key = try current_admin(s, v)
+    let (repo, commit) = at.split_once("@") else fail "admin origin takes OWNER/REPO@COMMIT"
+    if not valid_repo(repo.copy()) or not valid_commit(commit.copy()) {
+        fail "admin origin takes OWNER/REPO@COMMIT, with the full 40-character SHA"
+    }
+    if not path.is_empty() and not valid_path(path.copy()) {
+        fail "--path takes a folder inside the repository, such as plugins/name"
+    }
+    let index = v.index else fail "the store has no index"
+    let repository = repository_url(repo)
+    var next = index.copy()
+    next.seq = index.seq + 1
+    next.generated = now()
+    var found = false
+    for (i, e) in index.plugins.enumerate() {
+        if e.name == name {
+            if not e.repository.is_empty() {
+                fail "{name} already names its source; publish a new version to change it"
+            }
+            try verify_github(repository.copy(), commit.copy(), path.copy(), e.source_sha256.copy())
+            next.plugins[i].repository = repository.copy()
+            next.plugins[i].commit = commit.copy()
+            next.plugins[i].path = path.copy()
+            found = true
+        }
+    }
+    for (i, h) in index.hosted.enumerate() {
+        if h.name == name {
+            if not h.repository.is_empty() {
+                fail "{name} already names its source; publish a new version to change it"
+            }
+            try verify_github(repository.copy(), commit.copy(), path.copy(), h.source_sha256.copy())
+            next.hosted[i].repository = repository.copy()
+            next.hosted[i].commit = commit.copy()
+            next.hosted[i].path = path.copy()
+            found = true
+        }
+    }
+    if not found {
+        fail "{name} isn't in the store's index"
+    }
+    try post_index(s, key, next)
+    _ = try refresh(s)
+    println("{name}'s source is {source_link(repository, commit, path)}; the index is at seq {index.seq + 1}")
 }
 
 fn admin_source(s: Settings, id: i64, open: bool) ! String {
@@ -1268,6 +2004,20 @@ fn admin_approve(s: Settings, id: i64) ! String {
     if p.status != "built" {
         fail "submission {id} is {p.status}; only a built submission can be approved (see cinder admin log {id})"
     }
+    if not admin_keys(v.chain).contains(p.author_key) {
+        let title = match plugin_manifest(p.manifest.copy()) {
+            ok(m) => m.title,
+            err(_) => String(),
+        }
+        try check_not_official(p.name.copy(), title, p.authors.copy())
+    }
+    // What was reviewed must be what anyone can read: GitHub's copy at the
+    // commit has to pack to the very source the store built.
+    if p.repository.is_empty() {
+        eprintln("{p.name} {p.version} was uploaded, so its source isn't public")
+    } else {
+        try verify_github(p.repository.copy(), p.commit.copy(), p.path.copy(), p.source_sha256.copy())
+    }
     // The index without the plugin, which goes back in as the submission says.
     var next = Index { seq: 1, generated: now(), plugins: [], hosted: [] }
     if let index = v.index {
@@ -1276,7 +2026,19 @@ fn admin_approve(s: Settings, id: i64) ! String {
     }
     if p.abi == 3 {
         let build = Build { platform: p.platform.copy(), sha256: p.wasm_sha256.copy(), size: u64.wrap(p.wasm_size) }
-        let h = Hosted { name: p.name.copy(), version: p.version.copy(), author_key: p.author_key.copy(), manifest: p.manifest.copy(), builds: [build], source_sha256: p.source_sha256.copy(), approved_at: now() }
+        let h = Hosted {
+            name: p.name.copy(),
+            version: p.version.copy(),
+            author_key: p.author_key.copy(),
+            manifest: p.manifest.copy(),
+            builds: [build],
+            source_sha256: p.source_sha256.copy(),
+            approved_at: now(),
+            repository: p.repository.copy(),
+            commit: p.commit.copy(),
+            path: p.path.copy(),
+            readme: p.readme.copy(),
+        }
         _ = try hosted_manifest(h)
         next.hosted.push(h)
         next.hosted.sort_by(|a, b| a.name.cmp(b.name))
@@ -1293,6 +2055,9 @@ fn admin_approve(s: Settings, id: i64) ! String {
             wasm_size: u64.wrap(p.wasm_size),
             source_sha256: p.source_sha256.copy(),
             approved_at: now(),
+            repository: p.repository.copy(),
+            commit: p.commit.copy(),
+            path: p.path.copy(),
         })
         next.plugins.sort_by(|a, b| a.name.cmp(b.name))
     }
@@ -1424,28 +2189,31 @@ fn dev_list(s: Settings) ! String {
         }
         out.push_str("[[folder]]\npath = {Toml.Str(dir.copy())}\nname = {Toml.Str(name.copy())}\nversion = {Toml.Str(version)}\n")
         out.push_str("installed = {Toml.Str(installed)}\non = {if name.is_empty() { false } else { plugin_on(name) }}\nproblem = {Toml.Str(problem_text)}\n")
+        out.push_str("readme = {fs.is_file("{dir}/{README_NAME}")}\n")
     }
     print(out)
 }
 
-/// The SDK a local build uses: CINDER_SDK, else `sdk.calx` beside
-/// Cinder's program or up to three folders above it, as in a checkout.
-fn find_sdk() -> String ! String {
+/// Prefer an explicit override, then a checkout's SDK, then the SDK
+/// bundled with the program. Only local dev builds use the checkout.
+fn find_sdk(root: String) -> String ! String {
     if let p = variable("CINDER_SDK") {
         if not fs.is_file(p.copy()) {
             fail "CINDER_SDK ({p}) isn't a file"
         }
         return p
     }
-    var dir = parent_dir(current_exe()) ?? String()
-    for _ in 0..4 {
-        if dir.is_empty() {
-            break
+    for start in [root.copy(), parent_dir(current_exe()) ?? String()] {
+        var dir = start.copy()
+        for _ in 0..4 {
+            if dir.is_empty() or dir == "/" {
+                break
+            }
+            if fs.is_file("{dir}/sdk.calx") {
+                return "{dir}/sdk.calx"
+            }
+            dir = parent_dir(dir.copy()) ?? String()
         }
-        if fs.is_file("{dir}/sdk.calx") {
-            return "{dir}/sdk.calx"
-        }
-        dir = parent_dir(dir.copy()) ?? String()
     }
     fail "cannot find sdk.calx; set CINDER_SDK to its path"
 }
@@ -1462,7 +2230,7 @@ fn dev_build(dir: String) ! String {
     if src.trust == "native" {
         fail "{src.name} is native; dev build takes WebAssembly plugins, so build it with calx build --cdylib"
     }
-    let sdk = try find_sdk()
+    let sdk = try find_sdk(root)
     let records = try read_records()
     let rec = find_record(records, src.name.copy())
     if let r = rec {

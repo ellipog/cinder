@@ -51,3 +51,6 @@ void cinder_ui_start(uint64_t at) {
     atomic_store_explicit(&state, at, memory_order_relaxed);
     atomic_flag_clear_explicit(&held, memory_order_release);
 }
+
+/* Yields the current thread between short lock retries. */
+void cinder_ui_relax(void) { relax(); }

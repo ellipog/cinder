@@ -21,7 +21,7 @@ import native.config.{config_dir}
 import native.host
 import native.net
 import native.net_state
-import native.net_state.{FEED_GATEWAY, Feed}
+import native.net_state.{FEED_GATEWAY, FEED_HISTORY, Feed}
 
 @link("cinder_net")
 extern "C" {
@@ -31,7 +31,10 @@ extern "C" {
 const PLUGIN: str = "message_logger"
 const DELETE: str = "gateway.receive.MESSAGE_DELETE"
 const BULK: str = "gateway.receive.MESSAGE_DELETE_BULK"
+const BODY: str = "ui.message_body"
 const ACCESSORY: str = "ui.message_accessory"
+/// What a deleted message taken out of the log shows.
+const EMPTY: str = #"{"type":"column","children":[]}"#
 
 const ME: str = "10"
 const FRIEND: str = "20"
@@ -176,7 +179,7 @@ fn files_save(c: Call) -> Reply {
 fn media_fetch(c: Call) -> Reply {
     let a = json_of(c.json.copy())
     _ = jot("fetches", c.json.copy())
-    if text_of(a, "url").contains("/broken.png") {
+    if text_of(a, "url").contains("/broken.png") or text_of(a, "url").contains("unavailable.png") {
         return Reply.Done(#"{"status":404,"content_type":"text/plain","size":9}"#)
     }
     let file = text_of(a, "file")
@@ -192,7 +195,7 @@ fn media_fetch(c: Call) -> Reply {
 /// Waits up to `ms` for the plugin's init to subscribe.
 fn subscribed(ms: u64) -> bool {
     for _ in 0..ms / 10 {
-        if bus.wants(DELETE) and bus.wants(BULK) and bus.wants("state.message") and bus.wants("ui.settings") {
+        if bus.wants(DELETE) and bus.wants(BULK) and bus.wants("state.message") and bus.wants("messages.local_history") and bus.wants("ui.settings") {
             return true
         }
         sleep_ms(10)
@@ -238,6 +241,16 @@ fn gateway(source: String) -> (String, u64) {
 fn send(source: String) -> String {
     let (read, _) = gateway(source)
     return read
+}
+
+fn history_page(channel: str, ids: List<String>, query: str) -> List<Json> {
+    let messages = ids.map(|id| #"{"id":"#{id}","channel_id":"#{channel}","content":"live"}"#)
+    let url = "https://discord.com/api/v9/channels/{channel}/messages?{query}"
+    let original = "[{messages.join(",")}]"
+    let shown = net_state.local_history(url, original) ?? original.copy()
+    net_state.update(Feed { kind: FEED_HISTORY, text: original, url: url })
+    let Json.Array(rows) = json_of(shown) else panic("invalid history")
+    return rows
 }
 
 fn user(id: String) -> String {
@@ -442,13 +455,23 @@ fn message_context(channel: String, id: String) -> String {
     return #"{"instance":"#{id}","message_id":"#{id}","channel_id":"#{channel}"}"#
 }
 
-/// The plugin's tree under message `id`, or "".
-fn accessory(channel: String, id: String) -> String {
-    let all = bus.contributions(ACCESSORY, message_context(channel, id))
+/// The plugin's tree at `point` for message `id`, or "".
+fn tree_at(point: str, channel: String, id: String) -> String {
+    let all = bus.contributions(String(point), message_context(channel, id))
     if all.len() != 1 or all[0].plugin != PLUGIN {
         return String()
     }
     return all[0].tree.copy()
+}
+
+/// The plugin's tree under message `id`, or "".
+fn accessory(channel: String, id: String) -> String {
+    return tree_at(ACCESSORY, channel, id)
+}
+
+/// The plugin's tree in place of message `id`'s body, or "".
+fn body(channel: String, id: String) -> String {
+    return tree_at(BODY, channel, id)
 }
 
 fn item_text(n: Json) -> String {
@@ -513,14 +536,14 @@ fn setting(key: String) -> String {
     }
 }
 
-/// Waits up to 5 s for a ui.update of `instance` whose tree holds `want`,
-/// or with `exact`, is `want`.
-fn updated_with(instance: String, want: String, exact: bool) -> bool {
+/// Waits up to 5 s for a ui.update at `point` of `instance` whose tree
+/// holds `want`, or with `exact`, is `want`.
+fn updated_with(point: str, instance: String, want: String, exact: bool) -> bool {
     for _ in 0..500 {
         for line in jotted("updates") {
             let j = json_of(line.copy())
             let tree = "{j.get("tree") ?? Json.Null}"
-            if text_of(j, "point") == ACCESSORY and text_of(j, "instance") == instance and (if exact { tree == want } else { tree.contains(want.copy()) }) {
+            if text_of(j, "point") == point and text_of(j, "instance") == instance and (if exact { tree == want } else { tree.contains(want.copy()) }) {
                 return true
             }
         }
@@ -529,14 +552,14 @@ fn updated_with(instance: String, want: String, exact: bool) -> bool {
     return false
 }
 
-fn updated(instance: String, want: String) -> bool {
-    return updated_with(instance, want, false)
+fn updated(point: str, instance: String, want: String) -> bool {
+    return updated_with(point, instance, want, false)
 }
 
-/// Waits up to 5 s for a ui.update that takes the plugin's tree off
-/// `instance`.
-fn unmarked(instance: String) -> bool {
-    return updated_with(instance, "null", true)
+/// Waits up to 5 s for a ui.update that takes the plugin's tree at
+/// `point` off `instance`.
+fn unmarked(point: str, instance: String) -> bool {
+    return updated_with(point, instance, "null", true)
 }
 
 /// Waits up to 5 s for a toast of exactly `want`.
@@ -550,9 +573,10 @@ fn toasted(want: String) -> bool {
     return false
 }
 
-/// How many entries the page shows: its Jump buttons.
+/// How many entries the page shows: folded ones unfold on a click, and
+/// unfolded ones fold.
 fn entries(page: String) -> usize {
-    return page.split(#""label":"Jump""#).len() - 1
+    return page.split(#""on_click":"unfold:"#).len() + page.split(#""on_click":"fold:"#).len() - 2
 }
 
 fn slowest_of(a: u64, b: u64) -> u64 {
@@ -578,6 +602,10 @@ fn big_log(g: i64) ! String {
     let dir = "{data()}/files/log/{g}"
     let now = now_ms()
     var seg = String()
+    for (i, action) in ["changed", "removed"].enumerate() {
+        seg.push_str(#"{"id":"#{4901 + i}","channel_id":"#{DM}","author":{"id":"20","username":"friend"},"content":"-# #{action} the chat wallpaper","deleted_at":#{now}}"#)
+        seg.push_str("\n")
+    }
     var n: i64 = -10000
     for i in 0..FAKE {
         let at = if i < OLD { now - 2 * 86400000 } else { now - 3600000 }
@@ -635,6 +663,27 @@ fn logs_everything() ! String {
     assert(text_of(moved, "content") == "old one" and edit_count(moved) == 1)
     assert(text_of(record("5902"), "content") == "left over" and (record("5902").get("deleted_at") ?? Json.Null).as_i64() == some(3000))
     assert(not fs.exists("{data()}/files/pending"))
+    // These deleted records are on disk, not in the live channel.
+    let dm_rows = history_page(DM, ["5898"], "limit=50")
+    assert(dm_rows.len() == 2 and text_of(dm_rows[0], "id") == "5901")
+    assert(text_of(dm_rows[0].get("author") ?? Json.Null, "id") == FRIEND)
+    assert(body(DM, "5901").contains("old dm") and accessory(DM, "5898") == "")
+    assert(not cached(DM, "5901"))
+    let restored_dm = net_state.row_info(5901)
+    assert(restored_dm.channel == 200 and not restored_dm.mine)
+    let between = history_page(GENERAL, ["5903", "5899"], "before=5910")
+    assert(between.map(|r| text_of(r, "id")) == ["5903", "5902", "5899"])
+    assert(text_of(between[1], "timestamp").starts_with("2015-01-01") and body(GENERAL, "5902").contains("left over"))
+    let overlap = history_page(GENERAL, ["5903", "5902", "5900"], "before=5910")
+    assert(overlap.len() == 3 and text_of(overlap[1], "content") == "live")
+    assert(history_page(GENERAL, ["5900"], "around=5900&limit=1").len() == 1)
+    assert(history_page(GENERAL, ["5900"], "before=5902").len() == 1)
+    let current = #"[{"id":"5903","channel_id":"100","author":{"id":"20","username":"friend","avatar":"profile"}},{"id":"5899","channel_id":"100","author":{"id":"10","username":"me"}}]"#
+    let page_url = "https://discord.com/api/v9/channels/100/messages?limit=50"
+    let once = net_state.local_history(page_url, current) else panic("no local rows")
+    let restored_user = (json_of(once.copy()).at(1) ?? Json.Null).get("author") ?? Json.Null
+    assert(text_of(restored_user, "avatar") == "profile" and text_of(restored_user, "id") == FRIEND)
+    assert(net_state.local_history(page_url, once) == none)
     var swept = false
     for _ in 0..500 {
         if not fs.exists("{data()}/files/log/4") {
@@ -644,7 +693,17 @@ fn logs_everything() ! String {
         sleep_ms(10)
     }
     assert(swept)
-    assert(accessory(GENERAL, "5900").contains(#""label":"1 edit""#))
+    assert(accessory(GENERAL, "5900") == "" and body(GENERAL, "5900") == "")
+
+    // Status lines go through to Phoenix instead of becoming red subtext.
+    _ = send(created("4901", DM, FRIEND, "-# changed the chat wallpaper"))
+    _ = send(created("4902", DM, FRIEND, "-# removed the chat wallpaper"))
+    _ = send(created_with("4903", DM, FRIEND, "custom notice", #","cinder_status":true"#))
+    let notice = deleted("4901", DM)
+    assert(send(notice.copy()) == notice)
+    let notices = bulk(["4902", "4903"], DM)
+    assert(send(notices.copy()) == notices)
+    assert(body(DM, "4901") == "" and body(DM, "4902") == "" and body(DM, "4903") == "")
 
     // An edit keeps the text it replaced, and marks the message.
     assert(send(created("5001", GENERAL, FRIEND, "hello")) == created("5001", GENERAL, FRIEND, "hello"))
@@ -653,7 +712,7 @@ fn logs_everything() ! String {
     let first = logged("5001", 1, false)
     assert(text_of(first, "content") == "hello there" and text_of(first, "channel_name") == "general" and text_of(first, "guild_name") == "Home")
     assert(text_of((first.get("edits") ?? Json.Null).at(0) ?? Json.Null, "content") == "hello")
-    assert(updated("5001", #""label":"1 edit""#))
+    assert(unmarked(ACCESSORY, "5001") and unmarked(BODY, "5001"))
     // An update that only adds an embed keeps the history as it was. The
     // edits after it show the plugin got that far.
     _ = send(#"{"t":"MESSAGE_UPDATE","s":4,"op":0,"d":{"id":"5001","channel_id":"100","guild_id":"1","embeds":[{"type":"link","url":"https://example.com"}]}}"#)
@@ -663,22 +722,26 @@ fn logs_everything() ! String {
     assert(not logged("5002", 2, false).is_null())
     assert(edit_count(record("5001")) == 1)
 
-    // Under the message: the edits button, which opens the versions.
-    let mark = accessory(GENERAL, "5001")
-    assert(mark.contains(#""label":"1 edit","on_click":"history""#) and not mark.contains("Deleted"))
-    let opened = click(ACCESSORY, message_context(GENERAL, "5001"), "history", "null")
-    let open_tree = "{opened.get("render") ?? Json.Null}"
-    assert(open_tree.contains(#""text":"hello""#) and open_tree.contains("Edited just now") and open_tree.contains(#""label":"Hide edits""#))
-    let closed = click(ACCESSORY, message_context(GENERAL, "5001"), "hide", "null")
-    assert("{closed.get("render") ?? Json.Null}".contains(#""label":"1 edit""#))
-    assert(accessory(GENERAL, "9999") == "")
-    // The message's menu, and none for a message the log doesn't have.
-    assert(items("menu.message", message_context(GENERAL, "5001")) == ["Show edits|history", "Remove from log|forget"])
+    // No extra line until Show Edits is clicked.
+    assert(accessory(GENERAL, "5001") == "")
+    assert(body(GENERAL, "5001") == "")
+    assert(accessory(GENERAL, "9999") == "" and body(GENERAL, "9999") == "")
+    // The message's menu, with icons, and none for a message the log
+    // doesn't have.
+    assert(items("menu.message", message_context(GENERAL, "5001")) == ["Show Edits|history", "Remove from Log|forget"])
+    let menu = "{bus.contributions("menu.message", message_context(GENERAL, "5001"))[0].tree}"
+    assert(menu.contains(#""icon":"Clock","before":"copy-text""#) and menu.contains(#""icon":"Trash","danger":true,"before":"message-details""#))
+    assert(not menu.contains("deleted_message"))
     assert(items("menu.message", message_context(GENERAL, "9999")).is_empty())
     // From the menu, the versions open under the message.
     let peek = click("menu.message", message_context(GENERAL, "5001"), "history", "null")
-    assert(text_of(peek.get("toast") ?? Json.Null, "text") == "Before the edit: hello")
-    assert(updated("5001", #""label":"Hide edits""#))
+    assert(peek.get("toast") == none)
+    assert(updated(ACCESSORY, "5001", #""text":"hello""#))
+    assert(items("menu.message", message_context(GENERAL, "5001")) == ["Hide Edits|hide", "Remove from Log|forget"])
+    let open_tree = accessory(GENERAL, "5001")
+    assert(open_tree.contains("background-mod-subtle") and open_tree.contains("Edited just now") and open_tree.contains(#""on_click":"hide""#))
+    let closed = click(ACCESSORY, message_context(GENERAL, "5001"), "hide", "null")
+    assert(closed.get("render") == some(Json.Null) and accessory(GENERAL, "5001") == "")
 
     // A delete: dropped, so Discord keeps the message, and logged with the
     // text it had last.
@@ -689,16 +752,32 @@ fn logs_everything() ! String {
     let rec = logged("5001", 1, true)
     assert(text_of(rec, "content") == "hello there" and text_of(rec, "guild_id") == GUILD)
     assert(text_of(rec.get("author") ?? Json.Null, "username") == "friend")
-    assert(updated("5001", "Deleted"))
-    assert(accessory(GENERAL, "5001").contains(#""text":"Deleted""#))
-    // A message that was never edited shows only "Deleted".
+    assert(updated(BODY, "5001", "(deleted)") and unmarked(ACCESSORY, "5001"))
+    let gone_body = body(GENERAL, "5001")
+    assert(gone_body.contains("(deleted)") and gone_body.contains(#""text":"hello there","color":"text-feedback-critical""#) and not gone_body.contains("earlier version") and accessory(GENERAL, "5001") == "")
+    // It folds to its first line, and unfolds.
+    let folded = click(BODY, message_context(GENERAL, "5001"), "fold", "null")
+    let folded_tree = "{folded.get("render") ?? Json.Null}"
+    assert(folded_tree.contains(#""on_click":"unfold""#) and not folded_tree.contains("hello there"))
+    assert(body(GENERAL, "5001").contains(#""on_click":"unfold""#))
+    let unfolded = click(BODY, message_context(GENERAL, "5001"), "unfold", "null")
+    assert("{unfolded.get("render") ?? Json.Null}".contains("hello there"))
+    // Its versions open inside it.
+    _ = click("menu.message", message_context(GENERAL, "5001"), "history", "null")
+    assert(body(GENERAL, "5001").contains(#""text":"hello""#))
+    _ = click(BODY, message_context(GENERAL, "5001"), "hide", "null")
+    // A message that was never edited shows its text and when it went.
     _ = send(created("5003", DM, FRIEND, "in a DM"))
     assert(send(deleted("5003", DM)) == DROPPED)
     let dm = logged("5003", 0, true)
     assert(text_of(dm, "content") == "in a DM" and text_of(dm, "guild_id") == "")
-    let dm_mark = accessory(DM, "5003")
-    assert(dm_mark.contains("Deleted") and not dm_mark.contains("edit"))
-    assert(items("menu.message", message_context(DM, "5003")) == ["Remove from log|forget"])
+    let dm_mark = body(DM, "5003")
+    assert(dm_mark.contains("(deleted)") and dm_mark.contains("in a DM") and not dm_mark.contains("earlier version"))
+    assert(items("menu.message", message_context(DM, "5003")) == ["Hide|fold", "Remove from Log|forget"])
+    assert(bus.contributions("menu.message", message_context(DM, "5003"))[0].tree.contains(#""deleted_message":true"#))
+    _ = click("menu.message", message_context(DM, "5003"), "fold", "null")
+    assert(body(DM, "5003").contains("Deleted message") and not body(DM, "5003").contains("in a DM"))
+    assert(items("menu.message", message_context(DM, "5003")) == ["Show|unfold", "Remove from Log|forget"])
 
     // A message nothing saw, and a bot's, go through.
     let unknown = deleted("4000", GENERAL)
@@ -709,9 +788,12 @@ fn logs_everything() ! String {
     assert(send(bot_delete.copy()) == bot_delete)
     assert(not cached(GENERAL, "5004"))
     // Your own are kept until "Ignore your own messages" is on.
-    _ = send(created("5005", GENERAL, ME, "mine"))
+    _ = send(created_with("5005", GENERAL, ME, "mine", #","nonce":"77005""#))
     assert(send(deleted("5005", GENERAL)) == DROPPED)
     assert(not logged("5005", 0, true).is_null())
+    // A row that has your message's nonce in place of its id finds it too.
+    assert(body(GENERAL, "77005").contains(#""text":"mine""#) and updated(BODY, "77005", "mine"))
+    assert(net_state.row_info(5005).mine and net_state.row_info(77005) == net_state.row_info(5005))
     try set("ignore_self", "true")
     _ = send(created("5006", GENERAL, ME, "mine too"))
     let own_delete = deleted("5006", GENERAL)
@@ -737,6 +819,8 @@ fn logs_everything() ! String {
     assert(toasted("Ghost ping from Friend in #general, Home"))
     let ghost = logged("6200", 0, true)
     assert((ghost.get("ghost") ?? Json.Null).as_bool() == some(true))
+    let ping = body(GENERAL, "6200")
+    assert(ping.contains("@me") and ping.contains("text-brand") and not ping.contains("<@10>"))
     _ = send(created_with("6201", DM, FRIEND, "look <@10>", #","mentions":[{"id":"10","username":"me"}]"#))
     _ = send(edited("6201", DM, "never mind"))
     assert((logged("6201", 1, false).get("ghost") ?? Json.Null).as_bool() == some(true))
@@ -834,6 +918,12 @@ fn logs_everything() ! String {
     assert(fs.exists("{data()}/files/media/5/7001") and fs.exists("{data()}/files/media/5/7002"))
     assert(jotted_with("fetches", #""url":"https://media.discordapp.net/attachments/100/7002/fixed-broken.png""#))
     assert(settings_page().contains(", attachments 2 KiB"))
+    // In place of the message, the picture kept here, faint until clicked.
+    assert(updated(BODY, "6300", "files:media/5/7001"))
+    let cat = body(GENERAL, "6300")
+    assert(cat.contains(#""src":"files:media/5/7001","width":400,"height":300"#) and cat.contains("grayscale") and cat.contains(#""on_click":"reveal:7001""#))
+    let revealed = "{click(BODY, message_context(GENERAL, "6300"), "reveal:7001", "null").get("render") ?? Json.Null}"
+    assert(revealed.contains(#""src":"files:media/5/7001""#) and not revealed.contains("grayscale"))
     // Save gives the copy kept here.
     _ = click("ui.settings", settings_context(), "save:6300.0", "null")
     assert(jotted_with("saves", #""file":"media/5/7001""#))
@@ -842,8 +932,9 @@ fn logs_everything() ! String {
     let removed = click("menu.message", message_context(GENERAL, "6300"), "forget", "null")
     assert(text_of(removed.get("toast") ?? Json.Null, "text") == "Removed from the log")
     assert(file_there("media/5/7001", false))
-    assert(unmarked("6300"))
-    assert(accessory(GENERAL, "6300") == "")
+    // A deleted message taken out of the log shows nothing.
+    assert(updated_with(BODY, "6300", EMPTY, true) and unmarked(ACCESSORY, "6300"))
+    assert(body(GENERAL, "6300") == EMPTY and accessory(GENERAL, "6300") == "")
     assert(file_there("media/5/7002", true))
 
     // The log on the settings page: newest first, filters, search, jump,
@@ -884,8 +975,13 @@ fn logs_everything() ! String {
     let in_general = on_page("channel:100", "null")
     assert(in_general.contains("\"label\":\"#general ×\"") and not in_general.contains("in a DM"))
     _ = on_page("drop:channel", "null")
+    // An entry unfolds on a click, then its versions open.
+    assert(not settings_page().contains(#""on_click":"edits:6201""#))
+    let unfolded_entry = on_page("unfold:6201", "null")
+    assert(unfolded_entry.contains(#""on_click":"fold:6201""#) and unfolded_entry.contains(#""on_click":"edits:6201""#) and unfolded_entry.contains(#""on_click":"jump:6201""#) and not unfolded_entry.contains("look <@10>"))
     let versions = on_page("edits:6201", "null")
-    assert(versions.contains(#""label":"Hide edits","on_click":"edits:6201""#) and versions.contains("look <@10>"))
+    assert(versions.contains(#""on_click":"edits:6201""#) and versions.contains("look <@10>"))
+    assert(not on_page("fold:6201", "null").contains("look <@10>"))
     _ = on_page("jump:5001", "null")
     assert(jotted_with("navs", #"{"channel":"100","message":"5001","guild":"1"}"#))
     let exporting = click("ui.settings", settings_context(), "export", "null")
@@ -898,6 +994,53 @@ fn logs_everything() ! String {
     let lines = exported.lines()
     assert(lines.len() == total and text_of(json_of(lines[0].copy()), "id") == "5900" and text_of(json_of(lines[total - 1].copy()), "id") == "6301")
 
+    // Older attachment rows can be visible even when state.messages
+    // already holds a hundred newer messages in the same channel.
+    var newer = List<String>()
+    for i in 0..100 {
+        newer.push("{8000 + i}")
+    }
+    _ = history_page(GENERAL, newer, "limit=100")
+    let photo = attachment("7110", "holiday.png")
+    let missing = attachment("7111", "unavailable.png")
+    let doc = attachment("7112", "report.pdf").replace("image/png", "application/pdf")
+    let proxy = #"{"id":"7113","filename":"photo.png","size":1000,"proxy_url":"https://media.discordapp.net/attachments/100/7113/photo.png"}"#
+    let earlier = #"[{"id":"7502","channel_id":"100","author":#{user(FRIEND)},"type":19,"content":"caption","attachments":[#{photo},#{doc}]},{"id":"7501","channel_id":"100","author":#{user(FRIEND)},"content":"","attachments":[#{missing},#{proxy}]}]"#
+    net_state.update(Feed { kind: FEED_HISTORY, text: earlier, url: "{page_url}&before=8000" })
+    assert(not cached(GENERAL, "7502"))
+    assert(not jotted("fetches").any(|l| l.contains("7110") or l.contains("7113")))
+    assert(send(deleted("7502", GENERAL)) == DROPPED)
+    assert(send(bulk(["7501"], GENERAL)).contains("CINDER_DROPPED"))
+    assert(updated(BODY, "7502", "files:media/5/7110"))
+    assert(updated(BODY, "7501", "files:media/5/7113"))
+    assert(file_there("media/5/7112", true))
+    assert(body(GENERAL, "7502").contains("caption") and body(GENERAL, "7502").contains("report.pdf"))
+    assert(body(GENERAL, "7501").contains("unavailable.png"))
+    assert(is_deleted(logged("7501", 0, true)))
+    assert(is_deleted(logged("7502", 0, true)))
+    assert(net_state.row_info(7502).channel == 100 and net_state.row_info(7501).channel == 100)
+    host.stop(h)
+    net_state.cache_reset()
+    _ = net_state.cache_on()
+    h = host.start(options())
+    assert(subscribed(10000))
+    assert(send(READY) == READY)
+    let again = history_page(GENERAL, ["7503", "7500"], "before=7504&limit=2")
+    assert(again.map(|r| text_of(r, "id")) == ["7503", "7502", "7501", "7500"])
+    assert(net_state.row_info(7501).continues and net_state.row_info(7502).previous == 7501)
+    assert(net_state.row_info(7502).channel == 100 and not cached(GENERAL, "7502"))
+    let caption = body(GENERAL, "7502")
+    assert(caption.contains("caption") and caption.contains("files:media/5/7110") and caption.contains("report.pdf"))
+    let photos = body(GENERAL, "7501")
+    assert(photos.contains("unavailable.png") and photos.contains("files:media/5/7113"))
+    assert(photos.contains(#""role":"message_content""#) and caption.contains(#""role":"message_content""#))
+    assert(on_page("search", #""report.pdf""#).contains("caption"))
+    _ = on_page("search", #""""#)
+    for id in ["7501", "7502"] {
+        _ = click("menu.message", message_context(GENERAL, String(id)), "forget", "null")
+    }
+    assert(file_there("media/5/7112", false) and file_there("media/5/7110", false) and file_there("media/5/7113", false))
+
     // Clearing: asked first, then a new generation, every mark off, and the
     // old files go.
     let asked = on_page("clear", "null")
@@ -907,8 +1050,10 @@ fn logs_everything() ! String {
     assert(text_of(cleared.get("toast") ?? Json.Null, "text") == "Log cleared")
     assert("{cleared.get("render") ?? Json.Null}".contains(#""text":"0 messages, 0 KiB""#))
     assert(generation() == 6)
-    assert(unmarked("*"))
-    assert(accessory(GENERAL, "5001") == "" and items("menu.message", message_context(GENERAL, "5001")).is_empty())
+    assert(unmarked(BODY, "*") and unmarked(ACCESSORY, "*"))
+    // The deleted messages go with it, and the edited ones are Discord's.
+    assert(body(GENERAL, "5001") == EMPTY and accessory(GENERAL, "5001") == "" and items("menu.message", message_context(GENERAL, "5001")).is_empty())
+    assert(body(GENERAL, "5900") == "" and accessory(GENERAL, "5900") == "")
     var emptied = false
     for _ in 0..500 {
         if not fs.exists("{data()}/files/log/5") and not fs.exists("{data()}/files/media/5") {
@@ -944,7 +1089,7 @@ fn logs_everything() ! String {
     assert(h.started == [PLUGIN] and h.problems.is_empty())
     assert(subscribed(10000))
     let started = unsafe { Instant.now() }.nanos_since(before_start)
-    note("start with {FAKE + 1} records ({disk_bytes() / 1048576} MiB): {started / 1000000} ms\n")
+    note("start with {FAKE + 1} records and two old notices ({disk_bytes() / 1048576} MiB): {started / 1000000} ms\n")
     for i in 0..10 {
         _ = send(created("{70200 + i}", GENERAL, FRIEND, "while loading {i}"))
     }
@@ -966,8 +1111,16 @@ fn logs_everything() ! String {
         sleep_ms(20)
     }
     assert(loaded)
+    let dm_after_restart = history_page(DM, ["4903", "4900"], "before=4904&limit=2")
+    assert(dm_after_restart.map(|r| text_of(r, "id")) == ["4903", "4900"])
+    assert(body(DM, "4901") == "" and body(DM, "4902") == "")
+    let restored = history_page(GENERAL, ["1000005", "999999"], "before=1000006&limit=2")
+    assert(restored.map(|r| text_of(r, "id")) == ["1000005", "1000004", "1000002", "1000000", "999999"])
+    assert(accessory(GENERAL, "999999") == "")
+    _ = click(BODY, message_context(GENERAL, "1000002"), "fold", "null")
+    assert(body(GENERAL, "1000002").contains("Deleted message") and body(GENERAL, "1000000").contains("fake message number 0 "))
     note("read whole after {unsafe { Instant.now() }.nanos_since(before_start) / 1000000} ms\n")
-    assert(accessory(GENERAL, "1000000").contains("Deleted") and accessory(GENERAL, "5031").contains("Deleted"))
+    assert(body(GENERAL, "1000000").contains("(deleted)") and body(GENERAL, "5031").contains("(deleted)"))
     let page_start = unsafe { Instant.now() }
     let big_page = settings_page()
     let page_took = unsafe { Instant.now() }.nanos_since(page_start)

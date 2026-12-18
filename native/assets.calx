@@ -8,7 +8,8 @@ import std.toml.{Toml}
 
 extern "C" {
     fn mprotect(addr: u64, len: usize, prot: i32) -> i32
-    fn memcmp(a: u64, b: u64, n: usize) -> i32
+    @link_name("memcmp")
+    fn compare_asset_bytes(a: u64, b: u64, n: usize) -> i32
 }
 
 const PAGE: u64 = 4096
@@ -23,6 +24,15 @@ const ICON_PATH: str = "cinder/icon.svg"
 /// the hover and click segments the button plays.
 const ICON_LOTTIE: [u8; 1877] = embed("assets/cinder-icon.json")
 const LOTTIE_PATH: str = "cinder/icon.json"
+
+/// Composer icons Cinder draws itself, for plugin composer buttons: 文A,
+/// and a framed picture.
+const TRANSLATE_LOTTIE: [u8; 2145] = embed("assets/translate-icon.json")
+const TRANSLATE_ON: [u8; 2136] = embed("assets/translate-on.json")
+pub const TRANSLATE_ON_PATH: str = "cinder/icons/TranslateOn.json"
+pub const TRANSLATE_PATH: str = "cinder/icons/Translate.json"
+const WALLPAPER_LOTTIE: [u8; 1450] = embed("assets/wallpaper-icon.json")
+pub const WALLPAPER_PATH: str = "cinder/icons/Wallpaper.json"
 
 /// Discord's icon for Cinder's Plugins page.
 const PLUGINS_ICON: str = "PuzzlePiece"
@@ -170,6 +180,19 @@ fn file_table(statics: mut Statics) -> u64 ! String {
     let svg_at = try statics.put(svg.copy())
     let lottie_at = try statics.put(lottie.copy())
     var words: List<u64> = [prefix.0, prefix.1, 2, svg_path.0, svg_path.1, svg_at, u64(svg.len()), lottie_path.0, lottie_path.1, lottie_at, u64(lottie.len())]
+    var translate: List<u8> = []
+    translate.extend(TRANSLATE_LOTTIE)
+    let translate_path = try put_text(mut statics, TRANSLATE_PATH)
+    words.extend([translate_path.0, translate_path.1, try statics.put(translate.copy()), u64(translate.len())])
+    words[2] += 1
+    let active = try put_text(mut statics, TRANSLATE_ON_PATH)
+    words.extend([active.0, active.1, try statics.put(TRANSLATE_ON.to_list()), u64(TRANSLATE_ON.len())])
+    words[2] += 1
+    var wallpaper: List<u8> = []
+    wallpaper.extend(WALLPAPER_LOTTIE)
+    let wallpaper_path = try put_text(mut statics, WALLPAPER_PATH)
+    words.extend([wallpaper_path.0, wallpaper_path.1, try statics.put(wallpaper.copy()), u64(wallpaper.len())])
+    words[2] += 1
     // The art of Cinder's settings pages (native/settings_art.calx) and the
     // plugin tiles (native/tile_art.calx).
     var art = page_art()
@@ -336,7 +359,7 @@ fn serve(_id: u64, ctx: *u64, table: *u8) -> i32 {
         let path = ctx_get(ctx, 2)
         let len = ctx_get(ctx, 3)
         let prefix_len = peek(t + 8)
-        if len < prefix_len or memcmp(path, peek(t), usize.wrap(prefix_len)) != 0 {
+        if len < prefix_len or compare_asset_bytes(path, peek(t), usize.wrap(prefix_len)) != 0 {
             return 0
         }
         let out = ctx_get(ctx, 0)
@@ -344,7 +367,7 @@ fn serve(_id: u64, ctx: *u64, table: *u8) -> i32 {
         let count = peek(t + 16)
         for k in 0..count {
             let e = t + 24 + k * 32
-            if peek(e + 8) == len and memcmp(path, peek(e), usize.wrap(len)) == 0 {
+            if peek(e + 8) == len and compare_asset_bytes(path, peek(e), usize.wrap(len)) == 0 {
                 poke(out + 8, peek(e + 16))
                 poke(out + 16, peek(e + 24))
                 poke(out, BORROWED)

@@ -1,11 +1,11 @@
 name = "translator"
 title = "Translator"
-version = "1.0.0"
+version = "1.1.7"
 authors = ["Cinder"]
-description = "Translates messages from their menu, and what you send, with Google Translate, DeepL or LibreTranslate."
+description = "Translate messages in place or translate your replies before sending."
 abi = 3
-permissions = ["network.fetch", "messages.read", "messages.change", "ui.mount", "ui.toast"]
-points = ["messages.outgoing", "menu.message", "ui.message_accessory", "ui.composer_button"]
+permissions = ["network.fetch", "messages.read", "messages.change", "messages.show", "state.read", "ui.mount", "ui.toast"]
+points = ["messages.outgoing", "menu.message", "ui.composer_button", "ui.chat_panel", "ui.message_accessory", "state.message"]
 hosts = ["translate.googleapis.com", "api-free.deepl.com", "api.deepl.com", "libretranslate.com", "localhost", "127.0.0.1"]
 
 [[settings]]
@@ -15,7 +15,7 @@ label = "Reading"
 [[settings]]
 key = "receive_language"
 type = "select"
-label = "Translate messages into"
+label = "Read in"
 default = "en"
 options = [
     { value = "ar", label = "Arabic" },
@@ -61,13 +61,24 @@ options = [
 ]
 
 [[settings]]
+key = "translation_display"
+type = "select"
+label = "Translated messages"
+default = "source"
+options = [
+    { value = "source", label = "Source and Show original" },
+    { value = "inline", label = "Inline language badge" },
+]
+
+[[settings]]
 type = "section"
 label = "Sending"
 
 [[settings]]
 key = "send_all"
 type = "switch"
-label = "Translate what I send"
+label = "Translate on send"
+description = "Servers and channels set from the message box keep their own language"
 default = false
 
 [[settings]]
@@ -137,6 +148,7 @@ options = [
 key = "deepl_key"
 type = "text"
 label = "DeepL key"
+secret = true
 max_length = 200
 
 [[settings]]
@@ -152,4 +164,5 @@ max_length = 200
 key = "libre_key"
 type = "text"
 label = "LibreTranslate key"
+secret = true
 max_length = 200

@@ -3,8 +3,99 @@ module native.elf
 import native.layout.{Area, Layout}
 import native.macho
 import native.pe
-import std.bytes.{i32_le, set_u64_le, u16_le, u32_le, u64_le, hex}
-import std.fs.{read, read_part, remove_dir_all, temp_dir, write}
+import std.bytes.{set_u64_le, u16_le, u32_le, u64_le, hex}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{metadata, read, read_part, remove_dir_all, temp_dir, write}
+import std.thread.{Task}
+
+extern "C" {
+    fn memchr(s: *const u8, c: i32, n: usize) -> *const u8
+    fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32
+    fn memcpy(dst: *u8, src: *const u8, n: usize) -> *u8
+}
+
+/// Turns an address held as an integer back into a read-only pointer.
+pub unsafe fn addr_ptr(addr: u64) -> *const u8 {
+    let a: [u64; 1] = [addr]
+    unsafe {
+        return addr_of(a).cast<*const u8>().read()
+    }
+}
+
+pub unsafe fn addr_mut_ptr(addr: u64) -> *u8 {
+    let a: [u64; 1] = [addr]
+    unsafe {
+        return addr_of(a).cast<*u8>().read()
+    }
+}
+
+unsafe fn ptr_u16_le(p: *const u8, at: usize) -> u16 {
+    return unsafe { p.add(at).cast<u16>().read() }
+}
+
+unsafe fn ptr_u32_le(p: *const u8, at: usize) -> u32 {
+    return unsafe { p.add(at).cast<u32>().read() }
+}
+
+unsafe fn ptr_i32_le(p: *const u8, at: usize) -> i32 {
+    return unsafe { p.add(at).cast<i32>().read() }
+}
+
+unsafe fn ptr_u64_le(p: *const u8, at: usize) -> u64 {
+    return unsafe { p.add(at).cast<u64>().read() }
+}
+
+unsafe fn ptr_set_u64_le(p: *u8, at: usize, v: u64) {
+    unsafe {
+        p.add(at).cast<u64>().write(v)
+    }
+}
+
+/// Maps `path` with MAP_PRIVATE on Linux if it's an x86-64 ELF64 binary,
+/// avoiding copying hundreds of megabytes into the heap. Gives (addr, len)
+/// or (0, 0) to fall back to `std.fs.read`.
+fn try_mmap_elf(path: String) -> (u64, usize) {
+    if os() != "linux" {
+        return (0, 0)
+    }
+    let meta = match metadata(path.copy()) {
+        ok(m) => m,
+        err(_) => return (0, 0),
+    }
+    let size = usize.wrap(meta.size)
+    if size < 64 {
+        return (0, 0)
+    }
+    let libc = match unsafe { CLibrary.open("libc.so.6") } {
+        ok(l) => l,
+        err(_) => return (0, 0),
+    }
+    var c_path = path.to_bytes()
+    c_path.push(0)
+    unsafe {
+        let open_fn = libc.symbol("open").to_fn<extern "C" fn(*const u8, i32, i32) -> i32>()
+        let close_fn = libc.symbol("close").to_fn<extern "C" fn(i32) -> i32>()
+        let mmap_fn = libc.symbol("mmap").to_fn<extern "C" fn(usize, usize, i32, i32, i32, i64) -> u64>()
+        let munmap_fn = libc.symbol("munmap").to_fn<extern "C" fn(u64, usize) -> i32>()
+        let fd = open_fn(c_path.as_ptr(), 0, 0)
+        if fd < 0 {
+            return (0, 0)
+        }
+        // PROT_READ | PROT_WRITE (3), MAP_PRIVATE (2): COW pages for relocs only.
+        let addr = mmap_fn(0, size, 3, 2, fd, 0)
+        _ = close_fn(fd)
+        if addr == 0 or addr == u64.MAX {
+            return (0, 0)
+        }
+        let p = addr_ptr(addr)
+        if p.read() != 0x7F or p.add(1).read() != 0x45 or p.add(2).read() != 0x4C or p.add(3).read() != 0x46 or p.add(4).read() != 2 or ptr_u16_le(p, 18) != 62 {
+            _ = munmap_fn(addr, size)
+            return (0, 0)
+        }
+        return (addr, size)
+    }
+}
 
 // One `Image` for the three executable formats Phoenix ships: ELF (Linux),
 // PE32+ (Windows, `native.pe`) and Mach-O (macOS, `native.macho`). The
@@ -75,6 +166,19 @@ pub struct Image {
     pub aliases: List<Section>
     /// What the PE or Mach-O parser counted or skipped.
     pub notes: List<String>
+    /// Non-zero when `Image.open` mapped an ELF file directly with MAP_PRIVATE.
+    mapped: u64 = 0
+    mapped_len: usize = 0
+    /// Precomputed single-pass index of `.text` RIP-relative displacements
+    /// and `E8`/`E9` branches, bucketed by target hash for O(1) lookup.
+    idx_ready: bool = false
+    idx_img_lo: u64 = 0
+    idx_text_addr: u64 = 0
+    idx_text_end: u64 = 0
+    idx_rip_off: List<u32> = []
+    idx_rip_data: List<u64> = []
+    idx_br_off: List<u32> = []
+    idx_br_data: List<u64> = []
 }
 
 pub struct Range {
@@ -86,6 +190,10 @@ const RELATIVE: u64 = 8
 
 impl Image {
     pub fn open(path: String) -> Image ! String {
+        let (addr, len) = try_mmap_elf(path.copy())
+        if addr != 0 {
+            return try Image.parse_elf_bytes([], addr, len)
+        }
         let bytes = match read(path.copy()) {
             ok(b) => b,
             err(e) => fail "cannot read {path}: {e}",
@@ -107,46 +215,61 @@ impl Image {
             let found = try macho.layout(mut b)
             return Image.from_layout(b, found)
         }
-        if bytes.len() < 64 or bytes[0] != 0x7F or bytes[1] != 0x45 or bytes[4] != 2 or u16_le(bytes, 18) != 62 {
-            fail "not an x86-64 ELF executable"
-        }
-        let shoff = usize.wrap(u64_le(bytes, 40))
-        let shentsize = usize(u16_le(bytes, 58))
-        let shnum = usize(u16_le(bytes, 60))
-        let shstrndx = usize(u16_le(bytes, 62))
-        let phoff = usize.wrap(u64_le(bytes, 32))
-        let phentsize = usize(u16_le(bytes, 54))
-        let phnum = usize(u16_le(bytes, 56))
-        if shoff + shnum * shentsize > bytes.len() or shstrndx >= shnum {
-            fail "truncated section table"
-        }
-        let strtab = usize.wrap(u64_le(bytes, shoff + shstrndx * shentsize + 24))
+        return try Image.parse_elf_bytes(bytes, 0, 0)
+    }
+
+    fn parse_elf_bytes(bytes: own List<u8>, mapped: u64, mapped_len: usize) -> Image ! String {
+        let total = if mapped != 0 { mapped_len } else { bytes.len() }
+        let raw_addr = if mapped != 0 { mapped } else { unsafe { u64(bytes.as_ptr().addr()) } }
         var sections: List<Section> = []
-        for i in 0..shnum {
-            let at = shoff + i * shentsize
-            let name_at = strtab + usize(u32_le(bytes, at))
-            var end = name_at
-            while end < bytes.len() and bytes[end] != 0 {
-                end += 1
-            }
-            let name = String.from_utf8(bytes[name_at..end]) ?? ""
-            sections.push(Section {
-                name: name,
-                addr: u64_le(bytes, at + 16),
-                offset: u64_le(bytes, at + 24),
-                size: u64_le(bytes, at + 32),
-            })
-        }
         var segments: List<Segment> = []
-        for i in 0..phnum {
-            let at = phoff + i * phentsize
-            if u32_le(bytes, at) == 1 {
-                segments.push(Segment {
-                    vaddr: u64_le(bytes, at + 16),
-                    offset: u64_le(bytes, at + 8),
-                    filesz: u64_le(bytes, at + 32),
-                    flags: u32_le(bytes, at + 4),
+        unsafe {
+            let p = addr_ptr(raw_addr)
+            if total < 64 or p.read() != 0x7F or p.add(1).read() != 0x45 or p.add(4).read() != 2 or ptr_u16_le(p, 18) != 62 {
+                fail "not an x86-64 ELF executable"
+            }
+            let shoff = usize.wrap(ptr_u64_le(p, 40))
+            let shentsize = usize(ptr_u16_le(p, 58))
+            let shnum = usize(ptr_u16_le(p, 60))
+            let shstrndx = usize(ptr_u16_le(p, 62))
+            let phoff = usize.wrap(ptr_u64_le(p, 32))
+            let phentsize = usize(ptr_u16_le(p, 54))
+            let phnum = usize(ptr_u16_le(p, 56))
+            if shoff + shnum * shentsize > total or shstrndx >= shnum {
+                fail "truncated section table"
+            }
+            let strtab = usize.wrap(ptr_u64_le(p, shoff + shstrndx * shentsize + 24))
+            sections.reserve(shnum)
+            for i in 0..shnum {
+                let at = shoff + i * shentsize
+                let name_at = strtab + usize(ptr_u32_le(p, at))
+                var end = name_at
+                while end < total and p.add(end).read() != 0 {
+                    end += 1
+                }
+                var raw_name: List<u8> = []
+                let nlen = end - name_at
+                raw_name.reserve(nlen)
+                _ = memcpy(raw_name.as_mut_ptr(), p.add(name_at), nlen)
+                raw_name.set_len(nlen)
+                let name = String.from_utf8(raw_name) ?? ""
+                sections.push(Section {
+                    name: name,
+                    addr: ptr_u64_le(p, at + 16),
+                    offset: ptr_u64_le(p, at + 24),
+                    size: ptr_u64_le(p, at + 32),
                 })
+            }
+            for i in 0..phnum {
+                let at = phoff + i * phentsize
+                if ptr_u32_le(p, at) == 1 {
+                    segments.push(Segment {
+                        vaddr: ptr_u64_le(p, at + 16),
+                        offset: ptr_u64_le(p, at + 8),
+                        filesz: ptr_u64_le(p, at + 32),
+                        flags: ptr_u32_le(p, at + 4),
+                    })
+                }
             }
         }
         var image = Image {
@@ -164,11 +287,69 @@ impl Image {
             ends: [],
             aliases: [],
             notes: [],
+            mapped: mapped,
+            mapped_len: mapped_len,
+            idx_ready: false,
+            idx_img_lo: 0,
+            idx_text_addr: 0,
+            idx_text_end: 0,
+            idx_rip_off: [],
+            idx_rip_data: [],
+            idx_br_off: [],
+            idx_br_data: [],
         }
         image.build_id = image.read_build_id()
+        // Overlap .text index scan (read-only on .text) with relocations &
+        // .eh_frame_hdr (writes only .data.rel.ro, reads .rela.dyn/.eh_frame_hdr).
+        let idx_rx = start_text_index(image)
         try image.apply_relocations()
         try image.read_functions()
+        if let rx = idx_rx {
+            var r = rx
+            if let built = r.wait() {
+                image.idx_ready = true
+                image.idx_img_lo = built.img_lo
+                image.idx_text_addr = built.text_addr
+                image.idx_text_end = built.text_end
+                image.idx_rip_off = built.rip_off
+                image.idx_rip_data = built.rip_data
+                image.idx_br_off = built.br_off
+                image.idx_br_data = built.br_data
+            }
+        }
         return image
+    }
+
+    /// Pointer to the image's raw bytes (either mmap'd or `self.bytes`).
+    pub unsafe fn raw_ptr(self) -> *const u8 {
+        unsafe {
+            if self.mapped != 0 {
+                return addr_ptr(self.mapped)
+            }
+            return self.bytes.as_ptr()
+        }
+    }
+
+    /// Length of the image's raw bytes.
+    pub fn raw_len(self) -> usize {
+        if self.mapped != 0 {
+            return self.mapped_len
+        }
+        return self.bytes.len()
+    }
+
+    /// Unmaps the file if `Image.open` mapped it.
+    pub fn close(mut self) {
+        if self.mapped != 0 and os() == "linux" {
+            if let ok(libc) = unsafe { CLibrary.open("libc.so.6") } {
+                unsafe {
+                    let munmap_fn = libc.symbol("munmap").to_fn<extern "C" fn(u64, usize) -> i32>()
+                    _ = munmap_fn(self.mapped, self.mapped_len)
+                }
+            }
+            self.mapped = 0
+            self.mapped_len = 0
+        }
     }
 
     fn from_layout(bytes: own List<u8>, found: own Layout) -> Image {
@@ -188,6 +369,16 @@ impl Image {
             ends: l.ends,
             aliases: sections_of(l.aliases),
             notes: l.notes,
+            mapped: 0,
+            mapped_len: 0,
+            idx_ready: false,
+            idx_img_lo: 0,
+            idx_text_addr: 0,
+            idx_text_end: 0,
+            idx_rip_off: [],
+            idx_rip_data: [],
+            idx_br_off: [],
+            idx_br_data: [],
         }
     }
 
@@ -220,28 +411,38 @@ impl Image {
 
     pub fn u8_at(self, addr: u64) -> u8 {
         let at = self.offset_of(addr) ?? 0
-        return self.bytes[at]
+        return unsafe { self.raw_ptr().add(at).read() }
     }
 
     pub fn u32_at(self, addr: u64) -> u32 {
         let at = self.offset_of(addr) ?? 0
-        return u32_le(self.bytes, at)
+        return unsafe { ptr_u32_le(self.raw_ptr(), at) }
     }
 
     pub fn i32_at(self, addr: u64) -> i32 {
         let at = self.offset_of(addr) ?? 0
-        return i32_le(self.bytes, at)
+        return unsafe { ptr_i32_le(self.raw_ptr(), at) }
     }
 
     pub fn u64_at(self, addr: u64) -> u64 {
         let at = self.offset_of(addr) ?? 0
-        return u64_le(self.bytes, at)
+        return unsafe { ptr_u64_le(self.raw_ptr(), at) }
     }
 
     pub fn slice_at(self, addr: u64, n: usize) -> List<u8> {
         let at = self.offset_of(addr) ?? 0
-        let end = if at + n > self.bytes.len() { self.bytes.len() } else { at + n }
-        return self.bytes[at..end]
+        let total = self.raw_len()
+        if at >= total {
+            return []
+        }
+        let take = if at + n > total { total - at } else { n }
+        var out: List<u8> = []
+        out.reserve(take)
+        unsafe {
+            _ = memcpy(out.as_mut_ptr(), self.raw_ptr().add(at), take)
+            out.set_len(take)
+        }
+        return out
     }
 
     /// The UTF-8 text of `n` bytes at `addr`, or "" if it isn't text.
@@ -252,10 +453,17 @@ impl Image {
     fn read_build_id(self) -> String {
         let note = self.section(".note.gnu.build-id") else return ""
         let at = usize.wrap(note.offset)
-        let namesz = usize(u32_le(self.bytes, at))
-        let descsz = usize(u32_le(self.bytes, at + 4))
-        let desc = at + 12 + ((namesz + 3) / 4) * 4
-        return hex(self.bytes[desc..desc + descsz])
+        var raw: List<u8> = []
+        unsafe {
+            let p = self.raw_ptr()
+            let namesz = usize(ptr_u32_le(p, at))
+            let descsz = usize(ptr_u32_le(p, at + 4))
+            let desc = at + 12 + ((namesz + 3) / 4) * 4
+            raw.reserve(descsz)
+            _ = memcpy(raw.as_mut_ptr(), p.add(desc), descsz)
+            raw.set_len(descsz)
+        }
+        return hex(raw)
     }
 
     fn apply_relocations(mut self) ! String {
@@ -264,17 +472,34 @@ impl Image {
         let count = usize.wrap(rela.size) / 24
         var pointers: List<(u64, u64)> = []
         pointers.reserve(count)
-        for i in 0..count {
-            let at = start + i * 24
-            if u64_le(self.bytes, at + 8) & 0xFFFFFFFF != RELATIVE {
-                continue
+        unsafe {
+            let p = if self.mapped != 0 { addr_mut_ptr(self.mapped) } else { self.bytes.as_mut_ptr() }
+            let rp = if self.mapped != 0 { addr_ptr(self.mapped) } else { self.bytes.as_ptr() }
+            var last_vaddr: u64 = 0
+            var last_end: u64 = 0
+            var last_off: u64 = 0
+            for i in 0..count {
+                let at = start + i * 24
+                if ptr_u64_le(rp, at + 8) & 0xFFFFFFFF != RELATIVE {
+                    continue
+                }
+                let slot = ptr_u64_le(rp, at)
+                let target = ptr_u64_le(rp, at + 16)
+                if slot >= last_vaddr and slot < last_end {
+                    ptr_set_u64_le(p, usize.wrap(slot - last_vaddr + last_off), target)
+                } else {
+                    for s in self.segments {
+                        if slot >= s.vaddr and slot < s.vaddr + s.filesz {
+                            last_vaddr = s.vaddr
+                            last_end = s.vaddr + s.filesz
+                            last_off = s.offset
+                            ptr_set_u64_le(p, usize.wrap(slot - s.vaddr + s.offset), target)
+                            break
+                        }
+                    }
+                }
+                pointers.push((target, slot))
             }
-            let slot = u64_le(self.bytes, at)
-            let target = u64_le(self.bytes, at + 16)
-            if let file_at = self.offset_of(slot) {
-                set_u64_le(mut self.bytes, file_at, target)
-            }
-            pointers.push((target, slot))
         }
         pointers.sort()
         self.pointers = pointers
@@ -283,18 +508,21 @@ impl Image {
     fn read_functions(mut self) ! String {
         let hdr = self.section(".eh_frame_hdr") else fail "missing .eh_frame_hdr"
         let at = usize.wrap(hdr.offset)
-        if self.bytes[at] != 1 or self.bytes[at + 1] != 0x1B or self.bytes[at + 2] != 0x03 or self.bytes[at + 3] != 0x3B {
-            fail "unexpected .eh_frame_hdr encoding"
-        }
-        let count = usize(u32_le(self.bytes, at + 8))
         var starts: List<u64> = []
         var fdes: List<u64> = []
-        starts.reserve(count)
-        fdes.reserve(count)
-        for i in 0..count {
-            let entry = at + 12 + i * 8
-            starts.push(hdr.addr + u64.wrap(i64(i32_le(self.bytes, entry))))
-            fdes.push(hdr.addr + u64.wrap(i64(i32_le(self.bytes, entry + 4))))
+        unsafe {
+            let p = self.raw_ptr()
+            if p.add(at).read() != 1 or p.add(at + 1).read() != 0x1B or p.add(at + 2).read() != 0x03 or p.add(at + 3).read() != 0x3B {
+                fail "unexpected .eh_frame_hdr encoding"
+            }
+            let count = usize(ptr_u32_le(p, at + 8))
+            starts.reserve(count)
+            fdes.reserve(count)
+            for i in 0..count {
+                let entry = at + 12 + i * 8
+                starts.push(hdr.addr + u64.wrap(i64(ptr_i32_le(p, entry))))
+                fdes.push(hdr.addr + u64.wrap(i64(ptr_i32_le(p, entry + 4))))
+            }
         }
         self.starts = starts
         self.fdes = fdes
@@ -393,25 +621,148 @@ impl Image {
     pub fn find_bytes(self, section: str, needle: List<u8>) -> List<u64> {
         var out: List<u64> = []
         let s = self.section(section) else return out
-        if needle.is_empty() {
+        let n = needle.len()
+        if n == 0 or u64(n) > s.size {
             return out
         }
         let start = usize.wrap(s.offset)
         let end = start + usize.wrap(s.size)
-        let first = needle[0]
-        let n = needle.len()
-        var i = start
-        while i + n <= end {
-            if self.bytes[i] == first {
-                var j: usize = 1
-                while j < n and self.bytes[i + j] == needle[j] {
-                    j += 1
-                }
-                if j == n {
-                    out.push(s.addr + u64(i - start))
+        // Pick a less-common pivot byte so libc's SIMD memchr skips most of the section.
+        var piv: usize = 0
+        var best_rank: u8 = byte_rank(needle[0])
+        for k in 1..n {
+            let r = byte_rank(needle[k])
+            if r < best_rank {
+                best_rank = r
+                piv = k
+                if r == 0 {
+                    break
                 }
             }
-            i += 1
+        }
+        let raw_addr = unsafe { u64(self.raw_ptr().addr()) }
+        let span = end - start
+        if span >= 32 * 1024 * 1024 {
+            let nthreads: usize = 4
+            let chunk = (span + nthreads - 1) / nthreads
+            var rxs: List<Receiver<List<u64>>> = []
+            var threads: List<Thread> = []
+            for t in 0..nthreads {
+                let s0 = start + t * chunk
+                if s0 + n > end {
+                    break
+                }
+                let e0 = if s0 + chunk + n - 1 > end { end } else { s0 + chunk + n - 1 }
+                let rx = Receiver<List<u64>>()
+                let tx = rx.sender()
+                rxs.push(rx)
+                threads.push(unsafe { Thread.spawn(FindChunk {
+                    raw_addr: raw_addr,
+                    sec_start: start,
+                    sec_addr: s.addr,
+                    start: s0,
+                    end: e0,
+                    piv: piv,
+                    needle: needle.copy(),
+                    reply: tx,
+                }) })
+            }
+            for rx in mut rxs {
+                if let part = rx.wait() {
+                    out.extend(part)
+                }
+            }
+            while let th = threads.pop() {
+                th.join()
+            }
+            return out
+        }
+        return find_bytes_chunk(raw_addr, start, s.addr, start, end, piv, needle)
+    }
+
+    /// Addresses of `call *slot(%rip)` (`FF 15 rel32`) and, when `include_jmp`
+    /// is set, `jmp *slot(%rip)` (`FF 25 rel32`) instructions targeting one of
+    /// `slots` (sorted). Uses the precomputed RIP-ref index in O(1) when ready,
+    /// since `0x15` and `0x25` both have `(modrm & 0xC7) == 0x05`.
+    pub fn slot_branches(self, slots: List<u64>, include_jmp: bool) -> List<u64> {
+        var out: List<u64> = []
+        if self.arch != "x86_64" or slots.is_empty() {
+            return out
+        }
+        let text = self.section(".text") else return out
+        if text.size < 6 {
+            return out
+        }
+        if self.idx_ready {
+            let start = usize.wrap(text.offset)
+            let text_addr = text.addr
+            let img_lo = self.idx_img_lo
+            var prev: u64 = u64.MAX
+            unsafe {
+                let p = self.raw_ptr()
+                let dp = self.idx_rip_data.as_ptr()
+                for t in slots {
+                    if t == prev or t < img_lo {
+                        continue
+                    }
+                    prev = t
+                    let t_off = t - img_lo
+                    if t_off > 0xFFFFFFFF {
+                        continue
+                    }
+                    let want_hi = t_off << 32
+                    let b = idx_bucket(t_off)
+                    let lo = usize(self.idx_rip_off[b])
+                    let hi = usize(self.idx_rip_off[b + 1])
+                    var k = lo
+                    while k < hi {
+                        let v = dp.add(k).read()
+                        if (v & 0xFFFFFFFF00000000u64) == want_hi {
+                            let disp_off = usize.wrap(v & 0xFFFFFFFFu64)
+                            if disp_off >= 2 {
+                                let at = start + disp_off
+                                if p.add(at - 2).read() == 0xFF {
+                                    let modrm = p.add(at - 1).read()
+                                    if modrm == 0x15 or (include_jmp and modrm == 0x25) {
+                                        out.push(text_addr + u64(disp_off - 2))
+                                    }
+                                }
+                            }
+                        }
+                        k += 1
+                    }
+                }
+            }
+            if slots.len() > 1 {
+                out.sort()
+            }
+            return out
+        }
+        let start = usize.wrap(text.offset)
+        let end = start + usize.wrap(text.size) - 6
+        let base = text.addr - u64(start)
+        let low = slots[0]
+        let span = slots[slots.len() - 1] - low
+        unsafe {
+            let p = self.raw_ptr()
+            let base_addr = p.addr()
+            var pos = start
+            while pos < end {
+                let hit = memchr(p.add(pos), 0xFF, end - pos)
+                if hit.addr() == 0 {
+                    break
+                }
+                let i = hit.addr() - base_addr
+                let b = p.add(i + 1).read()
+                if b == 0x15 or (include_jmp and b == 0x25) {
+                    let disp = u64.wrap(i64(ptr_i32_le(p, i + 2)))
+                    let target = u64(i) + base + 6 + disp
+                    if target.wrapping_sub(low) <= span and contains(slots, target) {
+                        out.push(u64(i) + base)
+                    }
+                }
+                pos = i + 1
+            }
         }
         return out
     }
@@ -422,33 +773,70 @@ impl Image {
     /// pairs that need an AArch64 decoder.
     pub fn rip_refs(self, targets: List<u64>) -> List<(u64, u64)> {
         var out: List<(u64, u64)> = []
-        if self.arch != "x86_64" {
+        if self.arch != "x86_64" or targets.is_empty() {
+            return out
+        }
+        if self.idx_ready {
+            let img_lo = self.idx_img_lo
+            let text_addr = self.idx_text_addr
+            let text_end = self.idx_text_end
+            var prev: u64 = u64.MAX
+            for t in targets {
+                if t == prev or t < img_lo {
+                    continue
+                }
+                prev = t
+                let t_off = t - img_lo
+                if t_off > 0xFFFFFFFF {
+                    continue
+                }
+                let want_hi = t_off << 32
+                let b = idx_bucket(t_off)
+                let lo = usize(self.idx_rip_off[b])
+                let hi = usize(self.idx_rip_off[b + 1])
+                unsafe {
+                    let dp = self.idx_rip_data.as_ptr()
+                    var k = lo
+                    while k < hi {
+                        let v = dp.add(k).read()
+                        if (v & 0xFFFFFFFF00000000u64) == want_hi {
+                            out.push((t, text_addr + (v & 0xFFFFFFFFu64)))
+                        }
+                        k += 1
+                    }
+                }
+                // If target is inside .text, also include E8/E9 direct branches
+                // whose rel32 displacement is at `site + 1`.
+                if t >= text_addr and t < text_end {
+                    let blo = usize(self.idx_br_off[b])
+                    let bhi = usize(self.idx_br_off[b + 1])
+                    unsafe {
+                        let bp = self.idx_br_data.as_ptr()
+                        var k = blo
+                        while k < bhi {
+                            let v = bp.add(k).read()
+                            if (v & 0xFFFFFFFF00000000u64) == want_hi {
+                                out.push((t, text_addr + (v & 0xFFFFFFFFu64) + 1))
+                            }
+                            k += 1
+                        }
+                    }
+                }
+            }
+            if targets.len() > 1 or out.len() > 1 {
+                sort_pairs_by_site(mut out)
+            }
             return out
         }
         let text = self.section(".text") else return out
-        if targets.is_empty() {
+        if text.size < 4 {
             return out
         }
-        let low = targets[0]
-        let span = targets[targets.len() - 1] - low
         let start = usize.wrap(text.offset)
         let end = start + usize.wrap(text.size) - 4
         let delta = text.addr - u64(start) + 4
-        unsafe {
-            let p = self.bytes.as_ptr()
-            var i = start
-            while i < end {
-                let disp = u64.wrap(i64(p.add(i).cast<i32>().read()))
-                let target = u64(i) + delta + disp
-                // `low <= target <= high` as one unsigned compare: two
-                // compares on random displacements mispredict often.
-                if target.wrapping_sub(low) <= span and contains(targets, target) {
-                    out.push((target, u64(i) + delta - 4))
-                }
-                i += 1
-            }
-        }
-        return out
+        let raw_addr = unsafe { u64(self.raw_ptr().addr()) }
+        return scan_rip_chunk(raw_addr, start, end, delta, targets)
     }
 
     /// Call sites (`E8 rel32`) and tail jumps (`E9 rel32`) reaching one of
@@ -456,35 +844,546 @@ impl Image {
     /// as `rip_refs` is: an arm64 image gives none (BL/B need a decoder).
     pub fn branches_to(self, targets: List<u64>) -> List<(u64, u64)> {
         var out: List<(u64, u64)> = []
-        if self.arch != "x86_64" {
+        if self.arch != "x86_64" or targets.is_empty() {
+            return out
+        }
+        if self.idx_ready {
+            let img_lo = self.idx_img_lo
+            let text_addr = self.idx_text_addr
+            var prev: u64 = u64.MAX
+            for t in targets {
+                if t == prev or t < img_lo {
+                    continue
+                }
+                prev = t
+                let t_off = t - img_lo
+                if t_off > 0xFFFFFFFF {
+                    continue
+                }
+                let want_hi = t_off << 32
+                let b = idx_bucket(t_off)
+                let lo = usize(self.idx_br_off[b])
+                let hi = usize(self.idx_br_off[b + 1])
+                unsafe {
+                    let bp = self.idx_br_data.as_ptr()
+                    var k = lo
+                    while k < hi {
+                        let v = bp.add(k).read()
+                        if (v & 0xFFFFFFFF00000000u64) == want_hi {
+                            out.push((t, text_addr + (v & 0xFFFFFFFFu64)))
+                        }
+                        k += 1
+                    }
+                }
+            }
+            if targets.len() > 1 {
+                sort_pairs_by_site(mut out)
+            }
             return out
         }
         let text = self.section(".text") else return out
-        if targets.is_empty() {
+        if text.size < 5 {
             return out
         }
-        let low = targets[0]
-        let span = targets[targets.len() - 1] - low
         let start = usize.wrap(text.offset)
         let end = start + usize.wrap(text.size) - 5
         let base = text.addr - u64(start)
+        let raw_addr = unsafe { u64(self.raw_ptr().addr()) }
+        return scan_branch_chunk(raw_addr, start, end, base, targets)
+    }
+}
+
+const IDX_BUCKETS: usize = 16384
+const IDX_THREADS: usize = 16
+
+fn idx_bucket(target_off: u64) -> usize {
+    return usize.wrap((target_off.wrapping_mul(2654435761u64) >> 18) & 16383u64)
+}
+
+fn sort_pairs_by_site(pairs: mut List<(u64, u64)>) {
+    // Insertion sort: almost all query results have < 32 entries, and
+    // per-bucket results are already sorted by site.
+    var i: usize = 1
+    while i < pairs.len() {
+        let cur = pairs[i]
+        var j = i
+        while j > 0 and pairs[j - 1].1 > cur.1 {
+            pairs[j] = pairs[j - 1]
+            j -= 1
+        }
+        pairs[j] = cur
+        i += 1
+    }
+}
+
+struct BuiltIndex {
+    img_lo: u64
+    text_addr: u64
+    text_end: u64
+    rip_off: List<u32>
+    rip_data: List<u64>
+    br_off: List<u32>
+    br_data: List<u64>
+}
+
+struct IdxPart {
+    rip: List<u64>
+    br: List<u64>
+    rip_cnt: List<u32>
+    br_cnt: List<u32>
+}
+
+struct IdxScanJob {
+    raw_addr: u64
+    text_off: usize
+    start: usize
+    end: usize
+    delta: u64
+    base: u64
+    img_lo: u64
+    span_img: u64
+    text_lo: u64
+    span_text: u64
+    reply: Sender<IdxPart>
+}
+
+impl Task for IdxScanJob {
+    fn run(own self) {
+        var rip: List<u64> = []
+        var br: List<u64> = []
+        rip.reserve((self.end - self.start) / 32)
+        br.reserve((self.end - self.start) / 64)
+        var rip_cnt: List<u32> = [0u32; IDX_BUCKETS]
+        var br_cnt: List<u32> = [0u32; IDX_BUCKETS]
+        let img_lo = self.img_lo
+        let span_img = self.span_img
+        let text_lo = self.text_lo
+        let span_text = self.span_text
+        let text_off = self.text_off
         unsafe {
-            let p = self.bytes.as_ptr()
-            var i = start
-            while i < end {
-                let op = p.add(i).read()
-                if op == 0xE8 or op == 0xE9 {
+            let p = addr_ptr(self.raw_addr)
+            let rc = rip_cnt.as_mut_ptr()
+            let bc = br_cnt.as_mut_ptr()
+            var i = self.start
+            let fast_end = if self.end >= 16 { self.end - 16 } else { self.start }
+            while i < fast_end {
+                let w = p.add(i).cast<u64>().read()
+                // ModRM mod=00, rm=101: (b & 0xC7) == 0x05 immediately before disp32.
+                let y = (w & 0xC7C7C7C7C7C7C7C7u64) ^ 0x0505050505050505u64
+                var h = y.wrapping_sub(0x0101010101010101u64) & (~y) & 0x8080808080808080u64
+                while h != 0 {
+                    let tz = usize.wrap(h.trailing_zeros())
+                    let disp_at = i + (tz >> 3) + 1
+                    let disp = u64.wrap(i64(p.add(disp_at).cast<i32>().read()))
+                    let target = u64(disp_at) + self.delta + disp
+                    let t_off = target.wrapping_sub(img_lo)
+                    if t_off < span_img {
+                        let b = idx_bucket(t_off)
+                        rc.add(b).write(rc.add(b).read() + 1)
+                        rip.push((t_off << 32) | u64(disp_at - text_off))
+                    }
+                    h = h & (h - 1)
+                }
+                // Direct call (0xE8) and jump (0xE9).
+                let yb = (w & 0xFEFEFEFEFEFEFEFEu64) ^ 0xE8E8E8E8E8E8E8E8u64
+                var hb = yb.wrapping_sub(0x0101010101010101u64) & (~yb) & 0x8080808080808080u64
+                while hb != 0 {
+                    let tz = usize.wrap(hb.trailing_zeros())
+                    let idx = i + (tz >> 3)
+                    let disp = u64.wrap(i64(p.add(idx + 1).cast<i32>().read()))
+                    let target = u64(idx) + self.base + 5 + disp
+                    if target.wrapping_sub(text_lo) < span_text {
+                        let t_off = target - img_lo
+                        let b = idx_bucket(t_off)
+                        bc.add(b).write(bc.add(b).read() + 1)
+                        br.push((t_off << 32) | u64(idx - text_off))
+                    }
+                    hb = hb & (hb - 1)
+                }
+                i += 8
+            }
+            while i + 5 <= self.end {
+                let b0 = p.add(i).read()
+                if (b0 & 0xC7) == 0x05 {
+                    let disp_at = i + 1
+                    let disp = u64.wrap(i64(p.add(disp_at).cast<i32>().read()))
+                    let target = u64(disp_at) + self.delta + disp
+                    let t_off = target.wrapping_sub(img_lo)
+                    if t_off < span_img {
+                        let b = idx_bucket(t_off)
+                        rc.add(b).write(rc.add(b).read() + 1)
+                        rip.push((t_off << 32) | u64(disp_at - text_off))
+                    }
+                }
+                if b0 == 0xE8 or b0 == 0xE9 {
                     let disp = u64.wrap(i64(p.add(i + 1).cast<i32>().read()))
-                    let target = u64(i) + base + 5 + disp
-                    if target.wrapping_sub(low) <= span and contains(targets, target) {
-                        out.push((target, u64(i) + base))
+                    let target = u64(i) + self.base + 5 + disp
+                    if target.wrapping_sub(text_lo) < span_text {
+                        let t_off = target - img_lo
+                        let b = idx_bucket(t_off)
+                        bc.add(b).write(bc.add(b).read() + 1)
+                        br.push((t_off << 32) | u64(i - text_off))
                     }
                 }
                 i += 1
             }
         }
+        var reply = self.reply
+        reply.send(IdxPart { rip: rip, br: br, rip_cnt: rip_cnt, br_cnt: br_cnt })
+    }
+}
+
+struct ScatterJob {
+    src: List<u64>
+    dst_addr: u64
+    offsets: List<u32>
+}
+
+impl Task for ScatterJob {
+    fn run(own self) {
+        var offs = self.offsets
+        unsafe {
+            let dst = addr_mut_ptr(self.dst_addr).cast<u64>()
+            let op = offs.as_mut_ptr()
+            let sp = self.src.as_ptr()
+            let n = self.src.len()
+            var i: usize = 0
+            while i < n {
+                let v = sp.add(i).read()
+                let b = idx_bucket(v >> 32)
+                let pos = usize(op.add(b).read())
+                op.add(b).write(u32.wrap(pos + 1))
+                dst.add(pos).write(v)
+                i += 1
+            }
+        }
+    }
+}
+
+struct IndexBuilder {
+    raw_addr: u64
+    text_off: usize
+    text_size: usize
+    text_addr: u64
+    img_lo: u64
+    img_hi: u64
+    reply: Sender<BuiltIndex>
+}
+
+impl Task for IndexBuilder {
+    fn run(own self) {
+        let start = self.text_off
+        let end = start + self.text_size
+        let delta = self.text_addr - u64(start) + 4
+        let base = self.text_addr - u64(start)
+        let span_img = self.img_hi - self.img_lo
+        let span_text = u64(self.text_size)
+        let chunk = (self.text_size + IDX_THREADS - 1) / IDX_THREADS
+        var rxs: List<Receiver<IdxPart>> = []
+        var threads: List<Thread> = []
+        for t in 0..IDX_THREADS {
+            let s0 = start + t * chunk
+            if s0 >= end {
+                break
+            }
+            let e0 = if s0 + chunk > end { end } else { s0 + chunk }
+            let rx = Receiver<IdxPart>()
+            let tx = rx.sender()
+            rxs.push(rx)
+            threads.push(unsafe { Thread.spawn(IdxScanJob {
+                raw_addr: self.raw_addr,
+                text_off: start,
+                start: s0,
+                end: e0,
+                delta: delta,
+                base: base,
+                img_lo: self.img_lo,
+                span_img: span_img,
+                text_lo: self.text_addr,
+                span_text: span_text,
+                reply: tx,
+            }) })
+        }
+        var parts: List<IdxPart> = []
+        for rx in mut rxs {
+            if let part = rx.wait() {
+                parts.push(part)
+            }
+        }
+        while let th = threads.pop() {
+            th.join()
+        }
+        let np = parts.len()
+        var rip_off: List<u32> = [0u32; IDX_BUCKETS + 1]
+        var br_off: List<u32> = [0u32; IDX_BUCKETS + 1]
+        var per_rip: List<List<u32>> = []
+        var per_br: List<List<u32>> = []
+        for _t in 0..np {
+            per_rip.push([0u32; IDX_BUCKETS])
+            per_br.push([0u32; IDX_BUCKETS])
+        }
+        var r_cur: u32 = 0
+        var b_cur: u32 = 0
+        for b in 0..IDX_BUCKETS {
+            rip_off[b] = r_cur
+            br_off[b] = b_cur
+            for t in 0..np {
+                per_rip[t][b] = r_cur
+                r_cur += parts[t].rip_cnt[b]
+                per_br[t][b] = b_cur
+                b_cur += parts[t].br_cnt[b]
+            }
+        }
+        rip_off[IDX_BUCKETS] = r_cur
+        br_off[IDX_BUCKETS] = b_cur
+        var rip_data: List<u64> = []
+        rip_data.reserve(usize(r_cur))
+        unsafe { rip_data.set_len(usize(r_cur)) }
+        var br_data: List<u64> = []
+        br_data.reserve(usize(b_cur))
+        unsafe { br_data.set_len(usize(b_cur)) }
+        let rip_dst = unsafe { u64(rip_data.as_mut_ptr().addr()) }
+        let br_dst = unsafe { u64(br_data.as_mut_ptr().addr()) }
+        var s_threads: List<Thread> = []
+        while let part = parts.pop() {
+            let ro = per_rip.pop() ?? List<u32>()
+            let bo = per_br.pop() ?? List<u32>()
+            s_threads.push(unsafe { Thread.spawn(ScatterJob { src: part.rip, dst_addr: rip_dst, offsets: ro }) })
+            s_threads.push(unsafe { Thread.spawn(ScatterJob { src: part.br, dst_addr: br_dst, offsets: bo }) })
+        }
+        while let th = s_threads.pop() {
+            th.join()
+        }
+        var reply = self.reply
+        reply.send(BuiltIndex {
+            img_lo: self.img_lo,
+            text_addr: self.text_addr,
+            text_end: self.text_addr + u64(self.text_size),
+            rip_off: rip_off,
+            rip_data: rip_data,
+            br_off: br_off,
+            br_data: br_data,
+        })
+    }
+}
+
+fn start_text_index(image: Image) -> Receiver<BuiltIndex>? {
+    if image.arch != "x86_64" {
+        return none
+    }
+    let text = image.section(".text") else return none
+    if text.size < 1024 * 1024 {
+        return none
+    }
+    var img_lo: u64 = u64.MAX
+    var img_hi: u64 = 0
+    for s in image.sections {
+        if s.addr != 0 and s.size != 0 {
+            if s.addr < img_lo {
+                img_lo = s.addr
+            }
+            if s.addr + s.size > img_hi {
+                img_hi = s.addr + s.size
+            }
+        }
+    }
+    if img_lo >= img_hi or img_hi - img_lo >= 0x100000000u64 or text.size >= 0x100000000u64 {
+        return none
+    }
+    let rx = Receiver<BuiltIndex>()
+    let tx = rx.sender()
+    let raw_addr = unsafe { u64(image.raw_ptr().addr()) }
+    _ = unsafe { Thread.spawn(IndexBuilder {
+        raw_addr: raw_addr,
+        text_off: usize.wrap(text.offset),
+        text_size: usize.wrap(text.size),
+        text_addr: text.addr,
+        img_lo: img_lo,
+        img_hi: img_hi,
+        reply: tx,
+    }) }
+    return some(rx)
+}
+
+struct FindChunk {
+    raw_addr: u64
+    sec_start: usize
+    sec_addr: u64
+    start: usize
+    end: usize
+    piv: usize
+    needle: List<u8>
+    reply: Sender<List<u64>>
+}
+
+impl Task for FindChunk {
+    fn run(own self) {
+        var reply = self.reply
+        reply.send(find_bytes_chunk(self.raw_addr, self.sec_start, self.sec_addr, self.start, self.end, self.piv, self.needle))
+    }
+}
+
+fn find_bytes_chunk(raw_addr: u64, sec_start: usize, sec_addr: u64, start: usize, end: usize, piv: usize, needle: List<u8>) -> List<u64> {
+    var out: List<u64> = []
+    let n = needle.len()
+    if start + n > end {
         return out
     }
+    let piv_byte = i32(needle[piv])
+    let first = needle[0]
+    let last = needle[n - 1]
+    let limit = end - n + 1 + piv
+    unsafe {
+        let p = addr_ptr(raw_addr)
+        let base_addr = p.addr()
+        let np = needle.as_ptr()
+        var pos = start + piv
+        while pos < limit {
+            let hit = memchr(p.add(pos), piv_byte, limit - pos)
+            if hit.addr() == 0 {
+                break
+            }
+            let at = hit.addr() - base_addr
+            let cand = at - piv
+            if n == 1 or (p.add(cand).read() == first and p.add(cand + n - 1).read() == last and (n <= 2 or memcmp(p.add(cand), np, n) == 0)) {
+                out.push(sec_addr + u64(cand - sec_start))
+            }
+            pos = at + 1
+        }
+    }
+    return out
+}
+
+/// Rough rarity rank of a byte in `.rodata`/`.text` (lower = rarer = better
+/// `memchr` pivot).
+fn byte_rank(b: u8) -> u8 {
+    if b == 0x00 or b == 0xFF or b == 0x20 or b == 0x48 or b == 0x89 {
+        return 4
+    }
+    if b >= 0x61 and b <= 0x7A {
+        if b == 0x65 or b == 0x74 or b == 0x61 or b == 0x6F or b == 0x69 or b == 0x6E or b == 0x73 or b == 0x72 {
+            return 3
+        }
+        return 2
+    }
+    if b >= 0x30 and b <= 0x39 {
+        return 2
+    }
+    if b >= 0x41 and b <= 0x5A {
+        return 1
+    }
+    return 0
+}
+
+fn scan_rip_chunk(raw_addr: u64, start: usize, end: usize, delta: u64, targets: List<u64>) -> List<(u64, u64)> {
+    var out: List<(u64, u64)> = []
+    let low = targets[0]
+    let span = targets[targets.len() - 1] - low
+    unsafe {
+        let p = addr_ptr(raw_addr)
+        var i = start
+        if span == 0 {
+            let want_base = u32.wrap(low.wrapping_sub(delta))
+            let fast_end = if end >= 8 { end - 8 } else { start }
+            while i < fast_end {
+                let c0 = want_base.wrapping_sub(u32.wrap(i))
+                let m0 = p.add(i).cast<u32>().read() == c0
+                let m1 = p.add(i + 1).cast<u32>().read() == c0.wrapping_sub(1)
+                let m2 = p.add(i + 2).cast<u32>().read() == c0.wrapping_sub(2)
+                let m3 = p.add(i + 3).cast<u32>().read() == c0.wrapping_sub(3)
+                let m4 = p.add(i + 4).cast<u32>().read() == c0.wrapping_sub(4)
+                let m5 = p.add(i + 5).cast<u32>().read() == c0.wrapping_sub(5)
+                let m6 = p.add(i + 6).cast<u32>().read() == c0.wrapping_sub(6)
+                let m7 = p.add(i + 7).cast<u32>().read() == c0.wrapping_sub(7)
+                if m0 or m1 or m2 or m3 or m4 or m5 or m6 or m7 {
+                    for k in 0usize..8 {
+                        let idx = i + k
+                        let disp = u64.wrap(i64(p.add(idx).cast<i32>().read()))
+                        let target = u64(idx) + delta + disp
+                        if target == low {
+                            out.push((target, u64(idx) + delta - 4))
+                        }
+                    }
+                }
+                i += 8
+            }
+        } else if span <= 0xFFFFFFFF {
+            let span32 = u32.wrap(span)
+            let base32 = u32.wrap(delta.wrapping_sub(low))
+            let fast_end = if end >= 8 { end - 8 } else { start }
+            while i < fast_end {
+                let c0 = base32.wrapping_add(u32.wrap(i))
+                let m0 = p.add(i).cast<u32>().read().wrapping_add(c0) <= span32
+                let m1 = p.add(i + 1).cast<u32>().read().wrapping_add(c0.wrapping_add(1)) <= span32
+                let m2 = p.add(i + 2).cast<u32>().read().wrapping_add(c0.wrapping_add(2)) <= span32
+                let m3 = p.add(i + 3).cast<u32>().read().wrapping_add(c0.wrapping_add(3)) <= span32
+                let m4 = p.add(i + 4).cast<u32>().read().wrapping_add(c0.wrapping_add(4)) <= span32
+                let m5 = p.add(i + 5).cast<u32>().read().wrapping_add(c0.wrapping_add(5)) <= span32
+                let m6 = p.add(i + 6).cast<u32>().read().wrapping_add(c0.wrapping_add(6)) <= span32
+                let m7 = p.add(i + 7).cast<u32>().read().wrapping_add(c0.wrapping_add(7)) <= span32
+                if m0 or m1 or m2 or m3 or m4 or m5 or m6 or m7 {
+                    for k in 0usize..8 {
+                        let idx = i + k
+                        let disp = u64.wrap(i64(p.add(idx).cast<i32>().read()))
+                        let target = u64(idx) + delta + disp
+                        if target.wrapping_sub(low) <= span and contains(targets, target) {
+                            out.push((target, u64(idx) + delta - 4))
+                        }
+                    }
+                }
+                i += 8
+            }
+        }
+        while i < end {
+            let disp = u64.wrap(i64(p.add(i).cast<i32>().read()))
+            let target = u64(i) + delta + disp
+            if target.wrapping_sub(low) <= span and contains(targets, target) {
+                out.push((target, u64(i) + delta - 4))
+            }
+            i += 1
+        }
+    }
+    return out
+}
+
+fn scan_branch_chunk(raw_addr: u64, start: usize, end: usize, base: u64, targets: List<u64>) -> List<(u64, u64)> {
+    var out: List<(u64, u64)> = []
+    let low = targets[0]
+    let span = targets[targets.len() - 1] - low
+    unsafe {
+        let p = addr_ptr(raw_addr)
+        var i = start
+        let fast_end = if end >= 8 { end - 8 } else { start }
+        while i < fast_end {
+            // SWAR: (b & 0xFE) == 0xE8 iff b is 0xE8 (call) or 0xE9 (jmp).
+            let w = p.add(i).cast<u64>().read()
+            let y = (w & 0xFEFEFEFEFEFEFEFE) ^ 0xE8E8E8E8E8E8E8E8
+            var hits = y.wrapping_sub(0x0101010101010101) & (~y) & 0x8080808080808080
+            while hits != 0 {
+                let tz = usize.wrap(hits.trailing_zeros())
+                let idx = i + (tz >> 3)
+                let disp = u64.wrap(i64(p.add(idx + 1).cast<i32>().read()))
+                let target = u64(idx) + base + 5 + disp
+                if target.wrapping_sub(low) <= span and contains(targets, target) {
+                    out.push((target, u64(idx) + base))
+                }
+                hits = hits & (hits - 1)
+            }
+            i += 8
+        }
+        while i < end {
+            let op = p.add(i).read()
+            if op == 0xE8 or op == 0xE9 {
+                let disp = u64.wrap(i64(p.add(i + 1).cast<i32>().read()))
+                let target = u64(i) + base + 5 + disp
+                if target.wrapping_sub(low) <= span and contains(targets, target) {
+                    out.push((target, u64(i) + base))
+                }
+            }
+            i += 1
+        }
+    }
+    return out
 }
 
 fn sections_of(areas: List<Area>) -> List<Section> {

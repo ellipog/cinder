@@ -1,0 +1,232 @@
+module native.discord_test
+
+// gpui.composer_button against fake Discord functions, the way Discord's
+// Apps button is built: its setter after the click gets the element the
+// plan's element_id makes. No Discord runs. `make test-ui` runs it.
+
+import native.discord.{ButtonSpec, Element, Gpui, Menu, Scratch, Text}
+import native.hook.{peek, poke, write_bytes}
+
+// native/app_test.c: cinder_ptr, which libcinder.so gets from preload.c.
+// A block's library links only when one of its functions is called.
+@link("cinder_app_test")
+extern "C" {
+    fn cinder_ptr(addr: u64) -> *u8
+}
+
+/// What the fake element_id writes first, so the test can tell its
+/// element from anything else.
+const MADE: u64 = 0xE1E
+
+@export_c("discord_test_new", on_panic: 0)
+fn fake_new(out: u64, id: u64, id_len: u64, icon: u64, label: u64, flag: u32, context: u64) -> u64 {
+    _ = (out, id, id_len, icon, label, flag, context)
+    return 0
+}
+
+@export_c("discord_test_hit", on_panic: 0)
+fn fake_hit(out: u64, button: u64, edges: u64) -> u64 {
+    _ = (out, button, edges)
+    return 0
+}
+
+@export_c("discord_test_slot", on_panic: 0)
+fn fake_slot(out: u64, button: u64, slot: u64, flag: u64) -> u64 {
+    _ = (out, button, slot, flag)
+    return 0
+}
+
+/// Discord's maker of the Apps button's child: an element in four words.
+@export_c("discord_test_element", on_panic: 0)
+fn fake_element(out: u64, text: u64, len: u64) -> u64 {
+    poke(out, MADE)
+    poke(out + 8, text)
+    poke(out + 16, len)
+    poke(out + 24, 0)
+    return 0
+}
+
+/// Writes nothing, as when Discord made no element.
+@export_c("discord_test_no_element", on_panic: 0)
+fn fake_no_element(out: u64, text: u64, len: u64) -> u64 {
+    _ = (out, text, len)
+    return 0
+}
+
+/// The setter after the click: keeps the four words it was given in the
+/// button it gives back, for `fake_into_any` to hand out.
+@export_c("discord_test_child", on_panic: 0)
+fn fake_child(out: u64, button: u64, child: u64) -> u64 {
+    _ = button
+    for i in 0u64..4 {
+        poke(out + i * 8, peek(child + i * 8))
+    }
+    return 0
+}
+
+@export_c("discord_test_into_any", on_panic: 0)
+fn fake_into_any(out: u64, button: u64, location: u64) -> u64 {
+    _ = location
+    for i in 0u64..4 {
+        poke(out + i * 8, peek(button + i * 8))
+    }
+    return 0
+}
+
+fn gpui(element_id: u64) -> Gpui {
+    let new_fn: extern "C" fn(u64, u64, u64, u64, u64, u32, u64) -> u64 = fake_new
+    let hit_fn: extern "C" fn(u64, u64, u64) -> u64 = fake_hit
+    let slot_fn: extern "C" fn(u64, u64, u64, u64) -> u64 = fake_slot
+    let child_fn: extern "C" fn(u64, u64, u64) -> u64 = fake_child
+    let any_fn: extern "C" fn(u64, u64, u64) -> u64 = fake_into_any
+    return unsafe {
+        Gpui {
+            div_new: 0,
+            flex: 0,
+            interactivity: 0,
+            style_box: 0,
+            push_any: 0,
+            div_into_any: 0,
+            button_new: u64(new_fn.addr()),
+            button_hit: u64(hit_fn.addr()),
+            button_slot: u64(slot_fn.addr()),
+            element_id: element_id,
+            button_id: u64(child_fn.addr()),
+            button_into_any: u64(any_fn.addr()),
+            hit_edges: 0,
+            div_loc: 0,
+            button_loc: 0,
+            div_children: 0,
+            button_size: 0x100,
+            button_click: 0x40,
+            style_align_items: 0,
+            style_gap: 0,
+            button_gap_fn: 0,
+            button_gap_units: 0,
+        }
+    }
+}
+
+fn text_of(bytes: List<u8>) -> Text {
+    return unsafe { Text { ptr: u64(bytes.as_ptr().addr()), len: u64(bytes.len()) } }
+}
+
+fn build(g: Gpui, name: List<u8>) -> Element? {
+    let spec = ButtonSpec { id: text_of(name), element_id: text_of(name), label: text_of(name), icon: 0, rc: 0x1000, vtable: 0x2000 }
+    return g.composer_button(spec, 0)
+}
+
+@test
+fn composer_button_gets_discords_child() {
+    // The fakes are called through cinder_ptr, from the stub.
+    assert(unsafe { u64(cinder_ptr(MADE).addr()) } == MADE)
+    let name = "cinder-ui-0".to_bytes()
+    let element_fn: extern "C" fn(u64, u64, u64) -> u64 = fake_element
+    let made = build(gpui(unsafe { u64(element_fn.addr()) }), name) else panic("no button")
+    // The element element_id made, not an ElementId Cinder wrote itself.
+    assert(made.words[0] == MADE and made.words[2] == u64(name.len()) and made.words[3] == 0)
+    assert(made.words[1] == unsafe { u64(name.as_ptr().addr()) })
+}
+
+@test
+fn composer_button_without_a_child_maker() {
+    let name = "cinder-ui-1".to_bytes()
+    assert(build(gpui(0), name) == none)
+    let nothing_fn: extern "C" fn(u64, u64, u64) -> u64 = fake_no_element
+    assert(build(gpui(unsafe { u64(nothing_fn.addr()) }), name) == none)
+}
+
+/// This build's `MenuItem` size, and where an action keeps its id.
+const ITEM: u64 = 0x218
+const ID_AT: u64 = 0xc8
+
+fn menu() -> Menu {
+    return Menu { item_size: ITEM, props_offset: 0x20, props_new: 0, with_id: 0, with_icon: 0, smol_new: 0, alloc: 0, grow_one: 0, copy_text: 0, toasts: 0, pair: 0, vtable: 0 }
+}
+
+/// Writes item `i`: its tag, and `id` inline at ID_AT the way Discord's
+/// short ids are kept (the length, then the bytes).
+fn put_item(items: u64, i: u64, tag: u64, id: str) {
+    let at = items + i * ITEM
+    poke(at, tag)
+    var bytes: List<u8> = [u8.wrap(id.len())]
+    bytes.extend(id.to_bytes())
+    write_bytes(at + ID_AT, bytes)
+}
+
+fn id_at(items: u64, i: u64) -> List<u8> {
+    let at = items + i * ITEM + ID_AT
+    var out: List<u8> = []
+    let len = peek(at) & 0xFF
+    for k in 0u64..len {
+        out.push(u8.wrap((peek(at + 1 + k) & 0xFF)))
+    }
+    return out
+}
+
+@test
+fn menu_items_go_before_discords() {
+    let m = menu()
+    var store = Scratch.new(ITEM * 5)
+    var vec = Scratch.new(24)
+    let items = store.at()
+    poke(vec.at(), 5)
+    poke(vec.at() + 8, items)
+    poke(vec.at() + 16, 5)
+    put_item(items, 0, 2, "reply")
+    // A separator whose bytes read like the id is skipped.
+    put_item(items, 1, 4, "copy-text")
+    put_item(items, 2, 2, "copy-text")
+    put_item(items, 3, 2, "copy-link")
+    put_item(items, 4, 2, "cinder-ui-3")
+    let mine = "cinder-ui-3".to_bytes()
+    let text = unsafe { Text { ptr: u64(mine.as_ptr().addr()), len: u64(mine.len()) } }
+    let at = m.id_offset(items + 4 * ITEM, text) else panic("id not found")
+    assert(at == ID_AT)
+    let k = m.find_action(vec.at(), at, String("copy-text"), 4) else panic("copy-text not found")
+    assert(k == 2)
+    assert(m.find_action(vec.at(), at, String("create-thread"), 4) == none)
+    m.move_last(vec.at(), k)
+    assert(id_at(items, 2) == mine and id_at(items, 3) == "copy-text".to_bytes() and id_at(items, 4) == "copy-link".to_bytes())
+    assert(id_at(items, 0) == "reply".to_bytes() and peek(items + 3 * ITEM) == 2)
+}
+
+@export_c("discord_test_drop", on_panic: 0)
+fn fake_drop(item: u64) -> u64 {
+    let count = peek(item + 8)
+    poke(count, peek(count) + 1)
+    return 0
+}
+
+@test
+fn deleted_menu_keeps_copy_actions_and_releases_only_removed_items() {
+    let m = menu()
+    var store = Scratch.new(ITEM * 8)
+    var vec = Scratch.new(24)
+    var counts = Scratch.new(64)
+    let items = store.at()
+    poke(vec.at(), 8)
+    poke(vec.at() + 8, items)
+    poke(vec.at() + 16, 8)
+    for (i, name) in ["reply", "copy-id", "report", "copy-text", "", "history", "fold", "forget"].enumerate() {
+        put_item(items, u64(i), if i == 4 { 4 } else { 2 }, name)
+        poke(items + u64(i) * ITEM + 8, counts.at() + u64(i) * 8)
+    }
+    let release: extern "C" fn(u64) -> u64 = fake_drop
+    let addr = unsafe { u64(release.addr()) }
+    assert(not m.deleted_actions(vec.at(), ID_AT, 0, 5, 7))
+    assert(not m.deleted_actions(vec.at(), ID_AT + 8, addr, 5, 7))
+    assert(peek(vec.at() + 16) == 8)
+    assert(m.deleted_actions(vec.at(), ID_AT, addr, 5, 7))
+    assert(peek(vec.at() + 16) == 7)
+    for (i, name) in ["copy-text", "history", "fold", "", "forget", "", "copy-id"].enumerate() {
+        if name == "" {
+            assert(peek(items + u64(i) * ITEM) == 4)
+        } else {
+            assert(id_at(items, u64(i)) == name.to_bytes())
+        }
+    }
+    for i in 0u64..8 {
+        assert(peek(counts.at() + i * 8) == if i == 0 or i == 2 or i == 4 { 1 } else { 0 })
+    }
+}

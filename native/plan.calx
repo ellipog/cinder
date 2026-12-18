@@ -6,114 +6,194 @@ import native.audio_locate.{locate_audio}
 import native.call_idle_locate.{locate_call_idle}
 import native.composer_locate.{locate_composer_menu}
 import native.dispatch_locate.{locate_dispatch}
-import native.elf.{Image}
+import native.elf.{Image, addr_mut_ptr}
 import native.experiments_locate.{locate_experiments}
 import native.locate.{Found, hexs, locate_composer, locate_div, locate_style}
 import native.media_locate.{locate_media}
 import native.menu_locate.{locate_menus}
+import native.message_show.{locate_messages}
 import native.net_locate.{locate_net}
 import native.settings_locate.{locate_settings}
 import native.theme_locate.{locate_theme}
 import native.ui_locate.{locate_ui}
 import native.video_locate.{locate_video}
 import native.views_locate.{locate_views}
+import std.thread.{Task}
 
 /// Bumped whenever locators change what a plan holds, so cached plans are made again.
-pub const PLAN_VERSION: u32 = 30
+pub const PLAN_VERSION: u32 = 36
+
+struct PartResult {
+    found: Found
+    extra: Found
+    hooks: List<String>
+}
+
+struct LocateJob {
+    image_addr: u64
+    kind: u8
+    reply: Sender<PartResult>
+}
+
+const JOB_GPUI_VIEWS: u8 = 1
+const JOB_MENU: u8 = 2
+const JOB_SETTINGS_UI: u8 = 3
+const JOB_ASSETS: u8 = 4
+const JOB_PANE: u8 = 5
+const JOB_DISPATCH: u8 = 6
+const JOB_MEDIA: u8 = 7
+const JOB_VIDEO: u8 = 8
+const JOB_THEME: u8 = 9
+const JOB_APP: u8 = 10
+const JOB_AUDIO: u8 = 11
+const JOB_NET: u8 = 12
+const JOB_EXPERIMENTS: u8 = 13
+const JOB_MESSAGES: u8 = 14
+
+impl Task for LocateJob {
+    fn run(own self) {
+        var res = PartResult {
+            found: Found { lines: [], problems: [] },
+            extra: Found { lines: [], problems: [] },
+            hooks: [],
+        }
+        unsafe {
+            let img = addr_mut_ptr(self.image_addr).cast<Image>().to_box()
+            if self.kind == JOB_GPUI_VIEWS {
+                let div_ok = locate_div(img.value, mut res.found)
+                let style_ok = locate_style(img.value, mut res.found)
+                if div_ok and style_ok {
+                    var composer_hooks: List<String> = []
+                    if locate_composer(img.value, mut res.found, mut composer_hooks) {
+                        res.hooks = composer_hooks
+                    }
+                }
+                _ = locate_views(img.value, res.found, mut res.extra)
+            } else if self.kind == JOB_MENU {
+                var mh: List<String> = []
+                if locate_menus(img.value, mut res.found, mut mh) {
+                    res.hooks = mh
+                }
+            } else if self.kind == JOB_SETTINGS_UI {
+                var sh: List<String> = []
+                if locate_settings(img.value, mut res.found, mut sh) {
+                    res.hooks = sh
+                }
+                _ = locate_ui(img.value, res.found.lines, mut res.extra)
+            } else if self.kind == JOB_ASSETS {
+                var ah: List<String> = []
+                if locate_assets(img.value, mut res.found, mut ah) {
+                    res.hooks = ah
+                }
+            } else if self.kind == JOB_PANE {
+                var ph: List<String> = []
+                if locate_composer_menu(img.value, mut res.found, mut ph) {
+                    res.hooks = ph
+                }
+            } else if self.kind == JOB_DISPATCH {
+                _ = locate_dispatch(img.value, mut res.found)
+            } else if self.kind == JOB_MEDIA {
+                _ = locate_media(img.value, mut res.found)
+            } else if self.kind == JOB_VIDEO {
+                var vh: List<String> = []
+                if locate_video(img.value, mut res.found, mut vh) {
+                    res.hooks = vh
+                }
+            } else if self.kind == JOB_THEME {
+                _ = locate_theme(img.value, mut res.found)
+            } else if self.kind == JOB_APP {
+                var aph: List<String> = []
+                if locate_app(img.value, mut res.found, mut aph) {
+                    res.hooks = aph
+                }
+            } else if self.kind == JOB_AUDIO {
+                var auh: List<String> = []
+                if locate_audio(img.value, mut res.found, mut auh) {
+                    for h in auh {
+                        res.hooks.push(h.copy())
+                    }
+                }
+                var cih: List<String> = []
+                if locate_call_idle(img.value, mut res.found, mut cih) {
+                    for h in cih {
+                        res.hooks.push(h.copy())
+                    }
+                }
+            } else if self.kind == JOB_NET {
+                var nh: List<String> = []
+                if locate_net(img.value, mut res.found, mut nh) {
+                    res.hooks = nh
+                }
+            } else if self.kind == JOB_EXPERIMENTS {
+                var eh: List<String> = []
+                if locate_experiments(img.value, mut res.found, mut eh) {
+                    res.hooks = eh
+                }
+            } else if self.kind == JOB_MESSAGES {
+                _ = locate_messages(img.value, mut res.found)
+            }
+            _ = img.into_ptr()
+        }
+        var reply = self.reply
+        reply.send(res)
+    }
+}
 
 /// A plan for this binary: everything Cinder could locate. Features whose
 /// locators fail are left out, so Cinder starts without them.
 pub fn plan(image: Image) -> (String, List<String>) {
     var problems: List<String> = []
     var hooks: List<String> = []
-    var gpui = Found { lines: [], problems: [] }
-    let div_ok = locate_div(image, mut gpui)
-    let style_ok = locate_style(image, mut gpui)
-    if div_ok and style_ok {
-        var composer_hooks: List<String> = []
-        if locate_composer(image, mut gpui, mut composer_hooks) {
-            for h in composer_hooks {
-                hooks.push(h.copy())
-            }
-        }
+    let image_addr = unsafe { u64(addr_of(image).addr()) }
+    let kinds: [u8; 14] = [
+        JOB_GPUI_VIEWS,
+        JOB_MENU,
+        JOB_SETTINGS_UI,
+        JOB_ASSETS,
+        JOB_PANE,
+        JOB_DISPATCH,
+        JOB_MEDIA,
+        JOB_VIDEO,
+        JOB_THEME,
+        JOB_APP,
+        JOB_AUDIO,
+        JOB_NET,
+        JOB_EXPERIMENTS,
+        JOB_MESSAGES,
+    ]
+    var rxs: List<Receiver<PartResult>> = []
+    var threads: List<Thread> = []
+    for k in kinds {
+        let rx = Receiver<PartResult>()
+        let job = LocateJob { image_addr: image_addr, kind: k, reply: rx.sender() }
+        rxs.push(rx)
+        threads.push(unsafe { Thread.spawn(job) })
     }
-    var menu = Found { lines: [], problems: [] }
-    var menu_hooks: List<String> = []
-    if locate_menus(image, mut menu, mut menu_hooks) {
-        for h in menu_hooks {
-            hooks.push(h.copy())
-        }
+    var parts: List<PartResult> = []
+    for rx in mut rxs {
+        parts.push(rx.wait() ?? PartResult { found: Found { lines: [], problems: [] }, extra: Found { lines: [], problems: [] }, hooks: [] })
     }
-    var settings = Found { lines: [], problems: [] }
-    var settings_hooks: List<String> = []
-    if locate_settings(image, mut settings, mut settings_hooks) {
-        for h in settings_hooks {
-            hooks.push(h.copy())
-        }
+    while let th = threads.pop() {
+        th.join()
     }
-    var ui = Found { lines: [], problems: [] }
-    _ = locate_ui(image, settings.lines, mut ui)
-    var assets = Found { lines: [], problems: [] }
-    var asset_hooks: List<String> = []
-    if locate_assets(image, mut assets, mut asset_hooks) {
-        for h in asset_hooks {
-            hooks.push(h.copy())
-        }
-    }
-    var pane = Found { lines: [], problems: [] }
-    var pane_hooks: List<String> = []
-    if locate_composer_menu(image, mut pane, mut pane_hooks) {
-        for h in pane_hooks {
-            hooks.push(h.copy())
-        }
-    }
-    var dispatch = Found { lines: [], problems: [] }
-    _ = locate_dispatch(image, mut dispatch)
-    var media = Found { lines: [], problems: [] }
-    _ = locate_media(image, mut media)
-    var video = Found { lines: [], problems: [] }
-    var video_hooks: List<String> = []
-    if locate_video(image, mut video, mut video_hooks) {
-        for h in video_hooks {
-            hooks.push(h.copy())
-        }
-    }
-    var theme = Found { lines: [], problems: [] }
-    _ = locate_theme(image, mut theme)
-    var views = Found { lines: [], problems: [] }
-    _ = locate_views(image, gpui, mut views)
-    var app = Found { lines: [], problems: [] }
-    var app_hooks: List<String> = []
-    if locate_app(image, mut app, mut app_hooks) {
-        for h in app_hooks {
-            hooks.push(h.copy())
-        }
-    }
-    var audio = Found { lines: [], problems: [] }
-    var audio_hooks: List<String> = []
-    if locate_audio(image, mut audio, mut audio_hooks) {
-        for h in audio_hooks {
-            hooks.push(h.copy())
-        }
-    }
-    // Discord's idle-call check, in [audio] with the rest of voice.
-    var call_hooks: List<String> = []
-    if locate_call_idle(image, mut audio, mut call_hooks) {
-        for h in call_hooks {
-            hooks.push(h.copy())
-        }
-    }
-    var net = Found { lines: [], problems: [] }
-    var net_hooks: List<String> = []
-    if locate_net(image, mut net, mut net_hooks) {
-        for h in net_hooks {
-            hooks.push(h.copy())
-        }
-    }
-    var experiments = Found { lines: [], problems: [] }
-    var experiment_hooks: List<String> = []
-    if locate_experiments(image, mut experiments, mut experiment_hooks) {
-        for h in experiment_hooks {
+    let gpui = parts[0].found.copy()
+    let views = parts[0].extra.copy()
+    let menu = parts[1].found.copy()
+    let settings = parts[2].found.copy()
+    let ui = parts[2].extra.copy()
+    let assets = parts[3].found.copy()
+    let pane = parts[4].found.copy()
+    let dispatch = parts[5].found.copy()
+    let media = parts[6].found.copy()
+    let video = parts[7].found.copy()
+    let theme = parts[8].found.copy()
+    let app = parts[9].found.copy()
+    let audio = parts[10].found.copy()
+    let net = parts[11].found.copy()
+    let experiments = parts[12].found.copy()
+    let messages = parts[13].found.copy()
+    for p in parts {
+        for h in p.hooks {
             hooks.push(h.copy())
         }
     }
@@ -200,6 +280,12 @@ pub fn plan(image: Image) -> (String, List<String>) {
             text.push_str("{l}\n")
         }
     }
+    if not messages.lines.is_empty() {
+        text.push_str("\n[messages]\n")
+        for l in messages.lines {
+            text.push_str("{l}\n")
+        }
+    }
     if not menu.lines.is_empty() {
         text.push_str("\n[menu]\n")
         for l in menu.lines {
@@ -253,6 +339,9 @@ pub fn plan(image: Image) -> (String, List<String>) {
         problems.push(p.copy())
     }
     for p in experiments.problems {
+        problems.push(p.copy())
+    }
+    for p in messages.problems {
         problems.push(p.copy())
     }
     return (text, problems)

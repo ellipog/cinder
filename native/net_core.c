@@ -54,9 +54,12 @@ static uint64_t hash(const uint8_t *p, size_t n) {
     return h | 1; /* 0 marks a free entry */
 }
 
-/* Event types with subscribers of their own. Notices can repeat, so adding
- * is idempotent. */
+/* Event types with subscribers of their own, stored in a power-of-two
+ * open-addressed table so `cinder_net_event_wanted` probes in O(1) instead
+ * of scanning all 256 slots on every gateway message. Deletions compact the
+ * probe chain under `spin()` so lookups can stop at the first 0 entry. */
 #define EVENTS 256
+#define EVENTS_MASK (EVENTS - 1)
 static _Atomic uint64_t events[EVENTS];
 static _Atomic int32_t event_count;
 
@@ -64,18 +67,41 @@ static _Atomic int32_t event_count;
 int32_t cinder_net_event(uint64_t name, size_t len, int32_t on) {
     uint64_t h = hash(AT(name), len);
     spin();
-    int32_t at = -1, free_at = -1;
-    for (int32_t i = 0; i < EVENTS; i++) {
-        uint64_t v = atomic_load_explicit(&events[i], memory_order_relaxed);
-        if (v == h) at = i;
-        if (v == 0 && free_at < 0) free_at = i;
+    uint32_t start = (uint32_t)(h & EVENTS_MASK);
+    int32_t found = -1;
+    int32_t free_at = -1;
+    for (uint32_t p = 0; p < EVENTS; p++) {
+        uint32_t idx = (start + p) & EVENTS_MASK;
+        uint64_t v = atomic_load_explicit(&events[idx], memory_order_relaxed);
+        if (v == h) {
+            found = (int32_t)idx;
+            break;
+        }
+        if (v == 0) {
+            free_at = (int32_t)idx;
+            break;
+        }
     }
-    if (on && at < 0 && free_at >= 0) {
-        atomic_store_explicit(&events[free_at], h, memory_order_relaxed);
-        atomic_fetch_add_explicit(&event_count, 1, memory_order_relaxed);
-    } else if (!on && at >= 0) {
-        atomic_store_explicit(&events[at], 0, memory_order_relaxed);
-        atomic_fetch_sub_explicit(&event_count, 1, memory_order_relaxed);
+    if (on && found < 0 && free_at >= 0) {
+        atomic_store_explicit(&events[free_at], h, memory_order_release);
+        atomic_fetch_add_explicit(&event_count, 1, memory_order_release);
+    } else if (!on && found >= 0) {
+        /* Compact probe cluster via backward shift deletion (Knuth Algorithm R)
+         * so lock-free readers never see a false hole. */
+        uint32_t hole = (uint32_t)found;
+        for (uint32_t step = 1; step < EVENTS; step++) {
+            uint32_t cur = (hole + step) & EVENTS_MASK;
+            uint64_t v = atomic_load_explicit(&events[cur], memory_order_relaxed);
+            if (v == 0) break;
+            uint32_t ideal = (uint32_t)(v & EVENTS_MASK);
+            if (((cur - ideal) & EVENTS_MASK) >= ((cur - hole) & EVENTS_MASK)) {
+                atomic_store_explicit(&events[hole], v, memory_order_release);
+                hole = cur;
+                step = 0;
+            }
+        }
+        atomic_store_explicit(&events[hole], 0, memory_order_release);
+        atomic_fetch_sub_explicit(&event_count, 1, memory_order_release);
     }
     int32_t n = atomic_load_explicit(&event_count, memory_order_relaxed);
     unspin();
@@ -84,10 +110,14 @@ int32_t cinder_net_event(uint64_t name, size_t len, int32_t on) {
 
 /* Whether the event type at `name` (Phoenix's own bytes) has subscribers. */
 int32_t cinder_net_event_wanted(uint64_t name, size_t len) {
-    if (atomic_load_explicit(&event_count, memory_order_relaxed) == 0) return 0;
+    if (atomic_load_explicit(&event_count, memory_order_acquire) == 0) return 0;
     uint64_t h = hash(AT(name), len);
-    for (int32_t i = 0; i < EVENTS; i++)
-        if (atomic_load_explicit(&events[i], memory_order_relaxed) == h) return 1;
+    uint32_t start = (uint32_t)(h & EVENTS_MASK);
+    for (uint32_t p = 0; p < EVENTS; p++) {
+        uint64_t v = atomic_load_explicit(&events[(start + p) & EVENTS_MASK], memory_order_acquire);
+        if (v == h) return 1;
+        if (v == 0) return 0;
+    }
     return 0;
 }
 
@@ -108,6 +138,16 @@ uint64_t cinder_net_read(int32_t slot) {
 
 void cinder_net_unread(int32_t slot) { atomic_fetch_sub_explicit(&locks[slot], 1, memory_order_release); }
 
+/* Layout must never wait on a history page being ingested. */
+uint64_t cinder_net_try_read(int32_t slot) {
+    int64_t n = atomic_load_explicit(&locks[slot], memory_order_relaxed);
+    if (n < 0 || !atomic_compare_exchange_strong_explicit(&locks[slot], &n, n + 1, memory_order_acquire, memory_order_relaxed))
+        return 0;
+    uint64_t at = states[slot];
+    if (!at) cinder_net_unread(slot);
+    return at;
+}
+
 uint64_t cinder_net_write(int32_t slot) {
     for (;;) {
         int64_t n = 0;
@@ -123,15 +163,16 @@ void cinder_net_unwrite(int32_t slot, uint64_t next) {
 }
 
 /* Each response future's URL, noted on its first poll and taken when it's
- * ready. Futures that never finish are overwritten in turn. */
+ * ready. Futures that never finish are overwritten in turn. Keys live in a
+ * separate 2 KiB array so key scans never touch the 512 KiB URL buffer. */
 #define NOTES 256
 #define NOTE_MAX 2048
 struct note {
-    uint64_t key;
     uint32_t len;
     uint32_t method;
     char url[NOTE_MAX];
 };
+static uint64_t note_keys[NOTES];
 static struct note notes[NOTES];
 static uint32_t next_note;
 
@@ -139,10 +180,14 @@ void cinder_net_note(uint64_t key, uint64_t url, size_t len, uint32_t method) {
     if (len > NOTE_MAX || key == 0) return;
     spin();
     uint32_t at = NOTES;
-    for (uint32_t i = 0; i < NOTES; i++)
-        if (notes[i].key == key) at = i;
+    for (uint32_t i = 0; i < NOTES; i++) {
+        if (note_keys[i] == key) {
+            at = i;
+            break;
+        }
+    }
     if (at == NOTES) at = next_note++ % NOTES;
-    notes[at].key = key;
+    note_keys[at] = key;
     notes[at].len = (uint32_t)len;
     notes[at].method = method;
     memcpy(notes[at].url, AT(url), len);
@@ -152,13 +197,14 @@ void cinder_net_note(uint64_t key, uint64_t url, size_t len, uint32_t method) {
 /* Copies the URL noted for `key` into `out` (NOTE_MAX bytes) and forgets
  * it. Gives `len | method << 32`, or -1 when there's none. */
 int64_t cinder_net_take(uint64_t key, uint64_t out) {
+    if (key == 0) return -1;
     int64_t n = -1;
     spin();
     for (uint32_t i = 0; i < NOTES; i++) {
-        if (notes[i].key == key && key != 0) {
+        if (note_keys[i] == key) {
             memcpy((void *)(uintptr_t)out, notes[i].url, notes[i].len);
             n = (int64_t)notes[i].len | ((int64_t)notes[i].method << 32);
-            notes[i].key = 0;
+            note_keys[i] = 0;
             break;
         }
     }
@@ -168,10 +214,15 @@ int64_t cinder_net_take(uint64_t key, uint64_t out) {
 
 /* Whether a future has a note, without taking it. */
 int32_t cinder_net_noted(uint64_t key) {
+    if (key == 0) return 0;
     int32_t found = 0;
     spin();
-    for (uint32_t i = 0; i < NOTES; i++)
-        if (notes[i].key == key && key != 0) found = 1;
+    for (uint32_t i = 0; i < NOTES; i++) {
+        if (note_keys[i] == key) {
+            found = 1;
+            break;
+        }
+    }
     unspin();
     return found;
 }
@@ -358,7 +409,7 @@ void cinder_net_reset(void) {
     atomic_store(&flags, 0);
     for (int32_t i = 0; i < EVENTS; i++) atomic_store(&events[i], 0);
     atomic_store(&event_count, 0);
-    for (uint32_t i = 0; i < NOTES; i++) notes[i].key = 0;
+    for (uint32_t i = 0; i < NOTES; i++) note_keys[i] = 0;
     for (uint32_t i = 0; i < METHODS; i++) atomic_store(&method_keys[i], 0);
     memset(token, 0, sizeof token);
     token_len = 0;

@@ -93,6 +93,7 @@ pub struct Host {
     /// Plugins that are on but couldn't start, each with why.
     pub problems: List<(String, String)>
     workers: List<Thread>
+    engine: u64
     ticker: Thread?
     stop_ticker: Sender<bool>?
 }
@@ -196,7 +197,7 @@ fn text_json(s: String) -> String {
 /// after registering the host's points and capabilities. Call it once, after
 /// every area's start function. It doesn't wait for plugins' `cinder_init`.
 pub fn start(options: Options) -> Host {
-    var host = Host { started: [], problems: [], workers: [], ticker: none, stop_ticker: none }
+    var host = Host { started: [], problems: [], workers: [], engine: 0, ticker: none, stop_ticker: none }
     register()
     let dir = config_dir()
     var wanted = List<PluginManifest>()
@@ -223,11 +224,13 @@ pub fn start(options: Options) -> Host {
             host.problems.push((m.name.copy(), "Wasmtime couldn't be loaded"))
         }
     } else {
+        host.engine = engine
         let halt = Receiver<bool>()
         host.stop_ticker = some(halt.sender())
         host.ticker = some(unsafe { Thread.spawn(Ticker { engine: engine, halt: halt }) })
+        let cache = wasm_cache_dir(options.logs)
         for m in wanted {
-            match launch(m, "{dir}/plugins/{m.name}.wasm", engine, "{options.logs}/{m.name}.log", native_log(options.logs), options.persist, false) {
+            match launch(m, "{dir}/plugins/{m.name}.wasm", engine, "{options.logs}/{m.name}.log", native_log(options.logs), cache.copy(), options.persist, false) {
                 ok(t) => {
                     host.started.push(m.name.copy())
                     host.workers.push(t)
@@ -253,6 +256,12 @@ fn native_log(logs: String) -> String {
     return "{logs[..at]}/native.log"
 }
 
+/// Where compiled `.cwasm` artifacts are cached beside the plugin logs.
+fn wasm_cache_dir(logs: String) -> String {
+    let at = logs.find_last("/") else return "{logs}/wasm"
+    return "{logs[..at]}/wasm"
+}
+
 fn open_engine(wasmtime: String) -> u64 {
     if host_wasm.open(wasmtime) {
         return host_wasm.new_engine()
@@ -263,7 +272,7 @@ fn open_engine(wasmtime: String) -> u64 {
 /// Attaches plugin `m` to the bus and starts its worker, which runs the
 /// module at `module_path`. Gives the worker's thread. `notes` is Cinder's
 /// own log.
-fn launch(m: PluginManifest, module_path: String, engine: u64, log: String, notes: String, persist: bool, dev: bool) -> Thread ! String {
+fn launch(m: PluginManifest, module_path: String, engine: u64, log: String, notes: String, cache_dir: String, persist: bool, dev: bool) -> Thread ! String {
     let jobs = Receiver<Job>()
     // A dev plugin's jobs pass through cinder-dev's trace on their way in.
     let front = if dev { inspect_dev.wrap(m.name, jobs.sender()) } else { jobs.sender() }
@@ -272,7 +281,7 @@ fn launch(m: PluginManifest, module_path: String, engine: u64, log: String, note
     if slot < 0 {
         fail "it's already running, or too many plugins are"
     }
-    let worker = Worker { manifest: m.copy(), module_path: module_path.copy(), slot: slot, jobs: jobs, traced: traced, engine: engine, log: log.copy(), notes: notes.copy(), persist: persist, dev: dev }
+    let worker = Worker { manifest: m.copy(), module_path: module_path.copy(), slot: slot, jobs: jobs, traced: traced, engine: engine, log: log.copy(), notes: notes.copy(), cache_dir: cache_dir.copy(), persist: persist, dev: dev }
     return unsafe { Thread.spawn(worker) }
 }
 
@@ -288,6 +297,9 @@ pub fn stop(host: own Host) {
     if let s = host.stop_ticker {
         var to = s.copy()
         to.send(true)
+    }
+    if host.engine != 0 {
+        host_wasm.ticker_stop(host.engine)
     }
     let ticker = host.ticker
     match ticker {
@@ -390,7 +402,7 @@ fn dev_apply(s: mut DevState, p: DevPlugin) {
         s.halt = some(halt.sender())
         _ = unsafe { Thread.spawn(Ticker { engine: s.engine, halt: halt }) }
     }
-    match launch(m, "{p.dir}/plugin.wasm", s.engine, log, s.notes, false, true) {
+    match launch(m, "{p.dir}/plugin.wasm", s.engine, log, s.notes, String(), false, true) {
         ok(t) => {
             s.workers.insert(p.name.copy(), t)
             write_log(log, "info", "build {p.generation} starting")
@@ -417,8 +429,9 @@ fn stop_running(s: mut DevState, name: String) {
     }
 }
 
-/// Moves the shared engine's epoch on every `TICK_MS`, which is what makes
-/// deadlines expire.
+/// Moves the shared engine's epoch on every `TICK_MS` while Wasm code runs,
+/// and sleeps on the engine's condition variable when idle so idle Discord
+/// does zero ticker wakeups.
 struct Ticker {
     engine: u64
     halt: Receiver<bool>
@@ -427,9 +440,23 @@ struct Ticker {
 impl Task for Ticker {
     fn run(own self) {
         var halt = self.halt
+        var grace: i32 = 0
         while not unsafe { thread.stopping() } {
             if halt.next() != none {
                 return
+            }
+            if host_wasm.ticker_active(self.engine) {
+                grace = 10
+            } else if grace > 0 {
+                grace -= 1
+            } else {
+                if not host_wasm.ticker_wait(self.engine) {
+                    return
+                }
+                grace = 10
+                if halt.next() != none {
+                    return
+                }
             }
             host_wasm.tick(self.engine)
             unsafe { thread.sleep(host_wasm.TICK_MS * 1000000) }
@@ -448,6 +475,8 @@ struct Worker {
     log: String
     /// Cinder's own log, for what the bus says about the plugin's time.
     notes: String
+    /// Where `.cwasm` artifacts are cached, or empty to skip caching.
+    cache_dir: String
     persist: bool
     dev: bool
 }
@@ -476,7 +505,7 @@ fn work(w: own Worker) {
     // Its init may subscribe and then go on for a while; filters skip it
     // until it's done rather than wait.
     bus.working(w.slot, true)
-    let started = begin(m, w.module_path, w.engine, ctx, mut code, mut instance)
+    let started = begin(m, w.module_path, w.engine, w.cache_dir, ctx, mut code, mut instance)
     bus.working(w.slot, false)
     if started.is_empty() {
         write_log(log, "info", "started")
@@ -495,14 +524,14 @@ fn work(w: own Worker) {
     unsafe { cinder_bus_set_current(-1) }
 }
 
-/// Compiles and instantiates the plugin and runs its `cinder_init`. Gives
-/// why it can't run, or "".
-fn begin(m: PluginManifest, module_path: String, engine: u64, ctx: u64, code: mut u64, instance: mut u64) -> String {
+/// Compiles (or loads from `.cwasm` cache) and instantiates the plugin and
+/// runs its `cinder_init`. Gives why it can't run, or "".
+fn begin(m: PluginManifest, module_path: String, engine: u64, cache_dir: String, ctx: u64, code: mut u64, instance: mut u64) -> String {
     let raw = match bounded_read(module_path, MODULE_LIMIT_V3) {
         ok(b) => b,
         err(_) => return "its module is missing or over 16 MiB",
     }
-    code = match host_wasm.compile(engine, raw) {
+    code = match host_wasm.compile_cached(engine, raw, cache_dir) {
         ok(got) => got,
         err(why) => return why,
     }

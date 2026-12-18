@@ -1,6 +1,7 @@
 name = "save_image"
+title = "Save Image"
 version = "1.0.0"
-description = "Adds Save image to the menu of an image in a message."
+description = "Right-click an image in chat to save it to Downloads."
 authors = ["Cinder"]
 abi = 3
 trust = "wasm"

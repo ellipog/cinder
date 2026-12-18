@@ -16,7 +16,7 @@ permissions:
 
 env:
   # The Calx that builds the release. Bump it on purpose, not by accident.
-  CALX_VERSION: 0.1.0-nightly.202612160808
+  CALX_VERSION: 0.1.0-nightly.202612170405
 
 jobs:
   build:

@@ -15,10 +15,12 @@ import native.bus
 import native.bus.{Call, Reply}
 import std.json.{Json, parse}
 import std.thread.{Task}
+import std.time.{Timestamp}
 
 @link("cinder_net")
 extern "C" {
     fn cinder_net_read(slot: i32) -> u64
+    fn cinder_net_try_read(slot: i32) -> u64
     fn cinder_net_unread(slot: i32)
     fn cinder_net_write(slot: i32) -> u64
     fn cinder_net_unwrite(slot: i32, next: u64)
@@ -98,6 +100,89 @@ pub struct Cache {
     pub relationships: LinkedMap<String, String>
     /// By channel, oldest first. The channel heard from last is last.
     pub messages: LinkedMap<String, List<Kept>>
+    // Keep only layout facts for older pages that have fallen out of messages.
+    account: u64 = 0
+    rows: SortedMap<(u64, u64), (u64, i64)> = SortedMap()
+    recent_rows: LinkedMap<u64, u64> = LinkedMap()
+    // A pending outgoing row can keep its local id after confirmation.
+    row_aliases: LinkedMap<u64, u64> = LinkedMap()
+}
+
+pub struct RowInfo {
+    pub channel: u64 = 0
+    pub mine: bool = false
+    pub previous: u64 = 0
+    pub new_day: bool = false
+    pub continues: bool = false
+}
+
+fn calendar_day(stamp: Timestamp, offset: i32) -> i64 {
+    return (stamp.unix_ms + i64(offset) * 1000) / 86400000
+}
+
+fn remember_row(c: mut Cache, channel: String, id: String, message: Json) {
+    let cid = u64.parse(channel) else return
+    let mid = u64.parse(id) else return
+    let author = u64.parse(text_of(message.get("author") ?? Json.Null, "id") ?? "") else return
+    remember_layout(mut c, cid, mid, author)
+    if author == c.account and author != 0 {
+        let nonce = u64.parse(text_of(message, "nonce") ?? "") else return
+        if nonce != mid and nonce != 0 {
+            c.row_aliases.insert(nonce, mid)
+            _ = c.row_aliases.move_to_last(nonce)
+            if c.row_aliases.len() > 500 {
+                _ = c.row_aliases.pop_first()
+            }
+        }
+    }
+}
+
+fn remember_layout(c: mut Cache, cid: u64, mid: u64, author: u64) {
+    // Match the divider and status clock. Resolve the offset at send time
+    // once, not on every layout or using today's daylight saving rules.
+    let stamp = Timestamp { unix_ms: 1420070400000 + i64.wrap(mid >> 22) }
+    let day = calendar_day(stamp, unsafe { stamp.local_offset() })
+    c.rows.insert((cid, mid), (author, day))
+    c.recent_rows.insert(mid, cid)
+    _ = c.recent_rows.move_to_last(mid)
+    if c.recent_rows.len() > CHANNEL_MESSAGES * MESSAGE_CHANNELS {
+        if let old = c.recent_rows.pop_first() {
+            _ = c.rows.remove((old.1, old.0))
+        }
+    }
+}
+
+fn layout_info(c: Cache, row: u64) -> RowInfo {
+    let id = if c.recent_rows.contains(row) { row } else { c.row_aliases.get(row) ?? row }
+    let cid = c.recent_rows.get(id) else return RowInfo {}
+    let key = (cid, id)
+    let (author, day) = c.rows.get(key) else return RowInfo {}
+    var info = RowInfo { channel: cid, mine: author != 0 and author == c.account }
+    if let prev = c.rows.lower(key) {
+        if prev.0 == cid {
+            if let earlier = c.rows.get(prev) {
+                info.new_day = earlier.1 != day
+                if not info.new_day {
+                    info.previous = prev.1
+                }
+            }
+        }
+    }
+    if let next = c.rows.higher(key) {
+        info.continues = next.0 == cid and (next.1 - id) >> 22 < 420000 and c.rows.get(next) == some((author, day))
+    }
+    return info
+}
+
+pub fn row_info(id: u64) -> RowInfo {
+    let at = unsafe { cinder_net_try_read(SLOT_CACHE) }
+    if at == 0 {
+        return RowInfo {}
+    }
+    let c = unsafe { cinder_host_ptr(at).cast<Cache>().to_box() }
+    let info = layout_info(c.value, id)
+    cache_unread(c)
+    return info
 }
 
 pub fn empty_cache(complete: bool) -> Cache {
@@ -486,6 +571,11 @@ fn find_anywhere(c: Cache, id: String) -> String? {
 }
 
 fn take_message(c: mut Cache, channel: String, id: String) -> String? {
+    if let mid = u64.parse(id) {
+        if let cid = c.recent_rows.remove(mid) {
+            _ = c.rows.remove((cid, mid))
+        }
+    }
     let list = mut c.messages.find(channel) else return none
     for i in 0..list.len() {
         if list[i].id == id {
@@ -627,6 +717,7 @@ pub fn apply(c: mut Cache, payload: String) -> List<(String, String)> {
     } else if t == "MESSAGE_CREATE" {
         let id = text_of(d, "id") else return out
         let channel = text_of(d, "channel_id") else return out
+        remember_row(mut c, channel, id, d)
         let json = "{d}"
         _ = put_message(mut c, channel.copy(), id.copy(), json.copy())
         if let gid = text_of(d, "guild_id") {
@@ -676,6 +767,10 @@ pub fn apply(c: mut Cache, payload: String) -> List<(String, String)> {
 
 fn ready(c: mut Cache, d: Json) {
     c.complete = true
+    c.account = u64.parse(text_of(d.get("user") ?? Json.Null, "id") ?? "") ?? 0
+    c.rows.clear()
+    c.recent_rows.clear()
+    c.row_aliases.clear()
     c.user = "{d.get("user") ?? Json.Null}"
     c.guilds.clear()
     c.channels.clear()
@@ -731,17 +826,185 @@ pub fn history_channel(url: String) -> String? {
     return some(id.copy())
 }
 
-/// Keeps the messages of a message history response. History isn't news,
-/// so no plugin is told.
-pub fn apply_history(c: mut Cache, url: String, body: String) -> List<(String, String)> {
-    let channel = history_channel(url) else return []
-    if let Json.Array(ms) = parsed(body) {
-        for m in ms {
-            let id = text_of(m, "id") else continue
-            _ = put_message(mut c, channel.copy(), id, "{m}")
+/// Prefer the author's profile from this page or READY. Older log entries
+/// have only a username and id. Don't copy fields from a neighbouring row.
+fn local_author(saved: Json, authors: mut Map<String, Json>) -> Json? {
+    let id = text_of(saved, "id") else return none
+    if not snowflake(id) {
+        return none
+    }
+    if let user = authors.find(id) {
+        return some(user.copy())
+    }
+    var profile = saved.copy()
+    if let c = cache_read() {
+        let user = if not c.value.user.is_empty() and text_of(parsed(c.value.user.copy()), "id") == some(id.copy()) {
+            some(c.value.user.copy())
+        } else {
+            copy_of(c.value.users, id.copy())
+        }
+        cache_unread(c)
+        if let raw = user {
+            profile = merged(saved, parsed(raw))
         }
     }
-    return []
+    let name = text_of(profile, "username") else return none
+    var fields = LinkedMap<String, Json>()
+    fields.insert("id", Json.Str(id.copy()))
+    fields.insert("username", Json.Str(name))
+    fields.insert("discriminator", Json.Str(text_of(profile, "discriminator") ?? "0"))
+    for key in ["avatar", "global_name"] {
+        fields.insert(String(key), if let v = text_of(profile, key) { Json.Str(v) } else { Json.Null })
+    }
+    fields.insert("bot", Json.Bool((profile.get("bot") ?? Json.Null).as_bool() ?? false))
+    let author = Json.Object(fields)
+    authors.insert(id, author.copy())
+    return some(author)
+}
+
+/// Discord pages are newest first. Keep live rows intact and accept only
+/// missing ids in this page's interval. The body comes from ui.message_body.
+pub fn local_history(url: String, body: String, original: String = "") -> String? {
+    let point = String("messages.local_history")
+    if not bus.wants(point) {
+        return none
+    }
+    let channel = history_channel(url) else return none
+    let cid = u64.parse(channel) else return none
+    let Json.Array(messages) = parsed(body) else return none
+    if messages.is_empty() or messages.len() > CHANNEL_MESSAGES {
+        return none
+    }
+    var rows = SortedMap<u64, Json>()
+    var authors = Map<String, Json>()
+    for m in messages {
+        if text_of(m, "channel_id") != some(channel.copy()) {
+            return none
+        }
+        let id = u64.parse(text_of(m, "id") ?? "") else return none
+        rows.insert(id, m.copy())
+        if let a = m.get("author") {
+            if let who = text_of(a, "id") {
+                authors.insert(who, a.copy())
+            }
+        }
+    }
+    if rows.len() != messages.len() {
+        return none
+    }
+    let first = rows.first() else return none
+    let last = rows.last() else return none
+    var low = first
+    var high = u64.MAX
+    var limit = 50u64
+    var newest = true
+    let query = (url.split_once("?") ?? (url.copy(), String())).1
+    for field in query.split("&") {
+        let (key, value) = field.split_once("=") else continue
+        if key == "before" {
+            let bound = u64.parse(value) else return none
+            high = bound
+        } else if key == "after" or key == "around" {
+            newest = false
+            high = last
+            if key == "after" {
+                let bound = u64.parse(value) else return none
+                low = bound
+            }
+        } else if key == "limit" {
+            limit = u64.parse(value) ?? 50
+        }
+    }
+    if newest and u64(messages.len()) < limit {
+        // A filter can overfetch 100 and return only the requested 50.
+        // Appending an older deletion would move Phoenix's next `before`
+        // past the unseen rows. Only extend a genuinely exhausted page.
+        if original.is_empty() or original == body {
+            low = 0
+        } else if let Json.Array(received) = parsed(original) {
+            if received.len() == messages.len() {
+                low = 0
+            }
+        }
+    }
+    if high <= low or low > first or high < last {
+        return none
+    }
+    let context = #"{"channel_id":"#{channel}","after":"#{low}","before":"#{high}"}"#
+    var restored = List<(u64, u64)>()
+    for answer in bus.contributions(point, context) {
+        if not bus.holds(answer.plugin, "ui.mount") {
+            continue
+        }
+        let Json.Array(saved) = parsed(answer.tree) else continue
+        for item in saved {
+            if rows.len() >= messages.len() + CHANNEL_MESSAGES {
+                break
+            }
+            let id = u64.parse(text_of(item, "id") ?? "") else continue
+            if id <= low or id >= high or rows.contains(id) or text_of(item, "channel_id") != some(channel.copy()) {
+                continue
+            }
+            let author = local_author(item.get("author") ?? Json.Null, mut authors) else continue
+            let who = u64.parse(text_of(author, "id") ?? "") else continue
+            restored.push((id, who))
+            let sent = Timestamp { unix_ms: 1420070400000 + i64.wrap(id >> 22) }.date_time(0).iso()
+            rows.insert(id, parsed(#"{"id":"#{id}","channel_id":"#{channel}","type":0,"content":"(deleted)","author":#{author},"timestamp":"#{sent}","edited_timestamp":null,"attachments":[],"embeds":[],"mentions":[],"mention_roles":[],"components":[],"mention_everyone":false,"pinned":false,"tts":false,"flags":0}"#))
+        }
+    }
+    if rows.len() == messages.len() {
+        return none
+    }
+    // Only layout needs these rows. Never add them to state.messages or
+    // broadcast them as history. Acquire the lock after all plugin calls.
+    var cache = cache_write()
+    for (mid, who) in restored {
+        remember_layout(mut cache.value, cid, mid, who)
+    }
+    cache_unwrite(cache)
+    var result = List<Json>()
+    while let pair = rows.pop_last() {
+        result.push(pair.1)
+    }
+    return some("{Json.Array(result)}")
+}
+
+/// History isn't a stream of new messages. Tell interested plugins just
+/// which rows Phoenix loaded, even when this page is older than the cache.
+pub fn apply_history(c: mut Cache, url: String, body: String) -> List<(String, String)> {
+    let channel = history_channel(url) else return []
+    var out = List<(String, String)>()
+    if let Json.Array(ms) = parsed(body) {
+        let wanted = bus.wants("state.history")
+        let attachments = bus.wants("state.history_attachment")
+        var ids = List<String>()
+        for m in ms {
+            let id = text_of(m, "id") else continue
+            let snapshot = "{m}"
+            if (wanted or attachments) and text_of(m, "channel_id") == some(channel.copy()) {
+                if wanted {
+                    ids.push(quoted(id.copy()))
+                }
+                // An older page can fall outside the channel cache immediately.
+                // Report the actual row, not an id that can no longer resolve.
+                if attachments {
+                    if let Json.Array(files) = m.get("attachments") ?? Json.Null {
+                        if not files.is_empty() {
+                            say(mut out, "state.history_attachment", snapshot.copy())
+                        }
+                    }
+                }
+            }
+            remember_row(mut c, channel, id, m)
+            _ = put_message(mut c, channel.copy(), id, snapshot)
+        }
+        if not ids.is_empty() {
+            let query = (url.split_once("?") ?? (url.copy(), String())).1
+            let latest = not query.split("&").any(|q| q.starts_with("before=") or q.starts_with("around=") or q.starts_with("after="))
+            say(mut out, "state.history", #"{"channel_id":"#{channel}","ids":[#{ids.join(",")}],"latest":#{latest}}"#)
+        }
+    }
+    return out
 }
 
 /// Whether READY filled the cache. One turned on after it lacks what READY
@@ -898,9 +1161,47 @@ pub fn state_list(call: Call) -> Reply {
     return Reply.Done("\{\"complete\":{complete},\"items\":[{items.join(",")}]\}")
 }
 
+/// Whether `s` is a snowflake: 1 to 20 digits.
+fn snowflake(s: String) -> bool {
+    return not s.is_empty() and s.len() <= 20 and s.to_bytes().all(|b| b >= 48 and b <= 57)
+}
+
+/// Message `id` in `channel`, which the cache doesn't hold, asked of
+/// Discord through `discord.request`: one request, whose answer the cache
+/// keeps as history.
+fn fetch_message(channel: String, id: String, complete: bool) -> Reply {
+    if not snowflake(channel) or not snowflake(id) {
+        return Reply.Failed("state.messages fetches by a channel_id and an id")
+    }
+    let path = "/channels/{channel}/messages"
+    var query = LinkedMap<String, Json>()
+    query.insert("around", Json.Str(id.copy()))
+    query.insert("limit", Json.Int(1))
+    var ask = LinkedMap<String, Json>()
+    ask.insert("method", Json.Str("GET"))
+    ask.insert("path", Json.Str(path.copy()))
+    ask.insert("query", Json.Object(query))
+    let answer = match bus.call("discord.request", "{Json.Object(ask)}") {
+        ok(t) => t,
+        err(e) => return Reply.Failed(e),
+    }
+    let got = parsed(answer)
+    let status = (got.get("status") ?? Json.Null).as_i64() ?? 0
+    if status != 200 {
+        return Reply.Failed("Discord answered {status} for the message")
+    }
+    // A single lookup isn't the latest page of the channel.
+    update(Feed { kind: FEED_HISTORY, text: "{got.get("json") ?? Json.Null}", url: "{path}?around={id}&limit=1" })
+    let c = cache_read() else return not_yet(false)
+    let found = find_message(c.value, channel, id)
+    cache_unread(c)
+    return Reply.Done("\{\"complete\":{complete},\"value\":{or_null(found)}\}")
+}
+
 /// `state.messages`: `{"channel_id", "id", "limit"}` gives the message with
 /// that id as `value`, or the newest `limit` (50 if not given) as `items`,
-/// oldest first.
+/// oldest first. With `fetch`, a message the cache doesn't hold is asked of
+/// Discord.
 pub fn state_messages(call: Call) -> Reply {
     let args = match args_of(call) {
         ok(j) => j,
@@ -924,6 +1225,9 @@ pub fn state_messages(call: Call) -> Reply {
     if let one = id {
         let found = if channel.is_empty() { find_anywhere(c.value, one) } else { find_message(c.value, channel, one) }
         cache_unread(c)
+        if found == none and not channel.is_empty() and ((args.get("fetch") ?? Json.Null).as_bool() ?? false) {
+            return fetch_message(channel, one, complete)
+        }
         return Reply.Done("\{\"complete\":{complete},\"value\":{or_null(found)}\}")
     }
     var items = List<String>()
@@ -997,6 +1301,42 @@ fn messages_before_and_after() {
     assert(list[0].id == "1050" and list[CHANNEL_MESSAGES - 1].id == "1149")
 }
 
+/// Discord's side of `fetches_a_message`: message 9 in channel 100.
+fn fake_discord(c: Call) -> Reply {
+    let j = parsed(c.json.copy())
+    if text_of(j, "path") != some(String("/channels/100/messages")) or "{j.get("query") ?? Json.Null}" != #"{"around":"9","limit":1}"# {
+        return Reply.Done(#"{"status":404,"json":{"message":"Unknown Message"}}"#)
+    }
+    return Reply.Done(#"{"status":200,"json":[{"id":"9","channel_id":"100","content":"from Discord"}]}"#)
+}
+
+fn messages_said(json: str) -> String {
+    return match state_messages(Call { plugin: String("P"), name: String("state.messages"), json: String(json) }) {
+        Done(t) => t,
+        Failed(e) => "failed: {e}",
+    }
+}
+
+@test
+fn fetches_a_message() {
+    cache_reset()
+    bus.reset()
+    _ = cache_on()
+    update(Feed { kind: FEED_GATEWAY, text: String(READY), url: String() })
+    assert(bus.provide("discord.request", "", fake_discord))
+    let there = #"{"complete":true,"value":{"id":"9","channel_id":"100","content":"from Discord"}}"#
+    assert(messages_said(#"{"channel_id":"100","id":"9"}"#) == #"{"complete":true,"value":null}"#)
+    assert(messages_said(#"{"channel_id":"100","id":"9","fetch":true}"#) == there)
+    // Kept: the next call doesn't ask.
+    assert(messages_said(#"{"channel_id":"100","id":"9"}"#) == there)
+    assert(messages_said(#"{"channel_id":"100","id":"8","fetch":true}"#) == "failed: Discord answered 404 for the message")
+    assert(messages_said(#"{"channel_id":"1/2","id":"8","fetch":true}"#) == "failed: state.messages fetches by a channel_id and an id")
+    // Fetching needs the channel.
+    assert(messages_said(#"{"id":"8","fetch":true}"#) == #"{"complete":true,"value":null}"#)
+    bus.reset()
+    cache_reset()
+}
+
 @test
 fn capabilities_answer() {
     cache_reset()
@@ -1062,6 +1402,37 @@ fn relationships_backfilled() {
         Failed(_) => false,
     })
     cache_reset()
+}
+
+@test
+fn notice_groups_follow_local_midnight() {
+    let midnight = 1420070400000i64
+    let before = Timestamp { unix_ms: midnight - 600000 }
+    let after = Timestamp { unix_ms: midnight + 60000 }
+    assert(calendar_day(before, 3600) == calendar_day(after, 3600))
+    assert(calendar_day(before, 0) != calendar_day(after, 0))
+    var c = empty_cache(true)
+    for (id, day) in [(1u64, 1i64), (2, 2), (3, 2)] {
+        c.rows.insert((10, id), (20, day))
+        c.recent_rows.insert(id, 10)
+    }
+    assert(not layout_info(c, 1).continues)
+    let first = layout_info(c, 2)
+    assert(first.new_day and first.previous == 0 and first.continues)
+    assert(layout_info(c, 3).previous == 2)
+}
+
+@test
+fn message_layout_tracks_neighbors_not_load_order() {
+    var c = empty_cache(true)
+    _ = apply(mut c, String(READY))
+    _ = apply_history(mut c, "/channels/200/messages", #"[{"id":"33","author":{"id":"10"}},{"id":"31","author":{"id":"20"}},{"id":"32","author":{"id":"10"}}]"#)
+    assert(layout_info(c, 32).mine and layout_info(c, 32).continues)
+    assert(not layout_info(c, 31).mine and not layout_info(c, 31).continues)
+    assert(layout_info(c, 33).previous == 32)
+    _ = take_message(mut c, "200", "32")
+    assert(layout_info(c, 33).previous == 31)
+    assert(layout_info(c, 32).channel == 0)
 }
 
 @test

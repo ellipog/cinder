@@ -1,0 +1,15 @@
+name = "dm_wallpaper"
+title = "DM Wallpapers"
+version = "1.0.2"
+authors = ["Cinder"]
+description = "Share a photo or GIF as the background of a DM or group chat."
+abi = 3
+memory = 192
+permissions = ["ui.mount", "ui.toast", "gateway.intercept", "http.intercept", "state.read", "discord.request", "files.open", "files.upload", "media.fetch"]
+points = ["gateway.receive.MESSAGE_CREATE", "gateway.receive.MESSAGE_UPDATE", "gateway.receive.MESSAGE_DELETE", "http.response", "state.ready", "ui.chat_background", "ui.chat_panel", "ui.message_body", "ui.composer_button"]
+
+[[settings]]
+key = "enabled"
+type = "switch"
+label = "Show wallpapers"
+default = true

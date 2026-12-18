@@ -366,6 +366,12 @@ pub fn experiments_plan(plan: Toml, base: u64, log: String) ! String {
     }
 }
 
+/// Phoenix's client as its ops take it (`&Arc<Inner>`), or 0 before a
+/// hook handed it over. Other areas call Phoenix's client ops with it.
+pub fn client_address() -> u64 {
+    return unsafe { cinder_experiments_client() }
+}
+
 /// The pre hook on the function Phoenix calls after its experiments change,
 /// with its client as the first argument (`&Arc<Inner>`).
 pub fn experiments_client(rdi: u64) {

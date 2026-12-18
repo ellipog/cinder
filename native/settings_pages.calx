@@ -3,7 +3,7 @@ module native.settings_pages
 // Cinder's two settings pages, drawn from what they show: the Cinder page
 // (the profile card, then rows for plugins, experiments, updates and the
 // plugins folder) and the Plugins page (a search field, then the installed
-// plugins and the store's as foldable lists of one-line rows, the review
+// plugins and the store's as foldable lists of rows, the review
 // queue and the development folders). A row opens its plugin's dialog over
 // the page, with what it does, what it may do and its settings. Every
 // control's click comes back as a command, a string `Ui.act` numbers, which
@@ -12,17 +12,20 @@ import manifest.{Setting}
 import native.discord.{Element, Text}
 import native.hook.{Statics}
 import native.setting_values.{can_step, choice_label, color_value, is_picked, list_items, setting_now, setting_text}
-import native.settings_art.{AVATAR_ART, BANNER_COLD, BANNER_FLARE, BANNER_H, BANNER_OK, BANNER_W, CHECK, CHECK_WHITE, CHEVRON_DOWN, CHEVRON_RIGHT, CLOSE, COAL_COLD, COAL_FLARE, COAL_OK, COLD, EXTERNAL, FLARE, GITHUB_DARK, GITHUB_LIGHT, MARK_DARK, MARK_LIGHT, MINUS, PLUS, REFRESH, SEARCH, WORDMARK_DARK, WORDMARK_H, WORDMARK_LIGHT, WORDMARK_W}
+import native.settings_art.{AVATAR_ART, BANNER_COLD, BANNER_FLARE, BANNER_H, BANNER_OK, BANNER_W, CHECK, CHECK_WHITE, CHEVRON_DOWN, CHEVRON_RIGHT, CHEVRON_UP, CLOSE, COAL_COLD, COAL_FLARE, COAL_OK, COLD, EXTERNAL, FLARE, GITHUB_DARK, GITHUB_LIGHT, MARK_DARK, MARK_LIGHT, MINUS, PLUS, REFRESH, SEARCH, WORDMARK_DARK, WORDMARK_H, WORDMARK_LIGHT, WORDMARK_W}
 import native.settings_kit.{BODY_MD, BODY_MD_MEDIUM, BODY_MD_SEMIBOLD, BODY_SM, BODY_SM_MEDIUM, BODY_SM_SEMIBOLD, BODY_XS, BODY_XS_SEMIBOLD, Block, CRITICAL, HEADING_LG_SEMIBOLD, HEADING_SM_SEMIBOLD, Handler, Hsla, Kit, MEDIUM, MONO, PRIMARY, SECONDARY, TONE_DEFAULT, TONE_MUTED, TONE_STRONG, rgb}
+import native.settings_kit.{HEADING_MD_SEMIBOLD}
 import native.tile_art.{tile_path}
+import readme.{Block as Part, Piece, Run, Shown, has_style, pic_for, plain, split_words}
 import std.fs.{append_text}
 import std.json.{Json}
 
 /// Click numbers from here up are the pages' commands; lower ones are
 /// Cinder's older buttons.
 pub const ACTIONS: u64 = 1 << 32
-/// The static memory the pages' texts take, which is never freed.
-const TEXT_BYTES: u64 = 1 << 20
+/// The static memory the pages' texts take, which is never freed. It's
+/// reserved, not used, until texts fill it; READMEs need the room.
+const TEXT_BYTES: u64 = 1 << 25
 
 /// The Plugins page's tabs.
 pub const INSTALLED: u8 = 0
@@ -55,6 +58,28 @@ pub const UPDATE_READY: u8 = 5
 pub const REPORT_URL: str = "https://github.com/ellipog/cinder/issues/new"
 pub const GITHUB_URL: str = "https://github.com/ellipog/cinder"
 pub const SITE_URL: str = "https://cinder.moe"
+
+/// The Discover list's orders, as native.toml keeps them.
+pub const SORT_DOWNLOADS: str = "downloads"
+pub const SORT_NEWEST: str = "newest"
+pub const SORT_UPDATED: str = "updated"
+pub const SORT_NAME: str = "name"
+
+/// Each order and what its menu calls it.
+pub fn sort_choices() -> List<(String, String)> {
+    return [(String(SORT_DOWNLOADS), String("Most downloaded")), (String(SORT_NEWEST), String("Newest")), (String(SORT_UPDATED), String("Recently updated")), (String(SORT_NAME), String("Name"))]
+}
+
+/// What the menu calls order `key`; an order it doesn't know is the first.
+fn sort_label(key: String) -> String {
+    let choices = sort_choices()
+    for (k, label) in choices {
+        if k == key {
+            return label.copy()
+        }
+    }
+    return choices[0].1.copy()
+}
 
 /// The texts the pages show, in static memory made once for each, and the
 /// commands their controls run, numbered from `ACTIONS`.
@@ -158,7 +183,7 @@ pub struct Card {
     pub title: String
     /// Its authors, or a dev plugin's version.
     pub by: String
-    /// What it does, cut to a line in the row.
+    /// What it does, up to two lines in the row.
     pub body: String
     /// The body is a path, in monospace.
     pub mono: bool
@@ -176,6 +201,11 @@ pub struct Card {
     pub open: String
     /// From the store: installed already.
     pub installed: bool
+    /// How many installed it from the store, as "12 downloads", or empty.
+    pub downloads: String = ""
+    /// OFFICIAL, REVIEWED or NOT_REVIEWED (native/settings_model.calx), from
+    /// the store's signed index; empty for no chip.
+    pub trust: String = ""
 }
 
 /// What a plugin's dialog shows.
@@ -206,6 +236,20 @@ pub struct Detail {
     pub settings: List<Setting>
     /// It has a Settings tab: declared settings, or its own at `ui.settings`.
     pub has_settings: bool
+    /// How many installed it from the store, as "12 downloads", or empty.
+    pub downloads: String = ""
+    /// As on its row, from the store's signed index.
+    pub trust: String = ""
+    /// The version reviewed and when, as "1.2.0, 17 December 2026", and
+    /// the command that opens its public source; empty when not reviewed.
+    pub reviewed: String = ""
+    pub source: String = ""
+    /// While its update waits for a yes: what the update asks for that the
+    /// installed version doesn't, and the version. Empty otherwise.
+    pub adds: List<String> = []
+    pub adds_to: String = ""
+    /// Its README, once read, drawn on the About tab.
+    pub readme: Shown? = none
 }
 
 /// One submission waiting for review.
@@ -218,6 +262,14 @@ pub struct Review {
     pub source: String
     pub approve: String
     pub reject: String
+    /// What to look at first: new permissions, hosts or native code, a
+    /// changed repository, a name that passes for Cinder's.
+    pub changes: List<String> = []
+    /// How much changed since the approved version, the command that opens
+    /// the diff, and the one that opens the repository at its commit.
+    pub diff_said: String = ""
+    pub diff: String = ""
+    pub repo: String = ""
 }
 
 /// What the Cinder page shows.
@@ -291,6 +343,12 @@ pub struct Plugins {
     pub edit_caret: bool
     /// Why the last change to a setting wasn't saved, or empty.
     pub setting_problem: String
+    /// The Discover list's order, one of the `SORT_` keys, and whether its
+    /// menu is open.
+    pub sort: String = "downloads"
+    pub sort_open: bool = false
+    pub expanded_setting: String = String()
+    pub revealed: String = String()
 }
 
 // Colours. Greys see through to the page, so they read in light and dark.
@@ -389,6 +447,17 @@ fn chip(k: Kit, ui: mut Ui, s: String, fg: Hsla, bg: Hsla) -> Element {
 /// lines its text up by baseline, which leaves the chip a little low.
 fn native_chip(k: Kit, ui: mut Ui) -> Element {
     return k.row().pad2(2.0, 7.0).radius(6.0).bg(field()).fixed().nudge(-1.0).child(k.text_in(ui.t(String("Native")), BODY_XS_SEMIBOLD, quiet_grey())).done()
+}
+
+/// The chip that says how the store vouches for a plugin: Official in
+/// blurple, Reviewed in green, anything else grey.
+fn trust_chip(k: Kit, ui: mut Ui, trust: String, row: bool) -> Element {
+    let (fg, bg) = if trust == "Official" { (blurple(), rgb(0x5865f2, 0.15)) } else if trust == "Reviewed" { (green(), rgb(0x23a55a, 0.13)) } else { (quiet_grey(), field()) }
+    var b = k.row().pad2(2.0, 7.0).radius(6.0).bg(bg).fixed()
+    if row {
+        b = b.nudge(-1.0)
+    }
+    return b.child(k.text_in(ui.t(trust), BODY_XS_SEMIBOLD, fg)).done()
 }
 
 fn img(k: Kit, ui: mut Ui, path: str, w: f32, h: f32) -> Element {
@@ -567,8 +636,10 @@ pub fn home_page(k: Kit, ui: mut Ui, h: Home) -> Element {
 
 // The Plugins page.
 
+const SEARCH_HEIGHT: f32 = 36.0
+
 fn tab(k: Kit, ui: mut Ui, dark: bool, cmd: String, label: str, count: u64?, selected: bool) -> Element {
-    var b = k.row().gap(5.0).pad2(6.0, 12.0).radius(8.0).items(5)
+    var b = k.row().gap(5.0).pad2(6.0, 12.0).radius(8.0).items(4)
     if selected {
         b = b.bg(tab_on(dark))
     }
@@ -580,9 +651,8 @@ fn tab(k: Kit, ui: mut Ui, dark: bool, cmd: String, label: str, count: u64?, sel
     return b.done()
 }
 
-/// One plugin's row: its picture, name, version and what it does on one
-/// line, then its buttons, its cog and its switch. A click anywhere else
-/// on it opens its dialog.
+/// The name and description open the dialog. Keep the controls outside
+/// that click target, even when the description wraps.
 fn plugin_row(k: Kit, ui: mut Ui, c: Card, first: bool) -> Element {
     var title = k.row().gap(8.0).items(5).child(txt(k, mut ui, c.title.copy(), BODY_MD_SEMIBOLD, if c.off { TONE_MUTED } else { TONE_STRONG }))
     if not c.version.is_empty() {
@@ -591,11 +661,17 @@ fn plugin_row(k: Kit, ui: mut Ui, c: Card, first: bool) -> Element {
     if c.native {
         title = title.child(native_chip(k, mut ui))
     }
+    if not c.trust.is_empty() {
+        title = title.child(trust_chip(k, mut ui, c.trust.copy(), true))
+    }
+    if not c.downloads.is_empty() {
+        title = title.child(txt(k, mut ui, c.downloads.copy(), BODY_XS, TONE_MUTED))
+    }
     // No narrower than its content would let a long line push the
     // controls out of the row.
     var words = k.col().gap(2.0).grow().min_w(0.0).clip().child(title.done())
     if not c.body.is_empty() {
-        words = words.child(k.text_clamped(ui.t(c.body.copy()), if c.mono { MONO } else { BODY_SM }, if c.off or c.mono { TONE_MUTED } else { TONE_DEFAULT }, 1))
+        words = words.child(k.text_clamped(ui.t(c.body.copy()), if c.mono { MONO } else { BODY_SM }, if c.off or c.mono { TONE_MUTED } else { TONE_DEFAULT }, if c.mono { 1 } else { 2 }))
     }
     if not c.note.is_empty() {
         words = words.child(k.text_clamped(ui.t(c.note.copy()), BODY_XS, TONE_MUTED, 1))
@@ -669,7 +745,7 @@ pub struct Search {
 
 pub fn search_box(k: Kit, s: Search) -> Element {
     let edge = if s.focused { blurple() } else { rgb(0x000000, 0.0) }
-    var b = k.row().gap(8.0).pad2(0.0, 12.0).h(36.0).radius(8.0).items(4).grow().bg(field()).border(1.0, edge)
+    var b = k.row().gap(8.0).pad2(0.0, 12.0).h(SEARCH_HEIGHT).radius(8.0).items(4).grow().bg(field()).border(1.0, edge)
     b = b.click(s.id, s.focus)
     b = b.child(k.img(s.icon, 16.0, 16.0))
     // The caret keeps its room while it blinks off, so the text stays put.
@@ -716,12 +792,26 @@ fn search_field(k: Kit, ui: mut Ui, p: Plugins) -> Element {
 fn review_card(k: Kit, ui: mut Ui, r: Review) -> Element {
     let state = if r.built { chip(k, mut ui, r.state.copy(), green(), rgb(0x23a55a, 0.13)) } else { chip(k, mut ui, r.state.copy(), quiet_grey(), field()) }
     let head = k.row().justify(6).gap(10.0).items(5).child(txt(k, mut ui, r.title.copy(), HEADING_SM_SEMIBOLD, TONE_STRONG)).child(state).done()
+    // What changed in what it may do comes first, then the rest.
+    var first = k.col().gap(4.0).mt(10.0)
+    for said in r.changes {
+        first = first.child(k.row().gap(8.0).items(2).child(txt(k, mut ui, "•", BODY_SM, TONE_MUTED)).child(k.col().grow().min_w(0.0).child(txt(k, mut ui, said.copy(), BODY_SM_MEDIUM, TONE_STRONG)).done()).done())
+    }
+    if not r.diff_said.is_empty() {
+        first = first.child(txt(k, mut ui, r.diff_said.copy(), BODY_XS, TONE_MUTED))
+    }
     var buttons = k.row().gap(8.0).mt(12.0).child(button(k, mut ui, btn("Source", r.source.copy(), "Opening the source of {r.title}", SECONDARY), MEDIUM))
+    if not r.diff.is_empty() {
+        buttons = buttons.child(button(k, mut ui, btn("Changes", r.diff.copy(), "Comparing {r.title}", SECONDARY), MEDIUM))
+    }
+    if not r.repo.is_empty() {
+        buttons = buttons.child(button(k, mut ui, btn("Repository", r.repo.copy(), String(), SECONDARY), MEDIUM))
+    }
     if r.built {
         buttons = buttons.child(button(k, mut ui, btn("Approve", r.approve.copy(), "Approving {r.title}", PRIMARY), MEDIUM))
     }
     buttons = buttons.child(button(k, mut ui, btn("Reject", r.reject.copy(), "Rejecting {r.title}", CRITICAL), MEDIUM))
-    return k.col().border(1.0, cardline()).bg(card_bg()).radius(12.0).pad(14.0).child(head).child(k.row().mt(3.0).child(txt(k, mut ui, r.meta.copy(), BODY_XS, TONE_MUTED)).done()).child(buttons.done()).done()
+    return k.col().border(1.0, cardline()).bg(card_bg()).radius(12.0).pad(14.0).child(head).child(first.done()).child(k.row().mt(3.0).child(txt(k, mut ui, r.meta.copy(), BODY_XS, TONE_MUTED)).done()).child(buttons.done()).done()
 }
 
 /// What went wrong, as a sentence and a detail, in a box.
@@ -795,7 +885,7 @@ fn page_body(k: Kit, ui: mut Ui, p: Plugins) -> Element {
     let searching = not p.query.trim().is_empty()
     var head = k.row().items(4).gap(10.0).mt(4.0).mb(16.0).child(search_field(k, mut ui, p.copy()))
     if p.show_review or p.show_dev {
-        var tabs = k.row().gap(2.0).pad(3.0).radius(10.0).bg(field()).fixed()
+        var tabs = k.row().h(SEARCH_HEIGHT).items(6).gap(2.0).pad(3.0).radius(8.0).bg(field()).fixed()
         tabs = tabs.child(tab(k, mut ui, p.dark, "tab {INSTALLED}", "Plugins", none, main))
         if p.show_review {
             tabs = tabs.child(tab(k, mut ui, p.dark, "tab {REVIEW}", "Review", if p.reviews > 0 { some(p.reviews) } else { none }, p.tab == REVIEW))
@@ -853,13 +943,66 @@ fn page_body(k: Kit, ui: mut Ui, p: Plugins) -> Element {
     }
     if not searching or not p.store.is_empty() {
         let folded = p.fold_store and not searching
+        let listed = not p.store.is_empty()
         let refresh = icon_button(k, mut ui, String("cinder-store-refresh"), REFRESH, 24.0, 14.0, String("store refresh"), String("Refreshing"))
-        page = page.child(section(k, mut ui, "Discover", p.store.len(), first, if searching { "" } else { "store" }, folded, some(refresh)))
+        var tools = k.row().gap(8.0).items(4).fixed()
+        if listed {
+            tools = tools.child(sort_select(k, mut ui, p.sort.copy(), p.sort_open))
+        }
+        tools = tools.child(refresh)
+        page = page.child(section(k, mut ui, "Discover", p.store.len(), first, if searching { "" } else { "store" }, folded, some(tools.done())))
         if not folded {
-            page = page.child(if p.store.is_empty() { quiet(k, mut ui, p.store_empty.copy()) } else { plugin_list(k, mut ui, p.store.copy()) })
+            page = page.child(if listed { discover_list(k, mut ui, p.copy()) } else { quiet(k, mut ui, p.store_empty.copy()) })
+        } else if listed and p.sort_open {
+            // Folded, the menu still opens under the select.
+            let closer = tap(k.col().fill(), mut ui, String("cinder-sort-band"), String("sort close"), String()).arrow().done()
+            page = page.child(k.col().w_full().min_h(148.0).child(closer).child(sort_menu(k, mut ui, p, 4.0)).done())
         }
     }
     return page.done()
+}
+
+/// The Discover list's order, drawn as Discord draws a small select: the
+/// order's name and a chevron. A click opens its menu, or closes it.
+fn sort_select(k: Kit, ui: mut Ui, sort: String, open: bool) -> Element {
+    let b = tap(k.row().h(24.0).pad4(0.0, 6.0, 0.0, 10.0).gap(6.0).radius(6.0).bg(field()).items(4).fixed(), mut ui, String("cinder-sort"), String("sort open"), String())
+    return b.child(txt(k, mut ui, sort_label(sort), BODY_SM_MEDIUM, TONE_STRONG)).child(img(k, mut ui, if open { CHEVRON_UP } else { CHEVRON_DOWN }, 14.0, 14.0)).done()
+}
+
+/// The Discover list, with the sort menu over its top while it's open,
+/// under the select. GPUI hands a click to every box under the pointer, so
+/// while the menu is open the rows take none, and a click on them closes it.
+fn discover_list(k: Kit, ui: mut Ui, p: Plugins) -> Element {
+    if not p.sort_open {
+        return plugin_list(k, mut ui, p.store.copy())
+    }
+    let was = ui.inert
+    ui.inert = true
+    let list = plugin_list(k, mut ui, p.store.copy())
+    ui.inert = was
+    let closer = tap(k.col().fill(), mut ui, String("cinder-sort-band"), String("sort close"), String()).arrow().done()
+    // Room for the menu under a short list.
+    return k.col().w_full().min_h(148.0).child(list).child(closer).child(sort_menu(k, mut ui, p, -6.0)).done()
+}
+
+/// The sort menu, `top` below the top of what holds it and right-aligned
+/// with the select, so past the refresh button and the gap before it.
+fn sort_menu(k: Kit, ui: mut Ui, p: Plugins, top: f32) -> Element {
+    var menu = k.col().at_top_right(top, 32.0).min_w(180.0).pad(4.0).gap(2.0).radius(8.0).bg(profile_bg(p.dark)).border(1.0, cardline())
+    for (key, label) in sort_choices() {
+        let on = key == p.sort
+        var o = k.row().h(32.0).pad2(0.0, 8.0).gap(12.0).radius(4.0).justify(6).items(4)
+        if on {
+            o = o.bg(field())
+        }
+        o = tap(o, mut ui, "cinder-sort-{key}", "sort by {key}", String())
+        o = o.child(txt(k, mut ui, label.copy(), BODY_SM_MEDIUM, if on { TONE_STRONG } else { TONE_DEFAULT }))
+        if on {
+            o = o.child(img(k, mut ui, CHECK, 16.0, 16.0))
+        }
+        menu = menu.child(o.done())
+    }
+    return menu.done()
 }
 
 // A plugin's dialog.
@@ -871,12 +1014,18 @@ fn dialog(k: Kit, ui: mut Ui, p: Plugins, d: Detail, settings: Element?, scroll:
     if d.native {
         names = names.child(chip(k, mut ui, "Native", quiet_grey(), field()))
     }
+    if not d.trust.is_empty() {
+        names = names.child(trust_chip(k, mut ui, d.trust.copy(), false))
+    }
     var sub = k.row().gap(10.0).items(4)
     if not d.version.is_empty() {
         sub = sub.child(txt(k, mut ui, d.version.copy(), BODY_SM, TONE_MUTED))
     }
     if not d.by.is_empty() {
         sub = sub.child(txt(k, mut ui, d.by.copy(), BODY_SM, TONE_MUTED))
+    }
+    if not d.downloads.is_empty() {
+        sub = sub.child(txt(k, mut ui, d.downloads.copy(), BODY_SM, TONE_MUTED))
     }
     let who = k.col().gap(4.0).grow().min_w(0.0).child(names.done()).child(sub.done()).done()
     let close = tap(k.row().size(32.0).radius(8.0).justify(4).fixed(), mut ui, String("cinder-dialog-close"), String("close"), String()).child(img(k, mut ui, CLOSE, 18.0, 18.0)).done()
@@ -890,7 +1039,9 @@ fn dialog(k: Kit, ui: mut Ui, p: Plugins, d: Detail, settings: Element?, scroll:
         tabs = tabs.child(tab(k, mut ui, p.dark, "dtab {SETTINGS}", "Settings", none, on_settings))
         out = out.child(k.row().pad4(0.0, 24.0, 4.0, 24.0).fixed().child(tabs.done()).done())
     }
-    let body = if on_settings { settings_tab(k, mut ui, p.copy(), d.copy(), settings) } else { about_tab(k, mut ui, p.copy(), d.copy()) }
+    // The About tab's width inside its padding, for the README's images.
+    let room = (if scroll { LAYER_W } else { DIALOG_W }) - 48.0
+    let body = if on_settings { settings_tab(k, mut ui, p.copy(), d.copy(), settings) } else { about_tab(k, mut ui, p.copy(), d.copy(), room) }
     if scroll {
         // The tab's own id, so each tab keeps where it was scrolled to.
         let id = ui.t(if on_settings { String("cinder-dialog-settings") } else { String("cinder-dialog-about") })
@@ -901,7 +1052,7 @@ fn dialog(k: Kit, ui: mut Ui, p: Plugins, d: Detail, settings: Element?, scroll:
     return out.child(dialog_footer(k, mut ui, p, d)).done()
 }
 
-fn about_tab(k: Kit, ui: mut Ui, p: Plugins, d: Detail) -> Element {
+fn about_tab(k: Kit, ui: mut Ui, p: Plugins, d: Detail, room: f32) -> Element {
     var b = k.col().gap(18.0).pad4(12.0, 24.0, 24.0, 24.0)
     if not p.problem.is_empty() {
         b = b.child(problem_box(k, mut ui, p.problem.copy(), p.detail.copy()))
@@ -924,6 +1075,29 @@ fn about_tab(k: Kit, ui: mut Ui, p: Plugins, d: Detail) -> Element {
         let no = button(k, mut ui, btn("Cancel", String("cancel"), String(), SECONDARY), MEDIUM)
         ask = ask.child(k.row().gap(8.0).mt(6.0).child(yes).child(no).done())
         b = b.child(ask.done())
+    }
+    if not d.adds.is_empty() {
+        var ask = k.col().gap(6.0).pad(16.0).radius(10.0).bg(field()).child(txt(k, mut ui, "Update {d.title} to {d.adds_to}? It also asks to:", BODY_SM_SEMIBOLD, TONE_STRONG))
+        for said in d.adds {
+            ask = ask.child(k.row().gap(8.0).items(2).child(txt(k, mut ui, "•", BODY_SM, TONE_MUTED)).child(k.col().grow().min_w(0.0).child(txt(k, mut ui, said.copy(), BODY_SM, TONE_DEFAULT)).done()).done())
+        }
+        let yes = button(k, mut ui, btn("Update", "store update {d.name} --accept", "Updating {d.title} to {d.adds_to}", PRIMARY), MEDIUM)
+        let no = button(k, mut ui, btn("Cancel", String("cancel"), String(), SECONDARY), MEDIUM)
+        ask = ask.child(k.row().gap(8.0).mt(6.0).child(yes).child(no).done())
+        b = b.child(ask.done())
+    }
+    if let r = d.readme {
+        if not r.pieces.is_empty() {
+            b = b.child(readme_view(k, mut ui, r, room, p.dark))
+        }
+    }
+    if not d.reviewed.is_empty() {
+        let left = k.col().gap(3.0).grow().min_w(0.0).child(txt(k, mut ui, "Reviewed", BODY_SM_SEMIBOLD, TONE_STRONG)).child(txt(k, mut ui, d.reviewed.copy(), BODY_SM, TONE_MUTED))
+        var r = k.row().gap(12.0).items(4).child(left.done())
+        if not d.source.is_empty() {
+            r = r.child(button(k, mut ui, btn("Source", d.source.copy(), String(), SECONDARY), MEDIUM))
+        }
+        b = b.child(r.done())
     }
     // A store plugin that isn't installed shows its permissions when it
     // has any, so a native one says what it gets before it's installed.
@@ -949,6 +1123,186 @@ fn about_tab(k: Kit, ui: mut Ui, p: Plugins, d: Detail) -> Element {
         b = b.child(perms.done())
     }
     return b.done()
+}
+
+// A plugin's README on its About tab: headings, paragraphs, lists, quotes,
+// code, rules, tables and its own images, in Discord's type. Bold and code
+// have their own type and links the link colour, and open in the browser.
+// Mana's text has no italic or strikethrough, so those show plainly.
+
+/// The most words drawn one by one, for paragraphs with bold, code or
+/// links in them; past that, paragraphs show as plain text.
+const README_WORDS: usize = 3000
+/// How far a list item moves in for each level, and a quote's padding.
+const README_INDENT: f32 = 20.0
+const QUOTE_PAD: f32 = 14.0
+
+/// What the README's pieces share while it's drawn.
+struct Pen {
+    dark: bool
+    /// Words drawn one by one so far, and the ids given to images and links.
+    words: usize
+    ids: usize
+}
+
+fn link_color(dark: bool) -> Hsla {
+    return if dark { rgb(0x00a8fc, 1.0) } else { rgb(0x006ce7, 1.0) }
+}
+
+/// The README `r`, `room` pixels wide.
+fn readme_view(k: Kit, ui: mut Ui, r: Shown, room: f32, dark: bool) -> Element {
+    var pen = Pen { dark: dark, words: 0, ids: 0 }
+    return readme_blocks(k, mut ui, mut pen, r, r.pieces, 0, room)
+}
+
+/// `pieces` in a column: those at quote level `level` as they are, runs of
+/// deeper ones in a quote's box, and runs of list items closer together.
+fn readme_blocks(k: Kit, ui: mut Ui, pen: mut Pen, r: Shown, pieces: List<Piece>, level: u32, room: f32) -> Element {
+    var col = k.col().gap(12.0).w_full().min_w(0.0)
+    var i: usize = 0
+    while i < pieces.len() {
+        if pieces[i].quote > level {
+            var inner: List<Piece> = []
+            while i < pieces.len() and pieces[i].quote > level {
+                inner.push(pieces[i].copy())
+                i += 1
+            }
+            let body = readme_blocks(k, mut ui, mut pen, r, inner, level + 1, room - 2.0 * QUOTE_PAD)
+            col = col.child(k.col().w_full().pad2(10.0, QUOTE_PAD).radius(8.0).bg(field()).child(body).done())
+            continue
+        }
+        if let Item { .. } = pieces[i].block {
+            var list = k.col().gap(6.0).w_full().min_w(0.0)
+            while i < pieces.len() and pieces[i].quote == level {
+                let Item { ordered, number, depth, runs } = pieces[i].block else break
+                let mark = if ordered { "{number}." } else { String("•") }
+                let left = f32.nearest(depth) * README_INDENT
+                let marker = k.row().min_w(18.0).fixed().child(txt(k, mut ui, mark, BODY_MD, TONE_MUTED)).done()
+                let body = k.col().grow().min_w(0.0).child(readme_inline(k, mut ui, mut pen, runs, BODY_MD, TONE_DEFAULT)).done()
+                list = list.child(k.row().gap(6.0).items(2).pad4(0.0, 0.0, 0.0, left).child(marker).child(body).done())
+                i += 1
+            }
+            col = col.child(list.done())
+            continue
+        }
+        if let e = readme_block(k, mut ui, mut pen, r, pieces[i].block, room) {
+            col = col.child(e)
+        }
+        i += 1
+    }
+    return col.done()
+}
+
+fn readme_block(k: Kit, ui: mut Ui, pen: mut Pen, r: Shown, b: Part, room: f32) -> Element? {
+    return match b {
+        Heading { level, runs } => {
+            let variant = if level == 1 { HEADING_MD_SEMIBOLD } else if level == 2 { HEADING_SM_SEMIBOLD } else { BODY_MD_SEMIBOLD }
+            some(k.col().w_full().mt(if level <= 2 { 6.0 } else { 2.0 }).child(readme_inline(k, mut ui, mut pen, runs, variant, TONE_STRONG)).done())
+        },
+        Para(runs) => some(readme_inline(k, mut ui, mut pen, runs, BODY_MD, TONE_DEFAULT)),
+        Item { runs, .. } => some(readme_inline(k, mut ui, mut pen, runs, BODY_MD, TONE_DEFAULT)),
+        Code { text, .. } => some(k.col().w_full().pad2(10.0, 12.0).radius(8.0).bg(field()).child(txt(k, mut ui, text.trim_end().copy(), MONO, TONE_DEFAULT)).done()),
+        Rule => some(k.col().w_full().h(1.0).bg(line()).done()),
+        Image { alt, src, link, width } => readme_image(k, mut ui, mut pen, r, alt, src, link, width, room),
+        Table { columns, cells } => some(readme_table(k, mut ui, mut pen, columns, cells)),
+    }
+}
+
+/// An image of the README's own, as wide as it is, as `width` says, or as
+/// `room` allows, keeping its shape; or else its alt text.
+fn readme_image(k: Kit, ui: mut Ui, pen: mut Pen, r: Shown, alt: String, src: String, link: String, width: u32, room: f32) -> Element? {
+    var shown: Element? = none
+    if let p = pic_for(r, src) {
+        let want = f32.nearest(if width > 0 { width } else { p.width })
+        let w = want.min(room).max(1.0)
+        let h = (w * f32.nearest(p.height) / f32.nearest(p.width)).max(1.0)
+        pen.ids += 1
+        // GPUI keeps a GIF's frame by element id, so the id names the file:
+        // a frame kept from a picture with more frames would read past the
+        // end of this one's.
+        shown = some(k.picture(p.file.copy(), w, h, ui.t("cinder-readme-pic-{pen.ids}-{p.file}")))
+    } else if not alt.is_empty() {
+        shown = some(if link.is_empty() { txt(k, mut ui, alt, BODY_SM, TONE_MUTED) } else { k.text_in(ui.t(alt), BODY_SM, link_color(pen.dark)) })
+    }
+    let e = shown else return none
+    if link.is_empty() {
+        return some(k.row().child(e).done())
+    }
+    pen.ids += 1
+    return some(tap(k.row().fixed(), mut ui, "cinder-readme-link-{pen.ids}", "open {link}", String()).child(e).done())
+}
+
+/// A table: its first row its head, each row under a line.
+fn readme_table(k: Kit, ui: mut Ui, pen: mut Pen, columns: usize, cells: List<List<Run>>) -> Element {
+    var t = k.col().w_full().radius(8.0).border(1.0, cardline()).clip()
+    if columns == 0 {
+        return t.done()
+    }
+    var row_at: usize = 0
+    while row_at < cells.len() {
+        var r = k.row().w_full().items(2)
+        if row_at > 0 {
+            r = r.border_top(1.0, line())
+        }
+        let head = row_at == 0
+        for c in 0..columns {
+            let runs = if row_at + c < cells.len() { cells[row_at + c].copy() } else { List<Run>() }
+            let text = readme_inline(k, mut ui, mut pen, runs, if head { BODY_SM_SEMIBOLD } else { BODY_SM }, if head { TONE_STRONG } else { TONE_DEFAULT })
+            r = r.child(k.col().grow().min_w(0.0).pad2(8.0, 12.0).child(text).done())
+        }
+        t = t.child(r.done())
+        row_at += columns
+    }
+    return t.done()
+}
+
+/// Bold type in the size of `variant`.
+fn bold_of(variant: u16) -> u16 {
+    return if variant == BODY_MD { BODY_MD_SEMIBOLD } else if variant == BODY_SM { BODY_SM_SEMIBOLD } else { variant }
+}
+
+/// A run of text in `variant` and `tone`: one text when it's all plain, or
+/// else each word on its own, in a row that wraps.
+fn readme_inline(k: Kit, ui: mut Ui, pen: mut Pen, runs: List<Run>, variant: u16, tone: u32) -> Element {
+    if not has_style(runs) or pen.words > README_WORDS {
+        return txt(k, mut ui, plain(runs), variant, tone)
+    }
+    let words = split_words(runs)
+    pen.words += words.len()
+    var flow = k.row().wrap().items(4).gap(4.0).w_full().min_w(0.0)
+    for w in words {
+        if w.is_empty() {
+            flow = flow.child(k.col().w_full().h(0.0).done())
+            continue
+        }
+        if w.len() == 1 {
+            flow = flow.child(readme_word(k, mut ui, mut pen, w[0], variant, tone))
+            continue
+        }
+        var glued = k.row().items(2)
+        for x in w {
+            glued = glued.child(readme_word(k, mut ui, mut pen, x, variant, tone))
+        }
+        flow = flow.child(glued.done())
+    }
+    return flow.done()
+}
+
+/// One piece of a word in its style; a link's piece opens its link.
+fn readme_word(k: Kit, ui: mut Ui, pen: mut Pen, x: Run, variant: u16, tone: u32) -> Element {
+    let size = if x.bold { bold_of(variant) } else { variant }
+    var e = if x.code {
+        k.row().pad2(0.0, 4.0).radius(4.0).bg(field()).child(txt(k, mut ui, x.text.copy(), MONO, tone)).done()
+    } else if not x.link.is_empty() {
+        k.text_in(ui.t(x.text.copy()), size, link_color(pen.dark))
+    } else {
+        txt(k, mut ui, x.text.copy(), size, tone)
+    }
+    if not x.link.is_empty() {
+        pen.ids += 1
+        e = tap(k.row().fixed(), mut ui, "cinder-readme-link-{pen.ids}", "open {x.link}", String()).child(e).done()
+    }
+    return e
 }
 
 /// The dialog's foot: Remove on the left, or what's running; the plugin's
@@ -1022,7 +1376,25 @@ fn setting_field(k: Kit, ui: mut Ui, p: Plugins, s: Setting, first: bool, top: b
         let sw = switch(k, mut ui, "set-{s.key}", on, "setting {s.key} {if on { "false" } else { "true" }}")
         return b.child(k.row().justify(6).items(4).gap(16.0).child(words.done()).child(sw).done()).done()
     }
-    b = b.child(words.done())
+    if s.kind == "select" and not s.multiple and s.options.len() > 4 {
+        let open = p.expanded_setting == s.key
+        let label = choice_label(s, setting_text(now.copy()))
+        let pick = tap(k.row().h(32.0).pad2(0.0, 10.0).gap(8.0).radius(7.0).bg(field()).items(4), mut ui, "cinder-choices-{s.key}", "choices {s.key}", String())
+        let menu = pick.child(txt(k, mut ui, label, BODY_SM_MEDIUM, TONE_STRONG)).child(img(k, mut ui, if open { CHEVRON_UP } else { CHEVRON_DOWN }, 14.0, 14.0)).done()
+        b = b.child(k.row().items(4).gap(12.0).child(words.done()).child(menu).done())
+        if not open {
+            return b.done()
+        }
+    } else {
+        b = b.child(words.done())
+    }
+    if s.secret {
+        let masked = p.revealed != s.key
+        let input = text_input(k, mut ui, p.copy(), s.key.copy(), setting_text(now), s.placeholder.copy(), false, masked)
+        let show = tap(k.row().h(32.0).pad2(0.0, 10.0).items(4).radius(6.0).bg(field()), mut ui, "cinder-reveal-{s.key}", "reveal {s.key}", String())
+        let label = if masked { "Show" } else { "Hide" }
+        return b.child(k.row().gap(8.0).items(4).child(k.col().grow().min_w(0.0).child(input).done()).child(show.child(txt(k, mut ui, String(label), BODY_SM_MEDIUM, TONE_STRONG)).done()).done()).done()
+    }
     let control = match s.kind.copy() {
         "select" => select_control(k, mut ui, p.dark, s.copy(), now.copy()),
         "number" => number_control(k, mut ui, s.copy(), now.copy()),
@@ -1108,7 +1480,7 @@ fn step_button(k: Kit, ui: mut Ui, key: String, icon: str, by: str, can: bool) -
 /// A field to type a setting into: a click gives it the keyboard, Enter or
 /// a click on another control saves what's typed, Escape leaves it as it was.
 /// A colour's field shows the colour typed.
-fn text_input(k: Kit, ui: mut Ui, p: Plugins, key: String, shown: String, placeholder: String, color: bool) -> Element {
+fn text_input(k: Kit, ui: mut Ui, p: Plugins, key: String, shown: String, placeholder: String, color: bool, password: bool = false) -> Element {
     let editing = p.editing == key
     let focused = editing and p.edit_focused
     let text = if editing { p.edit_text.copy() } else { shown.copy() }
@@ -1131,7 +1503,7 @@ fn text_input(k: Kit, ui: mut Ui, p: Plugins, key: String, shown: String, placeh
             t = t.child(txt(k, mut ui, placeholder, BODY_SM, TONE_MUTED))
         }
     } else {
-        t = t.child(txt(k, mut ui, text, BODY_SM, TONE_STRONG)).child(caret.done())
+        t = t.child(txt(k, mut ui, if password { String("********") } else { text }, BODY_SM, TONE_STRONG)).child(caret.done())
     }
     return b.child(t.done()).done()
 }
@@ -1186,6 +1558,13 @@ fn status_lines() {
     let cold = home_state(UPDATE_UNKNOWN, String(), "2.0.9", false)
     assert(cold.0 == COLD and cold.1 == "Discord 2.0.9 is newer than this Cinder supports, so plugins are off until Cinder updates.")
     assert(home_state(UPDATE_LATEST, String(), String(), true).1 == "Up to date, and it works with Discord")
+}
+
+@test
+fn sort_labels() {
+    assert(sort_label(String(SORT_UPDATED)) == "Recently updated" and sort_label(String(SORT_NAME)) == "Name")
+    assert(sort_label(String("gone")) == "Most downloaded")
+    assert(sort_choices().len() == 4 and sort_choices()[0].0 == SORT_DOWNLOADS)
 }
 
 @test

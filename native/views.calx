@@ -26,12 +26,17 @@ import native.discord.{Element, Scratch, call2, call4, poke_u8}
 import native.hook.{CTX_STACK, Statics, ctx_get, peek, poke, read_mem, stub, write_bytes}
 import native.inspect
 import native.inspect.{Bounds, Recorder, recorder, recording}
-import native.theme.{begin_view_colors, end_view_colors}
-import native.ui_mount.{draw_mount, draw_mount_column, draw_mount_layers}
+import native.inspect_files.{cache_root}
+import native.media_target.{safe_read}
+import native.net_state.{row_info}
+import native.theme.{begin_view_colors, end_view_colors, redraw_windows}
+import native.ui_mount.{Background, body_role, draw_mount, draw_mount_column, draw_mount_layers, forgotten_row, panel_bounds, single_role}
+import native.ui_render.{opaque_hsla, solid_surface, surface_rgba}
 import native.views_spec.{AFTER, BACK, BEFORE, HIDE, INSIDE, PROPS, REPLACE, Props, Target, element_context, names_view, read_point, read_props, view_context}
 import std.env.{variable}
-import std.fs.{append_text, read_text}
+import std.fs.{append_text, exists, metadata, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.json.{Json, parse}
+import std.thread.{Task, sleep}
 import std.toml.{Toml}
 
 @link("cinder_views")
@@ -85,12 +90,20 @@ const PART_BASE: u64 = 300000
 /// calls through one GOT slot and which writes an AnyElement to its first
 /// argument. Only other areas' points go on parts, mounted at
 /// `part.<name>/before` or `part.<name>/after`: their UI goes beside the
-/// part in a row. A part's arguments say what plugins are told, so views
-/// knows each part by name, with how many stack arguments it takes.
-const PARTS: [(str, u32); 1] = [
+/// part in a row, or above and below the message body. A part's arguments
+/// say what plugins are told, so views knows each part by name, with how
+/// many stack arguments it takes.
+const PARTS: [(str, u32); 2] = [
     // The channel header's toolbar: (out, _, kind, id, options, _, cx).
     ("channel_header", 1),
+    // A chat message's body: (out, flag, &input), the message's id read
+    // through the input as the plan's `message_body_input` and
+    // `message_body_id` say. Also `/replace`, by what plugins draw.
+    ("message_body", 0),
 ]
+
+/// The parts whose element plugins can draw instead, at `/replace`.
+const REPLACEABLE: [str; 1] = ["message_body"]
 
 /// A row is an element Discord draws once for each item of a list, with
 /// the item's id in its element id: `<prefix><snowflake>`. Only other
@@ -107,6 +120,30 @@ const ROWS: [(str, str, str, str, str); 1] = [
 /// How long a row's element id can be: its prefix, then 17 to 20 digits.
 const ROW_ID_MIN: u64 = 12 + 17
 const ROW_ID_MAX: u64 = 16 + 20
+const MESSAGES_VIEW: str = "discord_desktop_chat::chat::pane_parts::MessagesView"
+
+/// "message-" read as one little-endian word, and how many ids that start
+/// with it the row hook logs (note_row_ids).
+const MESSAGE_WORD: u64 = 0x2d6567617373656d
+const ROW_IDS_NOTED: u64 = 4
+
+/// A message row's element id: this prefix, then the message's id. Its
+/// Div holds the avatar, the author line, the body and Discord's hover, and
+/// lays out after the `message_body` part built. "chat-row" read as one
+/// little-endian word; how many row shapes views logs; the most message
+/// rows' views and fallbacks kept, all dropped when it's reached.
+const BODY_ROW: str = "chat-row-"
+const BODY_ROW_WORD: u64 = 0x776f722d74616863
+const ROW_SHAPES_NOTED: u64 = 10
+/// How deep those rows are logged.
+const ROW_SHAPE_DEPTH: u64 = 6
+/// Where this build's StyleRefinement keeps its text colour's Option tag
+/// (its Debug impl prints `text` at 0 and `color` at 0x88).
+const STYLE_TEXT_COLOR: u64 = 0x88
+const BODY_ROWS_MAX: usize = 4096
+/// `Display::Flex` in a StyleRefinement; `FlexDirection`, the byte after
+/// Display, is 1 for a column and 3 for a reversed one.
+const DISPLAY_FLEX: u64 = 1
 
 /// `AlignItems::Center` in a StyleRefinement, and the gap beside a part.
 const ALIGN_CENTER: u8 = 4
@@ -127,6 +164,12 @@ const ANY: u64 = 0x20
 /// The most a hook stub takes, and the page size stubs are mapped in.
 const STUB_MAX: u64 = 512
 const PAGE: u64 = 4096
+/// The fewest stack words a stub copies for the original. A function the
+/// locator took for a render closure may take more arguments than one,
+/// with some on the stack, and a stub that copied none left it reading the
+/// stub's own frame (CIN-46). Copying a few more words than a function
+/// takes is harmless.
+const MIN_STACK: u32 = 8
 
 /// How long an empty props answer is kept before plugins are asked again.
 const RETRY_NS: u64 = 10000000000
@@ -185,11 +228,14 @@ struct Manager {
     /// Other areas' points drawn at a view or element: point to target.
     mounts: Map<String, String>
     inspecting: bool
+    guard: InspectGuard
     /// A dialog of Cinder's is open over the whole window, which takes
     /// Div's prepaint hook while it is; and whether this build can draw one.
     layering: bool
     can_layer: bool
     to_main: Sender<Change>
+    /// A row point came on: windows redraw once the lock is let go.
+    redraw: bool = false
 }
 
 /// A layer `draw_layer` was given: its AnyElement's words, and the Div of
@@ -248,10 +294,15 @@ struct Hooks {
     visibility: u64
     opacity: u64
     div_vtable: u64
+    row_box_vtable: u64 = 0
     div_inner: u64
     id_offset: u64
     align_items: u64
     gap: u64
+    min_size: u64 = 0
+    padding: u64 = 0
+    margin: u64 = 0
+    fill: u64 = 0
     views: List<String>
     closures: List<String>
     parts: List<String>
@@ -272,6 +323,10 @@ struct Hooks {
     /// For each row, which prefix it draws at: 0 once Discord drew the
     /// first as a Div, else 1.
     row_prefix: List<usize>
+    /// What the row hook read, for the log until it found a few message
+    /// ids: the kinds of element id it met, and how many message ids.
+    row_kinds: List<u64> = []
+    row_ids: u64 = 0
     answers: Map<String, Answer>
     /// Test props answers by point, from CINDER_VIEWS_TEST.
     fixture: Map<String, String>
@@ -304,6 +359,32 @@ struct Hooks {
     layer_ticks: u64
     /// Layers drawn so far.
     drawn: u64
+    /// The message body part's input: its word that points at the
+    /// message, and where the message keeps its id. 0 when the plan lacks
+    /// them.
+    body_input: u64 = 0
+    body_id: u64 = 0
+    /// The App, from the last view render: a part with no `Context` among
+    /// its arguments draws with it.
+    app: u64 = 0
+    /// Message bodies building now, innermost last: where each writes its
+    /// element, and its message's id, read before it built.
+    bodies: List<(u64, u64)> = []
+    /// Message bodies whose id couldn't be read.
+    body_misses: u64 = 0
+    /// The `message_body` part's hook id, once a body built.
+    body_part: u64 = 0
+    /// The view each message's row redraws with, from its last body build.
+    body_rows: Map<u64, u64> = Map()
+    /// Active wrapper and message rows laying out.
+    layout_rows: List<LayoutRow> = []
+    /// Message row shapes written to the log.
+    row_shapes: u64 = 0
+    background: Background = Background {}
+    pane_div: u64 = 0
+    panel_open: bool = false
+    /// Active Div layouts, so a status can read its wrapper's group inset.
+    layout_stack: List<u64> = []
 }
 
 fn note(log: String, text: String) {
@@ -405,7 +486,18 @@ fn target_of(mounts: Map<String, String>, point: String) -> Target? {
     return read_point(point)
 }
 
-/// A part target's name and place: `part.<name>/before` or `/after`.
+/// Whether plugins can draw instead of the part `name`.
+fn replaceable(name: String) -> bool {
+    for r in REPLACEABLE {
+        if name == r {
+            return true
+        }
+    }
+    return false
+}
+
+/// A part target's name and place: `part.<name>/before` or `/after`, or
+/// `/replace` for a part in `REPLACEABLE`.
 fn read_part(target: String) -> (String, u8)? {
     if not target.starts_with("part.") {
         return none
@@ -421,6 +513,8 @@ fn read_part(target: String) -> (String, u8)? {
         place = BEFORE
     } else if name == "after" {
         place = AFTER
+    } else if name == "replace" and replaceable(rest[..slash].copy()) {
+        place = REPLACE
     }
     if place == 0 {
         return none
@@ -552,18 +646,63 @@ fn part_spot(name: String, args: List<u64>) -> Spot? {
     return none
 }
 
+/// The id of the message a message body's `input` is for: the input's
+/// word at `pointer` points at the message, which keeps its id at
+/// `field`. 0 when either can't be read or it isn't a snowflake.
+fn body_message(input: u64, pointer: u64, field: u64) -> u64 {
+    if input == 0 or pointer == 0 or field == 0 {
+        return 0
+    }
+    let p = read_u64(input + pointer)
+    if p == 0 or (p & 7) != 0 {
+        return 0
+    }
+    let id = read_u64(p + field)
+    return if snowflake(id) { id } else { 0 }
+}
+
+/// The word at `addr`, or 0 when it can't be read.
+fn read_u64(addr: u64) -> u64 {
+    let b = safe_read(addr, 8) else return 0
+    var v: u64 = 0
+    for k in 0usize..8 {
+        v |= u64(b[k]) << (u64(k) * 8)
+    }
+    return v
+}
+
+fn layout_points(active: List<String>) -> List<String> {
+    var points = active.copy()
+    if points.contains("ui.chat_background") and not points.contains("ui.message_body") {
+        points.push("ui.message_body")
+    }
+    return points
+}
+
 impl Manager {
     /// Every slot some active point or the inspector needs.
     fn wanted(self) -> List<Slot> {
         var out: List<Slot> = []
         var elements = false
         var closures = false
-        for p in self.active {
+        for p in layout_points(self.active) {
             if let part = part_of(self.mounts, p.copy()) {
                 for (i, n) in self.parts.enumerate() {
                     if n == part.0 {
                         out.push(self.part_slots[i])
                     }
+                }
+                // A message body builds as its row's view renders, which
+                // redraws it and gives the App it draws with.
+                if part.0 == "message_body" {
+                    for (i, v) in self.views.enumerate() {
+                        if v == MESSAGES_VIEW or names_view(String(ROWS[0].4), v.copy()) {
+                            out.push(self.view_slots[i])
+                        }
+                    }
+                    // What goes above and below a body draws in its row's
+                    // Div as it lays out.
+                    elements = true
                 }
                 continue
             }
@@ -617,7 +756,7 @@ impl Manager {
                 }
             }
         }
-        if self.inspecting or self.layering {
+        if self.inspecting or self.layering or self.active.contains("ui.chat_panel") {
             if let s = self.prepaint {
                 out.push(s)
             }
@@ -654,7 +793,8 @@ impl Manager {
         var at = mem
         var made: List<(u64, u64)> = []
         for s in missing {
-            let code = stub(s.id, self.hooks, self.pre, self.post, s.original, s.stack_args)
+            let words = if s.stack_args > MIN_STACK { s.stack_args } else { MIN_STACK }
+            let code = stub(s.id, self.hooks, self.pre, self.post, s.original, words)
             if u64(code.len()) > STUB_MAX {
                 continue
             }
@@ -775,8 +915,18 @@ impl Manager {
             note(self.log.copy(), "views: {point} isn't a view or element point with a place, see docs/plugins/views.md")
             return
         }
+        let section = point == "ui.chat_background" or point == "ui.chat_panel"
+        if section and self.active.contains(point) != on {
+            self.redraw = true
+        }
         if on and not self.active.contains(point) {
             self.active.push(point.copy())
+            // Discord's rows are cached views: rows already drawn draw the
+            // new point only after a full redraw. So do message bodies.
+            let body = (part_of(self.mounts, point.copy()) ?? (String(), 0u8)).0 == "message_body"
+            if row_of(self.mounts, point.copy()) != none or body {
+                self.redraw = true
+            }
         } else if not on {
             self.active.retain(|p| p != point)
         }
@@ -789,7 +939,17 @@ impl Manager {
         if self.inspecting == on {
             return
         }
+        if on and self.guard.blocked {
+            if not self.guard.said {
+                self.guard.said = true
+                note(self.log.copy(), "views: the inspector stays off: Discord went down while it was turning on last time. Delete {self.guard.marker} to try again.")
+            }
+            return
+        }
         self.inspecting = on
+        if self.guard.turned(on, self.log.copy()) {
+            _ = unsafe { Thread.spawn(InspectSettle { turn: self.guard.turns }) }
+        }
         self.reconcile()
     }
 
@@ -822,6 +982,7 @@ fn manage(what: u8, point: String, on: bool) -> bool {
         unsafe { cinder_views_unlock() }
         return false
     }
+    var redraw = false
     unsafe {
         var m = cinder_views_ptr(addr).cast<Manager>().to_box()
         if what == INSPECTOR {
@@ -832,9 +993,14 @@ fn manage(what: u8, point: String, on: bool) -> bool {
             m.value.tell(REFRESH, point.copy())
         } else {
             m.value.point(point, on)
+            redraw = m.value.redraw
+            m.value.redraw = false
         }
         _ = m.into_ptr()
         cinder_views_unlock()
+    }
+    if redraw {
+        redraw_windows()
     }
     return true
 }
@@ -876,6 +1042,128 @@ pub fn mount(point: String, target: String) -> bool {
 /// bus.watch's notice for `devtools.frame`: an inspector opened or closed.
 fn on_inspect(point: String, on: bool) {
     _ = manage(INSPECTOR, point, on)
+}
+
+/// How long the inspector must stay on before its guard file goes: 20 s,
+/// as for Cinder's own start guard in native/inject.calx.
+const INSPECT_SETTLE_NS: u64 = 20000000000
+
+/// The inspector's start guard, like the dialog layer's in
+/// native/store_page.calx. It hooks every view and render closure, so one
+/// bad hook takes Discord down as soon as it draws, and a dev plugin that
+/// inspects turns it on again at every start (CIN-46). A file is there from
+/// when the inspector turns on until it has stayed on `INSPECT_SETTLE_NS`
+/// or turned off. Still there at the next start, written by this release,
+/// it keeps the inspector off.
+struct InspectGuard {
+    /// The file, or empty for no guard.
+    marker: String
+    /// The release that writes it, as its text.
+    release: String
+    blocked: bool
+    said: bool
+    /// Raised each time the inspector turns on or off, so a wait from an
+    /// earlier turn leaves the file alone.
+    turns: u64
+}
+
+fn no_guard() -> InspectGuard {
+    return InspectGuard { marker: String(), release: String(), blocked: false, said: false, turns: 0 }
+}
+
+/// The guard for this plan's build: blocked when the last start left its
+/// file. A file from another release is removed, so an update tries again.
+fn inspect_guard(plan: Toml, log: String) -> InspectGuard {
+    let cache = cache_root() else return no_guard()
+    let b = plan.get("build_id") else return no_guard()
+    let build = b.as_str() ?? String()
+    if build.is_empty() {
+        return no_guard()
+    }
+    return guard_at("{cache}/plans/{build}.v{word(plan, "plan_version")}.inspect", release_key(), log)
+}
+
+/// The guard whose file is `marker`, for `release`.
+fn guard_at(marker: String, release: String, log: String) -> InspectGuard {
+    var g = no_guard()
+    g.marker = marker.copy()
+    g.release = release.copy()
+    if not exists(g.marker.copy()) {
+        return g
+    }
+    let was = match read_text(g.marker.copy()) {
+        ok(t) => t ?? "",
+        err(_) => "",
+    }
+    if was.trim() == g.release {
+        g.blocked = true
+    } else {
+        clear_marker(g.marker.copy(), log)
+    }
+    return g
+}
+
+impl InspectGuard {
+    /// The inspector turned on or off, before its hooks change. Gives true
+    /// when it wrote the marker: the caller then spawns `InspectSettle` for
+    /// `turns`.
+    fn turned(mut self, on: bool, log: String) -> bool {
+        if self.marker.is_empty() {
+            return false
+        }
+        self.turns += 1
+        if not on {
+            clear_marker(self.marker.copy(), log)
+            return false
+        }
+        if let err(_) = write_text(self.marker.copy(), "{self.release}\n") {
+            note(log, "views: cannot write {self.marker}")
+            return false
+        }
+        return true
+    }
+}
+
+/// Removes the guard's file once the inspector stayed on long enough.
+struct InspectSettle {
+    turn: u64
+}
+
+impl Task for InspectSettle {
+    fn run(own self) {
+        unsafe { sleep(INSPECT_SETTLE_NS) }
+        unsafe { cinder_views_lock() }
+        let addr = unsafe { cinder_views_get() }
+        if addr != 0 {
+            unsafe {
+                let m = cinder_views_ptr(addr).cast<Manager>().to_box()
+                if m.value.inspecting and m.value.guard.turns == self.turn {
+                    clear_marker(m.value.guard.marker.copy(), m.value.log.copy())
+                }
+                _ = m.into_ptr()
+            }
+        }
+        unsafe { cinder_views_unlock() }
+    }
+}
+
+fn clear_marker(path: String, log: String) {
+    if not exists(path.copy()) {
+        return
+    }
+    if let err(e) = remove_file(path.copy()) {
+        note(log, "views: cannot remove {path}: {e}")
+    }
+}
+
+/// The running Cinder release, as native/inject.calx names it for its start
+/// guard: the tool's path, size and modified time.
+fn release_key() -> String {
+    let tool = variable("CINDER_TOOL") ?? String()
+    return match metadata(tool.copy()) {
+        ok(m) => "{tool} {m.size} {m.modified.unix_ms}",
+        err(_) => tool,
+    }
 }
 
 /// `views.list`: every view and render closure Cinder can hook.
@@ -923,6 +1211,72 @@ pub fn names_json() -> String {
     return "\{\"views\":{Json.Array(views)},\"closures\":{Json.Array(closures)}\}"
 }
 
+/// A message row currently laying out: its `ci:<id>` wrapper Div, its
+/// message id (0 once plugins have been placed).
+struct LayoutRow {
+    wrapper: u64
+    message: u64
+    group: u64
+}
+
+/// A Div or a compact Leyline box. Both own the same SmallVec, but only
+/// Div has Interactivity. Keep their addresses distinct.
+struct RowBox {
+    div: u64
+    vec: u64
+    vertical: bool
+    absolute: bool
+}
+
+fn child_slice(v: u64) -> (u64, u64) {
+    let cap = peek(v + 0x40)
+    if cap <= 2 {
+        return (v, cap)
+    }
+    return (peek(v), peek(v + 8))
+}
+
+fn clear_elements(v: u64) {
+    let at = child_slice(v)
+    if at.1 > 100000 {
+        return
+    }
+    for i in 0u64..at.1 {
+        discard(at.0 + i * ANY)
+    }
+    if peek(v + 0x40) <= 2 {
+        poke(v + 0x40, 0)
+    } else {
+        poke(v + 8, 0)
+    }
+}
+
+fn close_slot(vec: u64, slot: u64) {
+    let (base, n) = child_slice(vec)
+    var dst = slot
+    while dst + ANY < base + n * ANY {
+        write_bytes(dst, read_mem(dst + ANY, 32))
+        dst += ANY
+    }
+    poke(if peek(vec + 0x40) <= 2 { vec + 0x40 } else { vec + 8 }, n - 1)
+}
+
+fn first_element(vec: u64) {
+    let at = child_slice(vec)
+    let base = at.0
+    let n = at.1
+    if n < 2 or n > 100000 {
+        return
+    }
+    let saved = read_mem(base + (n - 1) * ANY, 32)
+    var i = n - 1
+    while i > 0 {
+        write_bytes(base + i * ANY, read_mem(base + (i - 1) * ANY, 32))
+        i -= 1
+    }
+    write_bytes(base, saved)
+}
+
 impl Hooks {
     fn say_once(mut self, text: String) {
         if self.said.contains(text) or self.said.len() >= 200 {
@@ -967,11 +1321,20 @@ impl Hooks {
         var lens: List<u64> = []
         var row_ops: List<(usize, Op)> = []
         var row_views: List<u64> = []
-        for p in self.active {
+        for p in layout_points(self.active) {
             if let part = part_of(self.mounts, p.copy()) {
                 for (i, n) in self.parts.enumerate() {
                     if n == part.0 {
                         add_op(mut view_ops, PART_BASE + u64(i), Op { place: part.1, point: p.copy() })
+                    }
+                }
+                // Virtualised rows can build during layout, after the
+                // messages view's render returned and its context is gone.
+                if part.0 == "message_body" {
+                    for (i, v) in self.views.enumerate() {
+                        if v == MESSAGES_VIEW and not row_views.contains(u64(i)) {
+                            row_views.push(u64(i))
+                        }
                     }
                 }
                 continue
@@ -1009,6 +1372,12 @@ impl Hooks {
                 l.push(op)
             } else {
                 element_ops.insert(t.name.copy(), [op])
+            }
+        }
+        if self.active.contains("ui.chat_background") {
+            let n = u64("composer-backing".len())
+            if not lens.contains(n) {
+                lens.push(n)
             }
         }
         self.view_ops = view_ops
@@ -1174,28 +1543,11 @@ impl Hooks {
 
     /// Where a Div's children are and how many.
     fn children(self, div: u64) -> (u64, u64) {
-        let v = div + self.div_children
-        let cap = peek(v + 0x40)
-        if cap <= 2 {
-            return (v, cap)
-        }
-        return (peek(v), peek(v + 8))
+        return child_slice(div + self.div_children)
     }
 
     fn clear_children(self, div: u64) {
-        let v = div + self.div_children
-        let at = self.children(div)
-        if at.1 > 100000 {
-            return
-        }
-        for i in 0u64..at.1 {
-            discard(at.0 + i * ANY)
-        }
-        if peek(v + 0x40) <= 2 {
-            poke(v + 0x40, 0)
-        } else {
-            poke(v + 8, 0)
-        }
+        clear_elements(div + self.div_children)
     }
 
     /// Puts the AnyElement at `mine`, a Div, behind the children of the Div
@@ -1219,19 +1571,7 @@ impl Hooks {
 
     /// Moves a Div's last child to the front.
     fn last_to_front(self, div: u64) {
-        let at = self.children(div)
-        let base = at.0
-        let n = at.1
-        if n < 2 or n > 100000 {
-            return
-        }
-        let saved = read_mem(base + (n - 1) * ANY, 32)
-        var i = n - 1
-        while i > 0 {
-            write_bytes(base + i * ANY, read_mem(base + (i - 1) * ANY, 32))
-            i -= 1
-        }
-        write_bytes(base, saved)
+        first_element(div + self.div_children)
     }
 
     /// The props plugins gave at `point`, asked for once and kept; an
@@ -1315,7 +1655,7 @@ impl Hooks {
                         self.say_once("views: {op.point}: the view's root isn't a div, so nothing is drawn behind it")
                         continue
                     }
-                    if draw_mount_layers(op.point.copy(), instance.copy(), context.copy(), entity, window, cx, mine.at()) {
+                    if draw_mount_layers(op.point.copy(), instance.copy(), context.copy(), entity, window, cx, mine.at(), mut self.background) {
                         self.behind(div, mine.at())
                     }
                     continue
@@ -1372,6 +1712,11 @@ impl Hooks {
             return
         }
         let name = self.view_name(id)
+        if name == "message_body" {
+            self.body_part = id
+            self.body_built(args[0], ops)
+            return
+        }
         let spot = part_spot(name.copy(), args.copy()) else return
         let out = args[0]
         if out == 0 {
@@ -1393,9 +1738,118 @@ impl Hooks {
         }
     }
 
+    /// Before the part `id` builds into `out` from `input`: for a message
+    /// body, keeps its message's id for `body_built`.
+    fn building(mut self, id: u64, out: u64, input: u64) {
+        if self.view_name(id) != "message_body" or ops_for(self.view_ops, id).is_empty() {
+            return
+        }
+        if self.bodies.len() >= DEPTH {
+            self.bodies.clear()
+        }
+        let message = body_message(input, self.body_input, self.body_id)
+        // The first few that can't be read, with what was there.
+        self.body_misses += if message == 0 { 1 } else { 0 }
+        if message == 0 and self.body_misses <= 3 {
+            let p = if input == 0 { 0u64 } else { read_u64(input + self.body_input) }
+            let v = if p == 0 or self.body_id == 0 { 0u64 } else { read_u64(p + self.body_id) }
+            let text = "views: message_body: no message id at input+0x{self.body_input:x} (0x{p:x}), then +0x{self.body_id:x} (0x{v:x})"
+            self.say_once(text)
+        }
+        self.bodies.push((out, message))
+    }
+
+    /// The message id `building` kept for the body writing to `out`, taken
+    /// with any kept above it. 0 when none was.
+    fn body_done(mut self, out: u64) -> u64 {
+        var i = self.bodies.len()
+        while i > 0 {
+            i -= 1
+            if self.bodies[i].0 == out {
+                let message = self.bodies[i].1
+                self.bodies.truncate(i)
+                return message
+            }
+        }
+        return 0
+    }
+
+    /// After a message's body built into `out`: what plugins draw for the
+    /// message instead of it, only when they drew something, then above
+    /// and below it, in a column. They redraw with the view rendering, the
+    /// message's row.
+    fn body_built(mut self, out: u64, ops: List<Op>) {
+        let message = self.body_done(out)
+        if out == 0 or message == 0 {
+            return
+        }
+        let current = self.top()
+        let entity = if current == 0 { self.row_entity } else { current }
+        if entity == 0 {
+            self.say_once("views: message_body has no view to redraw")
+        }
+        if self.app == 0 {
+            self.say_once("views: message_body drawn before any view rendered")
+            return
+        }
+        self.say_once("views: part message_body drawn with {ops.len()} point(s)")
+        if self.body_rows.len() >= BODY_ROWS_MAX {
+            self.body_rows.clear()
+        }
+        self.body_rows.insert(message, entity)
+        let instance = "{message}"
+        let context = #"{"instance": "#{message}", "message_id": "#{message}"}"#
+        // draw_mount reads the App from the first word of a `Context`.
+        var app = Scratch.new(8)
+        poke(app.at(), self.app)
+        var needed = false
+        for op in ops {
+            if draw_mount_column(op.point.copy(), instance.copy(), context.copy(), entity, 0, app.at(), 0) {
+                needed = true
+            }
+        }
+        if (needed or self.active.contains("ui.chat_background")) and self.div_new != 0 {
+            // The part returns a deferred component, not its text. Scope
+            // the search to its layout, without changing Discord's ids.
+            var wrapper = Scratch.new(DIV)
+            _ = call2(self.div_new, wrapper.at(), self.div_loc)
+            self.mark_wrapper(wrapper.at(), message)
+            _ = call2(self.push_any, wrapper.at() + self.div_children, out)
+            _ = call2(self.div_into_any, out, wrapper.at())
+        }
+    }
+
+    fn mark_wrapper(self, div: u64, message: u64) {
+        let at = peek(div + self.interactivity) + self.id_offset
+        // Inline SharedString: three bytes and at most twenty digits.
+        let tag = "ci:{message}".to_bytes()
+        poke(at, ELEMENT_NAME)
+        poke(at + 8, u64(tag.len()))
+        write_bytes(at + 9, tag)
+        poke(at + 32, 0)
+    }
+
+    fn end_row(mut self, div: u64) {
+        let depth = self.layout_stack.len()
+        if depth > 0 and self.layout_stack[depth - 1] == div {
+            self.layout_stack.truncate(depth - 1)
+        }
+        let n = self.layout_rows.len()
+        if n == 0 {
+            return
+        }
+        if self.layout_rows[n - 1].wrapper == div {
+            if self.layout_rows[n - 1].message != 0 {
+                self.say_once("views: message row: no content column found")
+            }
+            self.layout_rows.truncate(n - 1)
+            return
+        }
+    }
+
     /// The id of the Div at `div` when it's a string, and with `any` false
     /// only when it has a length some point targets.
-    fn element_id(self, div: u64, any: bool) -> String? {
+    fn element_id(self, div: u64, any: bool, panel_only: bool = false) -> String? {
         let inter = peek(div + self.interactivity)
         if inter == 0 {
             return none
@@ -1405,6 +1859,11 @@ impl Hooks {
         }
         let at = inter + self.id_offset + 8
         let len = shared_len(at) else return none
+        // Cinder's control ids are static "cinder-ui-N" strings. Avoid
+        // allocating a String for every unrelated element during prepaint.
+        if panel_only and (len < 11 or len > 14 or (peek(at) & 0xff) != 0x18) {
+            return none
+        }
         if len == 0 or (not any and not self.element_lens.contains(len)) {
             return none
         }
@@ -1413,13 +1872,33 @@ impl Hooks {
 
     /// Before a Div lays out: applies the points that target its id.
     fn laying_out(mut self, div: u64, window: u64, cx: u64) {
-        if self.element_lens.is_empty() and self.row_ops.is_empty() {
+        if self.element_lens.is_empty() and self.row_ops.is_empty() and self.body_part == 0 and self.layout_rows.is_empty() {
+            return
+        }
+        if (self.body_part != 0 or self.active.contains("ui.chat_background")) and self.layout_stack.len() < DEPTH {
+            self.layout_stack.push(div)
+        }
+        if not self.row_ops.is_empty() and self.row_ids < ROW_IDS_NOTED {
+            self.note_row_ids(div)
+        }
+        if (self.body_part != 0 or not self.layout_rows.is_empty()) and self.body_row_laying_out(div, window, cx) {
             return
         }
         if not self.row_ops.is_empty() and self.row_laying_out(div, window, cx) {
             return
         }
         let id = self.element_id(div, false) else return
+        if id == "chat-pane" {
+            self.pane_div = div
+            self.read_chat_surface(div, window)
+        }
+        // The backing is a separate, absolute decoration. Keep the field,
+        // attachments and buttons opaque and in their original flow.
+        if id == "composer-backing" and self.absolute(div) and self.active.contains("ui.chat_background") and self.background.behind_composer(window) {
+            self.hide_div(div)
+            self.say_once("views: wallpaper behind composer")
+            return
+        }
         var ops: List<Op> = []
         if let l = self.element_ops.find(id) {
             ops = l.copy()
@@ -1450,12 +1929,16 @@ impl Hooks {
                 }
                 var mine = Scratch.new(ANY)
                 if place == BACK {
-                    if draw_mount_layers(op.point.copy(), id.copy(), context.copy(), 0, window, if cx == 0 { 0 } else { app.at() }, mine.at()) {
+                    if draw_mount_layers(op.point.copy(), id.copy(), context.copy(), 0, window, if cx == 0 { 0 } else { app.at() }, mine.at(), mut self.background) {
                         self.behind(div, mine.at())
+                        self.say_once("views: background behind {id}")
                     }
                     continue
                 }
                 let drew = draw_mount(op.point.copy(), id.copy(), context.copy(), 0, window, if cx == 0 { 0 } else { app.at() }, mine.at())
+                if op.point == "ui.chat_panel" {
+                    self.panel_open = drew
+                }
                 if place == REPLACE {
                     self.clear_children(div)
                 }
@@ -1468,6 +1951,52 @@ impl Hooks {
                 }
             }
         }
+    }
+
+    /// Logs what the row hook reads while rows are on: that Divs lay out
+    /// through it, the first Div of each kind of element id with its raw
+    /// words, and the first few ids that start "message-". Reads only what
+    /// row_id reads, and copies no text but those.
+    fn note_row_ids(mut self, div: u64) {
+        if self.row_kinds.is_empty() {
+            self.row_kinds.push(0x100)
+            note(self.log.copy(), "views: rows: Divs lay out through the hook")
+        }
+        let inter = peek(div + self.interactivity)
+        if inter == 0 or (inter & 7) != 0 {
+            return
+        }
+        let at = inter + self.id_offset
+        let kind = peek(at) & 0xff
+        if kind == 0xff {
+            return
+        }
+        if not self.row_kinds.contains(kind) and self.row_kinds.len() < 12 {
+            self.row_kinds.push(kind)
+            note(self.log.copy(), "views: rows: an element id of kind {kind}: {peek(at):x} {peek(at + 8):x} {peek(at + 16):x} {peek(at + 24):x}")
+        }
+        if kind != ELEMENT_NAME {
+            return
+        }
+        let s = at + 8
+        let len = shared_len(s) else return
+        if len < 8 or len > 64 {
+            return
+        }
+        let tag = peek(s) & 0xff
+        var data = s + 1
+        if tag > 0x17 {
+            let ptr = peek(s + 8)
+            if ptr == 0 {
+                return
+            }
+            data = if tag == 0x19 { ptr + 16 } else { ptr }
+        }
+        if peek(data) != MESSAGE_WORD {
+            return
+        }
+        self.row_ids += 1
+        note(self.log.copy(), "views: rows: element id {shared_text(s)}, tag 0x{tag:x}")
     }
 
     /// The id of the Div at `div` when it's long enough to be a row's.
@@ -1537,6 +2066,613 @@ impl Hooks {
         return true
     }
 
+    /// The message id of the Div at `div` when its element id is a message
+    /// row's, `chat-row-<id>`, else 0. Reads the id's first word before
+    /// copying any text.
+    fn body_row_message(self, div: u64) -> u64 {
+        let inter = peek(div + self.interactivity)
+        if inter == 0 or (inter & 7) != 0 or (peek(inter + self.id_offset) & 0xff) != ELEMENT_NAME {
+            return 0
+        }
+        let at = inter + self.id_offset + 8
+        let len = shared_len(at) ?? 0
+        let prefix = u64(BODY_ROW.len())
+        if len < prefix + 17 or len > prefix + 20 {
+            return 0
+        }
+        let tag = peek(at) & 0xff
+        var data = at + 1
+        if tag > 0x17 {
+            let ptr = peek(at + 8)
+            if ptr == 0 {
+                return 0
+            }
+            data = if tag == 0x19 { ptr + 16 } else { ptr }
+        }
+        if peek(data) != BODY_ROW_WORD or (peek(data + 8) & 0xff) != 45 {
+            return 0
+        }
+        let digits = shared_text(at)[BODY_ROW.len()..].copy()
+        if digits.starts_with("+") {
+            return 0
+        }
+        let n = u64.parse(digits) ?? 0
+        return if snowflake(n) { n } else { 0 }
+    }
+
+    /// Whether the Div at `div` stacks its children: GPUI's block display,
+    /// the default, or a flex column.
+    fn vertical(self, div: u64) -> bool {
+        let st = self.style(div)
+        if st == 0 {
+            return true
+        }
+        let display = peek(st + self.display) & 0xff
+        if display == DISPLAY_FLEX {
+            let direction = peek(st + self.display + 1) & 0xff
+            return direction == 1 or direction == 3
+        }
+        // Block is 0; past Display::None it's unset, which is block.
+        return display == 0 or display > u64(DISPLAY_NONE)
+    }
+
+    /// Whether the Div at `div` is placed absolutely, out of its parent's
+    /// flow.
+    fn absolute(self, div: u64) -> bool {
+        let st = self.style(div)
+        return st != 0 and self.align_items >= 4 and (peek(st + self.align_items - 4) & 0xff) == u64(POSITION_ABSOLUTE)
+    }
+
+    fn row_div(self, div: u64) -> RowBox {
+        return RowBox { div: div, vec: div + self.div_children, vertical: self.vertical(div), absolute: self.absolute(div) }
+    }
+
+    fn row_child(self, at: u64) -> RowBox? {
+        let div = self.root_div(at)
+        if div != 0 {
+            return some(self.row_div(div))
+        }
+        if self.row_box_vtable == 0 or peek(at + 16) != self.row_box_vtable {
+            return none
+        }
+        let data = peek(at + 8)
+        if data == 0 {
+            return none
+        }
+        // Only the layout verified by views_locate.compact_box.
+        let style = peek(data + 0x90)
+        let flags = if style == 0 { 0u64 } else { peek(style + 0x284) >> 8 }
+        let display = (flags >> 16) & 0xff
+        let direction = (flags >> 24) & 0xff
+        let vertical = if display == DISPLAY_FLEX { direction == 1 or direction == 3 } else { display == 0 or display == 0xff }
+        return some(RowBox { div: 0, vec: data + 0x98, vertical: vertical, absolute: (flags & 0xff) == u64(POSITION_ABSOLUTE) })
+    }
+
+    fn flow_boxes(self, parent: RowBox) -> List<RowBox> {
+        var out: List<RowBox> = []
+        let at = child_slice(parent.vec)
+        if at.1 > 64 {
+            return out
+        }
+        for i in 0u64..at.1 {
+            let child = self.row_child(at.0 + i * ANY) else continue
+            if not child.absolute {
+                out.push(child)
+            }
+        }
+        return out
+    }
+
+    /// A grouped row has a gutter instead of an avatar and no author line.
+    fn content_column(self, row: RowBox) -> RowBox? {
+        let columns = self.flow_boxes(row)
+        var i = columns.len()
+        while i > 0 {
+            i -= 1
+            let c = columns[i]
+            if not c.vertical {
+                continue
+            }
+            let kids = self.flow_boxes(c)
+            if kids.len() >= 2 or (kids.len() == 1 and kids[0].vertical and columns.len() >= 2) {
+                return some(c)
+            }
+            break
+        }
+        return none
+    }
+
+    /// Look through the lightweight wrappers too: they never call Div's
+    /// layout hook themselves.
+    fn row_column(self, row: RowBox, depth: usize) -> RowBox? {
+        if not row.vertical {
+            return self.content_column(row)
+        }
+        if depth >= 4 {
+            return none
+        }
+        let kids = self.flow_boxes(row)
+        for k in kids {
+            if not k.vertical {
+                if let c = self.content_column(k) {
+                    return some(c)
+                }
+            }
+        }
+        if kids.len() == 2 and not kids[0].vertical and kids[1].vertical {
+            return some(row)
+        }
+        for k in kids {
+            if k.vertical and k.div == 0 {
+                if let c = self.row_column(k, depth + 1) {
+                    return some(c)
+                }
+            }
+        }
+        return none
+    }
+
+    /// Row structure only. `l:` marks a compact box and `?` an opaque child.
+    fn shape(self, box: RowBox, depth: u64) -> String {
+        var s = if box.absolute { String("abs") } else if box.vertical { String("col") } else { String("row") }
+        if box.div == 0 {
+            s = "l:{s}"
+        }
+        let st = if box.div == 0 { 0u64 } else { self.style(box.div) }
+        if st != 0 and (peek(st + STYLE_TEXT_COLOR) & 0xffffffff) == 1 {
+            s = "{s}!"
+        }
+        let name = if box.div != 0 { self.element_id(box.div, true) } else { none }
+        if let id = name {
+            // ASCII bytes only, so the cut is on a char boundary.
+            var end = 0usize
+            for b in id.to_bytes() {
+                if (b >= 0x30 and b <= 0x39) or b >= 0x80 or end >= 24 {
+                    break
+                }
+                end += 1
+            }
+            s = "{s}#{id[0..end]}"
+        }
+        let at = child_slice(box.vec)
+        if at.1 == 0 or at.1 > 64 {
+            return s
+        }
+        if depth >= ROW_SHAPE_DEPTH {
+            return "{s}({at.1})"
+        }
+        var parts: List<String> = []
+        for i in 0u64..at.1 {
+            if let child = self.row_child(at.0 + i * ANY) {
+                parts.push(self.shape(child, depth + 1))
+            } else {
+                parts.push("?")
+            }
+        }
+        return "{s}[{parts.join(" ")}]"
+    }
+
+    /// The toolbar and its siblings come and go on hover. The in-flow
+    /// boxes end with the text and a stack of accessories. A reply
+    /// adds a horizontal quote before the avatar and author.
+    fn compact_body(self, row: RowBox) -> RowBox? {
+        let (base, count) = child_slice(row.vec)
+        if not row.vertical or count < 5 or count > 64 {
+            return none
+        }
+        let highlight = self.row_child(base + ANY) else return none
+        if not highlight.absolute {
+            return none
+        }
+        let flow = self.flow_boxes(row)
+        if flow.len() < 2 or flow.len() > 4 {
+            return none
+        }
+        if flow.len() == 4 and (flow[0].vertical or flow[0].div != 0 or not flow[1].vertical) {
+            return none
+        }
+        let body = flow[flow.len() - 2]
+        let extras = flow[flow.len() - 1]
+        if body.div != 0 or not body.vertical or extras.div != 0 or not extras.vertical {
+            return none
+        }
+        let (text, size) = child_slice(body.vec)
+        if size > 1 or (size == 1 and self.row_child(text) != none) {
+            return none
+        }
+        let (items, len) = child_slice(extras.vec)
+        if len == 0 or len > 64 or (size == 0 and len < 2) {
+            return none
+        }
+        for i in 0u64..len {
+            let inner = self.row_child(items + i * ANY) else return none
+            if inner.div != 0 or inner.absolute or not inner.vertical {
+                return none
+            }
+        }
+        return some(body)
+    }
+
+    /// Only after a full replacement actually drew. The final compact
+    /// child is the footer even on messages without media.
+    fn remove_replaced_media(self, row: RowBox, body: RowBox) {
+        let flow = self.flow_boxes(row)
+        if flow.len() < 2 or flow[flow.len() - 2].vec != body.vec {
+            return
+        }
+        let extras = flow[flow.len() - 1]
+        let (base, count) = child_slice(extras.vec)
+        if count < 2 or count > 64 {
+            return
+        }
+        for i in 0u64..count - 1 {
+            discard(base + i * ANY)
+        }
+        write_bytes(base, read_mem(base + (count - 1) * ANY, 32))
+        poke(if peek(extras.vec + 0x40) <= 2 { extras.vec + 0x40 } else { extras.vec + 8 }, 1)
+    }
+
+    /// Keep the original header, avatar and hover controls. Never clear
+    /// the whole column on an unfamiliar layout.
+    fn replace_body(self, column: RowBox, mine: u64) -> RowBox? {
+        if not column.vertical {
+            return none
+        }
+        let content = self.flow_boxes(column)
+        if content.is_empty() or content.len() > 2 or (content.len() == 2 and content[0].vertical) {
+            return none
+        }
+        let body = content[content.len() - 1]
+        if not body.vertical or child_slice(body.vec).1 > 64 {
+            return none
+        }
+        clear_elements(body.vec)
+        _ = call2(self.push_any, body.vec, mine)
+        return some(body)
+    }
+
+    fn apply_body_replace(self, target: RowBox, direct_body: bool, mine: u64) -> RowBox? {
+        if direct_body {
+            if not target.vertical or child_slice(target.vec).1 > 64 {
+                return none
+            }
+            clear_elements(target.vec)
+            _ = call2(self.push_any, target.vec, mine)
+            return some(target)
+        }
+        return self.replace_body(target, mine)
+    }
+
+    /// Picks the target box for `div` inside the active message row, along
+    /// with whether that box is the body itself (`direct_body = true`)
+    /// rather than an outer column holding author header + body.
+    fn body_row_target(self, div: u64, row: RowBox, message: u64) -> (RowBox, bool)? {
+        if let body = self.compact_body(row) {
+            return some((body, true))
+        }
+        if let c = self.row_column(row, 0) {
+            return some((c, false))
+        }
+        if row.vertical and self.body_row_message(div) == message {
+            return some((row, false))
+        }
+        return none
+    }
+
+    /// Only the floating slot after the content stack, never the absolute
+    /// highlight or avatar before the text. Leave unknown layouts alone.
+    fn toolbar_slot(self, row: RowBox, body: RowBox) -> u64 {
+        let (base, count) = child_slice(row.vec)
+        if count > 64 {
+            return 0
+        }
+        var passed = false
+        var slot = 0u64
+        for i in 0u64..count {
+            let box = self.row_child(base + i * ANY) else continue
+            if box.vec == body.vec {
+                passed = true
+            } else if passed and box.absolute {
+                let (child, n) = child_slice(box.vec)
+                if n == 1 {
+                    if slot != 0 {
+                        return 0
+                    }
+                    slot = child
+                }
+            }
+        }
+        return slot
+    }
+
+    fn beside(self, slot: u64, mine: u64, before: bool) -> bool {
+        var combined = Scratch.new(ANY)
+        let joined = if before { self.side(mine, slot, combined.at()) } else { self.side(slot, mine, combined.at()) }
+        if joined {
+            write_bytes(slot, read_mem(combined.at(), 32))
+        }
+        return joined
+    }
+
+    /// Sample before inserting the wallpaper. Keep distinct paints only:
+    /// repeating a wrapper must not change which theme the pane matches.
+    fn read_chat_surface(mut self, div: u64, window: u64) {
+        if self.background.keep_surface(window) {
+            return
+        }
+        var fills = List<u32>()
+        var ink: u32? = none
+        var i = self.layout_stack.len() + 1
+        while i > 0 {
+            i -= 1
+            let parent = if i == self.layout_stack.len() { div } else { self.layout_stack[i] }
+            if i < self.layout_stack.len() and parent == div {
+                continue
+            }
+            let style = self.style(parent)
+            if style == 0 {
+                continue
+            }
+            if ink == none and (peek(style + STYLE_TEXT_COLOR) & 0xffffffff) == 1 {
+                if let text = opaque_hsla(style + STYLE_TEXT_COLOR + 4) {
+                    ink = some(surface_rgba(text))
+                }
+            }
+            if self.fill != 0 {
+                if let color = solid_surface(style + self.fill) {
+                    let value = surface_rgba(color)
+                    if not fills.contains(value) {
+                        fills.push(value)
+                    }
+                }
+            }
+        }
+        self.background.set_surface(window, fills, ink)
+    }
+
+    /// The group's inset is above the date divider, not below it.
+    /// Put the extra space outside the hover target.
+    fn compact_group(self, group: u64, div: u64, consecutive: bool, new_day: bool = false) {
+        if self.margin == 0 or group == 0 {
+            return
+        }
+        let parent = self.style(group)
+        let st = self.style(div)
+        if parent == 0 or st == 0 {
+            return
+        }
+        let top = peek(parent + self.margin)
+        let inset = if u32.wrap(top) == 0 { f32_hi(top) } else { 0.0f32 }
+        if inset >= 0.0 and inset <= 32.0 {
+            let offset = if new_day { 12.0f32 } else if consecutive { inset.min(2.0) - inset } else { 12.0 - inset }
+            poke(st + self.margin, px(offset))
+        }
+    }
+
+    /// Only reparent known in-flow boxes. Absolute siblings (including
+    /// hover targets) and the attachment column keep their original places.
+    fn dress_message(mut self, row: RowBox, body: RowBox, message: u64, window: u64, compact: bool) {
+        if not self.background.styled() or not self.active.contains("ui.chat_background") {
+            return
+        }
+        let info = row_info(message)
+        let style = self.background.style_for(window, info.channel) else return
+        let kit = self.background.kit else return
+        let surface = self.background.surface else return
+        if style.mode == "fade" {
+            self.say_once("views: message style fade")
+            return
+        }
+        let flow = self.flow_boxes(row)
+        // A compact row has a trailing media/footer box. A replacement
+        // inside a regular content column ends with the body itself.
+        let tail = if compact { 2usize } else { 1usize }
+        if flow.len() < tail or flow.len() > 4 {
+            return
+        }
+        let index = flow.len() - tail
+        if flow[index].vec != body.vec or (not compact and index > 1) {
+            return
+        }
+        let head = index > 0
+        let reply = index == 2
+        let (base, count) = child_slice(row.vec)
+        var target = 0u64
+        var header = 0u64
+        var quote = 0u64
+        for i in 0u64..count {
+            let at = base + i * ANY
+            let box = self.row_child(at) else continue
+            if box.vec == body.vec {
+                target = at
+            } else if head and box.vec == flow[index - 1].vec {
+                header = at
+            } else if reply and box.vec == flow[0].vec {
+                quote = at
+            }
+        }
+        if target == 0 or (head and header == 0) or (reply and (quote == 0 or quote >= header)) {
+            return
+        }
+        let together = head and style.names_inside and header + ANY == target
+        var out = Scratch.new(ANY)
+        if together {
+            kit.message_box(style, surface, info.mine, head, info.continues, [quote, header, target], out.at())
+            // Close moved slots in reverse order. The avatar between the
+            // quote and header stays in the original row, as does the media.
+            write_bytes(header, read_mem(out.at(), 32))
+            close_slot(row.vec, target)
+            if reply {
+                close_slot(row.vec, quote)
+            }
+        } else {
+            kit.message_box(style, surface, info.mine, head, info.continues, [target], out.at())
+            write_bytes(target, read_mem(out.at(), 32))
+            if reply {
+                var preview = Scratch.new(ANY)
+                kit.message_box(style, surface, info.mine, true, false, [quote], preview.at())
+                write_bytes(quote, read_mem(preview.at(), 32))
+            }
+            if head and style.mode == "sides" and info.mine {
+                var name = Scratch.new(ANY)
+                kit.message_box(style, surface, true, true, false, [header], name.at(), bare: true)
+                write_bytes(header, read_mem(name.at(), 32))
+            }
+        }
+        if reply {
+            self.say_once("views: styled reply with quote")
+        }
+        if compact and child_slice(flow[flow.len() - 1].vec).1 > 1 {
+            self.say_once("views: styled caption above accessories")
+        }
+        self.say_once("views: message style {style.mode}")
+    }
+
+    /// The first message in a group reserves room for an avatar, even
+    /// after a status replaces it. Keep separation outside the hover box.
+    fn compact_status(self, div: u64) {
+        if self.min_size == 0 or self.padding == 0 or self.margin == 0 {
+            return
+        }
+        let st = self.style(div)
+        if st == 0 {
+            return
+        }
+        let min_height = peek(st + self.min_size + 8)
+        let inset = peek(st + self.padding)
+        if u32.wrap(min_height) != 0 or u32.wrap(inset) != 0 or not (f32_hi(min_height) > 0.0 and f32_hi(inset) > 0.0) {
+            return
+        }
+        // Phoenix uses 24 insets for an avatar row and 13 for a continuation.
+        let pad = f32_hi(inset) * 2.0
+        poke(st + self.min_size + 8, px(0.0))
+        poke(st + self.padding, px(pad))
+        poke(st + self.padding + 16, px(pad))
+        if f32_hi(min_height) > 9.0 * pad {
+            poke(st + self.margin + 16, px(2.0))
+        }
+    }
+
+    /// Before a Div lays out: when it's a message row's, draws what plugins
+    /// put above and below that message's body in the row's column, first
+    /// or last, so it lines up with the text and is part of the row's
+    /// hover. Gives whether it was a message row's.
+    fn body_row_laying_out(mut self, div: u64, window: u64, cx: u64) -> bool {
+        let inter = peek(div + self.interactivity)
+        if inter != 0 and (inter & 7) == 0 {
+            let id = inter + self.id_offset
+            if (peek(id) & 0xff) == ELEMENT_NAME and (peek(id + 8) & 0xffffff00) == 0x3a696300 and (peek(id + 8) & 0xff) <= 23 {
+                let text = shared_text(id + 8)
+                if text.len() > 3 and self.layout_rows.len() < DEPTH {
+                    let message = u64.parse(text[3..].copy()) ?? 0
+                    if self.body_rows.contains(message) {
+                        // A forgotten local deletion has no row, including
+                        // any independent accessories below its body.
+                        if forgotten_row("{message}") {
+                            self.hide_div(div)
+                            return true
+                        }
+                        let depth = self.layout_stack.len()
+                        let group = if depth >= 2 and self.layout_stack[depth - 1] == div { self.layout_stack[depth - 2] } else { 0u64 }
+                        self.layout_rows.push(LayoutRow { wrapper: div, message: message, group: group })
+                        self.say_once("views: message row: deferred row layout")
+                        return true
+                    }
+                }
+            }
+        }
+        let n = self.layout_rows.len()
+        if n == 0 {
+            return false
+        }
+        if self.layout_rows[n - 1].message == 0 or self.absolute(div) {
+            return false
+        }
+        let message = self.layout_rows[n - 1].message
+        let row = self.row_div(div)
+        if self.row_shapes < ROW_SHAPES_NOTED {
+            self.row_shapes += 1
+            note(self.log.copy(), "views: message row: {self.shape(row, 0)}")
+        }
+        let (column, direct_body) = match self.body_row_target(div, row, message) {
+            some(found) => found,
+            none => return false,
+        }
+        var replaced: RowBox? = none
+        self.layout_rows[n - 1].message = 0
+        let ops = ops_for(self.view_ops, self.body_part)
+        let entity = self.body_rows.get(message) ?? self.row_entity
+        let instance = "{message}"
+        let context = #"{"instance": "#{message}", "message_id": "#{message}"}"#
+        // Layout gets `&mut App`; draw_mount reads the App from the first
+        // word of a `Context`.
+        var app = Scratch.new(8)
+        poke(app.at(), cx)
+        for place in [REPLACE, BEFORE, AFTER] {
+            for op in ops {
+                if op.place != place {
+                    continue
+                }
+                var mine = Scratch.new(ANY)
+                if op.point == "ui.message_toolbar" {
+                    let slot = self.toolbar_slot(row, column)
+                    if slot != 0 and draw_mount(op.point.copy(), instance.copy(), context.copy(), entity, window, if cx == 0 { 0 } else { app.at() }, mine.at()) {
+                        if not self.beside(slot, mine.at(), true) {
+                            discard(mine.at())
+                        }
+                    }
+                    continue
+                }
+                if not draw_mount_column(op.point.copy(), instance.copy(), context.copy(), entity, window, if cx == 0 { 0 } else { app.at() }, mine.at()) {
+                    continue
+                }
+                if place == REPLACE {
+                    if direct_body and body_role(instance, "chat_status") {
+                        let info = row_info(message)
+                        let consecutive = info.previous != 0 and body_role("{info.previous}", "chat_status")
+                        self.compact_group(self.layout_rows[n - 1].group, div, consecutive, info.new_day)
+                        self.say_once(if consecutive { "views: consecutive chat status" } else { "views: first chat status, 12px gap" })
+                        self.compact_status(div)
+                        self.clear_children(div)
+                        _ = call2(self.push_any, div + self.div_children, mine.at())
+                        self.say_once("views: chat status in compact row")
+                        return true
+                    } else if let body = self.apply_body_replace(column, direct_body, mine.at()) {
+                        replaced = some(body)
+                        if direct_body and body_role(instance, "message_content") {
+                            self.remove_replaced_media(row, column)
+                            self.say_once("views: message row: caption and media replaced")
+                        }
+                        self.say_once("views: message row: body replaced")
+                    } else {
+                        self.say_once("views: message row: unrecognised body, keeping Discord's content")
+                        discard(mine.at())
+                    }
+                    continue
+                }
+                if direct_body and replaced == none and single_role(op.point, instance, "inline_accessory") {
+                    let (text, count) = child_slice(column.vec)
+                    if count == 1 and self.beside(text, mine.at(), false) {
+                        continue
+                    }
+                }
+                _ = call2(self.push_any, column.vec, mine.at())
+                self.say_once("views: message row: accessory in the row's column")
+                if place == BEFORE {
+                    first_element(column.vec)
+                }
+            }
+        }
+        if direct_body and child_slice(column.vec).1 != 0 {
+            self.dress_message(row, column, message, window, true)
+        } else if let body = replaced {
+            if not body_role(instance, "chat_status") {
+                self.dress_message(column, body, message, window, false)
+            }
+        }
+        return true
+    }
+
     /// The waiting layer, taken, when `div` is its page's Div.
     fn layer_due(mut self, div: u64) -> Job? {
         var words: List<u64> = []
@@ -1585,6 +2721,15 @@ impl Hooks {
 
     /// Before a Div prepaints, with its bounds: tells the inspector.
     fn prepainting(mut self, div: u64, bounds: u64) {
+        if bounds != 0 and (self.panel_open or self.pane_div == div) {
+            if let id = self.element_id(div, true, self.pane_div != div) {
+                if id == "chat-pane" or id.starts_with("cinder-ui-") {
+                    let xy = peek(bounds)
+                    let wh = peek(bounds + 8)
+                    panel_bounds(id, f32_lo(xy), f32_hi(xy), f32_lo(wh), f32_hi(wh))
+                }
+            }
+        }
         if not recording() or bounds == 0 {
             return
         }
@@ -1645,12 +2790,18 @@ fn hook_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
                 lapsed = h.value.layer_lapsed()
             }
         } else if id >= PART_BASE {
-            // A part draws after it built, in hook_post.
+            // A part draws after it built, in hook_post. A message body
+            // reads its message's id first, while its input is whole.
+            h.value.building(id, ctx_get(ctx, 0), ctx_get(ctx, 2))
         } else if id < CLOSURE_BASE {
             // A view's render wrapper(out, &AnyView, window, cx): AnyView
             // starts with its entity's id.
             let view = ctx_get(ctx, 1)
             let entity: u64 = if view == 0 { 0 } else { peek(view) }
+            let cx = ctx_get(ctx, 3)
+            if cx != 0 {
+                h.value.app = peek(cx)
+            }
             if h.value.rendering.len() < DEPTH {
                 h.value.rendering.push(entity)
             } else {
@@ -1819,7 +2970,15 @@ pub fn layers_drawn() -> u64 {
 
 @export_c("cinder_views_hook_post", on_panic: 0)
 fn hook_post(id: u64, ctx: *u64, state: *u8) -> i32 {
-    if id == LAYOUT_ID or id == PREPAINT_ID {
+    if id == LAYOUT_ID {
+        unsafe {
+            var h = state.cast<Hooks>().to_box()
+            h.value.end_row(ctx_get(ctx, 1))
+            _ = h.into_ptr()
+        }
+        return 0
+    }
+    if id == PREPAINT_ID {
         return 0
     }
     if id >= PART_BASE {
@@ -1993,6 +3152,7 @@ pub fn start_views(plan: Toml, base: u64, log: String) {
     }
     let gpui = table(plan, "gpui")
     let settings = table(plan, "settings")
+    let ui = table(plan, "ui")
     let found = read_slots(t, base)
     let parts = read_parts(t, base)
     let fixture = read_fixture(log.copy())
@@ -2013,10 +3173,15 @@ pub fn start_views(plan: Toml, base: u64, log: String) {
         visibility: word(t, "style_visibility"),
         opacity: word(t, "style_opacity"),
         div_vtable: abs(base, word(t, "div_vtable")),
+        row_box_vtable: abs(base, word(t, "row_box_vtable")),
         div_inner: word(t, "div_inner"),
         id_offset: word(t, "id_offset"),
         align_items: word(gpui, "style_align_items"),
         gap: word(gpui, "style_gap"),
+        min_size: word(ui, "style_min_size"),
+        padding: word(ui, "style_padding"),
+        margin: word(ui, "style_margin"),
+        fill: word(ui, "style_background"),
         views: found.0.copy(),
         closures: found.2.copy(),
         parts: parts.0.copy(),
@@ -2047,6 +3212,8 @@ pub fn start_views(plan: Toml, base: u64, log: String) {
         layer_ns: 0,
         layer_ticks: 0,
         drawn: 0,
+        body_input: word(t, "message_body_input"),
+        body_id: word(t, "message_body_id"),
     }
     if hooks.div_new == 0 or hooks.div_into_any == 0 or hooks.push_any == 0 or hooks.interactivity == 0 or hooks.style_box == 0 or hooks.display == 0 or hooks.div_vtable == 0 or hooks.id_offset == 0 {
         note(log, "views: the plan lacks Div's functions or offsets")
@@ -2075,6 +3242,7 @@ pub fn start_views(plan: Toml, base: u64, log: String) {
         active: [],
         mounts: Map(),
         inspecting: false,
+        guard: inspect_guard(plan, log.copy()),
         layering: false,
         can_layer: can_layer,
         to_main: to_main,
@@ -2243,6 +3411,7 @@ fn hooks_a_closure_inside_a_view() {
         active: [],
         mounts: Map(),
         inspecting: false,
+        guard: no_guard(),
         layering: false,
         can_layer: false,
         to_main: to_main,
@@ -2305,6 +3474,59 @@ fn hooks_a_closure_inside_a_view() {
     }
 }
 
+/// A row point coming on asks for one full redraw: Discord's rows are
+/// cached views, so rows already drawn draw the point only after one.
+@test
+fn redraws_when_a_row_point_comes_on() {
+    let changes = Receiver<Change>()
+    let to_main = changes.sender()
+    let hooks_at = unsafe { u64(Box(fake_hooks(changes, [], [])).into_ptr().addr()) }
+    var m = Manager {
+        log: String(),
+        hooks: hooks_at,
+        pre: 0,
+        post: 0,
+        views: [],
+        view_slots: [],
+        closures: [],
+        closure_slots: [],
+        layout: none,
+        prepaint: none,
+        parts: [],
+        part_slots: [],
+        stubs: Map(),
+        hooked: [],
+        active: [],
+        mounts: Map(),
+        inspecting: false,
+        guard: no_guard(),
+        layering: false,
+        can_layer: false,
+        to_main: to_main,
+    }
+    m.mount(String("ui.message_accessory"), String("row.message/after"))
+    m.mount(String("video.picker"), String("view.Inner/replace"))
+    m.point(String("video.picker"), true)
+    assert(not m.redraw)
+    m.point(String("ui.message_accessory"), true)
+    assert(m.redraw)
+    m.redraw = false
+    m.point(String("ui.message_accessory"), true)
+    m.point(String("ui.message_accessory"), false)
+    assert(not m.redraw and m.active == [String("video.picker")])
+    m.mount("ui.chat_background", "element.chat-pane/back")
+    m.point("ui.chat_background", true)
+    assert(m.redraw)
+    m.redraw = false
+    m.point("ui.chat_background", true)
+    assert(not m.redraw)
+    m.point("ui.chat_background", false)
+    assert(m.redraw)
+    unsafe {
+        _ = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+    }
+}
+
 /// A part's builder, (out, _, kind, id, options, _, cx): writes its kind,
 /// id and seventh argument as its element, to show they came through.
 @export_c("cinder_views_fake_part", on_panic: 0)
@@ -2324,9 +3546,12 @@ fn reads_parts() {
     assert(read_part(String("part.channel_header/after")) == some((String("channel_header"), AFTER)))
     assert(read_part(String("part.channel_header/before")) == some((String("channel_header"), BEFORE)))
     assert(read_part(String("part.channel_header/replace")) == none)
+    assert(read_part(String("part.message_body/replace")) == some((String("message_body"), REPLACE)))
+    assert(read_part(String("part.message_body/after")) == some((String("message_body"), AFTER)))
     assert(read_part(String("part./after")) == none)
     assert(read_part(String("view.ProfileView/after")) == none)
     assert(part_stack(String("channel_header")) == some(1u32) and part_stack(String("other")) == none)
+    assert(part_stack(String("message_body")) == some(0u32))
     assert(snowflake(1300000000000000000) and not snowflake(5) and not snowflake(1 << 63))
     // A Context: the app, then its entity, version 5 and index 2.
     var cx = Scratch.new(16)
@@ -2470,6 +3695,7 @@ fn hooks_prepaint_for_a_layer() {
         active: [],
         mounts: Map(),
         inspecting: false,
+        guard: no_guard(),
         layering: false,
         can_layer: false,
         to_main: to_main,
@@ -2526,6 +3752,7 @@ fn hooks_a_part() {
         active: [],
         mounts: Map(),
         inspecting: false,
+        guard: no_guard(),
         layering: false,
         can_layer: false,
         to_main: to_main,
@@ -2556,6 +3783,142 @@ fn hooks_a_part() {
     unsafe {
         _ = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
     }
+}
+
+/// Stands in for a message's body builder(out, flag, &input): writes the
+/// flag and input as its element.
+@export_c("cinder_views_fake_body", on_panic: 0)
+fn fake_body(out: u64, flag: u64, input: u64) -> u64 {
+    poke(out, flag)
+    poke(out + 8, input)
+    poke(out + 16, 0)
+    poke(out + 24, 0)
+    return out
+}
+
+@test
+fn reads_message_ids() {
+    // The input's word at 0x10 points at the message, its id at 0x30.
+    var message = Scratch.new(0x40)
+    poke(message.at() + 0x30, 1300000000000000000)
+    var input = Scratch.new(0x20)
+    poke(input.at() + 0x10, message.at())
+    assert(body_message(input.at(), 0x10, 0x30) == 1300000000000000000)
+    // No offsets, a pointer that can't be read, or no snowflake: none.
+    assert(body_message(input.at(), 0, 0x30) == 0 and body_message(0, 0x10, 0x30) == 0)
+    poke(input.at() + 0x10, 0x20)
+    assert(body_message(input.at(), 0x10, 0x30) == 0)
+    poke(input.at() + 0x10, message.at())
+    poke(message.at() + 0x30, 5)
+    assert(body_message(input.at(), 0x10, 0x30) == 0)
+    assert(read_u64(8) == 0)
+}
+
+@test
+fn hooks_a_message_body() {
+    let body_fn: extern "C" fn(u64, u64, u64) -> u64 = fake_body
+    let body = unsafe { u64(body_fn.addr()) }
+    var got = match Statics.new(4096) {
+        ok(s) => s,
+        err(e) => panic(e),
+    }
+    let slot = match got.words([body]) {
+        ok(a) => a,
+        err(e) => panic(e),
+    }
+    let changes = Receiver<Change>()
+    let to_main = changes.sender()
+    var hooks = fake_hooks(changes, [], [])
+    hooks.parts = [String("channel_header"), String("message_body")]
+    hooks.body_input = 0x10
+    hooks.body_id = 0x30
+    hooks.app = 0x1000
+    let hooks_at = unsafe { u64(Box(hooks).into_ptr().addr()) }
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_post
+    var m = Manager {
+        log: String(),
+        hooks: hooks_at,
+        pre: unsafe { u64(pre_fn.addr()) },
+        post: unsafe { u64(post_fn.addr()) },
+        views: [],
+        view_slots: [],
+        closures: [],
+        closure_slots: [],
+        layout: none,
+        prepaint: none,
+        parts: [String("channel_header"), String("message_body")],
+        part_slots: [Slot { addr: 0, original: 0, id: PART_BASE, stack_args: 1 }, Slot { addr: slot, original: body, id: PART_BASE + 1, stack_args: 0 }],
+        stubs: Map(),
+        hooked: [],
+        active: [],
+        mounts: Map(),
+        inspecting: false,
+        guard: no_guard(),
+        layering: false,
+        can_layer: false,
+        to_main: to_main,
+    }
+    m.mount(String("ui.message_body"), String("part.message_body/replace"))
+    m.mount(String("ui.message_accessory"), String("part.message_body/after"))
+    assert(not m.redraw)
+    m.point(String("ui.message_body"), true)
+    m.point(String("ui.message_accessory"), true)
+    // Bodies already drawn are cached: the windows redraw.
+    assert(m.hooked == [slot] and peek(slot) != body and m.redraw)
+    var message = Scratch.new(0x40)
+    poke(message.at() + 0x30, 1300000000000000000)
+    var input = Scratch.new(0x20)
+    poke(input.at() + 0x10, message.at())
+    var out = Scratch.new(ANY)
+    unsafe {
+        let f = cinder_views_ptr(peek(slot)).to_fn<extern "C" fn(u64, u64, u64) -> u64>()
+        _ = f(out.at(), 7, input.at())
+    }
+    // Discord's body came through: no plugin answered, so nothing went
+    // instead of it or under it, and the id it read was taken.
+    assert(peek(out.at()) == 7 and peek(out.at() + 8) == input.at())
+    unsafe {
+        let h = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+        let ops = ops_for(h.value.view_ops, PART_BASE + 1)
+        assert(ops.len() == 2 and ops.any(|o| o.place == REPLACE) and ops.any(|o| o.place == AFTER))
+        assert(h.value.bodies.is_empty())
+        assert(h.value.said.any(|s| s.contains("part message_body drawn with 2")))
+        _ = h.into_ptr()
+    }
+    // A message whose id can't be read: said once, and nothing kept.
+    poke(message.at() + 0x30, 5)
+    unsafe {
+        let f = cinder_views_ptr(peek(slot)).to_fn<extern "C" fn(u64, u64, u64) -> u64>()
+        _ = f(out.at(), 8, input.at())
+    }
+    assert(peek(out.at()) == 8)
+    unsafe {
+        let h = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+        assert(h.value.bodies.is_empty())
+        let said = "message_body: no message id at input+0x10 (0x{message.at():x}), then +0x30 (0x5)"
+        assert(h.value.said.any(|s| s.contains(said)))
+        assert(h.value.body_misses == 1)
+        _ = h.into_ptr()
+    }
+    m.point(String("ui.message_body"), false)
+    m.point(String("ui.message_accessory"), false)
+    assert(m.hooked.is_empty() and peek(slot) == body)
+    unsafe {
+        _ = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+    }
+}
+
+@test
+fn takes_bodies_in_order() {
+    let changes = Receiver<Change>()
+    var h = fake_hooks(changes, [], [])
+    h.bodies = [(0x100, 1), (0x200, 2), (0x300, 3)]
+    // The body that wrote to 0x200 finished: the one inside it didn't
+    // say so, and goes with it.
+    assert(h.body_done(0x200) == 2 and h.bodies == [(0x100, 1)])
+    assert(h.body_done(0x999) == 0 and h.bodies.len() == 1)
+    assert(h.body_done(0x100) == 1 and h.bodies.is_empty())
 }
 
 @test
@@ -2631,20 +3994,434 @@ fn draws_in_rows() {
     var div = Scratch.new(0x100)
     // A message's whole row draws until its content shows as a Div.
     let row = "message-row-1300000000000000000".to_bytes()
-    fake_div_id(div.at(), inter.at(), row.copy())
+    fake_div_id(div.at(), inter.at(), row)
     h.laying_out(div.at(), 0, 0)
     assert(h.row_prefix == [1usize] and h.said.len() == 2 and h.said[0].contains("laid out"))
     let content = "message-content-1300000000000000000".to_bytes()
-    fake_div_id(div.at(), inter.at(), content.copy())
+    fake_div_id(div.at(), inter.at(), content)
     h.laying_out(div.at(), 0, 0)
     assert(h.row_prefix == [0usize] and h.said.len() == 3 and h.said[2].contains("first prefix"))
     // Then the whole row is passed by, and ids of other lengths too.
     let said = h.said.len()
-    fake_div_id(div.at(), inter.at(), row.copy())
+    fake_div_id(div.at(), inter.at(), row)
     assert(h.row_laying_out(div.at(), 0, 0))
     let other = "message-row-12".to_bytes()
-    fake_div_id(div.at(), inter.at(), other.copy())
+    fake_div_id(div.at(), inter.at(), other)
     assert(not h.row_laying_out(div.at(), 0, 0) and h.said.len() == said)
+}
+
+/// A fake Div for the message row tests: its box (the Div at 0x88), its
+/// interactivity and its style, kept, and their addresses, with up to two
+/// children inline.
+struct FakeDiv {
+    boxed: Scratch
+    inter: Scratch
+    style: Scratch
+    b: u64
+    i: u64
+}
+
+impl FakeDiv {
+    /// With `display` and `direction`; 4 leaves either unset.
+    fn new(display: u8, direction: u8, absolute: bool) -> FakeDiv {
+        var boxed = Scratch.new(0x120)
+        var inter = Scratch.new(0x420)
+        var style = Scratch.new(0x300)
+        let b = boxed.at()
+        let i = inter.at()
+        let s = style.at()
+        poke(b + 0x88 + 8, i)
+        poke(i + 0x410, s)
+        poke_u8(s + 0x275, if absolute { POSITION_ABSOLUTE } else { 2 })
+        poke_u8(s + 0x277, display)
+        poke_u8(s + 0x278, direction)
+        return FakeDiv { boxed: boxed, inter: inter, style: style, b: b, i: i }
+    }
+
+    fn div(self) -> u64 {
+        return self.b + 0x88
+    }
+
+    /// Adds the fake Div whose box is at `boxed` as a child, or anything
+    /// else when `vtable` isn't a Div's (1 in the tests).
+    fn add(self, boxed: u64, vtable: u64) {
+        let v = self.div() + 0x40
+        let n = peek(v + 0x40)
+        poke(v + n * ANY + 8, boxed)
+        poke(v + n * ANY + 16, vtable)
+        poke(v + 0x40, n + 1)
+    }
+}
+
+@test
+fn transparent_pane_inherits_before_the_first_message() {
+    var h = fake_hooks(Receiver<Change>(), [], [])
+    h.fill = 0x148
+    h.active.push("ui.chat_background")
+    h.element_lens.push(9)
+    let label = "chat-pane".to_bytes()
+    let frame = FakeDiv.new(1, 1, false)
+    let pane = FakeDiv.new(1, 1, false)
+    fake_div_id(pane.div(), pane.i, label)
+    let fill = h.style(frame.div()) + h.fill
+    poke(fill + 16, px(1.0) | u64(0.25f32.to_bits()))
+    h.laying_out(frame.div(), 3, 0)
+    h.laying_out(pane.div(), 3, 0)
+    let dark = h.background.surface else panic("missing frame on first layout")
+    assert(surface_rgba(dark.base) == 0x404040ff)
+    h.end_row(pane.div())
+    h.end_row(frame.div())
+    poke(fill + 16, px(1.0) | u64(0.9f32.to_bits()))
+    h.laying_out(frame.div(), 3, 0)
+    h.laying_out(pane.div(), 3, 0)
+    let day = h.background.surface else panic("missing switched frame")
+    assert(surface_rgba(day.base) == 0xe6e6e6ff)
+    h.end_row(pane.div())
+    h.end_row(frame.div())
+    assert(h.layout_stack.is_empty())
+}
+
+@test
+fn status_hover_excludes_avatar_space() {
+    var h = fake_hooks(Receiver<Change>(), [], [])
+    h.min_size = 0x1f8
+    h.padding = 0x198
+    h.margin = 0x218
+    let group = FakeDiv.new(0, 1, false)
+    let outer = h.style(group.div()) + h.margin
+    for inset in [0.0f32, 12.75] {
+        let notice = FakeDiv.new(0, 1, false)
+        poke(outer, px(inset))
+        h.compact_group(group.div(), notice.div(), false)
+        assert(inset + f32_hi(peek(h.style(notice.div()) + h.margin)) == 12.0)
+        h.compact_group(group.div(), notice.div(), true)
+        let offset = f32_hi(peek(h.style(notice.div()) + h.margin))
+        assert(inset + offset == inset.min(2.0))
+        h.compact_group(group.div(), notice.div(), false, true)
+        assert(peek(h.style(notice.div()) + h.margin) == px(12.0))
+        assert(peek(outer) == px(inset))
+    }
+    for height in [36.0f32, 19.5] {
+        let row = FakeDiv.new(0, 1, false)
+        let st = h.style(row.div())
+        poke(st + h.min_size + 8, px(height))
+        poke(st + h.padding, px(1.5))
+        poke(st + h.padding + 24, px(54.0))
+        h.compact_status(row.div())
+        h.compact_status(row.div())
+        assert(peek(st + h.min_size + 8) == px(0.0))
+        assert(peek(st + h.padding) == px(3.0) and peek(st + h.padding + 16) == px(3.0))
+        assert(peek(st + h.padding + 24) == px(54.0))
+        assert(peek(st + h.margin + 16) == px(if height == 36.0 { 2.0 } else { 0.0 }))
+    }
+}
+
+@test
+fn finds_message_rows_columns() {
+    let changes = Receiver<Change>()
+    var h = fake_hooks(changes, [], [])
+    h.align_items = 0x279
+    // Discord's shape as far as views knows it: the avatar beside a column
+    // of author line and body, with the hover bar over the row.
+    let row = FakeDiv.new(1, 0, false)
+    let avatar = FakeDiv.new(4, 4, false)
+    let bar = FakeDiv.new(1, 0, true)
+    let column = FakeDiv.new(1, 1, false)
+    let author = FakeDiv.new(1, 0, false)
+    var body = FakeDiv.new(4, 4, false)
+    column.add(author.b, 1)
+    column.add(body.b, 1)
+    row.add(avatar.b, 1)
+    row.add(column.b, 1)
+    let id = "chat-row-1300000000000000000".to_bytes()
+    fake_div_id(row.div(), row.i, id)
+    assert(h.body_row_message(row.div()) == 1300000000000000000)
+    assert(not h.vertical(row.div()) and h.vertical(column.div()) and h.vertical(avatar.div()) and h.absolute(bar.div()))
+    assert(h.row_column(h.row_div(row.div()), 0) == some(h.row_div(column.div())))
+    assert(h.shape(h.row_div(row.div()), 0) == "row#chat-row-[col col[row col]]")
+    // The deferred component need not expose a chat-row id at all.
+    let scope = FakeDiv.new(0, 0, false)
+    h.body_rows.insert(1300000000000000000, 1)
+    h.mark_wrapper(scope.div(), 1300000000000000000)
+    let other_id = "other".to_bytes()
+    fake_div_id(row.div(), row.i, other_id)
+    assert(not h.body_row_laying_out(row.div(), 0, 0))
+    assert(h.body_row_laying_out(scope.div(), 0, 0))
+    assert(not h.body_row_laying_out(avatar.div(), 0, 0))
+    assert(h.body_row_laying_out(row.div(), 0, 0))
+    assert(not h.body_row_laying_out(row.div(), 0, 0))
+    h.end_row(scope.div())
+    assert(h.layout_rows.is_empty())
+    fake_div_id(row.div(), row.i, id)
+    // The same row inside a block wrapper, and with the bar beside it.
+    let wrapper = FakeDiv.new(0, 0, false)
+    wrapper.add(bar.b, 1)
+    wrapper.add(row.b, 1)
+    assert(h.row_column(h.row_div(wrapper.div()), 0) == some(h.row_div(column.div())))
+    assert(h.shape(h.row_div(wrapper.div()), 0) == "col[abs row#chat-row-[col col[row col]]]")
+    // A stacking row with the avatar out of the flow: its own column. The
+    // author line beside its time isn't taken for the avatar's row.
+    let stack = FakeDiv.new(1, 1, false)
+    let time = FakeDiv.new(4, 4, false)
+    author.add(time.b, 1)
+    stack.add(author.b, 1)
+    stack.add(body.b, 1)
+    assert(h.row_column(h.row_div(stack.div()), 0) == some(h.row_div(stack.div())))
+    // A side-by-side row whose last column isn't author and body.
+    let flat = FakeDiv.new(1, 0, false)
+    flat.add(avatar.b, 1)
+    flat.add(body.b, 7)
+    assert(h.row_column(h.row_div(flat.div()), 0) == none and h.shape(h.row_div(flat.div()), 0) == "row[col ?]")
+    poke(body.style.at() + STYLE_TEXT_COLOR, 1)
+    assert(h.shape(h.row_div(column.div()), 0) == "col[row[col] col!]")
+    let push_fn: extern "C" fn(u64, u64) -> u64 = fake_push_any
+    h.push_any = unsafe { u64(push_fn.addr()) }
+    var replacement = Scratch.new(ANY)
+    poke(replacement.at() + 8, 42)
+    body.add(time.b, 1)
+    assert(h.replace_body(h.row_div(column.div()), replacement.at()) == some(h.row_div(body.div())))
+    assert(h.flow_boxes(h.row_div(column.div())) == [h.row_div(author.div()), h.row_div(body.div())])
+    assert(h.flow_boxes(h.row_div(author.div())) == [h.row_div(time.div())])
+    assert(h.children(body.div()).1 == 1 and peek(h.children(body.div()).0 + 8) == 42)
+    let grouped = FakeDiv.new(1, 0, false)
+    let continuation = FakeDiv.new(1, 1, false)
+    continuation.add(body.b, 1)
+    grouped.add(avatar.b, 1)
+    grouped.add(continuation.b, 1)
+    assert(h.row_column(h.row_div(grouped.div()), 0) == some(h.row_div(continuation.div())))
+    assert(h.replace_body(h.row_div(continuation.div()), replacement.at()) == some(h.row_div(body.div())))
+    assert(h.replace_body(h.row_div(flat.div()), replacement.at()) == none and h.children(avatar.div()).1 == 0)
+    // Other ids aren't message rows'.
+    for other in ["chat-row-12", "chat-visit-1300000000000000000", "chat-row-130000000000000000x"] {
+        let text = other.to_bytes()
+        fake_div_id(row.div(), row.i, text)
+        assert(h.body_row_message(row.div()) == 0)
+    }
+}
+
+@test
+fn replaces_only_the_body_in_a_compact_row() {
+    var h = fake_hooks(Receiver<Change>(), [], [])
+    h.align_items = 0x279
+    h.row_box_vtable = 2
+    let push_fn: extern "C" fn(u64, u64) -> u64 = fake_push_any
+    h.push_any = unsafe { u64(push_fn.addr()) }
+    // A heap-backed Div with opaque children, an overlay and compact
+    // containers. No child except the overlay has a Div layout callback.
+    let row = FakeDiv.new(0, 0, false)
+    let overlay = FakeDiv.new(1, 0, true)
+    var heap = Scratch.new(9 * ANY)
+    let v = row.div() + h.div_children
+    poke(v, heap.at())
+    poke(v + 8, 9)
+    poke(v + 0x40, 9)
+    poke(heap.at() + ANY + 8, overlay.b)
+    poke(heap.at() + ANY + 16, 1)
+    var author = Scratch.new(0xe8)
+    var body = Scratch.new(0xe8)
+    var bar = Scratch.new(0xe8)
+    var horizontal = Scratch.new(0x300)
+    var floating = Scratch.new(0x300)
+    poke_u8(horizontal.at() + 0x287, 1)
+    poke_u8(floating.at() + 0x285, POSITION_ABSOLUTE)
+    poke(author.at() + 0x90, horizontal.at())
+    poke(bar.at() + 0x90, floating.at())
+    for (i, data) in [bar.at(), author.at(), body.at()].enumerate() {
+        let at = heap.at() + (3 + u64(i)) * ANY
+        poke(at + 8, data)
+        poke(at + 16, 2)
+        poke(data + 0x98 + 8, 70 + u64(i))
+        poke(data + 0x98 + 0x40, 1)
+    }
+    let root = h.row_div(row.div())
+    assert(h.shape(root, 0) == "col[? abs ? l:abs[?] l:row[?] l:col[?] ? ? ?]")
+    let column = h.row_column(root, 0) else panic("missed compact row")
+    var mine = Scratch.new(ANY)
+    poke(mine.at() + 8, 42)
+    let replaced = h.replace_body(column, mine.at()) else panic("missing replacement")
+    assert(replaced.vec == body.at() + 0x98)
+    assert(peek(body.at() + 0xa0) == 42 and peek(author.at() + 0xa0) == 71 and peek(bar.at() + 0xa0) == 70)
+    assert(h.children(row.div()).1 == 9)
+    h.row_box_vtable = 0
+    assert(h.row_column(root, 0) == none)
+}
+
+@test
+fn finds_and_replaces_body_in_vertical_leyline_row() {
+    var h = fake_hooks(Receiver<Change>(), [], [])
+    h.align_items = 0x279
+    h.row_box_vtable = 2
+    let push_fn: extern "C" fn(u64, u64) -> u64 = fake_push_any
+    h.push_any = unsafe { u64(push_fn.addr()) }
+    let msg: u64 = 1300000000000000000
+    h.body_rows.insert(msg, 1)
+
+    // Reproduce both logged trees, including the nested compact boxes.
+    let scope = FakeDiv.new(0, 0, false)
+    h.mark_wrapper(scope.div(), msg)
+    let visit = FakeDiv.new(0, 0, false)
+    let root = FakeDiv.new(1, 1, false)
+    let abs_bar = FakeDiv.new(1, 0, true)
+    var root_heap = Scratch.new(9 * ANY)
+    let rv = root.div() + h.div_children
+    poke(rv, root_heap.at())
+    poke(rv + 8, 7)
+    poke(rv + 0x40, 9)
+    poke(root_heap.at() + ANY + 8, abs_bar.b)
+    poke(root_heap.at() + ANY + 16, 1)
+    var l_head = Scratch.new(0xe8)
+    var l_body = Scratch.new(0xe8)
+    var l_acc = Scratch.new(0xe8)
+    var l_hover = Scratch.new(0xe8)
+    var hover_style = Scratch.new(0x300)
+    poke_u8(hover_style.at() + 0x285, POSITION_ABSOLUTE)
+    poke(l_hover.at() + 0x90, hover_style.at())
+    for (i, data) in [l_head.at(), l_body.at(), l_acc.at(), l_hover.at()].enumerate() {
+        let at = root_heap.at() + (3 + u64(i)) * ANY
+        poke(at + 8, data)
+        poke(at + 16, 2)
+        poke(data + 0x98 + 8, 80 + u64(i))
+        poke(data + 0x98 + 0x40, 1)
+    }
+
+    var head_inner = Scratch.new(0xe8)
+    var head_leaf = Scratch.new(0xe8)
+    var acc_inner = Scratch.new(0xe8)
+    for (parent, child) in [(l_head.at(), head_inner.at()), (head_inner.at(), head_leaf.at()), (l_acc.at(), acc_inner.at())] {
+        poke(parent + 0xa0, child)
+        poke(parent + 0xa8, 2)
+        poke(child + 0xd8, 1)
+    }
+    var badge = FakeDiv.new(1, 1, false)
+    poke(badge.style.at() + STYLE_TEXT_COLOR, 1)
+    let full = h.row_div(root.div())
+    assert(h.shape(full, 0) == "col[? abs ? l:col[l:col[l:col[?]]] l:col[?] l:col[l:col[?]] l:abs[?]]")
+    assert(h.body_row_laying_out(scope.div(), 0, 0))
+    assert(not h.body_row_laying_out(visit.div(), 0, 0))
+    assert(h.body_row_laying_out(root.div(), 0, 0))
+    assert(not h.body_row_laying_out(badge.div(), 0, 0))
+    h.end_row(badge.div())
+    h.end_row(root.div())
+    h.end_row(visit.div())
+    h.end_row(scope.div())
+    assert(h.layout_rows.is_empty())
+    let found = h.body_row_target(root.div(), full, msg) else panic("missed full row")
+    assert(found.0.vec == l_body.at() + 0x98 and found.1)
+    assert(h.toolbar_slot(full, found.0) == l_hover.at() + 0x98)
+    poke(rv + 8, 6)
+    assert(h.toolbar_slot(full, found.0) == 0)
+    poke(rv + 8, 7)
+    // A caption has media before the usual trailing accessory. A reply
+    // adds a quote before the avatar. Neither changes the text target.
+    var media = Scratch.new(0xe8)
+    poke(l_acc.at() + 0x98 + ANY + 8, media.at())
+    poke(l_acc.at() + 0x98 + ANY + 16, 2)
+    poke(l_acc.at() + 0xd8, 2)
+    assert(h.body_row_target(root.div(), full, msg) == some(found))
+    var quote = Scratch.new(0xe8)
+    var horizontal = Scratch.new(0x300)
+    poke_u8(horizontal.at() + 0x287, 1)
+    poke(quote.at() + 0x90, horizontal.at())
+    for i in 0u64..5 {
+        let dst = root_heap.at() + (7 - i) * ANY
+        write_bytes(dst, read_mem(dst - ANY, 32))
+    }
+    poke(rv + 8, 8)
+    poke(root_heap.at() + 2 * ANY + 8, quote.at())
+    poke(root_heap.at() + 2 * ANY + 16, 2)
+    assert(h.body_row_target(root.div(), full, msg) == some(found))
+    // An empty text box with media is still a replaceable body. Folding
+    // it removes only the media, not the reply, author, footer or toolbar.
+    poke(l_body.at() + 0xd8, 0)
+    assert(h.body_row_target(root.div(), full, msg) == some(found))
+    h.remove_replaced_media(full, found.0)
+    assert(child_slice(l_acc.at() + 0x98).1 == 1 and peek(l_acc.at() + 0xa0) == media.at())
+    assert(peek(root_heap.at() + 2 * ANY + 8) == quote.at() and peek(root_heap.at() + 7 * ANY + 8) == l_hover.at())
+    poke(l_acc.at() + 0xa0, acc_inner.at())
+    poke(l_body.at() + 0xd8, 1)
+    assert(h.body_row_target(root.div(), full, msg) == some(found))
+    close_slot(rv, root_heap.at() + 2 * ANY)
+    // The same link on redraw: opaque siblings now flank the hover bar.
+    poke(rv + 8, 9)
+    poke(root_heap.at() + 6 * ANY + 16, 9)
+    poke(root_heap.at() + 7 * ANY + 8, l_hover.at())
+    poke(root_heap.at() + 7 * ANY + 16, 2)
+    assert(h.shape(full, 0) == "col[? abs ? l:col[l:col[l:col[?]]] l:col[?] l:col[l:col[?]] ? l:abs[?] ?]")
+    assert(h.body_row_target(root.div(), full, msg) == some(found))
+    // The bar can disappear or become a full Div, then come back.
+    for count in [6u64, 9, 7, 6, 9] {
+        poke(rv + 8, count)
+        poke(root_heap.at() + 6 * ANY + 8, abs_bar.b)
+        poke(root_heap.at() + 6 * ANY + 16, 1)
+        assert(h.body_row_target(root.div(), full, msg) == some(found))
+    }
+    // A share link keeps its original text with the card underneath.
+    var card = Scratch.new(ANY)
+    poke(card.at() + 8, 99)
+    _ = call2(h.push_any, found.0.vec, card.at())
+    assert(child_slice(found.0.vec).1 == 2 and peek(found.0.vec + 8) == 81 and peek(found.0.vec + ANY + 8) == 99)
+    // A replacement must not leave the old line or change the author.
+    var replacement = Scratch.new(ANY)
+    poke(replacement.at() + 8, 42)
+    assert(h.apply_body_replace(found.0, found.1, replacement.at()) == some(found.0))
+    assert(child_slice(found.0.vec).1 == 1 and peek(found.0.vec + 8) == 42)
+    assert(peek(l_head.at() + 0xa0) == head_inner.at() and peek(l_acc.at() + 0xa0) == acc_inner.at() and peek(l_hover.at() + 0xa0) == 83)
+    var gutter = Scratch.new(0xe8)
+    poke(gutter.at() + 0x90, hover_style.at())
+    poke(rv + 8, 6)
+    for (i, data) in [gutter.at(), l_body.at(), l_acc.at(), l_hover.at()].enumerate() {
+        let at = root_heap.at() + (2 + u64(i)) * ANY
+        poke(at + 8, data)
+        poke(at + 16, 2)
+    }
+    assert(h.shape(full, 0) == "col[? abs l:abs l:col[?] l:col[l:col[?]] l:abs[?]]")
+    assert(h.body_row_target(root.div(), full, msg) == some(found))
+    poke(root_heap.at() + 5 * ANY + 16, 9)
+    for count in [8u64, 5, 6, 8] {
+        poke(rv + 8, count)
+        assert(h.body_row_target(root.div(), full, msg) == some(found))
+    }
+    poke(l_hover.at() + 0x90, 0)
+    assert(h.body_row_target(root.div(), full, msg) == none)
+    assert(h.body_row_target(badge.div(), h.row_div(badge.div()), msg) == none)
+}
+
+@test
+fn logs_what_rows_read() ! String {
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => fail "no temp folder: {e}",
+    }
+    var inter = Scratch.new(0x3b0)
+    var div = Scratch.new(0x100)
+    // The fake Div's address keeps the name apart from other runs'.
+    let log = "{dir}/cinder-views-rows-{div.at():x}.log"
+    let changes = Receiver<Change>()
+    var h = fake_hooks(changes, [String("discord_desktop_chat::chat::row_view::RowView")], [])
+    h.log = log.copy()
+    h.mounts.insert(String("ui.message_accessory"), String("row.message/after"))
+    h.active.push(String("ui.message_accessory"))
+    h.rebuild()
+    let other = "composer".to_bytes()
+    fake_div_id(div.at(), inter.at(), other)
+    h.laying_out(div.at(), 0, 0)
+    let content = "message-content-1300000000000000000".to_bytes()
+    fake_div_id(div.at(), inter.at(), content)
+    for _ in 0..6 {
+        h.laying_out(div.at(), 0, 0)
+    }
+    let text = match read_text(log.copy()) {
+        ok(t) => t ?? "",
+        err(e) => fail "no log: {e}",
+    }
+    if let err(_) = remove_file(log) {
+        // Left in the temp folder.
+    }
+    assert(text.contains("views: rows: Divs lay out through the hook\n"))
+    assert(text.contains("views: rows: an element id of kind 2: 2 18 "))
+    assert(not text.contains("composer"))
+    // A few message ids, then quiet.
+    assert(text.split("element id message-content-1300000000000000000, tag 0x18\n").len() == 1 + 4)
 }
 
 @test
@@ -2659,6 +4436,24 @@ fn reads_shared_strings() {
     assert(shared_text(s.at()) == "modal.brand:root/2")
     poke(s.at(), 0x30)
     assert(shared_len(s.at()) == none)
+}
+
+@test
+fn grouping_preserves_the_attachment_and_toolbar() {
+    var vec = Scratch.new(0x48)
+    var heap = Scratch.new(6 * ANY)
+    poke(vec.at(), heap.at())
+    poke(vec.at() + 8, 6)
+    poke(vec.at() + 0x40, 6)
+    for i in 0u64..6 {
+        poke(heap.at() + i * ANY + 16, 100 + i)
+    }
+    // The header now owns the combined bubble. Remove the moved body.
+    close_slot(vec.at(), heap.at() + 3 * ANY)
+    assert(child_slice(vec.at()).1 == 5)
+    assert(peek(heap.at() + 2 * ANY + 16) == 102)
+    assert(peek(heap.at() + 3 * ANY + 16) == 104)
+    assert(peek(heap.at() + 4 * ANY + 16) == 105)
 }
 
 @test
@@ -2692,6 +4487,59 @@ fn moves_children() {
     }
     h.clear_children(div.at())
     assert(peek(rc.at()) == 2 and peek(v + 8) == 0)
+}
+
+/// Pushes an AnyElement onto a fake Div's children, inline up to two or
+/// onto a pre-allocated heap buffer when cap > 2.
+@export_c("cinder_views_fake_push_any", on_panic: 0)
+fn fake_push_any(children: u64, element: u64) -> u64 {
+    let cap = peek(children + 0x40)
+    if cap < 2 {
+        write_bytes(children + cap * ANY, read_mem(element, 32))
+        poke(children + 0x40, cap + 1)
+    } else if cap > 2 {
+        let base = peek(children)
+        let len = peek(children + 8)
+        if base != 0 and len < cap {
+            write_bytes(base + len * ANY, read_mem(element, 32))
+            poke(children + 8, len + 1)
+        }
+    }
+    return 0
+}
+
+@test
+fn puts_ui_behind() {
+    let changes = Receiver<Change>()
+    var h = fake_hooks(changes, [], [])
+    let push_fn: extern "C" fn(u64, u64) -> u64 = fake_push_any
+    h.push_any = unsafe { u64(push_fn.addr()) }
+    h.align_items = 0x279
+    h.gap = 0x1b8
+    // The view's root Div, with one child of Discord's.
+    var root = Scratch.new(0x100)
+    let v = root.at() + 0x40
+    poke(v, 11)
+    poke(v + 0x40, 1)
+    // The plugin's UI: an AnyElement holding a Div with its style.
+    var style = Scratch.new(0x300)
+    var inter = Scratch.new(0x420)
+    poke(inter.at() + 0x410, style.at())
+    var boxed = Scratch.new(0x100)
+    poke(boxed.at() + 0x88 + 8, inter.at())
+    var mine = Scratch.new(ANY)
+    poke(mine.at() + 8, boxed.at())
+    poke(mine.at() + 16, 1)
+    poke(style.at() + 0x1c8, 0xff)
+    h.behind(root.at(), mine.at())
+    assert(peek(v + 0x40) == 2 and peek(v + 8) == boxed.at() and peek(v + ANY) == 11)
+    assert((peek(style.at() + 0x275) & 0xff) == 1 and peek(style.at() + 0x1c8) == 0 and peek(style.at() + 0x1e0) == 0)
+    // Anything but a Div isn't put in.
+    var other = Scratch.new(ANY)
+    poke(other.at() + 8, boxed.at())
+    poke(other.at() + 16, 7)
+    h.behind(root.at(), other.at())
+    assert(peek(v + 0x40) == 2)
 }
 
 extern "C" fn mprotect(addr: u64, len: usize, prot: i32) -> i32
@@ -2743,4 +4591,129 @@ fn swaps_on_read_only_pages() {
     assert(test_perms(slot) == "r--p" and test_perms(other) == "rw-p")
     assert(swap_slots([slot + 8, 0x6666, 0x4444]) == [0] and peek(slot + 8) == 0x4444)
     assert(test_perms(slot) == "r--p")
+}
+
+/// A function with eight arguments, the last two on the stack, as Phoenix
+/// calls some it was taken for a render closure (CIN-46). Writes the two
+/// stack arguments' sum as its element.
+@export_c("cinder_views_fake_wide", on_panic: 0)
+fn fake_wide(out: u64, a: u64, b: u64, c: u64, d: u64, e: u64, window: u64, cx: u64) -> u64 {
+    poke(out + 8, window + cx + a + b + c + d + e - 15)
+    return out
+}
+
+@test
+fn passes_stack_arguments_through() {
+    let wide_fn: extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 = fake_wide
+    let wide = unsafe { u64(wide_fn.addr()) }
+    var got = match Statics.new(4096) {
+        ok(s) => s,
+        err(e) => panic(e),
+    }
+    let slot = match got.words([wide]) {
+        ok(a) => a,
+        err(e) => panic(e),
+    }
+    let changes = Receiver<Change>()
+    let to_main = changes.sender()
+    let hooks = fake_hooks(changes, [], [String("c::Wide")])
+    let hooks_at = unsafe { u64(Box(hooks).into_ptr().addr()) }
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_post
+    var m = Manager {
+        log: String(),
+        hooks: hooks_at,
+        pre: unsafe { u64(pre_fn.addr()) },
+        post: unsafe { u64(post_fn.addr()) },
+        views: [],
+        view_slots: [],
+        closures: [String("c::Wide")],
+        closure_slots: [[Slot { addr: slot, original: wide, id: CLOSURE_BASE, stack_args: 0 }]],
+        layout: none,
+        prepaint: none,
+        parts: [],
+        part_slots: [],
+        stubs: Map(),
+        hooked: [],
+        active: [],
+        mounts: Map(),
+        inspecting: false,
+        guard: no_guard(),
+        layering: false,
+        can_layer: false,
+        to_main: to_main,
+    }
+    // The inspector hooks every closure; the plan says nothing of stack
+    // arguments, and the stub passes them on anyway.
+    m.inspect(true)
+    assert(peek(slot) != wide)
+    var out = Scratch.new(ANY)
+    let call = unsafe { cinder_views_ptr(peek(slot)).to_fn<extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64>() }
+    assert(unsafe { call(out.at(), 1, 2, 3, 4, 5, 0x100, 0x23) } == out.at())
+    assert(peek(out.at() + 8) == 0x123)
+    m.inspect(false)
+    assert(peek(slot) == wide)
+    unsafe {
+        _ = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+    }
+}
+
+@test
+fn keeps_the_inspector_off_after_a_crash() ! String {
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => fail "no temp folder: {e}",
+    }
+    let marker = "{dir}/build.v1.inspect"
+    // Turning on leaves the file, turning off takes it.
+    var g = guard_at(marker.copy(), String("release 1"), String())
+    assert(not g.blocked)
+    assert(g.turned(true, String()))
+    assert(exists(marker.copy()))
+    assert(not g.turned(false, String()))
+    assert(not exists(marker.copy()))
+    // Discord went down with it on: the next start keeps it off.
+    assert(g.turned(true, String()))
+    let after = guard_at(marker.copy(), String("release 1"), String())
+    assert(after.blocked and exists(marker.copy()))
+    // A new release tries again.
+    let updated = guard_at(marker.copy(), String("release 2"), String())
+    assert(not updated.blocked and not exists(marker.copy()))
+    // Blocked, the manager hooks nothing for the inspector.
+    let changes = Receiver<Change>()
+    let to_main = changes.sender()
+    let hooks = fake_hooks(changes, [], [String("c::Wide")])
+    let hooks_at = unsafe { u64(Box(hooks).into_ptr().addr()) }
+    var m = Manager {
+        log: String(),
+        hooks: hooks_at,
+        pre: 0,
+        post: 0,
+        views: [],
+        view_slots: [],
+        closures: [String("c::Wide")],
+        closure_slots: [[Slot { addr: 8, original: 16, id: CLOSURE_BASE, stack_args: 0 }]],
+        layout: none,
+        prepaint: none,
+        parts: [],
+        part_slots: [],
+        stubs: Map(),
+        hooked: [],
+        active: [],
+        mounts: Map(),
+        inspecting: false,
+        guard: after,
+        layering: false,
+        can_layer: false,
+        to_main: to_main,
+    }
+    m.inspect(true)
+    assert(not m.inspecting and m.hooked.is_empty() and m.guard.said)
+    unsafe {
+        _ = cinder_views_ptr(hooks_at).cast<Hooks>().to_box()
+    }
+    match remove_dir_all(dir.copy()) {
+        ok => {},
+        err(e) => fail "{e}",
+    }
 }

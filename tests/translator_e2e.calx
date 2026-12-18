@@ -1,13 +1,13 @@
 module tests.translator_e2e
 
-// The Translator example end to end: examples/plugins/translator, built to
+// Translator end to end: plugins/translator, built to
 // build/translator.wasm, runs in the plugin host as it does inside Discord,
 // beside the network area's real state cache, with LibreTranslate as its
 // service: a fake one on 127.0.0.1. The fake "translates" each text into
 // `<target>:` and the text in capitals, finds Norwegian in any text with
 // "hei", answers 500 for a text with "FAIL", and breaks the markers of a
-// text with "BREAK". The composer's capabilities, ui.update and ui.toast
-// are fakes that keep what they're given. Run it with
+// text with "BREAK". The composer's capabilities, ui.update, ui.toast and
+// messages.show are fakes that keep what they're given. Run it with
 // `make test-translator`, which gives it an empty CINDER_CONFIG folder and
 // CINDER_WASMTIME.
 
@@ -24,6 +24,8 @@ import native.host
 import native.net
 import native.net_state
 import native.net_state.{FEED_GATEWAY, Feed}
+import native.ui_state.{filtered}
+import native.ui_tree.{EV_CHANGE, Node, event_json, read_contribution}
 
 @link("cinder_net")
 extern "C" {
@@ -33,12 +35,14 @@ extern "C" {
 const PLUGIN: str = "translator"
 const OUTGOING: str = "messages.outgoing"
 const MESSAGE_MENU: str = "menu.message"
-const ACCESSORY: str = "ui.message_accessory"
 const COMPOSER: str = "ui.composer_button"
 
+/// Server 1's channels, and server 2's.
 const GENERAL: str = "100"
+const RANDOM: str = "101"
+const LOBBY: str = "200"
 
-const READY: str = #"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"10","username":"me"},"users":[{"id":"20","username":"friend"}],"guilds":[{"id":"1","properties":{"name":"Home"},"channels":[{"id":"100","name":"general","type":0}],"threads":[],"roles":[]}],"merged_members":[],"private_channels":[],"relationships":[]}}"#
+const READY: str = #"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"10","username":"me"},"users":[{"id":"20","username":"friend"}],"guilds":[{"id":"1","properties":{"name":"Home"},"channels":[{"id":"100","name":"general","type":0},{"id":"101","name":"random","type":0}],"threads":[],"roles":[]},{"id":"2","properties":{"name":"Other"},"channels":[{"id":"200","name":"lobby","type":0}],"threads":[],"roles":[]}],"merged_members":[],"private_channels":[],"relationships":[]}}"#
 
 fn text_of(j: Json, key: String) -> String {
     return (j.get(key) ?? Json.Null).as_str() ?? ""
@@ -64,7 +68,7 @@ fn install() ! String {
     if let err(e) = fs.make_dir_all(plugins.copy()) {
         fail "{e}"
     }
-    if let err(e) = fs.copy("examples/plugins/translator/plugin.toml", "{plugins}/{PLUGIN}.toml") {
+    if let err(e) = fs.copy("plugins/translator/plugin.toml", "{plugins}/{PLUGIN}.toml") {
         fail "{e}"
     }
     if let err(e) = fs.copy("build/translator.wasm", "{plugins}/{PLUGIN}.wasm") {
@@ -99,8 +103,23 @@ fn ui_toast(c: Call) -> Reply {
     return keep("toasts", c.json.copy())
 }
 
-fn open_menu(c: Call) -> Reply {
-    return keep("menus", c.json.copy())
+/// Discord's client takes every message's new text but 505's, which isn't
+/// on screen.
+fn messages_show(c: Call) -> Reply {
+    if text_of(json_of(c.json.copy()), "message_id") == "505" {
+        return Reply.Failed("message 505 isn't on screen")
+    }
+    return keep("shows", c.json.copy())
+}
+
+/// Discord's API, for a message the cache never got: 506 in GENERAL.
+fn discord_request(c: Call) -> Reply {
+    let j = json_of(c.json.copy())
+    let around = text_of(j.get("query") ?? Json.Null, "around")
+    if text_of(j, "path") != "/channels/100/messages" or around != "506" {
+        return Reply.Done(#"{"status":404,"json":{"message":"Unknown Message"}}"#)
+    }
+    return Reply.Done(#"{"status":200,"json":[{"id":"506","channel_id":"100","author":{"id":"20","username":"friend"},"content":"hei fra discord"}]}"#)
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +189,7 @@ impl Task for Fake {
 /// Waits up to `ms` for the plugin's init to subscribe.
 fn subscribed(ms: u64) -> bool {
     for _ in 0..ms / 10 {
-        if bus.wants(MESSAGE_MENU) and bus.wants(ACCESSORY) and bus.wants(COMPOSER) {
+        if bus.wants(MESSAGE_MENU) and bus.wants(COMPOSER) {
             return true
         }
         sleep_ms(10)
@@ -193,6 +212,10 @@ fn created(id: String, content: String) -> String {
     return #"{"t":"MESSAGE_CREATE","s":2,"op":0,"d":{"id":"#{id}","channel_id":"100","guild_id":"1","author":{"id":"20","username":"friend"},"content":#{Json.Str(content.copy())},"attachments":[],"embeds":[],"timestamp":"2026-12-17T10:00:00+00:00","type":0}}"#
 }
 
+fn edited(id: String, content: String) -> String {
+    return #"{"t":"MESSAGE_UPDATE","s":3,"op":0,"d":{"id":"#{id}","channel_id":"100","guild_id":"1","content":#{Json.Str(content.copy())},"edited_timestamp":"2026-12-17T10:05:00+00:00"}}"#
+}
+
 fn feed(source: String) {
     net_state.update(Feed { kind: FEED_GATEWAY, text: source.copy(), url: String() })
 }
@@ -201,7 +224,9 @@ fn message_context(id: String) -> String {
     return #"{"instance":"#{id}","message_id":"#{id}","channel_id":"100"}"#
 }
 
-const COMPOSER_CONTEXT: str = #"{"instance":"100","channel_id":"100"}"#
+fn composer_context(channel: str) -> String {
+    return #"{"instance":"#{channel}","channel_id":"#{channel}"}"#
+}
 
 /// The plugin's tree at `point` for `context`, or "".
 fn tree_at(point: String, context: String) -> String {
@@ -210,6 +235,11 @@ fn tree_at(point: String, context: String) -> String {
         return String()
     }
     return all[0].tree.copy()
+}
+
+/// The composer button's label in `channel`.
+fn button_in(channel: str) -> String {
+    return text_of(json_of(tree_at(String(COMPOSER), composer_context(channel))), "label")
 }
 
 fn item_text(n: Json) -> String {
@@ -243,22 +273,29 @@ fn message_items(id: String) -> List<String> {
     return out
 }
 
-/// The last menu the plugin opened at the composer, and its channel.
-fn last_menu() -> (String, List<String>) {
-    let all = kept("menus")
-    if all.is_empty() {
-        return (String(), [])
-    }
-    let j = json_of(all[all.len() - 1].copy())
-    return (text_of(j, "channel_id"), items_of(j.get("items") ?? Json.Null))
+fn panel(channel: str, handler: str) -> Node ! String {
+    _ = click(if handler == "menu" { String(COMPOSER) } else { String("ui.chat_panel") }, composer_context(channel), handler)
+    let tree = tree_at("ui.chat_panel", composer_context(channel))
+    let roots = try read_contribution("ui.chat_panel", tree)
+    assert(roots.len() == 1 and roots[0].role == "flyout")
+    return roots[0].copy()
 }
 
-/// Clicks `handler` at `point`, with `value`, and gives the plugin's
-/// answer.
-fn click(point: String, context: String, handler: String, value: String) -> Json {
+/// Clicks `handler` at `point` and gives the plugin's answer.
+fn click(point: String, context: String, handler: str) -> Json {
     let instance = text_of(json_of(context.copy()), "instance")
-    let event = #"{"point":"#{point}","instance":"#{instance}","context":#{context},"key":"0","event":"click","value":#{value}}"#
-    return json_of(bus.ui_event(PLUGIN, handler, event) ?? String())
+    let event = #"{"point":"#{point}","instance":"#{instance}","context":#{context},"key":"0","event":"click","value":null}"#
+    return json_of(bus.ui_event(PLUGIN, String(handler), event) ?? String())
+}
+
+fn pick(channel: str, handler: str, value: Json) -> String {
+    let change = event_json("ui.chat_panel", String(channel), json_of(composer_context(channel)), "0", EV_CHANGE, value)
+    let answer = json_of(bus.ui_event(PLUGIN, String(handler), change) ?? "")
+    return text_of(answer.get("toast") ?? Json.Null, "text")
+}
+
+fn menu_click(id: str, handler: str) -> Json {
+    return click(String(MESSAGE_MENU), message_context(String(id)), handler)
 }
 
 fn set(key: String, value: Json) ! String {
@@ -272,14 +309,13 @@ fn setting(key: String) -> String {
     }
 }
 
-/// Waits up to 5 s for a ui.update at `point` for `instance` whose tree
-/// holds `want`, or with `exact`, is `want`.
-fn updated_with(point: String, instance: String, want: String, exact: bool) -> bool {
+/// Waits up to 5 s for a ui.update at `point` for `instance` whose tree is
+/// `want`.
+fn updated_with(point: String, instance: String, want: String) -> bool {
     for _ in 0..500 {
         for line in kept("updates") {
             let j = json_of(line)
-            let tree = "{j.get("tree") ?? Json.Null}"
-            if text_of(j, "point") == point and text_of(j, "instance") == instance and (if exact { tree == want } else { tree.contains(want.copy()) }) {
+            if text_of(j, "point") == point and text_of(j, "instance") == instance and "{j.get("tree") ?? Json.Null}" == want {
                 return true
             }
         }
@@ -288,15 +324,11 @@ fn updated_with(point: String, instance: String, want: String, exact: bool) -> b
     return false
 }
 
-fn updated(instance: String, want: String) -> bool {
-    return updated_with(String(ACCESSORY), instance, want, false)
-}
-
-/// Waits up to 5 s for a toast that says `want`.
+/// Waits up to 5 s for a toast with `want` in it.
 fn toasted(want: String) -> bool {
     for _ in 0..500 {
         for line in kept("toasts") {
-            if text_of(json_of(line), "text") == want {
+            if text_of(json_of(line), "text").contains(want.copy()) {
                 return true
             }
         }
@@ -305,15 +337,39 @@ fn toasted(want: String) -> bool {
     return false
 }
 
-/// A message this client sends, as `messages.outgoing` shows it.
-fn outgoing(content: String) -> String {
-    return #"{"channel_id":"100","content":#{Json.Str(content.copy())},"message":{"content":#{Json.Str(content.copy())},"nonce":"77","tts":false,"flags":0}}"#
+/// The texts messages.show was given for message `id`, in channel GENERAL.
+fn shows_of(id: String) -> List<String> {
+    var out = List<String>()
+    for line in kept("shows") {
+        let j = json_of(line)
+        if text_of(j, "message_id") == id and text_of(j, "channel_id") == GENERAL {
+            out.push(text_of(j, "content"))
+        }
+    }
+    return out
 }
 
-/// What the filter makes of `content`: the text that goes out, or none
-/// when it's stopped.
-fn send(content: String) -> String? {
-    let got = bus.filter_for(String(OUTGOING), outgoing(content), 10000) else return none
+/// Waits up to 5 s for message `id` to show `want`.
+fn shown(id: String, want: String) -> bool {
+    for _ in 0..500 {
+        if shows_of(id.copy()).contains(want.copy()) {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+/// A message this client sends in `channel`, as `messages.outgoing` shows
+/// it.
+fn outgoing(channel: str, content: String) -> String {
+    return #"{"channel_id":"#{channel}","content":#{Json.Str(content.copy())},"message":{"content":#{Json.Str(content.copy())},"nonce":"77","tts":false,"flags":0}}"#
+}
+
+/// What the filter makes of `content` sent in `channel`: the text that
+/// goes out, or none when it's stopped.
+fn send(channel: str, content: String) -> String? {
+    let got = bus.filter_for(String(OUTGOING), outgoing(channel, content), 10000) else return none
     let j = json_of(got)
     // Only the text changes.
     assert(text_of(j.get("message") ?? Json.Null, "nonce") == "77")
@@ -352,11 +408,13 @@ fn translates_messages_and_what_you_send() ! String {
         assert(bus.offer(p.0, p.1))
     }
     assert(bus.provide("state.messages", "messages.read", net_state.state_messages))
+    assert(bus.provide("state.get", "state.read", net_state.state_get))
     assert(bus.offer("menu.*", "ui.mount"))
     assert(bus.offer("ui.*", "ui.mount"))
     assert(bus.provide("ui.update", "ui.mount", ui_update))
     assert(bus.provide("ui.toast", "ui.toast", ui_toast))
-    assert(bus.provide("composer.open_menu", "ui.mount", open_menu))
+    assert(bus.provide("messages.show", "messages.show", messages_show))
+    assert(bus.provide("discord.request", "discord.request", discord_request))
     _ = net_state.cache_on()
     var urls = Receiver<String>()
     let halt = Receiver<bool>()
@@ -368,7 +426,7 @@ fn translates_messages_and_what_you_send() ! String {
     var h = host.start(options())
     assert(h.started == [PLUGIN] and h.problems.is_empty())
     assert(subscribed(10000))
-    // Nothing you send is held while translating it is off.
+    // Nothing you send is held while nothing is sent translated.
     assert(not bus.wants(OUTGOING))
     feed(READY)
     feed(created("500", "hei verden <:wave:123> https://example.com/x"))
@@ -376,89 +434,167 @@ fn translates_messages_and_what_you_send() ! String {
     feed(created("502", "hei BREAK <@20> der"))
     feed(created("503", "hei FAIL"))
     feed(created("504", "good morning"))
+    feed(created("505", "hei sann"))
     try set("service", Json.Str("libre"))
     try set("libre_url", Json.Str(base.copy()))
 
-    // The composer's button opens the plugin's menu, and its items open
-    // the languages.
-    let button = json_of(tree_at(String(COMPOSER), String(COMPOSER_CONTEXT)))
-    assert(text_of(button, "type") == "icon_button" and text_of(button, "label") == "Translate" and text_of(button, "on_click") == "menu")
-    _ = click(String(COMPOSER), String(COMPOSER_CONTEXT), "menu", "null")
-    let (channel, main) = last_menu()
-    assert(channel == GENERAL and main == ["Translate what I send|send_toggle|false", "Send in English|send_pick", "|", "Translate messages into English|read_pick"])
-    _ = click(String(COMPOSER), String(COMPOSER_CONTEXT), "send_pick", "null")
-    let (_, langs) = last_menu()
-    assert(langs.len() == 12 and langs[0] == "English|send:en|true" and langs.contains("Norwegian|send:nb"))
-    // Picking a language turns sending in it on, and every composer's
-    // button says so.
-    let picked = click(String(COMPOSER), String(COMPOSER_CONTEXT), "send:nb", "null")
-    assert(text_of(picked.get("render") ?? Json.Null, "label") == "Translating to Norwegian")
-    assert(text_of(picked.get("toast") ?? Json.Null, "text") == "Sending in Norwegian")
-    assert(setting("send_all") == "true" and setting("send_language") == "\"nb\"")
-    assert(wanted(String(OUTGOING), true, 5000))
-    assert(updated_with(String(COMPOSER), "*", "Translating to Norwegian", false))
+    // The composer's button, before Discord's, opens the plugin's menu.
+    let button = json_of(tree_at(String(COMPOSER), composer_context(GENERAL)))
+    assert(text_of(button, "type") == "icon_button" and text_of(button, "icon") == "Translate" and text_of(button, "label") == "Translate")
+    assert(text_of(button, "on_click") == "menu" and text_of(button, "side") == "start")
+    let home = try panel(GENERAL, "menu")
+    assert(home.children[1].children[2].checked == 1 and home.children[6].value == "server")
+    let send_panel = try panel(GENERAL, "send_pick")
+    assert(send_panel.children[0].children[3].on_click == "dismiss")
+    let picker = send_panel.children[1].copy()
+    assert(home.width.v == 278.0 and send_panel.width == home.width)
+    assert(picker.width.v + send_panel.padding.left + send_panel.padding.right + 2.0 * send_panel.border_width == home.width.v)
+    assert(picker.role == "search_picker" and picker.value == "off" and picker.options.len() == 41)
+    assert(picker.options[0].icon == "Off" and picker.options[1].section == "Default languages")
+    assert(picker.options[1].value == "en" and picker.options[2].section == "All languages")
+    assert(filtered(picker.options, "norsk")[0].value == "nb" and filtered(picker.options, "日本語")[0].value == "ja")
+    assert(filtered(picker.options, "Vietnamese")[0].value == "vi")
 
-    // What you send goes out translated, with its mention and link as they
-    // were, and neither goes to the service.
-    assert(send("hello <@20>, see https://example.com/a") == some(String("nb:HELLO <@20>, SEE https://example.com/a")))
+    // A language picked in a server is what the whole server sends in, and
+    // only there. Every composer's button asks again.
+    assert(pick(GENERAL, "send", Json.Str("nb")) == "Sending in Norwegian in this server")
+    assert(wanted(String(OUTGOING), true, 5000))
+    assert(updated_with(String(COMPOSER), "*", "null"))
+    assert(button_in(GENERAL) == "Sending in Norwegian" and button_in(RANDOM) == "Sending in Norwegian" and button_in(LOBBY) == "Translate")
+    assert((try panel(RANDOM, "menu")).children[1].children[2].checked == 2)
+    assert(tree_at("ui.chat_panel", composer_context(GENERAL)).is_empty())
+    assert(setting("send_all") == "false")
+
+    // What you send there goes out translated, with its mention and link as
+    // they were, and neither goes to the service.
+    assert(send(GENERAL, "hello <@20>, see https://example.com/a") == some(String("nb:HELLO <@20>, SEE https://example.com/a")))
     let first = served()
     assert(first.len() == 1 and first[0].starts_with("POST /translate ") and first[0].contains(#""target":"nb""#))
     assert(not first[0].contains("<@20>") and not first[0].contains("example.com"))
     // Markers the service broke: the text between them, piece by piece.
-    assert(send("hello BREAK <@20> there") == some(String("nb:HELLO BREAK <@20> nb:THERE")))
+    assert(send(GENERAL, "hello BREAK <@20> there") == some(String("nb:HELLO BREAK <@20> nb:THERE")))
     let pieces = served()
     assert(pieces.len() == 3 and pieces[2].contains(#""q":["hello BREAK","there"]"#))
     // Text already in Norwegian goes as written, and text with nothing to
     // translate isn't sent to the service.
-    assert(send("hei du") == some(String("hei du")))
-    assert(send("<@20> :wave:") == some(String("<@20> :wave:")) and served().len() == 4)
+    assert(send(GENERAL, "hei du") == some(String("hei du")))
+    assert(send(GENERAL, "<@20> :wave:") == some(String("<@20> :wave:")) and served().len() == 4)
+    // The other server sends as written.
+    assert(send(LOBBY, "hello") == some(String("hello")) and served().len() == 4)
     // When the service fails, the message is stopped and a toast says why.
-    assert(send("FAIL now") == none)
+    assert(send(GENERAL, "FAIL now") == none)
     assert(toasted("Not sent: LibreTranslate: broken"))
-    // Off again from the composer's menu: nothing is held.
-    let off = click(String(COMPOSER), String(COMPOSER_CONTEXT), "send_toggle", "false")
-    assert(text_of(off.get("render") ?? Json.Null, "label") == "Translate" and setting("send_all") == "false")
+
+    // Only this channel: the channel keeps a language of its own.
+    assert(pick(RANDOM, "scope", Json.Str("channel")) == "Sending in Norwegian in this channel")
+    assert((try panel(RANDOM, "home")).children[6].value == "channel")
+    assert(pick(RANDOM, "send", Json.Str("off")) == "Sending as written in this channel")
+    assert(button_in(RANDOM) == "Translate" and button_in(GENERAL) == "Sending in Norwegian")
+    assert(send(RANDOM, "hello") == some(String("hello")))
+    // Off again, it follows its server.
+    assert(pick(RANDOM, "scope", Json.Str("server")) == "Sending in Norwegian in this server")
+    assert(button_in(RANDOM) == "Sending in Norwegian" and not stored_keys().contains("send:c101"))
+    // As written again: nothing is held.
+    _ = try panel(GENERAL, "menu")
+    assert(pick(GENERAL, "enabled", Json.Bool(false)) == "Sending as written in this server")
+    assert(pick(GENERAL, "enabled", Json.Bool(true)) == "Sending in Norwegian in this server")
+    _ = pick(GENERAL, "enabled", Json.Bool(false))
     assert(wanted(String(OUTGOING), false, 5000))
 
-    // A message's menu: Translate, only for a message with text.
-    assert(message_items("500") == ["Translate|translate"])
+    // The settings page's language is for every place without a choice.
+    try set("send_language", Json.Str("de"))
+    try set("send_all", Json.Bool(true))
+    assert(wanted(String(OUTGOING), true, 5000))
+    assert(button_in(LOBBY) == "Sending in German" and button_in(GENERAL) == "Translate")
+    assert(send(LOBBY, "good morning") == some(String("de:GOOD MORNING")))
+    assert(send(GENERAL, "good morning") == some(String("good morning")))
+    try set("send_all", Json.Bool(false))
+    assert(wanted(String(OUTGOING), false, 5000))
+
+    // A message's menu: Translate, before Copy Text, only for a message
+    // with text.
+    assert(message_items("500") == ["Translate to English|translate"])
+    let item = json_of(tree_at(String(MESSAGE_MENU), message_context("500")))
+    assert(text_of(item, "icon") == "Language" and text_of(item, "before") == "copy-text")
     assert(message_items("501").is_empty())
-    // Cinder draws the accessory: it asks, and there's nothing yet.
-    assert(tree_at(String(ACCESSORY), message_context("500")).is_empty())
-    _ = click(String(MESSAGE_MENU), message_context("500"), "translate", "null")
-    assert(updated("500", "Translating"))
-    assert(updated("500", "en:HEI VERDEN <:wave:123> https://example.com/x"))
-    assert(updated("500", "Translated from Norwegian"))
-    assert(message_items("500") == ["Hide translation|hide"])
-    assert(tree_at(String(ACCESSORY), message_context("500")).contains("en:HEI VERDEN"))
-    // Hide takes it off, and the menu offers Translate again.
-    _ = click(String(ACCESSORY), message_context("500"), "hide", "null")
-    assert(updated_with(String(ACCESSORY), "500", "null", true))
-    assert(message_items("500") == ["Translate|translate"])
-    // Broken markers, then piece by piece, under the message too.
-    _ = click(String(MESSAGE_MENU), message_context("502"), "translate", "null")
-    assert(updated("502", "en:HEI BREAK <@20> en:DER"))
-    // A message already in English: a toast says so, and the spinner goes.
-    _ = click(String(MESSAGE_MENU), message_context("504"), "translate", "null")
-    assert(toasted("Already in English") and updated_with(String(ACCESSORY), "504", "null", true))
-    // A failed request says why.
-    _ = click(String(MESSAGE_MENU), message_context("503"), "translate", "null")
+    // The translation takes the message's place, marked under it.
+    assert(not bus.wants("ui.message_toolbar"))
+    assert(tree_at("ui.message_accessory", message_context("500")).is_empty())
+    _ = menu_click("500", "translate")
+    assert(shown("500", "en:HEI VERDEN <:wave:123> https://example.com/x"))
+    assert(message_items("500") == ["Show original|original"])
+    let detail = tree_at("ui.message_accessory", message_context("500"))
+    let nodes = try read_contribution("ui.message_accessory", detail)
+    assert(nodes[0].children[1].text == "Translated from Norwegian" and nodes[0].children[2].on_click == "original")
+    assert(updated_with("ui.message_accessory", "500", detail))
+    let preferences = try panel(GENERAL, "preferences")
+    assert(preferences.children[4].value == "source")
+    let defaults = preferences.children[2].copy()
+    assert(defaults.children[0].on_click == "pref_read_pick" and defaults.children[4].on_click == "default_pick")
+    let read_defaults = try panel(GENERAL, "pref_read_pick")
+    assert(preferences.width == home.width and read_defaults.width == home.width and read_defaults.children[1].width == picker.width)
+    assert(read_defaults.children[0].children[0].on_click == "preferences")
+    assert(read_defaults.children[1].value == "en")
+    _ = try panel(GENERAL, "preferences")
+    _ = pick(GENERAL, "display", Json.Str("inline"))
+    let tag = try read_contribution("ui.message_accessory", tree_at("ui.message_accessory", message_context("500")))
+    assert(tag[0].role == "inline_accessory" and tag[0].on_click == "original" and tag[0].children[1].text == "EN")
+    // Show original puts the sent text back.
+    _ = click("ui.message_accessory", message_context("500"), "original")
+    assert(shown("500", "hei verden <:wave:123> https://example.com/x"))
+    assert(message_items("500") == ["Translate to English|translate"])
+    assert(updated_with("ui.message_accessory", "500", "null"))
+    assert(not kept("updates").any(|line| line.contains("ui.message_toolbar")))
+    // Broken markers, then piece by piece.
+    _ = menu_click("502", "translate")
+    assert(shown("502", "en:HEI BREAK <@20> en:DER"))
+    // Edited since: Discord shows the new text, so it can be translated
+    // again.
+    feed(edited("502", "hei igjen"))
+    assert(message_items("502") == ["Translate to English|translate"])
+    assert(tree_at("ui.message_accessory", message_context("502")).is_empty())
+    // A message already in English: a toast says so, and it stays.
+    _ = menu_click("504", "translate")
+    assert(toasted("Already in English") and shows_of("504").is_empty())
+    // A failed request says why, and so does a message Discord didn't take.
+    _ = menu_click("503", "translate")
     assert(toasted("Not translated: LibreTranslate: broken"))
+    _ = menu_click("505", "translate")
+    assert(toasted("isn't on screen") and message_items("505") == ["Translate to English|translate"])
+    // A message the cache never got: Translate asks Discord for it first.
+    assert(message_items("506") == ["Translate to English|translate"])
+    _ = menu_click("506", "translate")
+    assert(shown("506", "en:HEI FRA DISCORD"))
+    _ = menu_click("506", "original")
+    assert(shown("506", "hei fra discord"))
+    _ = menu_click("507", "translate")
+    assert(toasted("Not translated: Discord answered 404 for the message"))
 
     // Another language to read in, from the composer's menu.
-    let read = click(String(COMPOSER), String(COMPOSER_CONTEXT), "read:de", "null")
-    assert(text_of(read.get("toast") ?? Json.Null, "text") == "Translating messages into German" and setting("receive_language") == "\"de\"")
+    let read = (try panel(GENERAL, "read_pick")).children[1].copy()
+    assert(read.options.len() == 40 and read.value == "en" and read.options[1].value == "nb")
+    assert(read.options[1].section == "Recent" and read.options[1].prefix == "NB")
+    assert(read.options[2].section == "All languages" and read.options[2].prefix == "AR")
+    assert(pick(GENERAL, "read", Json.Str("de")) == "Reading in German" and setting("receive_language") == "\"de\"")
+    assert(message_items("504") == ["Translate to German|translate"])
+    _ = menu_click("504", "translate")
+    assert(shown("504", "de:GOOD MORNING"))
 
-    // After a restart translations are gone, and while Cinder hasn't asked
-    // for the accessory a toast shows the translation.
+    // After a restart what Discord showed is gone, and the places' choices
+    // stay.
+    _ = try panel(LOBBY, "menu")
+    assert(pick(LOBBY, "send", Json.Str("nb")) == "Sending in Norwegian in this server")
+    _ = click("ui.chat_panel", composer_context(LOBBY), "dismiss")
+    assert(tree_at("ui.chat_panel", composer_context(LOBBY)).is_empty())
     host.stop(h)
     h = host.start(options())
     assert(h.started == [PLUGIN] and h.problems.is_empty())
     assert(subscribed(10000))
-    assert(not stored_keys().any(|k| k.starts_with("tr:") or k.starts_with("job:")))
-    assert(message_items("500") == ["Translate|translate"])
-    _ = click(String(MESSAGE_MENU), message_context("500"), "translate", "null")
-    assert(toasted("Norwegian: de:HEI VERDEN <:wave:123> https://example.com/x"))
+    assert(not stored_keys().any(|k| k.starts_with("tr:") or k.starts_with("job:") or k == "shown"))
+    assert(message_items("504") == ["Translate to German|translate"])
+    assert(setting("translation_display") == "\"inline\"")
+    assert(wanted(String(OUTGOING), true, 5000))
+    assert(button_in(LOBBY) == "Sending in Norwegian" and button_in(GENERAL) == "Translate")
 
     host.stop(h)
     stop_fake.send(true)

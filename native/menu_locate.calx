@@ -269,45 +269,12 @@ fn locate_channel_menu(image: Image, keys: Loaders) -> Range ! String {
     return out[0]
 }
 
-/// Every occurrence in .rodata of each of `texts`, as `(address, index)`,
-/// from a single pass instead of one `Image.find_bytes` per text.
+/// Every occurrence in .rodata of each of `texts`, as `(address, index)`.
 fn find_all(image: Image, texts: List<String>) -> List<(u64, usize)> {
     var out: List<(u64, usize)> = []
-    let ro = image.section(".rodata") else return out
-    var needles: List<List<u8>> = []
-    var starts: List<bool> = []
-    for _c in 0..256 {
-        starts.push(false)
-    }
-    for t in texts {
-        let b = t.to_bytes()
-        if not b.is_empty() {
-            starts[usize(b[0])] = true
-        }
-        needles.push(b)
-    }
-    let start = usize.wrap(ro.offset)
-    let end = start + usize.wrap(ro.size)
-    unsafe {
-        let p = image.bytes.as_ptr()
-        var i = start
-        while i < end {
-            let c = p.add(i).read()
-            if starts[usize(c)] {
-                for (n, needle) in needles.enumerate() {
-                    if needle.is_empty() or needle[0] != c or i + needle.len() > end {
-                        continue
-                    }
-                    var j: usize = 1
-                    while j < needle.len() and p.add(i + j).read() == needle[j] {
-                        j += 1
-                    }
-                    if j == needle.len() {
-                        out.push((ro.addr + u64(i - start), n))
-                    }
-                }
-            }
-            i += 1
+    for (n, t) in texts.enumerate() {
+        for addr in image.find_bytes(".rodata", t.to_bytes()) {
+            out.push((addr, n))
         }
     }
     return out
@@ -364,31 +331,9 @@ fn loading_all(keys: Loaders, texts: List<String>) -> List<Range> {
 }
 
 /// Addresses of the `call *slot(%rip)` instructions (`ff 15 rel32`) that
-/// go through one of `slots`. Cheaper than `Image.rip_refs`, which checks
-/// every displacement-sized word of the code.
+/// go through one of `slots`.
 fn slot_calls(image: Image, slots: List<u64>) -> List<u64> {
-    var out: List<u64> = []
-    let text = image.section(".text") else return out
-    if slots.is_empty() {
-        return out
-    }
-    let start = usize.wrap(text.offset)
-    let end = start + usize.wrap(text.size) - 6
-    let base = text.addr - u64(start)
-    unsafe {
-        let p = image.bytes.as_ptr()
-        var i = start
-        while i < end {
-            if p.add(i).read() == 0xFF and p.add(i + 1).read() == 0x15 {
-                let disp = u64.wrap(i64(p.add(i + 2).cast<i32>().read()))
-                if slots.contains(u64(i) + base + 6 + disp) {
-                    out.push(u64(i) + base)
-                }
-            }
-            i += 1
-        }
-    }
-    return out
+    return image.slot_branches(slots, false)
 }
 
 /// The functions that call `target`: through its GOT slot, directly, or
@@ -529,6 +474,28 @@ fn is_alnum(c: u8) -> bool {
     return (c >= 0x30 and c <= 0x39) or (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A)
 }
 
+/// with_id moves the item on success. Its unwind path drops the original
+/// item before resuming. Check both variant offsets and that the message
+/// menu itself uses the same destructor on its cleanup paths.
+fn item_drop(image: Image, items: Items, message: List<Step>) -> u64 {
+    let setter = small(image, items.with_id, 400) else return 0
+    let cs = calls(setter)
+    if cs.len() != 6 {
+        return 0
+    }
+    let target = setter[cs[3]].target
+    let drop = small(image, target, 512) else return 0
+    if message.filter(|s| s.kind == CALL and s.target == target).len() < 3 {
+        return 0
+    }
+    for offset in [items.props_offset, items.props_offset + 16] {
+        if not drop.any(|s| s.kind == LEA and s.reg == RDI and s.base == 3 and s.disp == offset) {
+            return 0
+        }
+    }
+    return target
+}
+
 /// The plan's `[menu]` and `[icons]` tables and the menu hooks.
 pub fn locate_menus(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
     let message = function_loading(image, "message_context_menu") else {
@@ -566,6 +533,7 @@ pub fn locate_menus(image: Image, found: mut Found, hooks: mut List<String>) -> 
         },
     }
     found.lines.push("item_size = {hexs(items.item_size)}")
+    found.lines.push("item_drop = {hexs(item_drop(image, items, ms))}")
     found.lines.push("props_offset = {hexs(items.props_offset)}")
     found.lines.push("props_new = {hexs(items.props_new)}")
     found.lines.push("with_id = {hexs(items.with_id)}")

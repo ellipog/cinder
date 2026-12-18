@@ -2,10 +2,15 @@ module native.ui_render
 
 import native.config.{config_dir}
 import native.discord.{Scratch, Text, call2, call3, call4, element_name, poke_u8}
-import native.hook.{copy_mem, peek, poke, write_bytes}
-import native.ui_state.{Handler, Item, Ui}
-import native.ui_tree.{AUTO, BASELINE, CENTER, Choice, EV_CHANGE, EV_CLICK, Edges, Kind, Len, Node, PERCENT, PX, Paint, RGBA, START, STRETCH, TOKEN, files_path, kind_name, read_contribution}
+import native.hook.{copy_mem, peek, poke, read_mem, write_bytes}
+import native.inspect_files.{cache_root}
+import native.ui_state.{Handler, Item, PICKER, Picker, Ui, filtered, matches_choice}
+import native.ui_tree.{AUTO, BASELINE, CENTER, Choice, EV_CHANGE, EV_CLICK, EV_CLOSE, Edges, Kind, Len, MessageStyle, Node, PERCENT, PX, Paint, RGBA, SCROLL_X, START, STRETCH, TOKEN, files_path, handler_for, kind_name, read_contribution}
+import readme.{Run, split_words, text_runs}
+import std.fs.{is_file, write}
+import std.image.{Color, Image, Kind as PixelKind}
 import std.json.{Json, parse}
+import std.time.{Timestamp}
 
 /// Where `path` is in `plugin`'s files folder, under Cinder's folder `root`.
 pub fn plugin_file_path(root: String, plugin: String, path: String) -> String {
@@ -62,6 +67,9 @@ pub struct Kit {
     pub background: u64
     pub opacity: u64
     pub overflow: u64
+    /// StyleRefinement's `aspect_ratio`, an `Option<f32>`, for an image's
+    /// focus and zoom. 0 when this build's plan doesn't have it.
+    pub aspect_ratio: u64
     /// GPUI's ElementId from text, `Div::id`, and where a Div keeps its
     /// click listeners: what makes a row clickable. 0 when missing.
     pub element_id: u64
@@ -81,6 +89,7 @@ pub struct Kit {
     pub change_vtable: u64
     /// `HANDLERS` element ids, `ID_STRIDE` bytes apart: "cinder-ui-N".
     pub ids: u64
+    pub occlude: u64 = 0
 }
 
 /// Bytes set aside for a GPUI Img (0x560), where it keeps its source and
@@ -90,6 +99,12 @@ pub struct Kit {
 const IMG: u64 = 0x600
 const IMG_SOURCE: u64 = 0x4f0
 const IMG_FIT: u64 = 0x530
+/// Img initializes the ObjectFit and grayscale flag together.
+const IMG_GRAYSCALE: u64 = IMG_FIT + 1
+/// The Img's element id, an `Option<ElementId>` that `img` leaves `None`,
+/// and `ElementId::Name`'s tag (as in native/discord.calx).
+const IMG_ID: u64 = 0x390
+const ELEMENT_NAME: u64 = 2
 const SOURCE_EMBEDDED: u64 = 2
 const SOURCE_PATH: u64 = 1
 /// GPUI's ObjectFit for each `fit`: cover 2, contain 1, fill 0.
@@ -109,6 +124,25 @@ const PIECE: u64 = 0x400
 const ANY: u64 = 0x20
 /// Where a Mana Button keeps its look.
 const BUTTON_VARIANT: u64 = 0x32c
+/// Where a Mana Button keeps its size: 0 small, 1 medium, 2 large (as in
+/// native/settings_kit.calx).
+const BUTTON_SIZE: u64 = 0x325
+
+const TRACK_LABEL: f32 = 64.0
+const TRACK_GAP: f32 = 10.0
+const TRACK_VALUE: f32 = 40.0
+const THUMB: f32 = 14.0
+
+fn track_width(n: Node) -> f32 {
+    let width = if n.width.kind == PX { n.width.v } else { 296.0 }
+    return (width - TRACK_LABEL - TRACK_VALUE - 2.0 * TRACK_GAP).max(THUMB + 1.0)
+}
+
+/// The pointer and the painted rail share the same thumb-center limits.
+pub fn track_fraction(n: Node, x: f32) -> f64 {
+    let offset = x - TRACK_LABEL - TRACK_GAP - THUMB / 2.0
+    return f64((offset / (track_width(n) - THUMB)).max(0.0).min(1.0))
+}
 /// Bytes for a GPUI ElementId (0x28) and an indicator (0x58 at most).
 const ELEMENT_ID: u64 = 0x40
 const MARK: u64 = 0x80
@@ -119,11 +153,16 @@ const POINTER: u8 = 5
 /// as (pixels, weight, Mana's variant). Read off Discord's own pages.
 const TEXT_STYLES: [(f32, u16, u32); 6] = [(14.0, 400, 0xf), (16.0, 500, 0x7), (16.0, 600, 0x7), (20.0, 600, 0x8), (12.0, 400, 0xf), (24.0, 700, 0x8)]
 
-/// Mana Text's colours, by Discord token.
-const TEXT_COLORS: [(str, u32); 3] = [("text-default", 1), ("text-strong", 1), ("text-muted", 2)]
+/// Mana Text's colours, by Discord token. Mana's own order is Default,
+/// Strong, Subtle, Muted, Link, Brand, Critical, Positive, Warning,
+/// Inherit, Custom (from the switch in Text's render).
+const TEXT_COLORS: [(str, u32); 12] = [("text-default", 1), ("text-strong", 1), ("text-muted", 2), ("text-subtle", 2), ("text-link", 4), ("text-brand", 5), ("text-critical", 6), ("text-feedback-critical", 6), ("text-positive", 7), ("text-feedback-positive", 7), ("text-warning", 8), ("text-feedback-warning", 8)]
 
-/// Mana Button looks, by the order of `VARIANT_NAMES`.
-const BUTTON_VARIANTS: [u8; 8] = [0, 1, 3, 3, 0, 1, 1, 0]
+/// Mana Button looks, by the order of `VARIANT_NAMES`. Mana's own order is
+/// Primary, Secondary, CriticalPrimary, CriticalSecondary, Active (green,
+/// Discord's Join and Go to Server), OverlayPrimary, OverlaySecondary,
+/// Expressive.
+const BUTTON_VARIANTS: [u8; 8] = [0, 1, 3, 3, 4, 1, 1, 0]
 
 /// Approximate dark-theme values for tokens on Cinder's own boxes
 /// (backgrounds and borders), until the theme area resolves them live.
@@ -159,6 +198,12 @@ pub struct Owner {
     pub plugin: String
 }
 
+/// GPUI remembers image state per element. A wallpaper, its four editor
+/// previews and its message thumbnail all share a file, not an element.
+fn image_id(mount: String, node: String, file: String) -> String {
+    return "cinder-img-{mount.len()}:{mount}{node.len()}:{node}{file}"
+}
+
 fn bits(v: f32) -> u64 {
     return u64(v.to_bits())
 }
@@ -181,6 +226,11 @@ fn len_word(l: Len) -> u64 {
 
 fn px_word(v: f32) -> u64 {
     return bits(v) << 32
+}
+
+/// An `Option<Length>` that's a fraction of the parent, 1.0 for all of it.
+fn frac_word(v: f32) -> u64 {
+    return 2 | (bits(v) << 32)
 }
 
 fn edges_zero(e: Edges) -> bool {
@@ -315,7 +365,184 @@ fn justify_value(j: u8) -> u8 {
     }
 }
 
+/// Non-solid fills have a different layout.
+pub fn solid_surface(at: u64) -> (f32, f32, f32)? {
+    if peek(at) & 0xffffffff != 0 {
+        return none
+    }
+    return opaque_hsla(at + 8)
+}
+
+pub fn opaque_hsla(at: u64) -> (f32, f32, f32)? {
+    let hs = peek(at)
+    let la = peek(at + 8)
+    let h = f32.from_bits(u32.wrap(hs))
+    let s = f32.from_bits(u32.wrap(hs >> 32))
+    let l = f32.from_bits(u32.wrap(la))
+    let a = f32.from_bits(u32.wrap(la >> 32))
+    if a == 1.0 and h >= 0.0 and h <= 1.0 and s >= 0.0 and s <= 1.0 and l >= 0.0 and l <= 1.0 {
+        return some((h, s, l))
+    }
+    return none
+}
+
+/// Match at the precision of Discord's original 8-bit colour tokens.
+pub fn surface_rgba(color: (f32, f32, f32)) -> u32 {
+    let chroma = (1.0f32 - (2.0f32 * color.2 - 1.0).abs()) * color.1
+    let floor = color.2 - chroma * 0.5
+    let hue = color.0 * 6.0
+    var rgba = 0u32
+    for offset in [0.0f32, 4.0f32, 2.0f32] {
+        var x = hue + offset
+        if x >= 6.0 {
+            x -= 6.0
+        }
+        let amount = ((x - 3.0).abs() - 1.0).max(0.0).min(1.0)
+        rgba = (rgba << 8) | u32.wrap(i32.saturate((floor + chroma * amount) * 255.0 + 0.5))
+    }
+    return (rgba << 8) | 255
+}
+
+pub fn surface_hsl(rgba: u32) -> (f32, f32, f32) {
+    let c = hsla(rgba)
+    return (c[0], c[1], c[2])
+}
+
+pub struct ChatSurface {
+    pub base: (f32, f32, f32)
+    pub raised: (f32, f32, f32)? = none
+    pub border: u32? = none
+}
+
+fn surface_fill(at: u64, color: (f32, f32, f32), alpha: f32) {
+    let fill: List<u8> = [0u8; 72]
+    write_bytes(at, fill)
+    poke(at + 8, bits(color.0) | (bits(color.1) << 32))
+    poke(at + 16, bits(color.2) | (bits(alpha) << 32))
+}
+
+fn message_color(palette: ChatSurface, tint: bool) -> (f32, f32, f32) {
+    let surface = palette.base
+    if not tint {
+        return surface
+    }
+    if let raised = palette.raised {
+        if raised != surface and (raised.2 < 0.5) == (surface.2 < 0.5) {
+            return raised
+        }
+    }
+    // Keep the theme's hue. Shift towards the middle without changing
+    // which light/dark text palette Discord chose for the chat.
+    let light = surface.2
+    let shift = (0.5f32 - light) * 0.19
+    return (surface.0, surface.1, light + shift)
+}
+
 impl Kit {
+    /// Move the original GPUI quote, header and/or body into a passive box.
+    /// Discord retains selection, links, the avatar, hover and accessories.
+    pub fn message_box(self, style: MessageStyle, surface: ChatSurface, mine: bool, head: bool, more: bool, children: List<u64>, out: u64, bare: bool = false) {
+        var a = Scratch.new(DIV)
+        var b = Scratch.new(DIV)
+        let div = self.div(true, mut a, mut b)
+        let st = self.style(div)
+        let rows = style.mode == "rows"
+        let glass = style.mode == "glass"
+        let grouped = style.mode == "grouped"
+        let right = style.mode == "sides" and mine
+        let color = message_color(surface, style.tint and mine)
+        if not bare {
+            surface_fill(st + self.background, color, if glass { style.strength * 0.78 } else { style.strength })
+        }
+        poke_u8(st + self.align_self, if rows { 6 } else if right { 1 } else { 0 })
+        if not rows {
+            poke(st + self.max_size, frac_word(if right or style.mode == "sides" { 0.79 } else { 0.92 }))
+        }
+        let top = if grouped and not head { 1.0f32 } else { 6.0f32 }
+        let bottom = if grouped and more { 1.0f32 } else { 6.0f32 }
+        if not bare {
+            poke_edges(st + self.padding, Edges { top: top, right: 11.0, bottom: bottom, left: 11.0 })
+        }
+        if not rows {
+            let r = if glass { 16.0f32 } else { 13.0f32 }
+            let upper = if grouped and not head { 3.0f32 } else { r }
+            let lower = if grouped and more { 3.0f32 } else { r }
+            poke_edges(st + self.radii, Edges { top: if not right and not glass { 4.0 } else { upper }, right: if right { 4.0 } else { upper }, bottom: lower, left: lower })
+        }
+        if glass and not bare {
+            poke_edges(st + self.border_widths, Edges { top: 1.0, right: 1.0, bottom: 1.0, left: 1.0 })
+            var line = u32_bytes(1)
+            line.extend(hsla_bytes(surface.border ?? (if color.2 < 0.5 { 0xffffff30u32 } else { 0x00000024u32 })))
+            write_bytes(st + self.border_color, line)
+        }
+        for child in children {
+            if child != 0 {
+                _ = call2(self.push_any, div + self.div_children, child)
+            }
+        }
+        _ = call2(self.div_into_any, out, div)
+    }
+
+    /// Stretch a single alpha ramp across the pane. Strength belongs to the
+    /// holder so dragging the slider never needs to regenerate the image.
+    fn fade(self, ui: mut Ui, mount: String, parent: u64, surface: (f32, f32, f32), strength: f32) {
+        let path = fade_file(mut ui, surface_rgba(surface)) else {
+            self.ramp(parent, surface, strength)
+            return
+        }
+        var n = Node.new(Kind.Image)
+        n.fit = 2
+        n.path = "fade"
+        n.width = Len { kind: PERCENT, v: 100.0 }
+        n.height = n.width
+        var img = Scratch.new(ANY)
+        if not self.img(mount, path, n, false, img.at()) {
+            self.ramp(parent, surface, strength)
+            return
+        }
+        var a = Scratch.new(DIV)
+        var b = Scratch.new(DIV)
+        let holder = self.div(false, mut a, mut b)
+        _ = self.cover(holder)
+        poke(self.style(holder) + self.opacity, some_f32(strength))
+        _ = call2(self.push_any, holder + self.div_children, img.at())
+        self.adopt(parent, holder)
+    }
+
+    /// Vertical two-stop fill, or a fallback if the image cache is unavailable.
+    fn ramp(self, parent: u64, surface: (f32, f32, f32), strength: f32, gradient: (u32, u32)? = none) {
+        for i in 0..48 {
+            var a = Scratch.new(DIV)
+            var b = Scratch.new(DIV)
+            let band = self.div(false, mut a, mut b)
+            let st = self.style(band)
+            let x = f32.nearest(i) / 48.0
+            let left = if i == 0 { 0.0f32 } else { 0.34 + x * 0.6 }
+            poke_u8(st + self.align_items - 4, ABSOLUTE)
+            if let stops = gradient {
+                poke(st + self.gap + 0x10, frac_word(x))
+                poke(st + self.gap + 0x28, px_word(0.0))
+                poke(st + self.size, frac_word(1.0))
+                poke(st + self.size + 8, frac_word(1.0 / 48.0))
+                var rgba = 0u32
+                for shift in [0u32, 8, 16, 24] {
+                    let start = (stops.0 >> shift) & 255
+                    let end = (stops.1 >> shift) & 255
+                    rgba |= ((start * (47 - u32.wrap(i)) + end * u32.wrap(i)) / 47) << shift
+                }
+                let c = hsla(rgba)
+                surface_fill(st + self.background, (c[0], c[1], c[2]), c[3])
+            } else {
+                poke(st + self.gap + 0x10, px_word(0.0))
+                poke(st + self.gap + 0x28, frac_word(left))
+                poke(st + self.size, frac_word(if i == 0 { 0.3525 } else { 0.0125 }))
+                poke(st + self.size + 8, frac_word(1.0))
+                surface_fill(st + self.background, surface, strength * (1.0 - x * x * (3.0 - 2.0 * x)))
+            }
+            self.adopt(parent, band)
+        }
+    }
+
     fn id(self, slot: usize) -> (u64, u64) {
         let n = "cinder-ui-{slot}".len()
         return (self.ids + u64(slot) * ID_STRIDE, u64(n))
@@ -375,23 +602,25 @@ impl Kit {
         _ = call3(any, at, piece.at(), self.div_loc)
     }
 
-    /// Makes the Div at `div` fire slot `slot`'s handler when clicked, with
-    /// a pointing hand over it. `Div::id` moves it to `spare`, which it gives.
-    fn clickable(self, div: u64, spare: u64, slot: usize) -> u64 {
+    fn identify(self, div: u64, spare: u64, slot: usize) {
         var id = Scratch.new(ELEMENT_ID)
         let text = self.id(slot)
         element_name(id.at(), Text { ptr: text.0, len: text.1 })
         _ = call3(self.div_id, spare, div, id.at())
+    }
+
+    /// Makes the Div at `div` fire slot `slot`'s handler when clicked, with
+    /// a pointing hand over it. `Div::id` moves it to `spare`, which it gives.
+    fn clickable(self, div: u64, spare: u64, slot: usize) -> u64 {
+        self.identify(div, spare, slot)
         let listeners = peek(spare + self.interactivity) + self.clicks
-        // One boxed listener: the box holds what a Button's Rc holds after
-        // its counts, and Discord frees it with `click_vtable`'s size.
+        // Div listeners use the same Rc<dyn Fn> as Mana buttons. GPUI
+        // clones the Rc on press and calls its payload on release.
         if peek(listeners) == 0 and peek(listeners + 16) == 0 {
-            let data = call2(self.alloc, 16, 8)
-            let buf: u64 = if data == 0 { 0 } else { call2(self.alloc, 16, 8) }
+            let rc = self.payload(slot)
+            let buf: u64 = if rc == 0 { 0 } else { call2(self.alloc, 16, 8) }
             if buf != 0 {
-                poke(data, MAGIC)
-                poke(data + 8, u64(slot))
-                poke(buf, data)
+                poke(buf, rc)
                 poke(buf + 8, self.click_vtable)
                 poke(listeners, 1)
                 poke(listeners + 8, buf)
@@ -492,6 +721,12 @@ impl Kit {
         }
         let st = self.style(div)
         poke_u8(st + self.align_items - 4, ABSOLUTE)
+        // The absolute box has no intrinsic size. Give percentage-sized
+        // images a definite parent even during a cached list relayout.
+        if self.size != 0 {
+            poke(st + self.size, frac_word(1.0))
+            poke(st + self.size + 8, frac_word(1.0))
+        }
         // Each edge `Some(px(0.0))`.
         for i in 0u64..4 {
             poke(st + self.gap + 0x10 + i * 8, 0)
@@ -503,8 +738,174 @@ impl Kit {
     /// the AnyElement at `at`: GPUI's Img with a path source, so GPUI's own
     /// loader reads and decodes it off the main thread and plays a GIF.
     /// Gives false, with `at` untouched, when this build can't.
-    fn image(self, path: String, n: Node, at: u64) -> bool {
-        if self.img_new == 0 or self.img_any == 0 or self.alloc == 0 {
+    ///
+    /// A cover image with a focus or zoom (`focused`) is drawn at its cover
+    /// size times the zoom, moved so its focus point sits as far across and
+    /// down the box as it is across and down the image, in a Div that
+    /// clips it. Layout does the sums, as the box's size isn't known yet:
+    ///
+    /// ```
+    /// box: the node's box props, clipped
+    ///   at: absolute at (fx, fy) of the box, the box's size times z
+    ///     wide: grows to that width, and is at least as wide as
+    ///       ratio: its height, at the image's aspect
+    ///     frame: absolute, left -fx of wide, wide's width, the image's aspect
+    ///       Img: absolute, top -fy of frame, frame's size
+    /// ```
+    ///
+    /// So the image is z * max(W, H * aspect) wide, at fx * (W - width)
+    /// across and fy * (H - height) down. Without the style offsets this
+    /// needs, it's drawn centred at zoom 1.
+    fn image(self, mount: String, path: String, n: Node, at: u64, backdrop: String? = none) -> bool {
+        let placed = focused(n) and self.aspect_ratio != 0 and self.align_items >= 4 and self.gap != 0 and self.overflow != 0
+        if not placed {
+            return self.img(mount, path, n, false, at)
+        }
+        var pic = Scratch.new(ANY)
+        if not self.img(mount, path, n, true, pic.at()) {
+            return false
+        }
+        var fa = Scratch.new(DIV)
+        var fb = Scratch.new(DIV)
+        let frame = self.div(false, mut fa, mut fb)
+        let fs = self.style(frame)
+        poke_u8(fs + self.align_items - 4, ABSOLUTE)
+        poke(fs + self.gap + 0x10, px_word(0.0))
+        poke(fs + self.gap + 0x10 + 24, frac_word(0.0 - n.focus_x))
+        poke(fs + self.size, frac_word(1.0))
+        poke(fs + self.aspect_ratio, some_f32(n.aspect))
+        _ = call2(self.push_any, frame + self.div_children, pic.at())
+        var ra = Scratch.new(DIV)
+        var rb = Scratch.new(DIV)
+        let ratio = self.div(false, mut ra, mut rb)
+        let rs = self.style(ratio)
+        poke(rs + self.size + 8, frac_word(1.0))
+        poke(rs + self.shrink, some_f32(0.0))
+        poke(rs + self.aspect_ratio, some_f32(n.aspect))
+        var wa = Scratch.new(DIV)
+        var wb = Scratch.new(DIV)
+        let wide = self.div(false, mut wa, mut wb)
+        let ws = self.style(wide)
+        poke(ws + self.size + 8, frac_word(1.0))
+        poke(ws + self.grow, some_f32(1.0))
+        poke(ws + self.shrink, some_f32(0.0))
+        self.adopt(wide, ratio)
+        self.adopt(wide, frame)
+        var aa = Scratch.new(DIV)
+        var ab = Scratch.new(DIV)
+        let spot = self.div(false, mut aa, mut ab)
+        let ss = self.style(spot)
+        poke_u8(ss + self.align_items - 4, ABSOLUTE)
+        poke(ss + self.gap + 0x10, frac_word(n.focus_y))
+        poke(ss + self.gap + 0x10 + 24, frac_word(n.focus_x))
+        poke(ss + self.size, frac_word(n.zoom))
+        poke(ss + self.size + 8, frac_word(n.zoom))
+        self.adopt(spot, wide)
+        var ba = Scratch.new(DIV)
+        var bb = Scratch.new(DIV)
+        let outer = self.div(false, mut ba, mut bb)
+        self.apply_box(outer, n)
+        write_bytes(self.style(outer) + self.overflow, [1, 1])
+        if n.zoom < 1.0 and n.gradient != none {
+            self.ramp(outer, (0.0, 0.0, 0.0), 1.0, n.gradient)
+        }
+        if let source = backdrop {
+            var fill = Node.new(Kind.Image)
+            fill.path = "{n.path}/backdrop"
+            fill.width = Len { kind: PERCENT, v: 100.0 }
+            fill.height = fill.width
+            var under = Scratch.new(ANY)
+            if self.img(mount, source, fill, false, under.at()) {
+                _ = call2(self.push_any, outer + self.div_children, under.at())
+            }
+        }
+        self.adopt(outer, spot)
+        _ = call2(self.div_into_any, at, outer)
+        return true
+    }
+
+    /// Moves the Div at `child` into the Div at `div`, last.
+    fn adopt(self, div: u64, child: u64) {
+        var any = Scratch.new(ANY)
+        _ = call2(self.div_into_any, any.at(), child)
+        _ = call2(self.push_any, div + self.div_children, any.at())
+    }
+
+    /// Decorative layers stay out of layout and have no input handlers.
+    fn highlight(self, parent: u64, radius: f32, level: f32, dark: bool, accent: bool) {
+        var a = Scratch.new(DIV)
+        var b = Scratch.new(DIV)
+        let layer = self.div(false, mut a, mut b)
+        if not self.cover(layer) {
+            return
+        }
+        var shade = Node.new(Kind.Row)
+        shade.radius = if radius > 0.0 { radius } else { 5.0 }
+        let color = if accent { 0x5865f200u32 } else if dark { 0xffffff00u32 } else { 0x30354600u32 }
+        let alpha = u32.wrap(i32.saturate(level * (if accent or dark { 30.0 } else { 21.0 }) + 0.5))
+        shade.background = Paint { kind: RGBA, token: "", rgba: color | alpha }
+        self.apply_box(layer, shade)
+        self.adopt(parent, layer)
+    }
+
+    fn dashed(self, parent: u64, n: Node, level: f32, dark: bool) {
+        if self.align_items < 4 or self.gap == 0 or n.width.kind != PX or n.height.kind != PX {
+            return
+        }
+        let ink = if dark { 0xc2c6d200u32 } else { 0x62687900u32 }
+        let color = ink | u32.wrap(i32.saturate(134.0 + 96.0 * level))
+        for vertical in [false, true] {
+            let span = (if vertical { n.height.v } else { n.width.v }) - 10.0
+            if span < 5.0 {
+                continue
+            }
+            let count = i32.saturate(span / 9.0 + 0.5).max(1).min(48)
+            let step = span / f32.nearest(count)
+            for i in 0..count {
+                let offset = 5.0 + step * f32.nearest(i) + 1.5
+                for edge in [1.0f32, (if vertical { n.width.v } else { n.height.v }) - 2.0] {
+                    var a = Scratch.new(DIV)
+                    var b = Scratch.new(DIV)
+                    let dash = self.div(false, mut a, mut b)
+                    let st = self.style(dash)
+                    poke_u8(st + self.align_items - 4, ABSOLUTE)
+                    poke(st + self.gap + 0x10, px_word(if vertical { offset } else { edge }))
+                    poke(st + self.gap + 0x28, px_word(if vertical { edge } else { offset }))
+                    var part = if vertical { strip(1.0, step - 3.0, color) } else { strip(step - 3.0, 1.0, color) }
+                    part.radius = 0.5
+                    self.apply_box(dash, part)
+                    self.adopt(parent, dash)
+                }
+            }
+        }
+    }
+
+    /// Soft edge behind a composer sheet. These layers are out of flow
+    /// and have no hitboxes, so clicks in the shadow still dismiss it.
+    fn sheet_shadow(self, parent: u64, radius: f32) {
+        for spread in [14.0f32, 10.0, 7.0, 5.0, 3.0, 1.0] {
+            var a = Scratch.new(DIV)
+            var b = Scratch.new(DIV)
+            let layer = self.div(false, mut a, mut b)
+            let st = self.style(layer)
+            poke_u8(st + self.align_items - 4, ABSOLUTE)
+            let inset = st + self.gap + 0x10
+            poke(inset, px_word(4.0 - spread))
+            poke(inset + 8, px_word(-spread))
+            poke(inset + 16, px_word(-4.0 - spread))
+            poke(inset + 24, px_word(-spread))
+            var shade = Node.new(Kind.Row)
+            shade.radius = radius + spread
+            shade.background = Paint { kind: RGBA, token: String(), rgba: 0x10112404 }
+            self.apply_box(layer, shade)
+            self.adopt(parent, layer)
+        }
+    }
+
+    /// GPUI's Img for `image`. When `placed`, it fills its parent from a
+    /// top of -fy of it rather than taking `n`'s box props.
+    fn img(self, mount: String, path: String, n: Node, placed: bool, at: u64) -> bool {
+        if self.img_new == 0 or self.img_any == 0 or self.alloc == 0 or self.smol_new == 0 {
             return false
         }
         var piece = Scratch.new(IMG)
@@ -512,36 +913,73 @@ impl Kit {
         unsafe {
             _ = call4(self.img_new, piece.at(), u64(stub.as_ptr().addr()), u64(stub.len()), self.div_loc)
         }
-        let source = piece.at() + IMG_SOURCE
-        // `img("x")` names an embedded asset whose name is inline, so
-        // nothing is lost when the path takes its place.
-        let fits = peek(source) == SOURCE_EMBEDDED and (peek(source + 8) & 0xff) <= 0x17
         let bytes = path.to_bytes()
-        let len = u64(bytes.len())
-        // Arc<Path>: its two counts, then the bytes. GPUI frees it with
-        // the Img, with the size and alignment Rust gives it.
-        let arc = if fits { call2(self.alloc, (16 + len + 7) / 8 * 8, 8) } else { 0u64 }
+        // GPUI frees the Arc with the Img, with the size and alignment
+        // Rust gives it.
+        let arc = if takes_path(piece.at()) { call2(self.alloc, path_arc_size(u64(bytes.len())), 8) } else { 0u64 }
         if arc == 0 {
             var spare = Scratch.new(ANY)
             _ = call2(self.img_any, spare.at(), piece.at())
             drop_any(spare.at())
             return false
         }
-        poke(arc, 1)
-        poke(arc + 8, 1)
-        write_bytes(arc + 16, bytes)
-        poke(source, SOURCE_PATH)
-        poke(source + 8, arc)
-        poke(source + 16, len)
-        poke(source + 24, 0)
-        poke_u8(piece.at() + IMG_FIT, FITS[usize(n.fit) % 3])
+        use_path(piece.at(), arc, bytes, n.fit)
+        if n.grayscale {
+            poke_u8(piece.at() + IMG_GRAYSCALE, 1)
+        }
+        // Static wallpaper doesn't need GPUI's per-element hover/frame state.
+        // Animated files do, with a separate timeline per preview.
+        if not mount.starts_with("ui.chat_background\n") or not (path.ends_with(".jpg") or path.ends_with(".png") or path.ends_with(".jpeg")) {
+            let id = piece.at() + IMG_ID
+            poke(id, ELEMENT_NAME)
+            self.shared(id + 8, image_id(mount, n.path, path))
+            poke(id + 32, 0)
+        }
         let st = peek(piece.at() + self.style_box)
-        if st != 0 {
+        if st != 0 and placed {
+            poke_u8(st + self.align_items - 4, ABSOLUTE)
+            poke(st + self.gap + 0x10, frac_word(0.0 - n.focus_y))
+            poke(st + self.gap + 0x10 + 24, px_word(0.0))
+            poke(st + self.size, frac_word(1.0))
+            poke(st + self.size + 8, frac_word(1.0))
+        } else if st != 0 {
             self.apply_box_style(st, n)
         }
         _ = call2(self.img_any, at, piece.at())
         return true
     }
+}
+
+/// Whether `n` is a cover image that `image` moves or zooms.
+fn focused(n: Node) -> bool {
+    return n.kind == Kind.Image and n.fit == 0 and n.aspect > 0.0 and (n.zoom != 1.0 or n.focus_x != 0.5 or n.focus_y != 0.5)
+}
+
+/// Whether the Img at `img`, from `img("x")`, has an embedded source with
+/// its name inline, so nothing is lost when a path takes its place.
+fn takes_path(img: u64) -> bool {
+    let source = img + IMG_SOURCE
+    return peek(source) == SOURCE_EMBEDDED and (peek(source + 8) & 0xff) <= 0x17
+}
+
+/// The bytes Rust allocates for an Arc<Path> of `len` bytes.
+fn path_arc_size(len: u64) -> u64 {
+    return (16 + len + 7) / 8 * 8
+}
+
+/// Fills the Arc<Path> at `arc` (its two counts, then the bytes) with
+/// `path`, and makes it the source of the Img at `img`, with fit `fit`.
+fn use_path(img: u64, arc: u64, path: List<u8>, fit: u8) {
+    let len = u64(path.len())
+    poke(arc, 1)
+    poke(arc + 8, 1)
+    write_bytes(arc + 16, path)
+    let source = img + IMG_SOURCE
+    poke(source, SOURCE_PATH)
+    poke(source + 8, arc)
+    poke(source + 16, len)
+    poke(source + 24, 0)
+    poke_u8(img + IMG_FIT, FITS[usize(fit) % 3])
 }
 
 /// The value a click on checkbox `n` sends, as JSON: the other one.
@@ -558,6 +996,63 @@ fn radio_value(n: Node, c: Choice) -> String? {
     return some("{Json.Str(c.value.copy())}")
 }
 
+/// A `text` with `markdown: true` as a row that wraps, with `n`'s box
+/// props: each word on its own, bold in a heavier weight and code on a
+/// tint. None when it has no bold or code, so it's drawn as one text.
+fn markdown_flow(n: Node) -> Node? {
+    let runs = text_runs(n.text.copy())
+    if not runs.any(|x| x.bold or x.code) {
+        return none
+    }
+    var row = n.copy()
+    row.kind = Kind.Row
+    row.wrap = true
+    row.gap = 4.0
+    row.align = CENTER
+    row.text = String()
+    row.markdown = false
+    var kids: List<Node> = []
+    for w in split_words(runs) {
+        if w.is_empty() {
+            // A line break: a line of its own, as wide as the row.
+            var br = Node.new(Kind.Row)
+            br.width = Len { kind: PERCENT, v: 100.0 }
+            kids.push(br)
+            continue
+        }
+        if w.len() == 1 {
+            kids.push(markdown_word(n, w[0]))
+            continue
+        }
+        var glued = Node.new(Kind.Row)
+        glued.align = CENTER
+        for x in w {
+            glued.children.push(markdown_word(n, x))
+        }
+        kids.push(glued)
+    }
+    row.children = kids
+    return some(row)
+}
+
+/// One piece of a word of `n`'s markdown, in its style.
+fn markdown_word(n: Node, x: Run) -> Node {
+    var t = Node.new(Kind.Text)
+    t.text = x.text.copy()
+    t.size = n.size
+    t.weight = if x.bold { 600 } else { n.weight }
+    t.color = n.color.copy()
+    if not x.code {
+        return t
+    }
+    var c = Node.new(Kind.Row)
+    c.background = Paint { kind: TOKEN, token: String("background-mod-normal"), rgba: 0 }
+    c.radius = 4.0
+    c.padding = Edges { top: 0.0, right: 4.0, bottom: 0.0, left: 4.0 }
+    c.children.push(t)
+    return c
+}
+
 /// Whether a leaf needs a Div around it for its box props.
 fn boxed(n: Node) -> bool {
     return n.width.kind != AUTO or n.height.kind != AUTO or n.min_width.kind != AUTO or n.min_height.kind != AUTO or n.max_width.kind != AUTO or n.max_height.kind != AUTO or n.grow != 0.0 or n.shrink != 1.0 or not edges_zero(n.padding) or not edges_zero(n.margin) or paint_rgba(n.background) != none or n.border_width > 0.0 or n.radius > 0.0 or n.opacity != 1.0
@@ -567,6 +1062,9 @@ fn boxed(n: Node) -> bool {
 pub struct Painter {
     pub kit: Kit
     pub owner: Owner
+    chat_text: bool = false
+    panel_text: bool = false
+    panel_padding: Edges = Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
     /// Kinds drawn with a stand-in, to log once.
     pub stand_ins: List<String>
 }
@@ -574,11 +1072,7 @@ pub struct Painter {
 impl Painter {
     /// The handler slot for `n`'s `event`, or none when it has no handler.
     fn slot(self, ui: mut Ui, n: Node, event: u8, value: String) -> usize? {
-        let name = match event {
-            0 => n.on_click.copy(),
-            1 => n.on_change.copy(),
-            _ => n.on_submit.copy(),
-        }
+        let name = handler_for(n, event)
         if name.is_empty() or n.disabled {
             return none
         }
@@ -611,6 +1105,11 @@ impl Painter {
 
     /// A Mana Button at `at`, an AnyElement, in a Div of its own.
     fn button(self, label: String, variant: u8, slot: usize?, at: u64) {
+        self.sized_button(label, variant, false, slot, at)
+    }
+
+    /// A Mana Button, Mana's small one (24 pixels tall) when `small`.
+    fn sized_button(self, label: String, variant: u8, small: bool, slot: usize?, at: u64) {
         let k = self.kit
         var piece = Scratch.new(PIECE)
         var s = Scratch.new(24)
@@ -628,6 +1127,9 @@ impl Painter {
             }
         }
         poke_u8(piece.at() + BUTTON_VARIANT, variant)
+        if small {
+            poke_u8(piece.at() + BUTTON_SIZE, 0)
+        }
         _ = call2(k.div_new, a.at(), k.div_loc)
         _ = call3(k.child_button, b.at(), a.at(), piece.at())
         _ = call2(k.div_into_any, at, b.at())
@@ -669,8 +1171,29 @@ impl Painter {
         _ = call2(k.div_into_any, at, holder.at())
     }
 
-    /// A Div holding `children`, built with `build`, at `at`.
-    fn container(mut self, ui: mut Ui, n: Node, column: bool, at: u64) {
+    /// Thirds guides are drawn over the crop without contributing to its size.
+    fn guides(self, parent: u64) {
+        let k = self.kit
+        if k.align_items < 4 or k.gap == 0 {
+            return
+        }
+        for vertical in [false, true] {
+            for offset in [1.0f32 / 3.0, 2.0f32 / 3.0] {
+                var a = Scratch.new(DIV)
+                var b = Scratch.new(DIV)
+                let line = k.div(false, mut a, mut b)
+                let style = k.style(line)
+                k.apply_box(line, strip(1.0, 1.0, 0xffffff77))
+                poke_u8(style + k.align_items - 4, ABSOLUTE)
+                poke(style + k.gap + 0x10, frac_word(if vertical { 0.0 } else { offset }))
+                poke(style + k.gap + 0x28, frac_word(if vertical { offset } else { 0.0 }))
+                poke(style + k.size + (if vertical { 8u64 } else { 0u64 }), frac_word(1.0))
+                k.adopt(parent, line)
+            }
+        }
+    }
+
+    fn container(mut self, ui: mut Ui, n: Node, column: bool, at: u64, change: String = "") {
         let k = self.kit
         var a = Scratch.new(DIV)
         var b = Scratch.new(DIV)
@@ -678,11 +1201,238 @@ impl Painter {
         let div = k.div(column, mut a, mut b)
         k.apply_flex(div, n)
         k.apply_box(div, n)
+        let crop = n.is_crop()
         for c in n.children {
-            if self.node(mut ui, c, child.at()) {
+            if n.role == "chat_crop" and ui.chat_aspect > 0.0 {
+                var item = c.copy()
+                let w = if c.width.kind == PX { c.width.v } else { 296.0f32 }
+                let h = if c.height.kind == PX { c.height.v } else { 168.0f32 }
+                item.width = pixels((h * ui.chat_aspect).min(w))
+                item.height = pixels(item.width.v / ui.chat_aspect)
+                if self.node(mut ui, item, child.at()) {
+                    _ = call2(k.push_any, div + k.div_children, child.at())
+                }
+            } else if self.node(mut ui, c, child.at()) {
                 _ = call2(k.push_any, div + k.div_children, child.at())
             }
         }
+        if crop {
+            self.guides(div)
+        }
+        // A row or column with `on_click` takes clicks anywhere on it.
+        var spare = Scratch.new(DIV)
+        var done = div
+        var hover: usize? = none
+        if n.role == "flyout" {
+            if k.div_id != 0 {
+                if let s = self.slot(mut ui, n, EV_CLOSE, "") {
+                    done = spare.at()
+                    k.identify(div, done, s)
+                }
+            }
+            let inter = peek(done + k.interactivity)
+            if inter != 0 and k.occlude != 0 {
+                // Block hits over the entire sheet, including padding and gaps.
+                poke_u8(inter + k.occlude, 1)
+            }
+        } else if n.role == "picker_action" and k.div_id != 0 and k.clicks != 0 {
+            let slot = ui.handler(Handler { mount: self.owner.mount.copy(), plugin: self.owner.plugin.copy(), path: n.path.copy(), event: PICKER, handler: String(), value: n.value.copy(), used: 0 })
+            done = k.clickable(div, spare.at(), slot)
+            hover = some(slot)
+        } else if n.role == "toggle_row" and self.panel_text and k.div_id != 0 and not n.disabled and not n.children[2].disabled {
+            // Let Mana handle the switch. The surrounding label only needs bounds.
+            let slot = ui.handler(Handler { mount: self.owner.mount.copy(), plugin: self.owner.plugin.copy(), path: n.path.copy(), event: EV_CLICK, handler: "", value: "", used: 0 })
+            done = spare.at()
+            k.identify(div, done, slot)
+            hover = some(slot)
+        } else if k.div_id != 0 and k.clicks != 0 {
+            let event = if crop or n.kind == Kind.Slider or not change.is_empty() { EV_CHANGE } else { EV_CLICK }
+            if let s = self.slot(mut ui, n, event, change) {
+                done = k.clickable(div, spare.at(), s)
+                if not crop {
+                    hover = some(s)
+                }
+            }
+        }
+        var level = 0.0f32
+        if self.panel_text and self.owner.mount.starts_with("ui.chat_panel\n") {
+            if let slot = hover {
+                ui.hover.register(slot, n.role == "picker_result" and ui.picker.viewport != none)
+                level = ui.hover.intensity(slot)
+            }
+            if level > 0.0 and not (n.role == "picker_action" and ui.picker.focused()) {
+                let strength = if n.role == "picker_action" { level * 0.25 } else { level }
+                k.highlight(done, n.radius, strength, ui.dark, n.role == "add_tile" or n.border_width > 0.0 or (n.role == "picker_result" and n.background.rgba != 0))
+            }
+        }
+        if n.role == "add_tile" {
+            k.dashed(done, n, level, ui.dark)
+        }
+        _ = call2(k.div_into_any, at, done)
+    }
+
+    fn track(mut self, ui: mut Ui, n: Node, at: u64) {
+        let now = if n.has_number { n.number.max(n.min).min(n.max) } else { n.min }
+        let width = track_width(n)
+        let left = f32.nearest((now - n.min) / (n.max - n.min)) * (width - THUMB)
+        let center = left + THUMB / 2.0
+        var line = Node.new(Kind.Slider)
+        line.align = CENTER
+        line.gap = TRACK_GAP
+        var label = Node.new(Kind.Text)
+        label.text = n.label.copy()
+        label.width = pixels(TRACK_LABEL)
+        label.size = 12.0
+        var bar = Node.new(Kind.Row)
+        bar.width = pixels(width)
+        bar.height = pixels(22.0)
+        bar.align = CENTER
+        // Run the rail under the thumb, rather than touching two round ends.
+        var thumb = strip(THUMB, THUMB, 0x5865f2ff)
+        thumb.margin.left = left - width
+        thumb.margin.right = width - THUMB - left
+        let active = strip(center, 5.0, 0x5865f2ff)
+        let rest = strip(width - center, 5.0, if ui.dark { 0x484850ff } else { 0xe1e3ebff })
+        bar.children = [active, rest, thumb]
+        var value = label.copy()
+        value.text = "{number_text(now)}{n.suffix}"
+        value.width = pixels(TRACK_VALUE)
+        line.children = [label, bar, value]
+        line.on_change = n.on_change.copy()
+        line.disabled = n.disabled
+        line.path = n.path.copy()
+        self.container(mut ui, line, false, at)
+    }
+
+    /// Segments share the control's event path. Each click carries its
+    /// option value, just like a select, rather than a generated handler.
+    fn segmented(mut self, ui: mut Ui, n: Node, at: u64) {
+        let k = self.kit
+        var a = Scratch.new(DIV)
+        var b = Scratch.new(DIV)
+        var child = Scratch.new(ANY)
+        let div = k.div(false, mut a, mut b)
+        var group = strip(296.0, 30.0, if ui.dark { 0x37373fff } else { 0xf2f3f5ff })
+        group.gap = 2.0
+        group.radius = 6.0
+        group.padding = Edges { top: 3.0, right: 3.0, bottom: 3.0, left: 3.0 }
+        if n.width.kind != AUTO {
+            group.width = n.width
+        }
+        k.apply_flex(div, group)
+        k.apply_box(div, group)
+        for choice in n.options {
+            var label = Node.new(Kind.Text)
+            label.text = choice.label.copy()
+            label.size = 12.0
+            label.weight = 600
+            var tab = strip(0.0, 24.0, if choice.value == n.value { if ui.dark { 0x51515bff } else { 0xffffffff } } else { 0 })
+            tab.grow = 1.0
+            tab.align = CENTER
+            tab.justify = CENTER
+            tab.radius = 4.0
+            tab.disabled = n.disabled or choice.disabled
+            tab.opacity = if tab.disabled { 0.5 } else { 1.0 }
+            tab.on_change = n.on_change.copy()
+            tab.path = n.path.copy()
+            if let rgba = choice.swatch {
+                tab.background = Paint { kind: RGBA, token: String(), rgba: rgba }
+                if choice.value == n.value {
+                    tab.border_width = 3.0
+                    tab.border_color = Paint { kind: RGBA, token: String(), rgba: 0x5865f2ff }
+                }
+            } else {
+                tab.children = [label]
+            }
+            self.container(mut ui, tab, false, child.at(), "{Json.Str(choice.value.copy())}")
+            _ = call2(k.push_any, div + k.div_children, child.at())
+        }
+        _ = call2(k.div_into_any, at, div)
+    }
+
+    fn picker(mut self, ui: mut Ui, n: Node, at: u64) {
+        let owner = "{self.owner.mount}\n{self.owner.plugin}\n{n.path}"
+        if ui.picker.owner != owner {
+            ui.picker = Picker { owner: owner }
+        }
+        let needle = ui.picker.query.trim().to_lower_root()
+        let k = self.kit
+        var a = Scratch.new(DIV)
+        var b = Scratch.new(DIV)
+        var child = Scratch.new(ANY)
+        let div = k.div(true, mut a, mut b)
+        let empty = ui.picker.query.is_empty()
+        let width = picker_width(n)
+        let row_height = picker_height(n)
+        let search = picker_search(n, ui.picker, ui.dark)
+        self.container(mut ui, search, false, child.at())
+        _ = call2(k.push_any, div + k.div_children, child.at())
+        var rule = strip(width + self.panel_padding.left + self.panel_padding.right, 1.0, if ui.dark { 0x414149ff } else { 0xe2e2e4ff })
+        rule.margin.left = -self.panel_padding.left
+        rule.margin.bottom = 9.0
+        rule.shrink = 0.0
+        self.container(mut ui, rule, false, child.at())
+        _ = call2(k.push_any, div + k.div_children, child.at())
+        // Only the results scroll. Like settings_kit.scroll_y, a named Div
+        // owns the offset, so the wheel and touchpad go through GPUI.
+        var first = Scratch.new(DIV)
+        var second = Scratch.new(DIV)
+        var named = Scratch.new(DIV)
+        let list = k.div(true, mut first, mut second)
+        var viewport = Node.new(Kind.Column)
+        viewport.width = pixels(width)
+        viewport.height = pixels(if n.height.kind == PX { n.height.v } else { 318.0 })
+        k.apply_box(list, viewport)
+        let scrollable = k.div_id != 0 and k.overflow != 0
+        ui.picker.viewport = none
+        if scrollable {
+            let identity = "results:{ui.picker.alternate}"
+            ui.picker.viewport = some(ui.handler(Handler { mount: self.owner.mount.copy(), plugin: self.owner.plugin.copy(), path: n.path.copy(), event: PICKER, handler: String(), value: identity, used: 0 }))
+        }
+        var section = String()
+        var height = 0.0f32
+        var matched = false
+        for c in n.options {
+            if not matches_choice(c, needle) {
+                continue
+            }
+            matched = true
+            if empty and section != c.section {
+                let separate = not section.is_empty()
+                section = c.section.copy()
+                if not section.is_empty() {
+                    if separate {
+                        var line = strip(width - 12.0, 1.0, if ui.dark { 0x484850ff } else { 0xe0e1e5ff })
+                        line.shrink = 0.0
+                        line.margin = Edges { top: 6.0, right: 6.0, bottom: 6.0, left: 6.0 }
+                        self.container(mut ui, line, false, child.at())
+                        _ = call2(k.push_any, list + k.div_children, child.at())
+                        height += 13.0
+                    }
+                    self.container(mut ui, picker_heading(section, width), false, child.at())
+                    _ = call2(k.push_any, list + k.div_children, child.at())
+                    height += 26.0
+                }
+            }
+            if not scrollable and height + row_height > viewport.height.v {
+                break
+            }
+            self.container(mut ui, picker_row(n, c), false, child.at(), "{Json.Str(c.value.copy())}")
+            _ = call2(k.push_any, list + k.div_children, child.at())
+            height += row_height
+        }
+        if not matched {
+            self.container(mut ui, picker_heading("No results", width), false, child.at())
+            _ = call2(k.push_any, list + k.div_children, child.at())
+        }
+        var results = list
+        if let slot = ui.picker.viewport {
+            results = named.at()
+            k.identify(list, results, slot)
+            poke_u8(k.style(results) + k.overflow + 1, 3)
+        }
+        _ = call2(k.div_into_any, child.at(), results)
+        _ = call2(k.push_any, div + k.div_children, child.at())
         _ = call2(k.div_into_any, at, div)
     }
 
@@ -832,7 +1582,8 @@ impl Painter {
         let less = self.slot(mut ui, n, EV_CHANGE, "{Json.Float(down)}")
         self.button("-", 1, if down < now { less } else { none }, child.at())
         _ = call2(k.push_any, div + k.div_children, child.at())
-        let shown = if n.label.is_empty() { number_text(now) } else { "{n.label} {number_text(now)}" }
+        let value = "{number_text(now)}{n.suffix}"
+        let shown = if n.label.is_empty() { value } else { "{n.label} {value}" }
         self.text(shown, text_variant(14.0, 400), 1, child.at())
         _ = call2(k.push_any, div + k.div_children, child.at())
         let more = self.slot(mut ui, n, EV_CHANGE, "{Json.Float(up)}")
@@ -886,8 +1637,54 @@ impl Painter {
             return false
         }
         let k = self.kit
+        if n.role == "search_picker" {
+            self.picker(mut ui, n, at)
+            return true
+        }
+        if n.kind == Kind.Divider and self.panel_text and self.owner.mount.starts_with("ui.chat_panel\n") {
+            // Mana's settings divider includes section spacing. In a panel
+            // the parent already supplies the gap on either side.
+            var line = n.copy()
+            line.kind = Kind.Row
+            line.height = pixels(1.0)
+            line.shrink = 0.0
+            line.background = Paint { kind: RGBA, token: "", rgba: if ui.dark { 0x484850ff } else { 0xe0e1e5ff } }
+            self.container(mut ui, line, false, at)
+            return true
+        }
+        if n.kind == Kind.IconButton and ui.glyphs.contains(n.icon) {
+            var target_row = strip(30.0, 30.0, 0)
+            target_row.path = n.path.copy()
+            target_row.on_click = n.on_click.copy()
+            target_row.disabled = n.disabled
+            target_row.align = CENTER
+            target_row.justify = CENTER
+            var glyph = Node.new(Kind.Icon)
+            glyph.icon = n.icon.copy()
+            glyph.path = "{n.path}/glyph"
+            glyph.size = 19.0
+            target_row.children = [glyph]
+            self.container(mut ui, target_row, false, at)
+            return true
+        }
         if n.kind == Kind.Row or n.kind == Kind.Column {
             self.container(mut ui, n, n.kind == Kind.Column, at)
+            return true
+        }
+        if n.kind == Kind.Segmented {
+            self.segmented(mut ui, n, at)
+            return true
+        }
+        if n.kind == Kind.Icon and (n.icon == "ArrowLeft" or ui.glyphs.contains(n.icon)) {
+            var arrow = Node.new(Kind.Image)
+            arrow.path = n.path.copy()
+            arrow.width = pixels(if n.size > 0.0 { n.size } else { 18.0 })
+            arrow.height = arrow.width
+            let file = if let glyph = ui.glyphs.find(n.icon) { glyph.copy() } else { ui.arrow_left.copy() }
+            if not file.is_empty() and k.image(self.owner.mount, file, arrow, at) {
+                return true
+            }
+            self.text(if n.icon == "ArrowLeft" { String("Back") } else { n.icon.copy() }, text_variant(12.0, 500), 1, at)
             return true
         }
         if n.kind == Kind.Spacer {
@@ -900,22 +1697,31 @@ impl Painter {
         }
         if n.kind == Kind.Image {
             if let file = self.image_file(n.src.copy()) {
-                if k.image(file, n, at) {
+                let under = if n.zoom < 1.0 { self.image_file(n.backdrop) } else { none }
+                if k.image(self.owner.mount, file, n, at, under) {
                     return true
                 }
+            }
+        }
+        if n.kind == Kind.Text and n.markdown {
+            if let flow = markdown_flow(n) {
+                self.container(mut ui, flow, false, at)
+                return true
             }
         }
         var inner = Scratch.new(ANY)
         let target = if boxed(n) { inner.at() } else { at }
         if n.kind == Kind.Text {
-            self.text(n.text.copy(), text_variant(n.size, n.weight), text_color(n.color), target)
+            let variant = if self.panel_text { panel_variant(n.size, n.weight) } else if self.chat_text { chat_variant(n.size, n.weight) } else { text_variant(n.size, n.weight) }
+            self.text(n.text.copy(), variant, text_color(n.color), target)
         } else if n.kind == Kind.Heading {
             let size: f32 = if n.level == 1 { 24.0 } else if n.level == 2 { 20.0 } else { 16.0 }
             self.text(n.text.copy(), text_variant(size, 600), text_color(n.color), target)
         } else if n.kind == Kind.Button or n.kind == Kind.IconButton {
             let slot = self.slot(mut ui, n, EV_CLICK, "")
             let label = if n.loading { String("…") } else { n.label.copy() }
-            self.button(label, BUTTON_VARIANTS[usize(n.variant) % 8], slot, target)
+            // `xs` and `sm` are Mana's small button; `md` stays as Mana makes it.
+            self.sized_button(label, BUTTON_VARIANTS[usize(n.variant) % 8], n.size_class < 2, slot, target)
             if n.kind == Kind.IconButton {
                 self.stand_in(n.kind)
             }
@@ -933,6 +1739,10 @@ impl Painter {
             self.choices(mut ui, n, n.kind == Kind.RadioGroup, target)
             self.stand_in(n.kind)
         } else if n.kind == Kind.Slider {
+            if self.owner.mount.starts_with("ui.chat_panel\n") and k.div_id != 0 and k.clicks != 0 {
+                self.track(mut ui, n, at)
+                return true
+            }
             self.steps(mut ui, n, target)
             self.stand_in(n.kind)
         } else if n.kind == Kind.Divider {
@@ -948,7 +1758,7 @@ impl Painter {
             self.stand_in(n.kind)
             return self.node(mut ui, n.children[0], at)
         } else if n.kind == Kind.TextInput or n.kind == Kind.TextArea {
-            let shown = if n.value.is_empty() { n.placeholder.copy() } else { n.value.copy() }
+            let shown = if n.value.is_empty() { n.placeholder.copy() } else if n.password { String("********") } else { n.value.copy() }
             self.text(shown, text_variant(14.0, 400), 2, target)
             self.stand_in(n.kind)
         } else if n.kind == Kind.Spinner {
@@ -972,6 +1782,165 @@ impl Painter {
     }
 }
 
+fn pixels(v: f32) -> Len {
+    return Len { kind: PX, v: v }
+}
+
+/// Mana Body XS/SM/MD, not the heading variants used on settings pages.
+fn chat_variant(size: f32, weight: u16) -> u32 {
+    let base = if size >= 16.0 { 18u32 } else if size == 12.0 { 12u32 } else { 15u32 }
+    return base + (if weight >= 600 { 2 } else if weight >= 500 { 1 } else { 0 })
+}
+
+fn status_time(stamp: Timestamp, now: Timestamp) -> String {
+    let offset = unsafe { stamp.local_offset() }
+    let clock = stamp.format("%H:%M", offset)
+    let today = unsafe { now.local_offset() }
+    let date = stamp.format("%Y-%m-%d", offset)
+    if date == now.format("%Y-%m-%d", today) {
+        return clock
+    }
+    let yesterday = Timestamp { unix_ms: now.unix_ms - 86400000 }
+    if date == yesterday.format("%Y-%m-%d", today) {
+        return "Yesterday at {clock}"
+    }
+    return "{stamp.format("%d/%m/%Y", offset)} {clock}"
+}
+
+fn picker_label(label: String, size: f32) -> Node {
+    var n = Node.new(Kind.Text)
+    n.text = label.copy()
+    n.size = size
+    return n
+}
+
+/// Phoenix groups headings in pairs, body text in triples. After body 21-23
+/// come tiny labels (24-26), not a larger body size.
+fn panel_variant(size: f32, weight: u16) -> u32 {
+    if size >= 16.0 {
+        let heading = if size >= 20.0 { 10u32 } else { 8u32 }
+        return heading + (if weight >= 600 { 1 } else { 0 })
+    }
+    let base = if size > 0.0 and size <= 12.0 { 18u32 } else { 21u32 }
+    return base + (if weight >= 600 { 2 } else if weight >= 500 { 1 } else { 0 })
+}
+
+fn picker_icon(name: String, size: f32) -> Node {
+    var glyph = Node.new(Kind.Icon)
+    glyph.icon = name.copy()
+    glyph.path = name.copy()
+    glyph.size = size
+    return glyph
+}
+
+fn picker_width(n: Node) -> f32 {
+    return if n.width.kind == PX { n.width.v.max(12.0) } else { 296.0 }
+}
+
+fn picker_heading(title: String, width: f32) -> Node {
+    var item = strip(width, 26.0, 0)
+    item.align = CENTER
+    item.padding.left = 9.0
+    item.shrink = 0.0
+    var label = picker_label(title, 12.0)
+    label.weight = 600
+    label.color = Paint { kind: TOKEN, token: "text-muted", rgba: 0 }
+    item.children = [label]
+    return item
+}
+
+fn picker_height(n: Node) -> f32 {
+    return if n.size_class == 1 { 30.0 } else { 35.0 }
+}
+
+fn picker_search(n: Node, picker: Picker, dark: bool) -> Node {
+    var search = strip(picker_width(n), picker_height(n), if dark { 0x222226ff } else { 0xfafafaff })
+    search.role = "picker_action"
+    search.path = n.path.copy()
+    search.align = CENTER
+    search.radius = 6.0
+    search.gap = 6.0
+    search.margin.bottom = 9.0
+    search.border_width = if picker.focused() { 2.0 } else { 1.0 }
+    search.padding.left = 8.0 - search.border_width
+    search.border_color = Paint { kind: RGBA, token: "", rgba: if picker.focused() { 0x5865f2ff } else if dark { 0x484850ff } else { 0xd2d2d6ff } }
+    search.scroll = SCROLL_X
+    let size = if n.size_class == 1 { 12.0f32 } else { 14.0f32 }
+    // Reserve the same pixel in both blink phases, including on an empty field.
+    var caret = strip(1.0, size + 2.0, if picker.caret { if dark { 0xf2f3f5ff } else { 0x2e2e34ff } } else { 0 })
+    caret.radius = 0.0
+    caret.shrink = 0.0
+    var text = Node.new(Kind.Row)
+    text.align = CENTER
+    if picker.query.is_empty() {
+        var hint = picker_label(n.placeholder, size)
+        hint.color = Paint { kind: TOKEN, token: "text-muted", rgba: 0 }
+        text.children = [caret, hint]
+    } else {
+        text.children = [picker_label(picker.query, size), caret]
+    }
+    search.children = [picker_icon("Search", size + 2.0), text]
+    return search
+}
+
+fn picker_row(n: Node, c: Choice) -> Node {
+    let selected = c.value == n.value
+    let muted = Paint { kind: TOKEN, token: "text-muted", rgba: 0 }
+    let brand = Paint { kind: TOKEN, token: "text-brand", rgba: 0 }
+    let compact = n.size_class == 1
+    var item = strip(picker_width(n), picker_height(n), if selected { 0x5865f222 } else { 0 })
+    item.role = "picker_result"
+    item.shrink = 0.0
+    item.padding.left = 9.0
+    item.padding.right = 9.0
+    item.gap = if compact { 5.0 } else { 10.0 }
+    item.align = CENTER
+    item.radius = 6.0
+    item.path = n.path.copy()
+    item.on_change = n.on_change.copy()
+    item.disabled = n.disabled or c.disabled
+    if not c.icon.is_empty() or not c.prefix.is_empty() {
+        var leading = strip(if compact { 20.0 } else { 24.0 }, 24.0, 0)
+        leading.align = CENTER
+        leading.shrink = 0.0
+        if not c.icon.is_empty() {
+            leading.justify = CENTER
+            leading.children = [picker_icon(c.icon, 18.0)]
+        } else {
+            var prefix = picker_label(c.prefix, 12.0)
+            prefix.color = muted.copy()
+            prefix.weight = 600
+            leading.children = [prefix]
+        }
+        item.children.push(leading)
+    }
+    var label = picker_label(c.label, if compact { 12.0 } else { 14.0 })
+    label.weight = 500
+    if selected {
+        label.color = brand.copy()
+    }
+    item.children.push(label)
+    if not c.description.is_empty() {
+        var detail = picker_label(c.description, 12.0)
+        detail.color = if selected { brand } else { muted }
+        item.children.push(detail)
+    }
+    if selected {
+        item.children.push(Node.new(Kind.Spacer))
+        item.children.push(picker_icon("Selected", 18.0))
+    }
+    return item
+}
+
+fn strip(w: f32, h: f32, color: u32) -> Node {
+    var part = Node.new(Kind.Row)
+    part.width = pixels(w)
+    part.height = pixels(h)
+    part.radius = h / 2.0
+    part.background = Paint { kind: RGBA, token: String(), rgba: color }
+    return part
+}
+
 /// Draws plugins' items at a mount as one AnyElement at `out`: each
 /// item's nodes in order, in a row or a column `gap` pixels apart.
 /// Gives the kinds drawn with stand-ins; `out` is untouched when nothing
@@ -985,15 +1954,54 @@ pub fn paint_items(k: Kit, ui: mut Ui, mount: String, items: List<Item>, column:
     layout.gap = gap
     layout.align = if column { STRETCH } else { CENTER }
     k.apply_flex(div, layout)
+    if mount.starts_with("ui.chat_panel\n") {
+        if items.len() == 1 and items[0].nodes.len() == 1 and items[0].nodes[0].role == "flyout" and k.align_items >= 4 and k.gap != 0 {
+            let st = k.style(div)
+            poke_u8(st + k.align_items - 4, ABSOLUTE)
+            poke(st + k.gap + 0x18, px_word(24.0))
+            poke(st + k.gap + 0x20, frac_word(1.0))
+            k.sheet_shadow(div, items[0].nodes[0].radius)
+            layout.margin.bottom = 6.0
+        } else {
+            layout.margin.bottom = 6.0
+        }
+        layout.shrink = 0.0
+        k.apply_box(div, layout)
+    }
     var drawn = 0
     var stand_ins: List<String> = []
     for it in items {
         var p = Painter { kit: k, owner: Owner { mount: mount.copy(), plugin: it.plugin.copy() }, stand_ins: [] }
         for n in it.nodes {
-            if p.node(mut ui, n, child.at()) {
-                _ = call2(k.push_any, div + k.div_children, child.at())
-                drawn += 1
+            p.panel_text = n.role == "flyout" or mount.starts_with("ui.message_accessory\n")
+            p.panel_padding = n.padding
+            p.chat_text = n.role == "chat_status"
+            if n.role == "flyout" and ui.dark and n.background.rgba == 0xffffffff {
+                var sheet = n.copy()
+                sheet.background.rgba = 0x28282eff
+                sheet.border_color.rgba = 0x414149ff
+                if not p.node(mut ui, sheet, child.at()) {
+                    continue
+                }
+            } else if n.role == "chat_status" {
+                var node = n.copy()
+                if let id = u64.parse(mount.trim_prefix("ui.message_body\n").copy()) {
+                    let stamp = Timestamp { unix_ms: i64.wrap((id >> 22) + 1420070400000) }
+                    var time = Node.new(Kind.Text)
+                    time.path = "{n.path}/time"
+                    time.text = status_time(stamp, unsafe { Timestamp.now() })
+                    time.size = 12.0
+                    time.color = Paint { kind: TOKEN, token: "text-muted", rgba: 0 }
+                    node.children.push(time)
+                }
+                if not p.node(mut ui, node, child.at()) {
+                    continue
+                }
+            } else if not p.node(mut ui, n, child.at()) {
+                continue
             }
+            _ = call2(k.push_any, div + k.div_children, child.at())
+            drawn += 1
         }
         for s in p.stand_ins {
             if not stand_ins.contains(s) {
@@ -1012,31 +2020,83 @@ pub fn paint_items(k: Kit, ui: mut Ui, mount: String, items: List<Item>, column:
     return (true, stand_ins)
 }
 
+fn fade_strip(rgba: u32) -> Image {
+    let color = Color.rgb(u8.wrap(rgba >> 24), u8.wrap(rgba >> 16), u8.wrap(rgba >> 8))
+    var img = Image.new(1024, 1, PixelKind.Rgba, color)
+    for i in 0usize..1024 {
+        let x = ((f32.nearest(i) / 1023.0 - 0.34) / 0.6).max(0.0).min(1.0)
+        let alpha = (1.0 - x * x * (3.0 - 2.0 * x)) * 255.0
+        img.set(i, 0, Color.rgba(color.r, color.g, color.b, u8.wrap(i32.saturate(alpha + 0.5))))
+    }
+    return img
+}
+
+fn fade_file(ui: mut Ui, rgba: u32) -> String? {
+    if let saved = ui.fade_image {
+        if saved.0 == rgba {
+            return some(saved.1.copy())
+        }
+    }
+    let root = cache_root() else return none
+    let path = "{root}/chat-fade-v1-{rgba:08x}.png"
+    if not is_file(path.copy()) {
+        if let err(_) = write(path.copy(), fade_strip(rgba).encode_png()) {
+            return none
+        }
+    }
+    ui.fade_image = some((rgba, path.copy()))
+    return some(path)
+}
+
+/// Keep the fade on the fixed layer, outside the Img's loading, animation
+/// and hover states. A full image must not shrink to its intrinsic size.
+fn prepare_layer(layer: mut Node) -> f32 {
+    let full = Len { kind: PERCENT, v: 100.0 }
+    if layer.width.kind == AUTO {
+        layer.width = full
+    }
+    if layer.height.kind == AUTO {
+        layer.height = full
+    }
+    if layer.kind != Kind.Image {
+        return 1.0
+    }
+    let opacity = layer.opacity
+    layer.opacity = 1.0
+    layer.shrink = 0.0
+    return opacity
+}
+
 /// Draws plugins' items at a mount as layers in one AnyElement at `out`:
 /// each node over the whole Div, later ones over earlier ones, sized 100%
 /// unless it says otherwise, and nothing drawn outside the Div, such as
 /// the parts of an image a `cover` fit cuts off. Gives what `paint_items`
 /// gives.
-pub fn paint_layers(k: Kit, ui: mut Ui, mount: String, items: List<Item>, out: u64) -> (bool, List<String>) {
+pub fn paint_layers(k: Kit, ui: mut Ui, mount: String, items: List<Item>, out: u64, surface: ChatSurface?) -> (bool, List<String>) {
     var a = Scratch.new(DIV)
     var b = Scratch.new(DIV)
     let div = k.div(false, mut a, mut b)
+    // Composite translucent wallpaper and uncovered edges against the
+    // same chat surface as the bubbles, even while an editor is open.
+    if k.background != 0 and mount.starts_with("ui.chat_background\n") and items.any(|it| it.nodes.any(|n| n.kind == Kind.Image and n.fit == 0)) {
+        if let color = surface {
+            surface_fill(k.style(div) + k.background, color.base, 1.0)
+        }
+    }
     if k.overflow != 0 {
         write_bytes(k.style(div) + k.overflow, [1, 1])
     }
-    let full = Len { kind: PERCENT, v: 100.0 }
+    if k.size != 0 {
+        poke(k.style(div) + k.size, frac_word(1.0))
+        poke(k.style(div) + k.size + 8, frac_word(1.0))
+    }
     var drawn = 0
     var stand_ins: List<String> = []
     for it in items {
         var p = Painter { kit: k, owner: Owner { mount: mount.copy(), plugin: it.plugin.copy() }, stand_ins: [] }
         for n in it.nodes {
             var layer = n.copy()
-            if layer.width.kind == AUTO {
-                layer.width = full
-            }
-            if layer.height.kind == AUTO {
-                layer.height = full
-            }
+            let opacity = prepare_layer(mut layer)
             var child = Scratch.new(ANY)
             if not p.node(mut ui, layer, child.at()) {
                 continue
@@ -1044,6 +2104,9 @@ pub fn paint_layers(k: Kit, ui: mut Ui, mount: String, items: List<Item>, out: u
             var la = Scratch.new(DIV)
             var lb = Scratch.new(DIV)
             let holder = k.div(false, mut la, mut lb)
+            if opacity != 1.0 {
+                poke(k.style(holder) + k.opacity, some_f32(opacity))
+            }
             _ = call2(k.push_any, holder + k.div_children, child.at())
             if not k.cover(holder) {
                 var spare = Scratch.new(ANY)
@@ -1054,6 +2117,13 @@ pub fn paint_layers(k: Kit, ui: mut Ui, mount: String, items: List<Item>, out: u
             var wrapped = Scratch.new(ANY)
             _ = call2(k.div_into_any, wrapped.at(), holder)
             _ = call2(k.push_any, div + k.div_children, wrapped.at())
+            if let treatment = n.message_style {
+                if treatment.mode == "fade" {
+                    if let color = surface {
+                        k.fade(mut ui, mount, div, color.base, treatment.strength)
+                    }
+                }
+            }
             drawn += 1
         }
         for s in p.stand_ins {
@@ -1079,6 +2149,31 @@ fn drop_any(at: u64) {
 }
 
 @test
+fn theme_paints_round_trip() {
+    for c in [0x000000ffu32, 0xffffffff, 0xd84575ff, 0x717373ff, 0x5865f2ff, 0x16211fff, 0xfbfdfcff] {
+        assert(surface_rgba(surface_hsl(c)) == c)
+    }
+    let colors = ChatSurface { base: surface_hsl(0x16211fff), raised: some(surface_hsl(0x1d2a28ff)) }
+    assert(surface_rgba(message_color(colors, false)) == 0x16211fff)
+    assert(surface_rgba(message_color(colors, true)) == 0x1d2a28ff)
+}
+
+@test
+fn bubble_colors_follow_the_chat() {
+    var fill = Scratch.new(72)
+    for surface in [(0.61f32, 0.24f32, 0.15f32), (0.07f32, 0.14f32, 0.94f32)] {
+        surface_fill(fill.at(), surface, 1.0)
+        let color = solid_surface(fill.at()) else panic("missing chat color")
+        let palette = ChatSurface { base: color }
+        assert(message_color(palette, false) == surface)
+        let tinted = message_color(palette, true)
+        assert(tinted.0 == surface.0 and tinted.1 == surface.1 and tinted.2 != surface.2)
+        surface_fill(fill.at(), surface, 0.4)
+        assert(solid_surface(fill.at()) == none)
+    }
+}
+
+@test
 fn converts_colours() ! String {
     let c = hsla(0xFF0000FF)
     assert(c[0] == 0.0 and c[1] == 1.0 and c[2] == 0.5 and c[3] == 1.0)
@@ -1087,8 +2182,57 @@ fn converts_colours() ! String {
     assert(paint_rgba(Paint { kind: TOKEN, token: "background-brand", rgba: 0 }) == some(0x5865F2FFu32))
     assert(len_word(Len { kind: PERCENT, v: 50.0 }) == (2 | (u64(0.5f32.to_bits()) << 32)))
     assert(text_variant(0.0, 400) == 0xf)
+    assert(text_color(Paint { kind: TOKEN, token: "text-critical", rgba: 0 }) == 6)
+    assert(text_color(Paint { kind: TOKEN, token: "text-feedback-positive", rgba: 0 }) == 7)
+    assert(text_color(Paint { kind: TOKEN, token: "text-feedback-info", rgba: 0 }) == 1)
     assert(justify_value(5) == 6)
     assert(number_text(55.0) == "55" and number_text(-2.5) == "-2.5")
+}
+
+@test
+fn panel_titles_use_headings_not_micro_labels() {
+    // Measured in Phoenix at 100%: "Translator" is 81x24 in heading 9,
+    // 66x18 in body 22 and just 34x9 in label 26.
+    assert(panel_variant(16.0, 600) == 9)
+    assert(panel_variant(14.0, 500) == 22)
+    assert(panel_variant(12.0, 600) == 20)
+}
+
+@test
+fn picker_search_aligns_with_rows_and_keeps_the_caret_space() ! String {
+    let roots = try read_contribution("ui.chat_panel", #"{"type":"column","role":"flyout","on_close":"close","children":[{"type":"select","role":"search_picker","width":246,"placeholder":"Find","on_change":"unit","options":[{"value":"feet","label":"Feet"}]}]}"#)
+    var picker = roots[0].children[0].copy()
+    picker.size_class = 1
+    let row = picker_row(picker, picker.options[0])
+    var field = Picker {}
+    let idle = picker_search(picker, field, false)
+    assert(idle.border_width == 1.0 and idle.height.v == 30.0 and idle.background.rgba == 0xfafafaff)
+    field.press(23)
+    field.focus()
+    let empty = picker_search(picker, field, false)
+    assert(empty.border_width == 2.0 and empty.padding.left + empty.border_width == idle.padding.left + idle.border_width)
+    assert(empty.margin.left == 0.0 and empty.width == row.width)
+    assert(empty.children[1].children[0].background.rgba != 0 and empty.children[1].children[1].text == "Find")
+    field.query = String("ft")
+    let typed = picker_search(picker, field, true)
+    assert(typed.children[1].children[0].text == "ft" and typed.children[1].children[1].width.v == 1.0)
+    field.caret = false
+    let off = picker_search(picker, field, true)
+    assert(off.children[1].children[1].background.rgba == 0 and off.children[1].children[1].width.v == 1.0)
+}
+
+@test
+fn picker_rows_stay_full_height_and_keep_selection_after_filtering() ! String {
+    let roots = try read_contribution("ui.chat_panel", #"{"type":"column","role":"flyout","on_close":"close","children":[{"type":"select","role":"search_picker","on_change":"unit","value":"meters","options":[{"value":"feet","label":"Feet","prefix":"FT"},{"value":"meters","label":"Meters","prefix":"M","section":"Metric","description":"Metres"}]}]}"#)
+    let picker = roots[0].children[0].copy()
+    let selected = filtered(picker.options, "metres")
+    assert(selected.len() == 1)
+    let row = picker_row(picker, selected[0])
+    assert(row.shrink == 0.0 and row.height.v == 35.0 and row.path == picker.path)
+    assert(row.children[0].children[0].text == "M" and row.children[2].text == "Metres")
+    assert(row.children[4].icon == "Selected" and row.on_change == "unit")
+    assert(filtered(picker.options, "ft")[0].value == "feet")
+    assert(filtered(picker.options, "metric").is_empty())
 }
 
 @test
@@ -1103,4 +2247,98 @@ fn sends_checkbox_and_radio_values() ! String {
         ok(j) => j == Json.Str("y \"q\""),
         err(_) => false,
     })
+}
+
+@test
+fn light_fade_has_no_color_steps() {
+    let image = fade_strip(0xffffffff)
+    assert(image.get(340, 0) == Color.rgb(255, 255, 255))
+    var previous = 255u8
+    for i in 0usize..1024 {
+        let pixel = image.get(i, 0)
+        assert(pixel.r == 255 and pixel.g == 255 and pixel.b == 255)
+        assert(pixel.a <= previous and previous - pixel.a <= 1)
+        previous = pixel.a
+    }
+    assert(previous == 0)
+    assert(fade_strip(0x16211fff).get(0, 0) == Color.rgb(22, 33, 31))
+}
+
+@test
+fn wallpaper_fades_once_outside_the_image() ! String {
+    let nodes = try read_contribution("ui.chat_background", #"{"type":"image","src":"files:wall.png","opacity":0.4}"#)
+    for _ in 0..3 {
+        var layer = nodes[0].copy()
+        assert(prepare_layer(mut layer) == 0.4f32)
+        assert(layer.opacity == 1.0 and layer.shrink == 0.0)
+        assert(len_word(layer.width) == frac_word(1.0) and len_word(layer.height) == frac_word(1.0))
+    }
+}
+
+@test
+fn separates_wallpaper_and_previews() {
+    let wall = image_id("ui.chat_background\n50", "0", "a.gif")
+    let preview = image_id("ui.chat_panel\n50", "0", "a.gif")
+    assert(wall != preview)
+    assert(preview != image_id("ui.chat_panel\n50", "1", "a.gif"))
+    assert(wall != image_id("ui.chat_background\n50", "0", "b.gif"))
+    assert(wall != image_id("ui.chat_background\n51", "0", "a.gif"))
+}
+
+@test
+fn points_an_image_at_a_file() ! String {
+    let grey = try read_contribution("ui.message_body", String(#"{"type":"image","src":"files:a.png","grayscale":true}"#))
+    assert(grey[0].grayscale)
+    let nodes = try read_contribution("ui.chat_background", String(#"[{"type": "image", "src": "files:walls/42.gif"}, {"type": "image", "src": "files:a.png", "fit": "contain"}, {"type": "image", "src": "files:a.png", "fit": "fill"}]"#))
+    let path = plugin_file_path("/home/me/.config/cinder", "DmWall", "walls/42.gif")
+    assert(path == "/home/me/.config/cinder/data/DmWall/files/walls/42.gif")
+    let bytes = path.to_bytes()
+    let len = u64(bytes.len())
+    assert(path_arc_size(len) == 72)
+    // What `img("x")` gives: an embedded source with the name inline.
+    var img = Scratch.new(IMG)
+    poke(img.at() + IMG_SOURCE, SOURCE_EMBEDDED)
+    poke(img.at() + IMG_SOURCE + 8, 1)
+    assert(takes_path(img.at()))
+    var arc = Scratch.new(path_arc_size(len))
+    use_path(img.at(), arc.at(), bytes, nodes[0].fit)
+    // Resource::Path(Arc<Path>): the Arc's two counts, then the path.
+    assert(peek(img.at() + IMG_SOURCE) == SOURCE_PATH)
+    assert(peek(img.at() + IMG_SOURCE + 8) == arc.at() and peek(img.at() + IMG_SOURCE + 16) == len)
+    assert(peek(arc.at()) == 1 and peek(arc.at() + 8) == 1)
+    assert(String.from_utf8(read_mem(arc.at() + 16, usize.wrap(len))) == some(path.copy()))
+    // Cover is the default, then contain and fill.
+    assert(peek(img.at() + IMG_FIT) & 0xff == 2)
+    use_path(img.at(), arc.at(), path.to_bytes(), nodes[1].fit)
+    assert(peek(img.at() + IMG_FIT) & 0xff == 1)
+    use_path(img.at(), arc.at(), path.to_bytes(), nodes[2].fit)
+    assert(peek(img.at() + IMG_FIT) & 0xff == 0)
+    // A path source, or a name on the heap, isn't replaced.
+    assert(not takes_path(img.at()))
+    poke(img.at() + IMG_SOURCE, SOURCE_EMBEDDED)
+    poke(img.at() + IMG_SOURCE + 8, 0x7f0012345678)
+    assert(not takes_path(img.at()))
+}
+
+@test
+fn moves_a_focused_image() ! String {
+    let nodes = try read_contribution("ui.chat_background", String(#"[{"type": "image", "src": "files:a.png", "aspect": 1.5, "zoom": 2}, {"type": "image", "src": "files:a.png", "aspect": 1.5, "focus": [0.2, 0.5]}, {"type": "image", "src": "files:a.png", "aspect": 1.5}, {"type": "image", "src": "files:a.png", "zoom": 2}, {"type": "image", "src": "files:a.png", "aspect": 1.5, "zoom": 2, "fit": "contain"}]"#))
+    assert(focused(nodes[0]) and focused(nodes[1]))
+    // Centred at zoom 1 is a plain cover; without its aspect it can't be
+    // placed; and only cover moves.
+    assert(not focused(nodes[2]) and not focused(nodes[3]) and not focused(nodes[4]))
+    assert(frac_word(1.0) == 2 | (bits(1.0) << 32))
+}
+
+@test
+fn draws_markdown_words() ! String {
+    let nodes = try read_contribution("ui.user_popout", String(#"[{"type": "text", "text": "Say **hi**, run `make test`\n\nnow", "markdown": true, "size": 16}, {"type": "text", "text": "plain *words*", "markdown": true}]"#))
+    let flow = markdown_flow(nodes[0]) ?? Node.new(Kind.Text)
+    assert(flow.kind == Kind.Row and flow.wrap and flow.text.is_empty())
+    // Say, hi + comma glued, run, code, a break, now.
+    assert(flow.children.len() == 6, "{flow.children.len()}")
+    assert(flow.children[1].kind == Kind.Row and flow.children[1].children[0].weight == 600 and flow.children[1].children[0].size == 16.0)
+    assert(flow.children[3].background.token == "background-mod-normal" and flow.children[3].children[0].text == "make test")
+    assert(flow.children[4].width.kind == PERCENT)
+    assert(markdown_flow(nodes[1]) == none)
 }

@@ -1,0 +1,141 @@
+module native.message_show_test
+
+// messages.show's reading, its event, and show_now against fake Phoenix
+// functions: the fake dispatch checks what Phoenix's callers pass and
+// gives effects, the fake effects hand them back through the client. No
+// Discord runs. `make test-ui` runs it.
+
+import native.discord.{Scratch}
+import native.hook.{peek, poke, read_mem}
+import native.message_show.{EVENT, MAX_CONTENT, Show, Shower, read_show, read_shower, show_now, update_json}
+import std.json.{Json, parse}
+import std.toml
+import std.toml.{Toml}
+
+// native/app_test.c: cinder_ptr, which libcinder.so gets from preload.c.
+// A block's library links only when one of its functions is called.
+@link("cinder_app_test")
+extern "C" {
+    fn cinder_ptr(addr: u64) -> *u8
+}
+
+/// Phoenix's local dispatch: (out, client, name, name_len, json, json_len,
+/// &source). Gives the effects `[name_len, channel, json_len]`, or -1 first
+/// when the name isn't MESSAGE_UPDATE or the source isn't a channel's.
+@export_c("message_show_test_dispatch", on_panic: 0)
+fn fake_dispatch(out: u64, client: u64, name: u64, name_len: u64, json: u64, json_len: u64, source: u64) -> u64 {
+    _ = (client, json)
+    let named = read_mem(name, usize.wrap(name_len)) == EVENT.to_bytes()
+    let channel_kind = (peek(source) & 0xff) == 1 and (peek(source + 0x18) & 0xff) == 0xb
+    if not named or not channel_kind {
+        poke(out, u64.MAX)
+        return out
+    }
+    poke(out, name_len)
+    poke(out + 8, peek(source + 8))
+    poke(out + 16, json_len)
+    return out
+}
+
+/// Phoenix's effects: (client, &effects). Copies them into the client.
+@export_c("message_show_test_effects", on_panic: 0)
+fn fake_effects(client: u64, effects: u64) -> u64 {
+    for k in 0u64..3 {
+        poke(client + k * 8, peek(effects + k * 8))
+    }
+    return 0
+}
+
+fn fails(text: str) -> bool {
+    return match read_show(String(text)) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+@test
+fn reads_a_show() ! String {
+    let s = try read_show(String(#"{"channel_id": "1312345678901234567", "message_id": "42", "content": "Hei <@7> :wave:"}"#))
+    assert(s.channel == 1312345678901234567 and s.message == 42 and s.content == "Hei <@7> :wave:")
+    let empty = try read_show(String(#"{"channel_id": "1", "message_id": "2", "content": ""}"#))
+    assert(empty.content.is_empty())
+    assert(fails("[]"))
+    assert(fails(#"{"message_id": "2", "content": "a"}"#))
+    assert(fails(#"{"channel_id": "x", "message_id": "2", "content": "a"}"#))
+    assert(fails(#"{"channel_id": "1", "message_id": "2"}"#))
+    assert(fails(#"{"channel_id": 1, "message_id": "2", "content": "a"}"#))
+    var long = String()
+    for _ in 0..MAX_CONTENT + 1 {
+        long.push_str("a")
+    }
+    let too_long = match read_show(#"{"channel_id": "1", "message_id": "2", "content": "#{long}"}"#) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(too_long)
+}
+
+@test
+fn makes_the_event() {
+    let j = update_json(Show { channel: 10, message: 20, content: String("a \"quote\"\nline") })
+    assert(j == #"{"id":"20","channel_id":"10","content":"a \"quote\"\nline"}"#)
+    let back = match parse(j) {
+        ok(v) => v,
+        err(_) => Json.Null,
+    }
+    assert(((back.get("content") ?? Json.Null).as_str() ?? String()) == "a \"quote\"\nline")
+}
+
+fn plan_of(text: str) -> Toml {
+    return match toml.parse(text) {
+        ok(p) => p,
+        err(_) => Toml.Table(LinkedMap()),
+    }
+}
+
+@test
+fn reads_the_plan() {
+    let sh = read_shower(plan_of("[messages]\nlocal_dispatch = 0x10\ndispatch_effects = 0x20\nmessage_update = 0x30\n"), 0x1000) ?? Shower { dispatch: 0, effects: 0, name: 0 }
+    assert(sh.dispatch == 0x1010 and sh.effects == 0x1020 and sh.name == 0x1030)
+    assert(read_shower(plan_of("[messages]\nlocal_dispatch = 0x10\n"), 0x1000) == none)
+    assert(read_shower(plan_of("[ui]\nx = 1\n"), 0x1000) == none)
+}
+
+fn shower(name: List<u8>) -> Shower {
+    let d: extern "C" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 = fake_dispatch
+    let e: extern "C" fn(u64, u64) -> u64 = fake_effects
+    return Shower { dispatch: unsafe { u64(d.addr()) }, effects: unsafe { u64(e.addr()) }, name: unsafe { u64(name.as_ptr().addr()) } }
+}
+
+@test
+fn shows_through_the_client() {
+    // The fakes are called through cinder_ptr.
+    assert(unsafe { u64(cinder_ptr(8).addr()) } == 8)
+    let name = EVENT.to_bytes()
+    var client = Scratch.new(24)
+    let c = client.at()
+    let show = Show { channel: 10, message: 20, content: String("Good morning") }
+    let shown = match show_now(shower(name.copy()), c, show.copy()) {
+        ok => true,
+        err(_) => false,
+    }
+    assert(shown)
+    assert(peek(c) == 14 and peek(c + 8) == 10 and peek(c + 16) == u64(update_json(show).len()))
+}
+
+@test
+fn a_refused_event_has_no_effects() {
+    let wrong = "MESSAGE_DELETE".to_bytes()
+    var client = Scratch.new(24)
+    let c = client.at()
+    let refused = match show_now(shower(wrong), c, Show { channel: 10, message: 20, content: String("a") }) {
+        ok => false,
+        err(_) => true,
+    }
+    assert(refused and peek(c) == 0 and peek(c + 8) == 0)
+    let nobody = match show_now(shower(EVENT.to_bytes()), 0, Show { channel: 1, message: 2, content: String("a") }) {
+        ok => false,
+        err(_) => true,
+    }
+    assert(nobody)
+}

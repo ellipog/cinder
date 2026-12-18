@@ -85,6 +85,7 @@ changed, rebuilding
 - Each bus message shows its kind, its point, handler or capability, what the plugin answered (`keep`, `replace`, `drop`, `failed`, `timeout`, or `sent` for events, which get no answer), how long it took, what went in and what came out.
 - Ctrl-C stops `cinder-dev`, and Cinder stops the plugin within 5 seconds.
 - A dev plugin gets the permissions its manifest lists without the install prompt. Only you can start one: it comes from your own cache folder.
+- If Discord goes down within 20 seconds of starting a build, the next Discord doesn't start that build, and its log says so. The next build starts as usual.
 
 ### Files
 
@@ -98,6 +99,7 @@ changed, rebuilding
 | `alive` | cinder-dev | Touched every second; Cinder stops the plugin when it's 5 seconds old |
 | `log` | Cinder | The plugin's log lines |
 | `trace` | Cinder | One JSON line per bus message and capability call |
+| `starting` | Cinder | The build being started, until it has run 20 seconds |
 
 A trace line:
 
@@ -130,6 +132,7 @@ A plugin that subscribes to `devtools.frame` gets the screen up to 4 times a sec
 - GPUI keeps views that didn't change without drawing them again, so an entry stays listed for 3 seconds after it was last drawn. `age_ms` says how long ago that was.
 - Both lists are sorted top to bottom, then left to right, and hold at most 4000 entries each.
 - With no plugin subscribed, Cinder records nothing.
+- If Discord goes down within 20 seconds of the inspector turning on, the inspector stays off from the next start on, until a different Cinder release is installed, and Cinder's log says so. Deleting `<cache>/plans/<build>.v<plan version>.inspect` lets it try again.
 
 An inspector plugin's manifest:
 

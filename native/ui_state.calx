@@ -1,6 +1,6 @@
 module native.ui_state
 
-import native.ui_tree.{EV_CHANGE, EV_CLICK, Node, Reply, read_reply, read_value}
+import native.ui_tree.{Choice, EV_CHANGE, EV_CLICK, Node, Reply, read_reply, read_value}
 import std.json.{Json, parse}
 
 /// One plugin's nodes at a mount.
@@ -25,8 +25,22 @@ pub struct Mount {
     pub entity: u64
     pub items: List<Item>
     pub state: u8
+    /// The draw that queued the outstanding fetch and plugins that have
+    /// since supplied a newer answer (including explicit removals).
+    pub asked: u64 = 0
+    updated: List<String> = []
     /// The frame it was last drawn in, so old ones can go.
     pub used: u64
+}
+
+impl Mount {
+    fn finish(mut self, items: own List<Item>) -> u64 {
+        self.items = items
+        self.updated.clear()
+        self.asked = 0
+        self.state = READY
+        return self.entity
+    }
 }
 
 /// What one of Cinder's elements does when it's used: tell `plugin`'s
@@ -56,6 +70,188 @@ pub struct Toast {
     pub kind: u8
 }
 
+/// Host-only actions, never delivered as plugin events.
+pub const PICKER: u8 = 6
+
+pub struct Picker {
+    pub owner: String = String()
+    pub query: String = String()
+    pub alternate: bool = false
+    pressed_in: u64 = 0
+    focused_in: u64 = 0
+    pub caret: bool = false
+    pub viewport: usize? = none
+}
+
+impl Picker {
+    /// Pointer and keyboard events share a GPUI input closure. The click
+    /// callback gets a Window instead, which is not an input identity.
+    pub fn press(mut self, source: u64) {
+        self.focused_in = 0
+        self.caret = false
+        self.pressed_in = source
+    }
+
+    pub fn focus(mut self) {
+        self.focused_in = self.pressed_in
+        self.pressed_in = 0
+        self.caret = self.focused()
+    }
+
+    pub fn focused(self) -> bool {
+        return self.focused_in != 0
+    }
+
+    pub fn accepts(self, source: u64) -> bool {
+        return self.focused() and self.focused_in == source
+    }
+}
+
+pub struct HitBox {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub clipped: bool = false
+}
+
+impl HitBox {
+    pub fn contains(self, p: (f32, f32)) -> bool {
+        return p.0 >= self.x and p.0 < self.x + self.w and p.1 >= self.y and p.1 < self.y + self.h
+    }
+}
+
+struct Highlight {
+    slot: usize
+    level: f32
+}
+
+/// Handler slots survive redraws. Bounds and the picker clip belong to
+/// a single layout. No hover events need to cross into a plugin.
+pub struct PanelHover {
+    pub pointer: (f32, f32)? = none
+    pub clip: HitBox? = none
+    boxes: Map<usize, HitBox> = Map()
+    lights: List<Highlight> = []
+    pub running: bool = false
+    pending: bool = false
+    active: usize? = none
+}
+
+impl PanelHover {
+    pub fn layout(mut self) {
+        self.pending = false
+        self.boxes.clear()
+        self.clip = none
+    }
+
+    pub fn register(mut self, slot: usize, clipped: bool) {
+        self.boxes.insert(slot, HitBox { clipped: clipped })
+    }
+
+    /// A scroll can bring a different row under a stationary pointer.
+    pub fn bounds(mut self, slot: usize, rect: HitBox) -> bool {
+        let old = self.boxes.find(slot) else return false
+        var box = rect
+        box.clipped = old.clipped
+        self.boxes.insert(slot, box)
+        if self.running {
+            return false
+        }
+        let p = self.pointer else return false
+        let visible = if box.clipped { (self.clip ?? HitBox {}).contains(p) } else { true }
+        return (visible and rect.contains(p)) != (self.active == some(slot))
+    }
+
+    fn hit(self) -> usize? {
+        let p = self.pointer else return none
+        if let slot = self.active {
+            if let rect = self.boxes.find(slot) {
+                if rect.contains(p) and (not rect.clipped or (self.clip ?? HitBox {}).contains(p)) {
+                    return some(slot)
+                }
+            }
+        }
+        for (slot, rect) in self.boxes {
+            if not rect.contains(p) {
+                continue
+            }
+            if rect.clipped {
+                let viewport = self.clip else continue
+                if not viewport.contains(p) {
+                    continue
+                }
+            }
+            return some(slot)
+        }
+        return none
+    }
+
+    pub fn moved(mut self, p: (f32, f32)?) -> bool {
+        if self.pointer == p {
+            return false
+        }
+        self.pointer = p
+        return not self.running and self.active != self.hit()
+    }
+
+    pub fn intensity(self, slot: usize) -> f32 {
+        for light in self.lights {
+            if light.slot == slot {
+                let t = light.level
+                return t * t * (3.0 - 2.0 * t)
+            }
+        }
+        return 0.0
+    }
+
+    /// A queued paint reads the latest levels, not a snapshot of this tick.
+    /// Only panel layout acknowledges it. Unrelated message draws do not.
+    pub fn tick(mut self, milliseconds: f32, has_target: bool) -> bool {
+        let changed = self.advance(milliseconds)
+        let request = changed and (if has_target { not self.pending } else { not self.running })
+        self.pending = has_target and self.running and (self.pending or request)
+        return request
+    }
+
+    /// Reverse smoothly when crossing rows, without restarting either fade.
+    pub fn advance(mut self, milliseconds: f32) -> bool {
+        self.active = self.hit()
+        if let slot = self.active {
+            if not self.lights.any(|light| light.slot == slot) {
+                self.lights.push(Highlight { slot: slot, level: 0.0 })
+            }
+        }
+        self.running = false
+        var changed = false
+        for i in 0..self.lights.len() {
+            let old = self.lights[i].level
+            let on = self.active == some(self.lights[i].slot)
+            let level = if on { (old + milliseconds / 90.0).min(1.0) } else { (old - milliseconds / 120.0).max(0.0) }
+            self.lights[i].level = level
+            changed = changed or old != level
+            self.running = self.running or (level > 0.0 and level < 1.0)
+        }
+        self.lights.retain(|light| light.level > 0.0)
+        return changed
+    }
+}
+
+pub fn matches_choice(c: Choice, q: String) -> bool {
+    return q.is_empty() or c.label.to_lower_root().contains(q) or c.value.to_lower_root().contains(q) or c.description.to_lower_root().contains(q) or c.prefix.to_lower_root().contains(q)
+}
+
+pub fn filtered(options: List<Choice>, query: String) -> List<Choice> {
+    let q = query.trim().to_lower_root()
+    var result = List<Choice>()
+    for c in options {
+        if matches_choice(c, q) {
+            result.push(c.copy())
+        }
+    }
+    return result
+}
+
 /// Everything the plugin UI keeps between frames.
 pub struct Ui {
     pub log: String
@@ -63,6 +259,15 @@ pub struct Ui {
     pub handlers: List<Handler>
     pub handler_keys: Map<String, usize>
     pub frame: u64
+    pub chat_aspect: f32 = 0.0
+    pub arrow_left: String = String()
+    pub glyphs: Map<String, String> = Map()
+    pub picker: Picker = Picker {}
+    pub hover: PanelHover = PanelHover {}
+    pub dark: bool = false
+    pub fade_image: (u32, String)? = none
+    background: String = String()
+    panel: String = String()
     pub toasts: List<Toast>
     /// Test trees and answers from CINDER_UI_FIXTURE, or null.
     pub fixture: Json
@@ -90,11 +295,23 @@ impl Ui {
         return true
     }
 
+    /// Section elements have no view entity to notify. Only changes in
+    /// the current chat should invalidate the cached section.
+    pub fn active_section(self, point: String, instance: String) -> bool {
+        let key = if point == "ui.chat_background" { self.background.copy() } else if point == "ui.chat_panel" { self.panel.copy() } else { return false }
+        return not key.is_empty() and (instance == "*" or key == mount_key(point, instance))
+    }
+
     /// The mount for `point` and `instance`, made if it's new; gives
     /// whether it still needs its trees asked for.
     pub fn touch(mut self, point: String, instance: String, context: String, entity: u64) -> bool {
         let key = mount_key(point, instance)
         let frame = self.frame
+        if point == "ui.chat_background" {
+            self.background = key.copy()
+        } else if point == "ui.chat_panel" {
+            self.panel = key.copy()
+        }
         if let m = mut self.mounts.find(key) {
             m.used = frame
             if entity != 0 {
@@ -107,6 +324,8 @@ impl Ui {
             }
             if m.state == NEW {
                 m.state = ASKING
+                m.asked = frame
+                m.updated.clear()
                 return true
             }
             return false
@@ -114,7 +333,7 @@ impl Ui {
         if self.mounts.len() >= MOUNTS {
             self.drop_oldest()
         }
-        self.mounts.insert(key, Mount { point: point.copy(), instance: instance.copy(), context: context.copy(), entity: entity, items: [], state: ASKING, used: frame })
+        self.mounts.insert(key, Mount { point: point.copy(), instance: instance.copy(), context: context.copy(), entity: entity, items: [], state: ASKING, asked: frame, used: frame })
         return true
     }
 
@@ -122,7 +341,8 @@ impl Ui {
         var oldest = String()
         var when = u64.MAX
         for (k, m) in self.mounts {
-            if m.used < when {
+            // Scrolling can build thousands of rows without relaying out the section.
+            if m.used < when and k != self.background and k != self.panel {
                 when = m.used
                 oldest = k.copy()
             }
@@ -132,23 +352,70 @@ impl Ui {
         }
     }
 
+    /// A late worker must not undo a newer context, edit or explicit clear.
+    pub fn fetched(mut self, key: String, asked: u64, items: own List<Item>) -> u64 {
+        let m = mut self.mounts.find(key) else return 0
+        if asked == 0 or m.asked != asked or m.state == NEW {
+            return 0
+        }
+        if m.updated.is_empty() {
+            return m.finish(items)
+        }
+        var result: List<Item> = []
+        for it in items {
+            if m.updated.contains(it.plugin) {
+                for newer in m.items {
+                    if newer.plugin == it.plugin {
+                        result.push(newer.copy())
+                    }
+                }
+            } else {
+                result.push(it.copy())
+            }
+        }
+        for it in m.items {
+            if m.updated.contains(it.plugin) and not items.any(|old| old.plugin == it.plugin) {
+                result.push(it.copy())
+            }
+        }
+        return m.finish(result)
+    }
+
     /// Puts what plugins gave for a mount in place, and gives the entity
     /// to redraw, or 0.
     pub fn answered(mut self, key: String, items: own List<Item>) -> u64 {
         let m = mut self.mounts.find(key) else return 0
-        m.items = items
-        m.state = READY
-        return m.entity
+        return m.finish(items)
     }
 
     /// Replaces `plugin`'s nodes at every mount `point` has for `instance`
     /// ("*" for all of them), or takes them away when `nodes` is none.
+    /// "*" with none asks every instance again the next time it draws.
+    /// A tree for an instance that hasn't drawn yet waits for it, so its
+    /// first draw has the tree instead of a frame later.
     /// Gives the entities to redraw.
     pub fn update(mut self, plugin: String, point: String, instance: String, nodes: List<Node>?) -> List<u64> {
         var redraw: List<u64> = []
+        let ask_again = instance == "*" and nodes == none
+        var found = false
         for m in mut self.mounts.values() {
             if m.point != point or (instance != "*" and m.instance != instance) {
                 continue
+            }
+            found = true
+            if ask_again {
+                m.items.retain(|it| it.plugin != plugin)
+                // An answer on its way was made before this.
+                m.state = NEW
+                m.asked = 0
+                m.updated.clear()
+                if m.entity != 0 and not redraw.contains(m.entity) {
+                    redraw.push(m.entity)
+                }
+                continue
+            }
+            if m.asked != 0 and not m.updated.contains(plugin) {
+                m.updated.push(plugin.copy())
             }
             var kept: List<Item> = []
             var replaced = false
@@ -169,6 +436,16 @@ impl Ui {
             m.state = READY
             if m.entity != 0 and not redraw.contains(m.entity) {
                 redraw.push(m.entity)
+            }
+        }
+        if not found and instance != "*" {
+            if let ns = nodes {
+                if self.mounts.len() >= MOUNTS {
+                    self.drop_oldest()
+                }
+                // No context yet, so its first draw still asks every plugin,
+                // with this tree up meanwhile.
+                self.mounts.insert(mount_key(point, instance), Mount { point: point.copy(), instance: instance.copy(), context: String(), entity: 0, items: [Item { plugin: plugin.copy(), nodes: ns.copy() }], state: READY, used: self.frame })
             }
         }
         return redraw
@@ -330,6 +607,73 @@ fn test_handler(mount: str, path: str, event: u8, value: str) -> Handler {
 }
 
 @test
+fn keeps_newer_chat_edits_during_fetches() ! String {
+    var ui = new_ui("", Json.Null)
+    let point = String("ui.chat_background")
+    let key = mount_key(point, "1")
+    let pic = try read_value(point, Json.Str("preview"))
+    let old = Item { plugin: "wall", nodes: try read_value(point, Json.Str("old")) }
+    let other = Item { plugin: "other", nodes: try read_value(point, Json.Str("overlay")) }
+    ui.frame = 1
+    assert(ui.touch(point, "1", "first", 7))
+    _ = ui.update("wall", point, "1", some(pic))
+    assert(ui.fetched(key, 1, [old.copy(), other.copy()]) == 7)
+    assert(ui.mounts[key].items.len() == 2 and ui.mounts[key].items.any(|it| it.nodes[0].text == "preview"))
+    ui.frame = 2
+    assert(ui.touch(point, "1", "changed", 8))
+    _ = ui.update("wall", point, "1", none)
+    assert(ui.fetched(key, 2, [old.copy(), other]) == 8)
+    assert(ui.mounts[key].items.len() == 1 and ui.mounts[key].items[0].plugin == "other")
+    ui.frame = 3
+    assert(ui.touch(point, "1", "again", 8))
+    _ = ui.update("wall", point, "*", none)
+    ui.frame = 4
+    assert(ui.touch(point, "1", "again", 8))
+    assert(ui.fetched(key, 3, [old]) == 0 and ui.mounts[key].state == ASKING)
+    assert(ui.fetched(key, 4, []) == 8 and ui.mounts[key].items.is_empty())
+}
+
+@test
+fn chat_section_redraws_without_a_view_entity() ! String {
+    var ui = new_ui("", Json.Null)
+    for p in ["ui.chat_background", "ui.chat_panel"] {
+        let point = String(p)
+        let key = mount_key(point, "1")
+        assert(not ui.active_section(point, "*"))
+        ui.frame += 1
+        assert(ui.touch(point, "1", "dm", 0))
+        assert(ui.active_section(point, "1") and ui.active_section(point, "*"))
+        let nodes = try read_value(point, Json.Str("preview"))
+        let asked = ui.frame
+        _ = ui.fetched(key, asked, [Item { plugin: "p", nodes: nodes }])
+        // The next layout may not have rendered a MessagesView at all.
+        ui.frame += 1
+        assert(not ui.touch(point, "1", "dm", 0) and ui.mounts[key].items.len() == 1)
+        assert(ui.touch(point, "2", "other", 0))
+        assert(not ui.active_section(point, "1") and ui.active_section(point, "2"))
+    }
+}
+
+@test
+fn scrolling_keeps_only_the_active_background_pinned() ! String {
+    var ui = new_ui("", Json.Null)
+    let point = String("ui.chat_background")
+    let pic = try read_value(point, Json.Str("wall"))
+    ui.frame = 1
+    assert(ui.touch(point, "1", "first", 7))
+    _ = ui.fetched(mount_key(point, "1"), 1, [Item { plugin: "p", nodes: pic }])
+    for i in 0..MOUNTS {
+        ui.frame += 1
+        _ = ui.touch("ui.message_body", "{i}", "", 7)
+    }
+    let first = mount_key(point, "1")
+    assert(ui.mounts.len() == MOUNTS and ui.mounts[first].items.len() == 1)
+    ui.frame += 1
+    assert(ui.touch(point, "2", "second", 8))
+    assert(not ui.mounts.contains(first) and ui.mounts[mount_key(point, "2")].items.is_empty())
+}
+
+@test
 fn keeps_mounts_and_handlers() ! String {
     var ui = new_ui("", Json.Null)
     assert(ui.touch("ui.message_accessory", "1", "\{\}", 7))
@@ -340,16 +684,98 @@ fn keeps_mounts_and_handlers() ! String {
     assert(ui.mounts[key.copy()].items.len() == 1)
     let redraw = ui.update("p", "ui.message_accessory", "*", none)
     assert(redraw == [7u64] and ui.mounts[key.copy()].items.is_empty())
+    // "*" without a tree asks again where it draws next.
+    assert(ui.touch("ui.message_accessory", "1", "\{\}", 7) and not ui.touch("ui.message_accessory", "1", "\{\}", 7))
     _ = ui.update("q", "ui.message_accessory", "1", some(nodes))
     assert(ui.mounts[key].items[0].plugin == "q")
     // A changed context asks again.
     assert(ui.touch("ui.message_accessory", "1", #"{"edited": true}"#, 0))
+    // A tree for a message not drawn yet is there on its first draw, which
+    // still asks every plugin.
+    let more = try read_value("ui.message_accessory", Json.Str("hi"))
+    assert(ui.update("q", "ui.message_accessory", "2", some(more.copy())).is_empty())
+    let waiting = mount_key("ui.message_accessory", "2")
+    assert(ui.mounts[waiting.copy()].items.len() == 1 and ui.mounts[waiting.copy()].state == READY)
+    assert(ui.touch("ui.message_accessory", "2", "\{\}", 9) and ui.mounts[waiting].items[0].plugin == "q")
+    // Taking a tree away, or "*", makes nothing.
+    let mounts = ui.mounts.len()
+    _ = ui.update("q", "ui.message_accessory", "3", none)
+    _ = ui.update("q", "ui.message_settings", "*", some(more))
+    assert(ui.mounts.len() == mounts)
     let a = ui.handler(test_handler("m", "0/b", EV_CLICK, ""))
     let b = ui.handler(test_handler("m", "0/c", EV_CLICK, ""))
     assert(a == 0 and b == 1 and ui.handler(test_handler("m", "0/b", EV_CLICK, "")) == 0)
     assert(ui.handler(test_handler("m", "0/b", EV_CHANGE, "\"x\"")) == 2)
     assert(event_value(ui.handlers[2], none) == Json.Str("x"))
     assert(event_value(ui.handlers[0], some(1)) == Json.Bool(true))
+}
+
+@test
+fn picker_keys_follow_the_press_until_blur() {
+    var picker = Picker {}
+    assert(not picker.accepts(0))
+    picker.press(41)
+    assert(not picker.accepts(41))
+    picker.focus()
+    assert(picker.caret and picker.accepts(41) and not picker.accepts(42))
+    picker.press(42)
+    assert(not picker.caret and not picker.focused() and not picker.accepts(41))
+    picker.focus()
+    assert(picker.accepts(42))
+    picker = Picker {}
+    assert(not picker.accepts(42))
+}
+
+@test
+fn slow_paints_take_the_latest_hover_without_a_backlog() {
+    var hover = PanelHover {}
+    let row = HitBox { w: 100.0, h: 29.0 }
+    hover.register(5, false)
+    _ = hover.bounds(5, row)
+    assert(hover.moved(some((10.0, 15.0))))
+    assert(hover.tick(15.0, true))
+    for _ in 0..3 {
+        assert(not hover.tick(15.0, true))
+    }
+    assert(hover.intensity(5) > 0.5)
+    hover.layout()
+    hover.register(5, false)
+    _ = hover.bounds(5, row)
+    assert(hover.tick(15.0, true))
+    assert(not hover.tick(15.0, true) and not hover.running)
+    assert(hover.intensity(5) == 1.0)
+    // No owner: no intermediate global redraws, one final paint.
+    assert(hover.moved(none))
+    assert(not hover.tick(60.0, false))
+    assert(hover.tick(60.0, false) and hover.intensity(5) == 0.0)
+}
+
+@test
+fn hover_crossfades_and_tracks_scrolled_options() {
+    var hover = PanelHover {}
+    let top = HitBox { y: 0.0, w: 80.0, h: 30.0 }
+    let bottom = HitBox { y: 30.0, w: 80.0, h: 30.0 }
+    hover.clip = some(bottom)
+    hover.register(1, false)
+    hover.register(2, true)
+    _ = hover.bounds(1, top)
+    _ = hover.bounds(2, bottom)
+    assert(hover.moved(some((12.0, 20.0))))
+    assert(hover.advance(45.0) and hover.intensity(1) == 0.5)
+    _ = hover.moved(some((12.0, 35.0)))
+    assert(hover.advance(30.0) and hover.intensity(1) < 0.5 and hover.intensity(2) > 0.0)
+    assert(hover.advance(120.0) and not hover.running and hover.intensity(2) == 1.0)
+    assert(not hover.moved(some((44.0, 32.0))))
+    hover.layout()
+    hover.clip = some(bottom)
+    hover.register(2, true)
+    hover.register(3, true)
+    assert(hover.bounds(2, top) and hover.bounds(3, bottom))
+    assert(hover.advance(120.0) and hover.intensity(3) == 1.0)
+    assert(hover.moved(some((12.0, 25.0))))
+    assert(hover.advance(120.0) and hover.intensity(2) == 0.0 and hover.intensity(3) == 0.0)
+    assert(not hover.bounds(2, top) and not hover.moved(some((12.0, 25.0))))
+    assert(not hover.advance(16.0))
 }
 
 @test

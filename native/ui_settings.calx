@@ -119,6 +119,9 @@ fn control(st: Json, kind: String, value: Json) -> Json {
         return object([("type", Json.Str("text_area")), ("key", Json.Str("value")), ("value", Json.Str(shown(lines.join("\n"), MAX_TEXT))), ("placeholder", Json.Str(shown(placeholder, MAX_LABEL))), ("on_submit", Json.Str("lines"))])
     }
     let t = value.as_str() ?? String()
+    if kind == "text" and ((st.get("secret") ?? Json.Null).as_bool() ?? false) {
+        return object([("type", Json.Str("text_input")), ("key", Json.Str("value")), ("value", Json.Str(if t.is_empty() { String() } else { String("********") })), ("password", Json.Bool(true)), ("placeholder", Json.Str(shown(placeholder, MAX_LABEL))), ("on_submit", Json.Str("set"))])
+    }
     let field = object([("type", Json.Str(if kind == "text" and ((st.get("multiline") ?? Json.Null).as_bool() ?? false) { "text_area" } else { "text_input" })), ("key", Json.Str("value")), ("value", Json.Str(shown(t.copy(), MAX_TEXT))), ("placeholder", Json.Str(shown(if kind == "color" { String("#5865f2") } else if kind == "keybind" and placeholder.is_empty() { String("Ctrl+Shift+K") } else { placeholder }, MAX_LABEL))), ("on_submit", Json.Str("set"))])
     if kind == "color" and is_color(t) {
         let swatch = object([("type", Json.Str("row")), ("key", Json.Str("swatch")), ("width", Json.Int(20)), ("height", Json.Int(20)), ("radius", Json.Int(4)), ("background", Json.Str(t.copy()))])
@@ -210,6 +213,14 @@ pub fn setting_change(handler: String, path: String, value: Json) -> (String, Js
         }
     }
     return some((key, value.copy()))
+}
+
+@test
+fn password_setting_omits_value_from_display_tree() ! String {
+    let tree = settings_page_text(#"[{"type":"text","key":"key","label":"Key","secret":true}]"#, #"{"key":"sample value"}"#)
+    assert(not "{tree}".contains("sample value"))
+    let nodes = try read_value("ui.settings", tree)
+    assert(nodes[0].children[0].children[1].password)
 }
 
 @test

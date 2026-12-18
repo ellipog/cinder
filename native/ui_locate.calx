@@ -5,7 +5,10 @@ import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RCX, RDX, RSI, STORE8,
 
 /// The StyleRefinement fields plugin layouts set, as the plan names them,
 /// and the names its Debug impl prints them as.
-const STYLE_FIELDS: [str; 16] = ["padding", "margin", "size", "min_size", "max_size", "flex_grow", "flex_shrink", "flex_wrap", "justify_content", "align_self", "border_widths", "corner_radii", "border_color", "background", "opacity", "overflow"]
+const STYLE_FIELDS: [str; 17] = ["padding", "margin", "size", "min_size", "max_size", "flex_grow", "flex_shrink", "flex_wrap", "justify_content", "align_self", "border_widths", "corner_radii", "border_color", "background", "opacity", "overflow", "aspect_ratio"]
+
+/// A field the UI does without: an image's focus and zoom need it.
+const OPTIONAL_FIELD: str = "aspect_ratio"
 
 /// Each field's offset in StyleRefinement, read from its Debug impl: every
 /// field is printed with `lea name(%rip), %rsi`, `mov $len, %edx` and
@@ -198,7 +201,7 @@ pub fn locate_ui(image: Image, settings: List<String>, found: mut Found) -> bool
     for name in STYLE_FIELDS {
         if let p = offsets.find(|p| p.0 == name) {
             found.lines.push("style_{name} = {hexs(p.1)}")
-        } else {
+        } else if name != OPTIONAL_FIELD {
             found.problems.push("ui: StyleRefinement has no {name}")
         }
     }

@@ -35,7 +35,15 @@ extern "C" {
     fn cinder_app_lock() -> u64
     fn cinder_app_unlock()
     fn cinder_app_ptr(at: u64) -> *u8
+    fn cinder_app_closure() -> u64
+    fn cinder_app_set_closure(cl: u64)
 }
+
+pub const APP_INPUT: u8 = 1
+pub const APP_TITLE: u8 = 2
+pub const APP_LINK: u8 = 3
+pub const APP_NAV: u8 = 4
+pub const APP_INIT: u8 = 5
 
 /// GPUI's `PlatformInput` tags for key events.
 const KEY_DOWN: u64 = 7
@@ -285,6 +293,28 @@ pub fn start_app() {
 // Hooks. inject.calx's `pre` hands every hook whose role starts with `app_`
 // here. Gives 1 to skip Discord's function, as the hook stub reads it.
 
+pub unsafe fn app_pre_kind(kind: u8, ctx: *u64) -> i32 {
+    unsafe {
+        if kind == APP_INPUT {
+            return on_input(ctx)
+        }
+        if kind == APP_TITLE {
+            return on_title(ctx)
+        }
+        if kind == APP_LINK {
+            return on_link(ctx)
+        }
+        if kind == APP_NAV {
+            on_navigate(ctx_get(ctx, 1))
+            return 0
+        }
+        if kind == APP_INIT {
+            on_init(ctx_get(ctx, 0))
+        }
+        return 0
+    }
+}
+
 pub unsafe fn app_pre(role: String, ctx: *u64) -> i32 {
     unsafe {
         if role == "app_input" {
@@ -344,15 +374,6 @@ fn on_navigate(channel: u64) {
     if bus.wants("nav.changed") {
         bus.emit("nav.changed", location_json(channel, title))
     }
-}
-
-/// The channel Discord last opened, or 0 before any or before the app
-/// area started.
-pub fn current_channel() -> u64 {
-    let s = take() else return 0
-    let channel = s.value.channel
-    give(s)
-    return channel
 }
 
 /// `Window::set_window_title(window, ptr, len)`.
@@ -454,6 +475,20 @@ fn combo_at(input: u64) -> Combo {
     return Combo { key: key, ctrl: m[0] != 0, alt: m[1] != 0, shift: m[2] != 0, meta: m[3] != 0 }
 }
 
+pub fn escape_input(input: u64) -> bool {
+    return (peek(input) & 0xffffffff) == KEY_DOWN and plain_escape(combo_at(input))
+}
+
+/// Only called for a focused local search box. Never forwards keys to plugins.
+pub fn search_input(input: u64, query: String) -> String? {
+    if (peek(input) & 0xffffffff) != KEY_DOWN {
+        return none
+    }
+    let combo = combo_at(input)
+    let (value, action) = edit_text(query, combo, typed_at(input))
+    return if action == KEY_EDIT or combo.key.to_lower_root() == "enter" { some(value) } else { none }
+}
+
 /// GPUI's input closure `(closure, &PlatformInput)`. A key a plugin bound,
 /// or one a `keys.down` filter dropped, doesn't reach Discord.
 unsafe fn on_input(ctx: *u64) -> i32 {
@@ -462,15 +497,22 @@ unsafe fn on_input(ctx: *u64) -> i32 {
         let tag = peek(input) & 0xFFFFFFFF
         if tag != KEY_DOWN {
             // Any event, even the pointer moving, tells keys.run the window's
-            // input closure.
+            // input closure. Skip taking the lock once it's already recorded.
+            let cl = ctx_get(ctx, 0)
+            if cinder_app_closure() == cl {
+                return 0
+            }
             var w = take() else return 0
-            w.value.closure = ctx_get(ctx, 0)
+            w.value.closure = cl
+            cinder_app_set_closure(cl)
             give(w)
             return 0
         }
         let combo = combo_at(input)
         var s = take() else return 0
-        s.value.closure = ctx_get(ctx, 0)
+        let cl = ctx_get(ctx, 0)
+        s.value.closure = cl
+        cinder_app_set_closure(cl)
         let ours = s.value.ours
         // A focused search field types the key instead of Discord, unless
         // its page has gone without letting go.

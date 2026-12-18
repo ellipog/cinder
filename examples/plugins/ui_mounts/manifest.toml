@@ -1,6 +1,7 @@
 name = "ui_mounts"
+title = "Plugin UI Demo"
 version = "1.0.0"
-description = "Adds one test item at every plugin UI mount point."
+description = "Try sample controls in Discord's menus, chat and settings."
 authors = ["Cinder"]
 abi = 3
 permissions = ["ui.mount", "ui.toast"]

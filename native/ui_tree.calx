@@ -29,9 +29,10 @@ pub enum Kind: u8 {
     Spinner
     MenuItem
     MenuSeparator
+    Segmented
 }
 
-const KIND_NAMES: [str; 25] = ["row", "column", "spacer", "text", "heading", "button", "icon_button", "switch", "checkbox", "radio_group", "text_input", "text_area", "select", "slider", "tabs", "image", "avatar", "icon", "divider", "tooltip", "popover", "progress", "spinner", "menu_item", "menu_separator"]
+const KIND_NAMES: [str; 26] = ["row", "column", "spacer", "text", "heading", "button", "icon_button", "switch", "checkbox", "radio_group", "text_input", "text_area", "select", "slider", "tabs", "image", "avatar", "icon", "divider", "tooltip", "popover", "progress", "spinner", "menu_item", "menu_separator", "segmented"]
 
 pub fn kind_name(k: Kind) -> str {
     return KIND_NAMES[usize(u8(k))]
@@ -105,6 +106,9 @@ pub const SIZE_NAMES: [str; 3] = ["xs", "sm", "md"]
 
 /// A choice in a radio group, a select or tabs.
 pub struct Choice {
+    pub swatch: u32? = none
+    pub section: String = String()
+    pub prefix: String = String()
     pub value: String
     pub label: String
     pub description: String
@@ -112,10 +116,22 @@ pub struct Choice {
     pub disabled: bool
 }
 
+pub struct MessageStyle {
+    pub mode: String
+    pub strength: f32
+    pub tint: bool
+    pub names_inside: bool = true
+}
+
 /// One checked node. Every kind uses the fields its docs list; the rest
 /// keep their defaults.
 pub struct Node {
     pub kind: Kind
+    pub role: String = String()
+    pub backdrop: String = String()
+    pub gradient: (u32, u32)? = none
+    pub message_style: MessageStyle? = none
+    pub suffix: String = String()
     pub key: String
     /// Keys from the contribution's root to this node, joined with `/`.
     pub path: String
@@ -185,6 +201,14 @@ pub struct Node {
     pub markers: List<f64>
     pub src: String
     pub fit: u8
+    pub grayscale: bool
+    /// A cover image's point kept in view, 0 to 1 across and down; its
+    /// zoom relative to cover; and its own width over height, 0 when not given,
+    /// which draws it centred at zoom 1.
+    pub focus_x: f32
+    pub focus_y: f32
+    pub zoom: f32
+    pub aspect: f32
     pub alt: String
     pub user: String
     pub status: u8
@@ -195,9 +219,19 @@ pub struct Node {
     pub danger: bool
     /// A popover's content: none or one node.
     pub content: List<Node>
+    /// A composer button's side: 0 after Discord's buttons, 1 before them.
+    pub side: u8
+    /// A menu item goes before the Discord item with this id, when the
+    /// menu has it.
+    pub before: String
+    pub deleted_message: bool = false
 }
 
 impl Node {
+    pub fn is_crop(self) -> bool {
+        return self.role == "crop" or self.role == "chat_crop"
+    }
+
     pub fn new(kind: Kind) -> Node {
         return Node {
             kind: kind,
@@ -264,6 +298,11 @@ impl Node {
             markers: [],
             src: String(),
             fit: 0,
+            grayscale: false,
+            focus_x: 0.5,
+            focus_y: 0.5,
+            zoom: 1.0,
+            aspect: 0.0,
             alt: String(),
             user: String(),
             status: 0,
@@ -273,6 +312,8 @@ impl Node {
             hint: String(),
             danger: false,
             content: [],
+            side: 0,
+            before: String(),
         }
     }
 
@@ -325,6 +366,7 @@ pub fn root_limit(point: String) -> usize {
 struct Reader {
     nodes: usize
     images: usize
+    point: String
 }
 
 /// The checked nodes of a contribution to `point`, from the plugin's JSON:
@@ -342,7 +384,7 @@ pub fn read_contribution(point: String, text: String) -> List<Node> ! String {
 
 /// `read_contribution` for an already parsed value.
 pub fn read_value(point: String, j: Json) -> List<Node> ! String {
-    var r = Reader { nodes: 0, images: 0 }
+    var r = Reader { nodes: 0, images: 0, point: point.copy() }
     var out: List<Node> = []
     let rule = root_rule(point)
     match j {
@@ -356,6 +398,9 @@ pub fn read_value(point: String, j: Json) -> List<Node> ! String {
     }
     if out.len() > root_limit(point) {
         fail "{point} takes at most {root_limit(point)} items from a plugin, not {out.len()}"
+    }
+    if out.len() > 1 and out.any(|n| n.role == "flyout" or n.role == "chat_status" or n.role == "message_content" or n.role == "inline_accessory") {
+        fail "a flyout, chat_status, inline_accessory or message_content must be the only root"
     }
     // Keys name siblings, so two roots with one key would share state.
     try unique_keys(out, "the root")
@@ -421,6 +466,57 @@ fn read_node(r: mut Reader, j: Json, index: String, parent: String, depth: usize
     for k in j.keys() {
         let v = j.get(k) ?? Json.Null
         try read_prop(mut r, mut n, k, v, depth)
+    }
+    // Older ABI 3 plugins used these keys before roles were available.
+    if n.role.is_empty() and (kind == Kind.Row or kind == Kind.Column) {
+        if r.point == "ui.chat_panel" and depth == 1 and n.key == "chat-flyout" {
+            n.role = "flyout"
+        } else if r.point == "ui.message_body" and depth == 1 and n.key == "chat-status" {
+            n.role = "chat_status"
+        } else if r.point == "ui.chat_panel" and (n.key == "crop" or n.key == "chat-crop") and not n.on_change.is_empty() {
+            n.role = if n.key == "crop" { "crop" } else { "chat_crop" }
+        }
+    }
+    if n.children.any(|c| c.role == "search_picker") and (n.role != "flyout" or n.children.filter(|c| c.role == "search_picker").len() != 1) {
+        fail "{path}: use one search_picker directly inside a flyout"
+    }
+    if n.role == "flyout" {
+        if depth != 1 or r.point != "ui.chat_panel" or n.on_close.is_empty() {
+            fail "{path}: a flyout needs on_close at the root of ui.chat_panel"
+        }
+    } else if n.role == "search_picker" {
+        if r.point != "ui.chat_panel" or depth != 2 or kind != Kind.Select or n.options.is_empty() or n.on_change.is_empty() or n.multiple {
+            fail "{path}: a search_picker needs choices and on_change inside a chat panel"
+        }
+    } else if n.role == "add_tile" {
+        if kind != Kind.Row or n.on_click.is_empty() {
+            fail "{path}: an add_tile needs a clickable row"
+        }
+    } else if n.role == "toggle_row" {
+        if kind != Kind.Row or n.children.len() != 3 or n.children[2].kind != Kind.Switch {
+            fail "{path}: a toggle_row needs a trailing switch"
+        }
+    } else if n.role == "inline_accessory" {
+        if r.point != "ui.message_accessory" or depth != 1 or kind != Kind.Row or n.children.is_empty() {
+            fail "{path}: inline_accessory needs a root row of ui.message_accessory"
+        }
+    } else if n.role == "chat_status" {
+        if depth != 1 or r.point != "ui.message_body" or kind != Kind.Row {
+            fail "{path}: a chat_status is a root row of ui.message_body"
+        }
+    } else if n.role == "message_content" {
+        if depth != 1 or r.point != "ui.message_body" or kind != Kind.Column or n.children.is_empty() {
+            fail "{path}: message_content needs a nonempty root column of ui.message_body"
+        }
+    } else if n.is_crop() {
+        if r.point != "ui.chat_panel" or n.children.len() != 1 or n.children[0].kind != Kind.Image or n.on_change.is_empty() {
+            fail "{path}: a crop needs one image and on_change in ui.chat_panel"
+        }
+    } else if not n.role.is_empty() {
+        fail "{path}: unknown role {n.role}"
+    }
+    if kind == Kind.Segmented and n.options.is_empty() {
+        fail "{path}: a segmented control needs options"
     }
     // What each kind needs.
     if kind == Kind.IconButton and (n.icon.is_empty() or n.label.is_empty()) {
@@ -636,6 +732,19 @@ fn read_choices(v: Json, what: String) -> List<Choice> ! String {
             none => value.copy(),
         }
         var c = Choice { value: value, label: label, description: String(), icon: String(), disabled: false }
+        if let section = x.get("section") {
+            c.section = try limited(try want_str(section, "section"), MAX_LABEL, "section")
+        }
+        if let prefix = x.get("prefix") {
+            c.prefix = try limited(try want_str(prefix, "prefix"), 12, "prefix")
+        }
+        if let color = x.get("swatch") {
+            let paint = try read_paint(color, "swatch")
+            if paint.kind != RGBA {
+                fail "swatch needs a hex color"
+            }
+            c.swatch = some(paint.rgba)
+        }
         if let d = x.get("description") {
             c.description = try limited(try want_str(d, "description"), MAX_TEXT, "description")
         }
@@ -714,7 +823,11 @@ fn read_prop(r: mut Reader, n: mut Node, k: String, v: Json, depth: usize) ! Str
     if k == "type" or k == "key" {
         return
     }
-    if k == "width" {
+    if k == "role" and (kind == Kind.Row or kind == Kind.Column or kind == Kind.Select) {
+        n.role = try limited(try want_str(v, k), MAX_KEY, k)
+    } else if k == "suffix" and kind == Kind.Slider {
+        n.suffix = try limited(try want_str(v, k), 16, k)
+    } else if k == "width" {
         n.width = try read_len(v, k)
     } else if k == "height" {
         n.height = try read_len(v, k)
@@ -785,7 +898,7 @@ fn read_prop(r: mut Reader, n: mut Node, k: String, v: Json, depth: usize) ! Str
         n.text = try limited(try want_str(v, k), MAX_TEXT, k)
     } else if k == "size" and (kind == Kind.Text) {
         n.size = try text_size(v)
-    } else if k == "size" and (kind == Kind.Button or kind == Kind.IconButton) {
+    } else if k == "size" and (kind == Kind.Button or kind == Kind.IconButton or kind == Kind.Select) {
         n.size_class = try pick(v, k, ["xs", "sm", "md"])
     } else if k == "size" and (kind == Kind.Icon or kind == Kind.Avatar) {
         n.size = try want_f32(v, k, 8.0, 256.0)
@@ -874,8 +987,49 @@ fn read_prop(r: mut Reader, n: mut Node, k: String, v: Json, depth: usize) ! Str
         }
     } else if k == "src" {
         n.src = try read_src(v)
+    } else if k == "grayscale" {
+        n.grayscale = try want_bool(v, k)
     } else if k == "fit" {
         n.fit = try pick(v, k, ["cover", "contain", "fill"])
+    } else if k == "focus" {
+        let Json.Array(xs) = v else fail "focus is [x, y], each 0 to 1"
+        if xs.len() != 2 {
+            fail "focus is [x, y], each 0 to 1"
+        }
+        n.focus_x = try want_f32(xs[0], k, 0.0, 1.0)
+        n.focus_y = try want_f32(xs[1], k, 0.0, 1.0)
+    } else if k == "gradient" and kind == Kind.Image {
+        let Json.Array(stops) = v else fail "gradient needs two colors"
+        if stops.len() != 2 {
+            fail "gradient needs two colors"
+        }
+        let start = try read_paint(stops[0], k)
+        let end = try read_paint(stops[1], k)
+        if start.kind != RGBA or end.kind != RGBA {
+            fail "gradient needs hex colors"
+        }
+        n.gradient = some((start.rgba, end.rgba))
+    } else if k == "backdrop" and kind == Kind.Image {
+        n.backdrop = try read_src(v)
+        if not n.backdrop.starts_with("files:") {
+            fail "backdrop needs a files: image"
+        }
+    } else if k == "message_style" {
+        if kind != Kind.Image or depth != 1 or r.point != "ui.chat_background" {
+            fail "message_style goes on a chat background image"
+        }
+        let mode = try want_str(v.get("mode") ?? Json.Null, "mode")
+        if not ["grouped", "separate", "sides", "rows", "fade", "glass"].any(|name| mode == name) {
+            fail "unknown message style"
+        }
+        let strength = try want_f32(v.get("strength") ?? Json.Float(0.95), "strength", 0.0, 1.0)
+        let tint = try want_bool(v.get("tint") ?? Json.Bool(false), "tint")
+        let inside = try want_bool(v.get("names_inside") ?? Json.Bool(true), "names_inside")
+        n.message_style = some(MessageStyle { mode: mode, strength: strength, tint: tint, names_inside: inside })
+    } else if k == "zoom" {
+        n.zoom = try want_f32(v, k, 0.1, 8.0)
+    } else if k == "aspect" {
+        n.aspect = try want_f32(v, k, 0.05, 20.0)
     } else if k == "alt" {
         n.alt = try limited(try want_str(v, k), MAX_LABEL, k)
     } else if k == "user" {
@@ -896,6 +1050,12 @@ fn read_prop(r: mut Reader, n: mut Node, k: String, v: Json, depth: usize) ! Str
         n.hint = try limited(try want_str(v, k), MAX_LABEL, k)
     } else if k == "danger" {
         n.danger = try want_bool(v, k)
+    } else if k == "side" {
+        n.side = try pick(v, k, ["end", "start"])
+    } else if k == "before" {
+        n.before = try limited(try want_str(v, k), 64, k)
+    } else if k == "deleted_message" and kind == Kind.MenuItem {
+        n.deleted_message = try want_bool(v, k)
     } else {
         fail "{n.path}: a {kind_name(kind)} has no property \"{k}\""
     }
@@ -1022,12 +1182,37 @@ fn reads_a_tree() ! String {
 }
 
 @test
+fn validates_component_roles() ! String {
+    let panel = String("ui.chat_panel")
+    let body = String("ui.message_body")
+    let notice = #"{"type":"row","role":"chat_status","key":"presence","children":["Joined"]}"#
+    let rows = try read_contribution(body, notice)
+    assert(rows[0].role == "chat_status" and rows[0].key == "presence")
+    assert(rejects(panel, notice))
+    let content = #"{"type":"column","role":"message_content","children":["caption"]}"#
+    assert((try read_contribution(body, content))[0].role == "message_content")
+    assert(rejects("ui.message_accessory", content))
+    assert(rejects(body, "[{content},\"extra\"]"))
+    assert(rejects(body, #"{"type":"column","role":"message_content","children":[]}"#))
+    assert(rejects(panel, #"{"type":"column","role":"flyout"}"#))
+    assert(rejects(panel, #"{"type":"row","role":"crop","on_change":"pan","children":["not an image"]}"#))
+    assert(rejects(panel, #"{"type":"segmented","options":[{"value":"1"},{"value":"1"}]}"#))
+    let old = try read_contribution(panel, #"{"type":"column","key":"chat-flyout","on_close":"close","children":[{"type":"row","key":"chat-crop","on_change":"move","children":[{"type":"image","src":"files:item.png"}]}]}"#)
+    assert(old[0].role == "flyout" and old[0].children[0].is_crop())
+}
+
+@test
 fn checks_points_and_limits() ! String {
     assert(rejects("menu.message", #"{"type": "button", "label": "x"}"#))
     assert(not rejects("menu.message", #"[{"type": "menu_item", "label": "A", "on_click": "a"}, {"type": "menu_separator"}]"#))
     assert(rejects("ui.message_accessory", #"{"type": "menu_item", "label": "A"}"#))
     assert(not rejects("ui.composer_button", #"{"type": "icon_button", "icon": "Microphone", "label": "Record"}"#))
     assert(rejects("ui.composer_button", #"{"type": "icon_button", "icon": "Microphone"}"#))
+    let first = try read_contribution("ui.composer_button", String(#"[{"type": "icon_button", "icon": "Translate", "label": "Translate", "side": "start"}, {"type": "icon_button", "icon": "Gif", "label": "Gif"}]"#))
+    assert(first[0].side == 1 and first[1].side == 0)
+    assert(rejects("ui.composer_button", #"{"type": "icon_button", "icon": "Gif", "label": "Gif", "side": "left"}"#))
+    let placed = try read_contribution("menu.message", String(#"{"type": "menu_item", "label": "Translate", "icon": "Language", "before": "copy-text", "on_click": "t"}"#))
+    assert(placed[0].before == "copy-text" and placed[0].icon == "Language")
     assert(rejects("ui.message_accessory", #"{"type": "button", "on_click": "bad handler"}"#))
     assert(rejects("ui.message_accessory", #"{"type": "row", "children": [{"type": "text", "key": "a"}, {"type": "text", "key": "a"}]}"#))
     assert(rejects("ui.message_accessory", #"{"type": "text", "colour": "red"}"#))
@@ -1051,6 +1236,14 @@ fn reads_values() ! String {
     assert(rejects("ui.user_popout", #"{"type": "avatar", "user": "12ab"}"#))
     let walls = try read_contribution("ui.chat_background", String(#"{"type": "image", "src": "files:walls/1-2.gif", "fit": "contain"}"#))
     assert(walls[0].src == "files:walls/1-2.gif" and walls[0].fit == 1)
+    assert(walls[0].focus_x == 0.5 and walls[0].zoom == 1.0 and walls[0].aspect == 0.0)
+    let crop = try read_contribution("ui.chat_background", String(#"{"type": "image", "src": "files:walls/1-2.png", "focus": [0.25, 1], "zoom": 2, "aspect": 1.5}"#))
+    assert(crop[0].focus_x == 0.25 and crop[0].focus_y == 1.0 and crop[0].zoom == 2.0 and crop[0].aspect == 1.5)
+    assert(rejects("ui.chat_background", #"{"type": "image", "src": "files:a.png", "focus": [0.5]}"#))
+    assert(rejects("ui.chat_background", #"{"type": "image", "src": "files:a.png", "zoom": 0.09}"#))
+    assert(rejects("ui.chat_background", #"{"type":"image","src":"files:a.png","backdrop":"files:../b.png"}"#))
+    assert(rejects("ui.chat_panel", #"{"type":"image","src":"files:a.png","message_style":{"mode":"glass"}}"#))
+    assert(rejects("ui.chat_background", #"{"type":"image","src":"files:a.png","message_style":{"mode":"other"}}"#))
     for bad in ["files:../x.png", "files:/etc/passwd", "files:a//b.png", "files:a/./b.png", "files:a b.png", "files:"] {
         assert(rejects("ui.chat_background", #"{"type": "image", "src": #{Json.Str(String(bad))}}"#))
     }

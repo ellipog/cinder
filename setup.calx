@@ -653,6 +653,41 @@ fn remove_install<U: Ui>(ui: U, p: Paths) ! Error {
     try remove_if("{p.data}/{RECORD}", fs.Kind.File)
 }
 
+fn inactive_reason(pid: u32, log: String) -> String? {
+    if not log.starts_with("cinder native loaded in pid {pid}\n") {
+        return none
+    }
+    for line in log.lines() {
+        if line.starts_with("not hooking: ") {
+            return some(line.trim_prefix("not hooking: ").copy())
+        }
+        if line.starts_with("cinder stopped: a panic") {
+            return some(String("Cinder stopped after an error; see native.log"))
+        }
+    }
+    return none
+}
+
+fn running_status(p: Paths, pid: u32) -> String {
+    let dir = loaded_release(pid) else return String("yes, without Cinder")
+    let cache = variable("CINDER_CACHE") ?? p.cache.copy()
+    let path = variable("CINDER_LOG") ?? "{cache}/native.log"
+    if let ok(bytes) = fs.read_part(path, 0, 65536) {
+        if let reason = inactive_reason(pid, String.from_utf8(bytes) ?? String()) {
+            return "yes, Cinder inactive: {reason}"
+        }
+    }
+    return "yes, with Cinder from {dir}"
+}
+
+@test
+fn distinguishes_a_guarded_start() {
+    let log = String("cinder native loaded in pid 42\nnot hooking: two short starts\n")
+    assert(inactive_reason(42, log) == some(String("two short starts")))
+    assert(inactive_reason(4, log) == none)
+    assert(inactive_reason(42, "cinder native loaded in pid 42\nstart marked good\n") == none)
+}
+
 /// Lines for `cinder status`: what each thing is, and its state.
 pub fn status() -> List<(String, String)> {
     var lines = List<(String, String)>()
@@ -698,7 +733,7 @@ pub fn status() -> List<(String, String)> {
     lines.push((String("Phoenix"), phoenix))
     let running = match running_phoenix(p.home) {
         ok(client) => if let c = client {
-            if let dir = loaded_release(c.id()) { "yes, with Cinder from {dir}" } else { String("yes, without Cinder") }
+            running_status(p, c.id())
         } else {
             String("no")
         },

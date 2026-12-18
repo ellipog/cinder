@@ -17,7 +17,7 @@ module native.inspect_dev
 import native.bus
 import native.bus.{DROP, FAILED, JOB_CAPABILITY, JOB_EVENT, JOB_FILTER, JOB_RENDER, JOB_STOP, JOB_TIMER, JOB_UI, KEEP, REPLACE, TIMEOUT}
 import native.inspect_files.{ROTATE_BYTES, STALE_MS, dev_root}
-import std.fs.{append_text, is_dir, list, make_dir_all, metadata, read_text, remove_dir_all, rename, temp_dir, write_text}
+import std.fs.{append_text, is_dir, list, make_dir_all, metadata, read_text, remove_dir_all, remove_file, rename, temp_dir, write_text}
 import std.json.{Json, parse}
 import std.thread.{Task, sleep}
 import std.time.{Timestamp}
@@ -129,18 +129,71 @@ struct Watcher {
 impl Task for Watcher {
     fn run(own self) {
         var known = Map<String, u64>()
+        var starting = List<Starting>()
         loop {
-            for p in scan(self.root, mut known) {
+            for p in scan(self.root, mut known, mut starting) {
                 (self.changed)(p)
             }
+            starting = settle(starting, unsafe { Timestamp.now() }.unix_ms)
             unsafe { sleep(POLL_MS * 1000000) }
         }
     }
 }
 
+/// How long a dev build has to keep Discord up before it counts as safe to
+/// start again on the next start (CIN-46).
+const SETTLE_MS: i64 = 20000
+
+/// A dev build being started: its `starting` marker holds `key` until it has
+/// run SETTLE_MS. A marker still there on the next start means Discord went
+/// down while that build was starting.
+struct Starting {
+    marker: String
+    key: String
+    at: i64
+}
+
+/// Which build of the plugin in `dir` this is: its generation and when
+/// cinder-dev wrote it, since a generation starts at 1 again after a stop.
+fn start_key(dir: String, generation: u64) -> String {
+    let at = match metadata("{dir}/generation") {
+        ok(m) => m.modified.unix_ms,
+        err(_) => 0,
+    }
+    return "{generation} {at}"
+}
+
+/// Drops the markers of the builds in `starting` that have run SETTLE_MS by
+/// `now` (Unix ms) and gives the rest.
+fn settle(starting: own List<Starting>, now: i64) -> List<Starting> {
+    var left = List<Starting>()
+    for s in starting {
+        if now - s.at < SETTLE_MS {
+            left.push(Starting { marker: s.marker.copy(), key: s.key.copy(), at: s.at })
+        } else if marker_key(s.marker.copy()) == s.key {
+            // A marker that can't be removed only keeps that build off
+            // until the next rebuild.
+            match remove_file(s.marker.copy()) {
+                ok => {},
+                err(_) => {},
+            }
+        }
+    }
+    return left
+}
+
+fn marker_key(path: String) -> String {
+    return match read_text(path) {
+        ok(some(t)) => t.trim().copy(),
+        _ => String(),
+    }
+}
+
 /// What changed in `root` since `known`, which it then updates: plugins
-/// staged or rebuilt, and plugins gone or stale (generation 0).
-fn scan(root: String, known: mut Map<String, u64>) -> List<DevPlugin> {
+/// staged or rebuilt, and plugins gone or stale (generation 0). A build
+/// that took Discord down while it was starting isn't started again until
+/// cinder-dev rebuilds it; the builds it gives are added to `starting`.
+fn scan(root: String, known: mut Map<String, u64>, starting: mut List<Starting>) -> List<DevPlugin> {
     let names: List<String> = match list(root.copy()) {
         ok(v) => v,
         err(_) => [],
@@ -154,9 +207,23 @@ fn scan(root: String, known: mut Map<String, u64>) -> List<DevPlugin> {
     }
     var out = List<DevPlugin>()
     for (name, g) in now {
-        if (known.get(name) ?? 0) != g {
-            out.push(DevPlugin { name: name.copy(), dir: "{root}/{name}", generation: g })
+        if (known.get(name) ?? 0) == g {
+            continue
         }
+        let dir = "{root}/{name}"
+        let marker = "{dir}/starting"
+        let key = start_key(dir.copy(), g)
+        if known.get(name) == none and marker_key(marker.copy()) == key {
+            let at = unsafe { Timestamp.now() }.date_time(0).iso()
+            add_line("{dir}/log", "{at}Z error build {g} wasn't started: Discord went down within {SETTLE_MS / 1000} s of starting it last time. Save a change to rebuild and try again.")
+            continue
+        }
+        // Without the marker the guard just doesn't hold for this build.
+        match write_text(marker.copy(), "{key}\n") {
+            ok => starting.push(Starting { marker: marker, key: key, at: unsafe { Timestamp.now() }.unix_ms }),
+            err(_) => {},
+        }
+        out.push(DevPlugin { name: name.copy(), dir: dir, generation: g })
     }
     for (name, _) in known {
         if now.get(name) == none {
@@ -349,9 +416,10 @@ fn traces_through_the_bus() ! String {
     }
     assert(generation_of(dir.copy()) == 3)
     var known = Map<String, u64>()
-    let first = scan(root.copy(), mut known)
+    var starting = List<Starting>()
+    let first = scan(root.copy(), mut known, mut starting)
     assert(first.len() == 1 and first[0].name == "devplug" and first[0].generation == 3)
-    assert(scan(root.copy(), mut known).is_empty())
+    assert(scan(root.copy(), mut known, mut starting).is_empty())
     let work = Receiver<bus.Job>()
     let to_worker = work.sender()
     let worker = unsafe { Thread.spawn(FakeWorker { jobs: work }) }
@@ -382,9 +450,66 @@ fn traces_through_the_bus() ! String {
         ok => {},
         err(e) => fail "{e}",
     }
-    let gone = scan(root.copy(), mut known)
+    let gone = scan(root.copy(), mut known, mut starting)
     assert(gone.len() == 1 and gone[0].generation == 0)
     match remove_dir_all(root) {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+}
+
+@test
+fn holds_back_a_build_that_took_discord_down() ! String {
+    let root = match temp_dir() {
+        ok(t) => t,
+        err(e) => fail "no temp folder: {e}",
+    }
+    let dir = "{root}/devplug"
+    match make_dir_all(dir.copy()) {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+    try put_file("{dir}/generation", "2\n")
+    try put_file("{dir}/alive", "")
+    var known = Map<String, u64>()
+    var starting = List<Starting>()
+    let first = scan(root.copy(), mut known, mut starting)
+    assert(first.len() == 1 and first[0].generation == 2)
+    assert(starting.len() == 1)
+    assert(marker_key("{dir}/starting") == start_key(dir.copy(), 2))
+    // Discord went down while it was starting: the next Discord leaves it off.
+    var after = Map<String, u64>()
+    var later = List<Starting>()
+    assert(scan(root.copy(), mut after, mut later).is_empty())
+    assert(scan(root.copy(), mut after, mut later).is_empty())
+    assert(later.is_empty())
+    let text = match read_text("{dir}/log") {
+        ok(some(t)) => t,
+        _ => fail "nothing in the dev log",
+    }
+    assert(text.lines().len() == 1 and text.contains(" error build 2 wasn't started"))
+    // A rebuild starts it.
+    try put_file("{dir}/generation", "3\n")
+    let rebuilt = scan(root.copy(), mut after, mut later)
+    assert(rebuilt.len() == 1 and rebuilt[0].generation == 3)
+    assert(later.len() == 1)
+    // Once it has run SETTLE_MS its marker goes and later starts start it.
+    let at = later[0].at
+    let kept = settle(later, at + 1)
+    assert(kept.len() == 1 and marker_key("{dir}/starting") == start_key(dir.copy(), 3))
+    assert(settle(kept, at + SETTLE_MS).is_empty())
+    assert(marker_key("{dir}/starting").is_empty())
+    var fresh = Map<String, u64>()
+    var more = List<Starting>()
+    assert(scan(root.copy(), mut fresh, mut more).len() == 1)
+    match remove_dir_all(root) {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+}
+
+fn put_file(path: String, text: String) ! String {
+    match write_text(path, text) {
         ok => {},
         err(e) => fail "{e}",
     }

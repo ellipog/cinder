@@ -11,8 +11,9 @@ app: build/runner build/cinder_accent.wasm
 # cinder-core, the program inside every release (see dist).
 CORE := build/standalone
 
-NATIVE :=manifest.calx native/assets.calx native/assets_locate.calx native/assets/cinder-icon.svg native/assets/cinder-icon.json native/composer.calx native/composer_locate.calx native/config.calx native/discord.calx native/dispatch.calx native/dispatch_locate.calx native/elf.calx native/layout.calx native/macho.calx native/pe.calx native/hook.calx native/inject.calx native/locate.calx native/media.calx native/media_clip.calx native/media_dbus.calx native/media_dialog.calx native/media_locate.calx native/media_target.calx native/menu_locate.calx native/plan.calx native/settings.calx native/settings_art.calx native/settings_kit.calx native/settings_locate.calx native/settings_model.calx native/settings_pages.calx native/setting_values.calx native/sidebar.calx native/tile_art.calx native/store_page.calx native/theme.calx native/theme_file.calx native/theme_locate.calx native/video.calx native/video_locate.calx native/video_codecs.calx native/video_send.calx native/video_send_locate.calx native/ui_locate.calx native/ui_mount.calx native/ui_render.calx native/ui_settings.calx native/ui_state.calx native/ui_tree.calx native/ui_views.calx native/views.calx native/views_locate.calx native/views_spec.calx native/x86.calx
+NATIVE :=manifest.calx readme.calx native/assets.calx native/assets_locate.calx native/assets/cinder-icon.svg native/assets/cinder-icon.json native/assets/translate-icon.json native/assets/wallpaper-icon.json native/composer.calx native/composer_locate.calx native/config.calx native/discord.calx native/dispatch.calx native/dispatch_locate.calx native/elf.calx native/layout.calx native/macho.calx native/pe.calx native/hook.calx native/inject.calx native/locate.calx native/media.calx native/media_clip.calx native/media_dbus.calx native/media_dialog.calx native/media_locate.calx native/media_target.calx native/menu_locate.calx native/plan.calx native/settings.calx native/settings_art.calx native/settings_kit.calx native/settings_locate.calx native/settings_model.calx native/settings_pages.calx native/setting_values.calx native/sidebar.calx native/tile_art.calx native/store_page.calx native/theme.calx native/theme_file.calx native/theme_locate.calx native/video.calx native/video_locate.calx native/video_codecs.calx native/video_send.calx native/video_send_locate.calx native/ui_locate.calx native/ui_mount.calx native/ui_render.calx native/ui_settings.calx native/ui_state.calx native/ui_tree.calx native/ui_views.calx native/views.calx native/views_locate.calx native/views_spec.calx native/x86.calx
 
+NATIVE += $(wildcard native/assets/*.png) native/assets/translate-on.json
 build/native/libcinder_native.a: $(NATIVE)
 	mkdir -p build/native
 	calx build --staticlib --release --cpu x86-64 -o $@ native/inject.calx
@@ -55,7 +56,7 @@ $(WASMTIME)/lib/libwasmtime.so: | build
 	tar -xf build/$(PACKAGE).tar.xz -C build $(PACKAGE)/include $(PACKAGE)/lib/libwasmtime.so
 
 build/libcinder_bridge.a: wasmtime_bridge.c $(WASMTIME)/lib/libwasmtime.so
-	$(CC) -std=c11 -Wall -Wextra -Werror -I$(WASMTIME)/include -c $< -o build/wasmtime_bridge.o
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(WASMTIME)/include -c $< -o build/wasmtime_bridge.o
 	$(AR) rcs $@ build/wasmtime_bridge.o
 
 build/cinder_accent.wasm: examples/cinder_accent.calx sdk.calx | build
@@ -93,20 +94,33 @@ test-plugins: $(PLUGIN_TEST)/cinder build/relative_time.wasm build/menu_cases.wa
 
 # Plugin store: the client in cinder-core and the registry server.
 .PHONY: test-registry
-STORE := store.calx registry/protocol.calx
+STORE := store.calx registry/protocol.calx readme.calx
 $(CORE)/cinder $(PLUGIN_TEST)/cinder: $(STORE)
 
-build/cinder-registry: registry/server.calx registry/protocol.calx registry/page.calx native/share_link.calx native/tile_art.calx manifest.calx | build
+build/cinder-registry: registry/server.calx registry/protocol.calx registry/page.calx native/share_link.calx native/tile_art.calx manifest.calx readme.calx | build
 	calx build --release --cpu x86-64 -o $@ $<
 
-# Share links (cinder.moe/p/NAME): reading them from messages, and the page
-# the registry serves behind them.
+# Plugin READMEs: the Markdown parser, image checks and the registry's README rules.
+.PHONY: test-readme
+test: test-readme
+test-readme:
+	calx fmt --check readme.calx
+	calx test readme.calx
+	calx test registry/protocol.calx
+
+# Share links (cinder.moe/p/NAME): reading them from messages, the card in
+# chat, and the page the registry serves behind them.
+build/native/libcinder_native.a: native/share_link.calx native/share_chat.calx native/share_card.calx
 .PHONY: test-share
 test: test-share
-test-share:
-	calx fmt --check native/share_link.calx registry/page.calx
+test-share: build/libcinder_host.a
+	calx fmt --check native/share_link.calx native/share_chat.calx native/share_card.calx registry/page.calx
 	calx test native/share_link.calx
+	calx test native/share_chat.calx
 	calx test registry/page.calx
+	rm -rf -- "$(CURDIR)/build/share-test"
+	mkdir -p "$(CURDIR)/build/share-test"
+	CINDER_CONFIG="$(CURDIR)/build/share-test" calx test -L build native/share_card.calx
 
 # Needs bwrap and prlimit. CINDER_TEST_GITHUB=1 adds one import from codeload.github.com.
 test-registry: build/cinder-registry $(PLUGIN_TEST)/cinder
@@ -131,8 +145,8 @@ CINDER_VERSION ?= dev
 CLI := cli.calx gui.calx migration.calx platform.calx platform/paths.calx platform/linux.calx platform/windows.calx platform/win32.calx platform/macos.calx native/macho_patch.calx setup.calx
 DIST := build/dist
 DIST_NAME := cinder-linux-x86_64
-PAYLOAD := libcinder.so build/runner build/libwasmtime.so build/cinder_accent.wasm examples/cinder_accent.toml cinder.svg LICENSE Wasmtime-LICENSE
-PAYLOAD_INPUTS := build/native/libcinder.so build/runner build/cinder_accent.wasm $(WASMTIME)/LICENSE examples/cinder_accent.toml brand/cinder-logo.svg LICENSE tools/pack.calx
+PAYLOAD := libcinder.so sdk.calx build/runner build/libwasmtime.so build/cinder_accent.wasm examples/cinder_accent.toml cinder.svg LICENSE Wasmtime-LICENSE
+PAYLOAD_INPUTS := build/native/libcinder.so sdk.calx build/runner build/cinder_accent.wasm $(WASMTIME)/LICENSE examples/cinder_accent.toml brand/cinder-logo.svg LICENSE tools/pack.calx
 INSTALL_TEST := build/install-test
 WINDOW := window.calx $(wildcard window/*.calx window/*.ttf window/*.alpha) brand/CinderCut.ttf
 $(CORE)/cinder $(PLUGIN_TEST)/cinder: $(CLI) $(WINDOW)
@@ -146,6 +160,7 @@ install -Dm644 $(WASMTIME)/lib/libwasmtime.so $(1)/build/libwasmtime.so
 install -Dm644 build/cinder_accent.wasm $(1)/build/cinder_accent.wasm
 install -Dm644 examples/cinder_accent.toml $(1)/examples/cinder_accent.toml
 install -Dm644 brand/cinder-logo.svg $(1)/cinder.svg
+install -Dm644 sdk.calx $(1)/sdk.calx
 install -Dm644 LICENSE $(1)/LICENSE
 install -Dm644 $(WASMTIME)/LICENSE $(1)/Wasmtime-LICENSE
 endef
@@ -213,9 +228,10 @@ build/libcinder_views.a: native/views_rt.c | build
 
 .PHONY: test-views
 test: test-views
-test-views: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_ui.a build/libcinder_theme_rt.a build/libcinder_views.a
+test-views: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_ui.a build/libcinder_theme_rt.a build/libcinder_views.a build/libcinder_net.a
 	calx fmt --check native/views.calx native/views_locate.calx native/views_spec.calx
 	calx test -L build native/views.calx
+	calx test native/views_locate.calx
 	calx test native/views_spec.calx
 
 # The plugin UI's test plugin, run in the plugin host outside Discord
@@ -225,12 +241,19 @@ build/ui_mounts.wasm: examples/plugins/ui_mounts/plugin.calx sdk.calx | build
 
 .PHONY: test-ui
 test: test-ui
-test-ui: build/ui_mounts.wasm build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_ui.a
+test-ui: build/ui_mounts.wasm build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_ui.a build/libcinder_app_test.a
 	rm -rf -- "$(CURDIR)/build/test-ui"
 	mkdir -p "$(CURDIR)/build/test-ui"
 	CINDER_CONFIG="$(CURDIR)/build/test-ui" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/ui_e2e.calx
 	calx test native/ui_render.calx
 	calx test native/ui_state.calx
+	calx test native/ui_tree.calx
+	calx test -L build native/discord_test.calx
+	calx fmt --check native/message_show.calx native/message_show_test.calx
+	calx test -L build native/message_show_test.calx
+
+# messages.show (native/message_show.calx), which ui_mount draws on.
+build/native/libcinder_native.a: native/message_show.calx
 
 build/libcinder_host.a: native/host_core.c | build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fPIC -c $< -o build/host_core.o
@@ -559,17 +582,16 @@ test-message-logger: build/libcinder_host.a build/libcinder_wasm.a build/libcind
 	mkdir -p "$(CURDIR)/build/message-logger-test"
 	CINDER_CONFIG="$(CURDIR)/build/message-logger-test" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/message_logger_e2e.calx
 
-# The Translator example (examples/plugins/translator): its unit tests, then
-# the plugin in the host with the state cache, against a fake
-# LibreTranslate on 127.0.0.1.
-build/translator.wasm: examples/plugins/translator/plugin.calx sdk.calx | build
+# Translator (plugins/translator): its unit tests, then the plugin in the
+# host with the state cache, against a fake LibreTranslate on 127.0.0.1.
+build/translator.wasm: plugins/translator/plugin.calx sdk.calx | build
 	calx build --target wasm32 -o $@ $<
 
 .PHONY: test-translator
 test: test-translator
 test-translator: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_net.a build/translator.wasm
-	calx fmt --check examples/plugins/translator tests/translator_e2e.calx
-	calx test examples/plugins/translator/plugin.calx
+	calx fmt --check plugins/translator tests/translator_e2e.calx
+	calx test plugins/translator/plugin.calx
 	rm -rf -- "$(CURDIR)/build/translator-test"
 	mkdir -p "$(CURDIR)/build/translator-test"
 	CINDER_CONFIG="$(CURDIR)/build/translator-test" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/translator_e2e.calx
@@ -582,12 +604,28 @@ build/hide_blocked.wasm: plugins/hide_blocked/plugin.calx sdk.calx | build
 
 .PHONY: test-hide-blocked
 test: test-hide-blocked
-test-hide-blocked: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_net.a build/hide_blocked.wasm
+test-hide-blocked: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_net.a build/libcinder_video.a build/hide_blocked.wasm
 	calx fmt --check plugins/hide_blocked tests/hide_blocked_e2e.calx
 	calx test plugins/hide_blocked/plugin.calx
 	rm -rf -- "$(CURDIR)/build/hide-blocked-test"
 	mkdir -p "$(CURDIR)/build/hide-blocked-test"
 	CINDER_CONFIG="$(CURDIR)/build/hide-blocked-test" LIBDISCORD_DATA_DIR="$(CURDIR)/build/hide-blocked-test/phoenix" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/hide_blocked_e2e.calx
+
+# DM Wallpapers (plugins/dm_wallpaper): its unit tests, then the
+# plugin in the host with the state cache, fed gateway messages, HTTP
+# requests and answers, and clicks, with fakes for uploads, downloads and
+# the file picker.
+build/dm_wallpaper.wasm: plugins/dm_wallpaper/plugin.calx sdk.calx | build
+	calx build --target wasm32 -o $@ $<
+
+.PHONY: test-dm_wallpaper
+test: test-dm_wallpaper
+test-dm_wallpaper: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_net.a build/dm_wallpaper.wasm
+	calx fmt --check plugins/dm_wallpaper tests/dm_wallpaper_e2e.calx
+	calx test plugins/dm_wallpaper/plugin.calx
+	rm -rf -- "$(CURDIR)/build/dm-wallpaper-test"
+	mkdir -p "$(CURDIR)/build/dm-wallpaper-test"
+	CINDER_CONFIG="$(CURDIR)/build/dm-wallpaper-test" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/dm_wallpaper_e2e.calx
 
 # Saved messages (docs/plugins/network.md): `saved.hide_authors` and the
 # sweep of Phoenix's store at start, on stores laid out as Phoenix's.

@@ -15,9 +15,17 @@ static void relax(void) { sched_yield(); }
 #endif
 
 static _Atomic uint64_t state;
+static _Atomic uint64_t cached_closure;
 static atomic_flag busy = ATOMIC_FLAG_INIT;
 
-void cinder_app_set(uint64_t at) { atomic_store_explicit(&state, at, memory_order_release); }
+void cinder_app_set(uint64_t at) {
+    if (at == 0) atomic_store_explicit(&cached_closure, 0, memory_order_relaxed);
+    atomic_store_explicit(&state, at, memory_order_release);
+}
+
+uint64_t cinder_app_closure(void) { return atomic_load_explicit(&cached_closure, memory_order_relaxed); }
+
+void cinder_app_set_closure(uint64_t cl) { atomic_store_explicit(&cached_closure, cl, memory_order_relaxed); }
 
 /* Takes the lock and gives the state's address, or 0 (and no lock) when the
  * area hasn't started. */

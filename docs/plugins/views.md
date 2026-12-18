@@ -28,6 +28,7 @@ element.<id>/<place>
 | `before` | The plugin's UI above the view | The plugin's UI as the element's first child | A UI tree |
 | `after` | The plugin's UI below the view | The plugin's UI as the element's last child | A UI tree |
 | `inside` | The plugin's UI as the last child of the view's root div | The same as `after` | A UI tree |
+| `back` | The plugin's UI behind the children of the view's root div, covering it | The plugin's UI behind the element's children, covering it | A UI tree |
 | `hide` | Nothing drawn | The element isn't drawn and takes no space | Nothing, it isn't asked |
 | `props` | Discord's own, with the props changed on the view's root div | Discord's own, with the props changed | Props |
 
@@ -40,7 +41,7 @@ To find names and ids:
 
 ## What a plugin answers
 
-The draw places (`replace`, `before`, `after`, `inside`) take a UI tree, the same JSON as every other mount point in [ui.md](ui.md#nodes), with the same events, `ui.update` and limits. Cinder asks for it with `bus.contributions` on a worker thread: the first time an instance draws, it draws without the plugin's UI (with nothing at all for `replace`), then again as soon as the answer comes.
+The draw places (`replace`, `before`, `after`, `inside`, `back`) take a UI tree, the same JSON as every other mount point in [ui.md](ui.md#nodes), with the same events, `ui.update` and limits. Cinder asks for it with `bus.contributions` on a worker thread: the first time an instance draws, it draws without the plugin's UI (with nothing at all for `replace`), then again as soon as the answer comes.
 
 The context the plugin gets says what is drawn:
 
@@ -99,11 +100,16 @@ permissions = ["views.change"]
 
 An area can draw its own point at a view or element with `views.mount(point, target)` in native/views.calx: while a plugin subscribes to `point`, its UI goes at `target`, asked for and drawn as `point`, behind the area's own permission.
 
-An area can also draw at a part: a function Discord calls through one pointer to build a piece of a view, which hands back its element. The target is `part.<name>/before` or `part.<name>/after`, and the UI goes beside the part in a row. Views knows each part's arguments, so it tells plugins the ids they hold instead of the view's context. Plugins can't target parts themselves.
+An area can also draw at a part: a function Discord calls through one pointer to build a piece of a view, which hands back its element. The target is `part.<name>/before` or `part.<name>/after`, and the UI goes beside the part in a row, or above and below `message_body` in a column. `part.message_body/replace` draws instead of the body, but only when a plugin drew something for that message; otherwise Discord's body stays. Views knows each part's arguments, so it tells plugins the ids they hold instead of the view's context. Plugins can't target parts themselves.
 
 | Part | What it builds | Context |
 | --- | --- | --- |
 | `channel_header` | The toolbar at the right of a channel's header | `channel_id`, when the header is for a channel |
+| `message_body` | A chat message's body under its author: text, attachments, embeds and notices | `message_id` |
+
+The `message_body` part reads the message's id through its input, at the offsets the plan's `[views]` `message_body_input` and `message_body_id` give, before Discord builds the body. It redraws with the message's `RowView`, which views hooks while the part is in use. Views writes `views: part message_body drawn with N point(s)` to `native.log` the first time, or `views: message_body: no message id ...` when the id couldn't be read.
+
+Discord builds the whole row as a deferred component. When a plugin contributes UI, views wraps that component and looks for the content column only during that wrapper's layout. It does not require a `chat-row-<id>` element. `/before` and `/after` go inside the column beside the avatar or gutter, within the row's hover area. `/replace` changes the body's children, leaving the author line and avatar alone. If the layout isn't recognised, Discord's content stays. The first few shapes and any unmatched layout are logged under `views: message row:` in `native.log`.
 
 An area can also draw in each item of a list: a row is an element Discord draws once per item, with the item's id in its element id. The target is `row.<name>/before` or `row.<name>/after`, and the UI goes inside the element, as its first or last child. Views reads the id from the element id and tells plugins it as the row's key. The UI redraws with the view the item renders in. Plugins can't target rows themselves.
 
@@ -119,7 +125,10 @@ A row has two element ids, and Views uses the first once Discord has drawn it as
 | `ui.member_list` | `view.MemberListView/before` | `ui.mount` ([ui.md](ui.md#mount-points)) |
 | `ui.user_popout` | `view.ProfileView/inside` | `ui.mount` |
 | `ui.channel_header` | `part.channel_header/after` | `ui.mount` |
-| `ui.message_accessory` | `row.message/after` | `ui.mount` |
+| `ui.message_body` | `part.message_body/replace` | `ui.mount` |
+| `ui.message_accessory` | `part.message_body/after` | `ui.mount` |
+| `ui.chat_background` | `element.chat-pane/back` | `ui.mount` |
+| `ui.chat_panel` | `element.composer-area/before` | `ui.mount` |
 
 ## How it works
 
@@ -137,6 +146,7 @@ Phoenix calls each view's render through a pointer it reads from a table, never 
 - Only string ids (`ElementId::Name`) are matched. Integer, focus handle and source location ids aren't, and an id matches the element's own id, not its full path.
 - An element has no wrapper, so its `before` and `after` UI goes inside it as its first or last child.
 - `inside` needs the view's root to be a div. When it isn't, the UI goes after the view, with a line in the log.
+- `back` needs a div too, and draws nothing without one, with a line in the log. Each node of the tree fills the div, later ones over earlier ones, and the div's children draw over them.
 - Props are `hidden`, `opacity` and `colors` for now. Text and sizes aren't props yet.
 - `colors` covers the elements a view's render builds. Child views draw later with the theme's own colours, and so does plugin UI drawn at the view.
 - Element UI draws with the element's next layout. When an answer comes, Cinder redraws the view a point is in for views and closures, but not for elements.

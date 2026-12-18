@@ -138,6 +138,9 @@ pub fn points() -> List<(String, String)> {
         (String("http.response"), String("http.intercept")),
         (String("state.*"), String("state.read")),
         (String("state.message"), String("messages.read")),
+        (String("state.history"), String("messages.read")),
+        (String("state.history_attachment"), String("messages.read")),
+        (String("messages.local_history"), String("messages.read")),
         (String(net_outgoing.POINT), String(net_outgoing.PERMISSION)),
     ]
 }
@@ -166,6 +169,7 @@ pub fn start_network(log: String) {
     _ = bus.watch("gateway.", on_gateway)
     _ = bus.watch("http.", on_http)
     _ = bus.watch("state.", on_state)
+    _ = bus.watch("messages.local_history", on_state)
     _ = bus.watch("media.image", on_media)
     _ = bus.watch(String(net_outgoing.POINT), on_outgoing)
     // A plugin that only asks the cache would find it empty if it started
@@ -1189,6 +1193,11 @@ fn response_done(b: u64, out: u64, slf: u64, flags: u32) {
         }
     }
     if (flags & F_CACHE) != 0 and method == METHOD_GET and status == 200 and history_channel(url) != none {
+        // Local rows belong only to the painted list and its layout index.
+        // Feed the original page to state and other plugins.
+        if let page = net_state.local_history(url, value, body) {
+            _ = put_vec(b, at, page.to_bytes())
+        }
         net_request.feed(Feed { kind: FEED_HISTORY, text: value, url: url })
     }
 }
@@ -1782,11 +1791,52 @@ fn fake_reader(url: str) -> u64 {
     return r
 }
 
-fn fake_answer(status: u16, body: str) -> u64 {
+fn fake_answer(status: u16, body: String) -> u64 {
     let out = fake_alloc(0x80)
-    fake_vec(out + 0x60, String(body))
+    fake_vec(out + 0x60, body.copy())
     write_bytes(out + 0x78, [u8.wrap(u32(status)), u8.wrap(u32(status) >> 8)])
     return out
+}
+
+@test
+fn restored_rows_only_reach_the_chat() ! String {
+    setup()
+    var feeds = Receiver<Feed>()
+    net_request.set_feed(feeds.sender())
+    _ = net_state.cache_on()
+    var seen = Receiver<String>()
+    let point = String("messages.local_history")
+    let context = String(#"{"channel_id":"300","after":"0","before":"18446744073709551615"}"#)
+    let rows = String(#"[{"id":"3","channel_id":"300","author":{"id":"20","username":"friend","avatar":"picture"}},{"id":"2","channel_id":"300","author":{"id":"30","username":"wrong"}},{"id":"4","channel_id":"400","author":{"id":"40","username":"other"}}]"#)
+    let (slot, thread) = try plugin("Logger", ["messages.read", "ui.mount"], [point.copy()], [(point.copy(), context.copy(), rows)], seen.sender())
+    var block = test_block(R_RESPONSE, T_READER_STATE)
+    var ctx: List<u64> = [0u64; 32]
+    let url = String(HISTORY_URL)
+    unsafe { cinder_net_set_method(u64(url.as_ptr().addr()), url.len(), METHOD_GET) }
+    let reader = fake_reader(HISTORY_URL)
+    let out = fake_answer(200, HISTORY)
+    ctx[0] = out
+    ctx[1] = reader
+    _ = call_pre(mut block, mut ctx)
+    _ = call_post(mut block, mut ctx)
+    assert(next_seen(mut seen) == "{point} {context}")
+    let page = vec_text(out + 0x60, RESPONSE_TEXT_MAX) ?? String()
+    let ok(Json.Array(messages)) = parse(page) else panic("invalid history page")
+    assert(messages.len() == 3)
+    assert((messages[0].get("id") ?? Json.Null).as_str() == some(String("3")))
+    assert("{messages[0]}".contains("picture") and "{messages[1]}".contains("god morgen"))
+    assert(net_state.row_info(3).channel == 300)
+    assert(net_state.row_info(2).channel == 0 and net_state.row_info(4).channel == 0)
+    let feed = unsafe { feeds.wait_for(1000000000) } else panic("no history feed")
+    assert(feed.text == HISTORY)
+    free_vec(out + 0x60)
+    fake_free(out, 0x80)
+    free_vec(reader + 0x1a0)
+    fake_free(reader, T_READER_STATE + 8)
+    bus.detach(slot)
+    thread.join()
+    teardown()
+    assert(unsafe { cinder_net_fake_live() } == 0)
 }
 
 /// The translation: a plugin changes message history as it arrives, and
@@ -1838,6 +1888,39 @@ fn translated_history() ! String {
 
 const RAISED_URL: str = "https://discord.com/api/v9/channels/300/messages?limit=100"
 
+@test
+fn trimmed_history_keeps_the_live_pagination_cursor() ! String {
+    setup()
+    _ = net_state.cache_on()
+    var seen = Receiver<String>()
+    var rows = List<String>()
+    for i in 0..100 {
+        rows.push(#"{"id":"#{200 - i}","channel_id":"300","content":"live"}"#)
+    }
+    let full = "[{rows.join(",")}]"
+    rows.truncate(50)
+    let visible = "[{rows.join(",")}]"
+    let point = String("messages.local_history")
+    let saved = String(#"[{"id":"90","channel_id":"300","author":{"id":"20","username":"friend"}}]"#)
+    let rules = [
+        (String("http.response"), "{Json.Str(full.copy())}", "{Json.Str(visible.copy())}"),
+        (point.copy(), String(#"{"channel_id":"300","after":"0","before":"18446744073709551615"}"#), saved.copy()),
+        (point.copy(), String(#"{"channel_id":"300","after":"0","before":"101"}"#), saved.copy()),
+    ].to_list()
+    let (slot, thread) = try plugin("History", ["http.intercept", "messages.read", "ui.mount"], ["http.response", point.copy()], rules, seen.sender())
+    var block = test_block(R_RESPONSE, T_READER_STATE)
+    let page = read_by_discord(mut block, RAISED_URL, full)
+    assert(page == visible)
+    assert(next_seen(mut seen).starts_with("http.response "))
+    assert(next_seen(mut seen).contains(#""after":"151""#))
+    // A genuinely short final page still restores older deletions.
+    let end = read_by_discord(mut block, "https://discord.com/api/v9/channels/300/messages?before=101&limit=100", #"[{"id":"100","channel_id":"300"}]"#)
+    assert(end.contains(#""id":"90""#))
+    bus.detach(slot)
+    thread.join()
+    teardown()
+}
+
 /// A plugin that changes a request's URL, as one raising a history page's
 /// limit does, still sees the answer with the request's method.
 @test
@@ -1878,7 +1961,7 @@ fn changed_url_keeps_its_method() ! String {
 
 /// Runs a 200 answer to a GET of `url` with `body` through the body reader
 /// hook. Gives the body Discord reads after it.
-fn read_by_discord(block: mut List<u64>, url: str, body: str) -> String {
+fn read_by_discord(block: mut List<u64>, url: str, body: String) -> String {
     var ctx: List<u64> = [0u64; 32]
     let u = String(url)
     unsafe { cinder_net_set_method(u64(u.as_ptr().addr()), u.len(), METHOD_GET) }
