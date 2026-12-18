@@ -3,7 +3,7 @@
   <img src="brand/cinder.svg" width="320" alt="Cinder">
 </picture>
 
-Cinder is a client mod framework for Discord Phoenix, Discord's native desktop client, on Linux x86_64. It's written in Calx and runs inside Phoenix, where it builds its settings pages and its plugins' UI from Discord's own components. Plugins can also change what Discord sends and receives, and hook its internal functions. Discord's files are never changed.
+Cinder is a client mod framework for Discord Phoenix, Discord's native desktop client, on Linux (x86_64 and arm64), Windows (x64 and arm64) and macOS (Apple silicon). It's written in Calx and runs inside Phoenix, where it builds its settings pages and its plugins' UI from Discord's own components. Plugins can also change what Discord sends and receives, and hook its internal functions. Discord's files are never changed.
 
 ## Install
 
@@ -19,9 +19,9 @@ Windows (PowerShell):
 irm https://cinder.moe/install.ps1 | iex
 ```
 
-The script downloads the release for your system from [GitHub Releases](https://github.com/ellipog/cinder/releases), checks it against the release's `SHA256SUMS` and runs `cinder install`. Only Linux x86_64 has releases so far. On other systems the script says so and stops.
+The script downloads the release for your system from [GitHub Releases](https://github.com/ellipog/cinder/releases), checks it against the release's `SHA256SUMS` and runs `cinder install`. Releases are built for Linux (`x86_64`, `arm64`), Windows (`x86_64`, `arm64`) and macOS (`arm64`).
 
-You can also download `cinder-linux-x86_64` from the latest release and run it. In a terminal it installs. Started without a terminal, for example by double-clicking it, it opens its installer window.
+You can also download the binary for your system from the latest release and run it. In a terminal it installs. Started without a terminal on Linux, for example by double-clicking it, it opens its installer window.
 
 `cinder install` puts the release in `~/.local/share/cinder/releases/` (or `$XDG_DATA_HOME/cinder/releases/`), links `~/.local/bin/cinder` to it and adds two entries to the app launcher:
 
@@ -75,8 +75,8 @@ Everything else Cinder adds to Discord comes from plugins.
 
 ## Requirements
 
-- Running: Linux x86_64, glibc 2.34 or later, `pgrep` and `prlimit`.
-- Building: [Calx](https://calxlang.com), Make, a C compiler, `wasm-ld` (from LLD), `strip`, `curl`, `sha256sum` and `tar` with xz support. Make downloads Wasmtime 48.0.11 into `build/` and checks its SHA-256 before extracting the C API. `make test` also needs `ffmpeg` and `ffprobe`.
+- Running: Linux (`x86_64` or `arm64`, glibc 2.34+, `pgrep` and `prlimit`), Windows (`x64` or `arm64`), or macOS (`arm64`).
+- Building: [Calx](https://calxlang.com), a C compiler, and `wasm-ld` (from LLD). `calx run tools/build_dist.calx` (or `make dist`) downloads Wasmtime 48.0.11 into `build/` and checks its SHA-256 before extracting the C API. `make test` also needs Make, `ffmpeg` and `ffprobe`.
 
 ## Plugins
 

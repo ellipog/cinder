@@ -16,10 +16,10 @@ import native.bus.{Call, Reply}
 import native.discord.{Text}
 import native.dispatch.{CALL, MainJob, MainPoster}
 import native.experiments.{Change, Experiment, Known, Override, Server, build, changed_json, decode_overrides, legacy_description, legacy_is_server, list_json, parse_assigned, parse_overrides, parse_server, read_set, with_overrides}
-import native.hook.{Statics, peek, read_mem, write_bytes}
+import native.hook.{PROT_EXEC, PROT_READ, PROT_WRITE, Statics, os_flush_icache, os_page_size, os_pid, os_protect, peek, read_mem, write_bytes}
 import native.settings_model.{restart_tool}
 import native.video.{phoenix_data_dir}
-import std.env.{variable}
+import std.env.{arch, variable}
 import std.fs.{append_text, exists, list, metadata, read_text}
 import std.json.{parse}
 import std.process.{Command, Stdio, attach}
@@ -39,18 +39,9 @@ extern "C" {
     fn cinder_experiments_ptr(at: u64) -> *u8
 }
 
-// Addresses go to libc as integers.
-extern "C" {
-    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
-    fn getpid() -> i32
-}
-
-const PROT_READ: i32 = 1
-const PROT_WRITE: i32 = 2
-const PROT_EXEC: i32 = 4
-const PAGE: u64 = 4096
-/// A 5-byte nop, in place of the analytics call.
+/// A 5-byte nop on x86_64, or a 4-byte nop on ARM64, in place of the analytics call.
 const NOP5: [u8; 5] = [0x0f, 0x1f, 0x44, 0x00, 0x00]
+const NOP4_ARM64: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5]
 /// The pref Phoenix keeps the overrides in.
 const PREF: str = "libdiscord.experiment_overrides"
 /// How long the list read from Phoenix's cache is used before it's read again.
@@ -286,30 +277,44 @@ fn unhook_analytics(t: Toml, base: u64) ! String {
         fail "the plan has no analytics call to patch out"
     }
     let site = base + at
-    let code = read_mem(site, 5)
-    if code == NOP5.to_list() {
+    let is_arm = arch() == "aarch64"
+    let nop_bytes: List<u8> = if is_arm { NOP4_ARM64.to_list() } else { NOP5.to_list() }
+    let code = read_mem(site, nop_bytes.len())
+    if code == nop_bytes {
         return
     }
-    if code[0] != 0xE8 {
-        fail "the override's analytics call isn't where the plan says"
-    }
-    let rel = u64(code[1]) | (u64(code[2]) << 8) | (u64(code[3]) << 16) | (u64(code[4]) << 24)
-    let rel64 = if (code[4] & 0x80) != 0 { rel | 0xFFFFFFFF00000000 } else { rel }
-    if site + 5 + rel64 != base + target {
-        fail "the override's analytics call goes somewhere else"
-    }
-    let page = site & ~(PAGE - 1)
-    let span = usize.wrap(((site + 5 + PAGE - 1) & ~(PAGE - 1)) - page)
-    unsafe {
-        if mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
-            fail "cannot unprotect the analytics call"
+    if is_arm {
+        let insn = u32(code[0]) | (u32(code[1]) << 8) | (u32(code[2]) << 16) | (u32(code[3]) << 24)
+        if (insn & 0xFC000000) != 0x94000000 {
+            fail "the override's analytics call isn't where the plan says"
         }
-        write_bytes(site, NOP5.to_list())
-        if mprotect(page, span, PROT_READ | PROT_EXEC) != 0 {
-            fail "cannot protect the analytics call again"
+        let imm26 = u64(insn & 0x03FFFFFF)
+        let disp = if (imm26 & 0x02000000) != 0 { (imm26 | 0xFFFFFFFFFC000000) << 2 } else { imm26 << 2 }
+        if site.wrapping_add(disp) != base + target {
+            fail "the override's analytics call goes somewhere else"
+        }
+    } else {
+        if code[0] != 0xE8 {
+            fail "the override's analytics call isn't where the plan says"
+        }
+        let rel = u64(code[1]) | (u64(code[2]) << 8) | (u64(code[3]) << 16) | (u64(code[4]) << 24)
+        let rel64 = if (code[4] & 0x80) != 0 { rel | 0xFFFFFFFF00000000 } else { rel }
+        if site + 5 + rel64 != base + target {
+            fail "the override's analytics call goes somewhere else"
         }
     }
-    if read_mem(site, 5) != NOP5.to_list() {
+    let page_sz = os_page_size()
+    let page = site & ~(page_sz - 1)
+    let span = usize.wrap(((site + u64(nop_bytes.len()) + page_sz - 1) & ~(page_sz - 1)) - page)
+    if not os_protect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) {
+        fail "cannot unprotect the analytics call"
+    }
+    write_bytes(site, nop_bytes.copy())
+    os_flush_icache(site, nop_bytes.len())
+    if not os_protect(page, span, PROT_READ | PROT_EXEC) {
+        fail "cannot protect the analytics call again"
+    }
+    if read_mem(site, nop_bytes.len()) != nop_bytes {
         fail "the analytics call didn't change"
     }
 }
@@ -692,7 +697,7 @@ impl Task for Restarter {
         if waited >= SAVE_WAIT_MS {
             note(self.log.copy(), "experiments: Discord's saved overrides don't match yet; restarting anyway")
         }
-        let pid = unsafe { getpid() }
+        let pid = os_pid()
         // `launch --after` waits for this Discord to quit.
         match Command.new(self.tool.copy()).args([String("launch"), String("--after"), "{pid}"]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn() {
             ok(_) => {},
@@ -703,7 +708,7 @@ impl Task for Restarter {
         }
         note(self.log.copy(), "experiments: restarting Discord")
         // SIGTERM, as Cinder's installer closes Phoenix.
-        if let p = attach(u32.wrap(pid)) {
+        if let p = attach(pid) {
             if let err(e) = p.signal(15) {
                 note(self.log.copy(), "experiments: cannot quit Discord: {e}")
             }

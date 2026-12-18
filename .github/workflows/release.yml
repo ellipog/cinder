@@ -1,7 +1,7 @@
 name: Release
 
-# A tag such as v0.2.0 builds `make dist` for each system in the matrix and
-# publishes the binaries with their SHA256SUMS as that tag's GitHub release.
+# A tag such as v0.2.0 builds a packed release for each system in the matrix
+# and publishes the binaries with their SHA256SUMS as that tag's GitHub release.
 # site/install.sh, site/install.ps1 and `cinder update` download from the
 # latest release.
 
@@ -16,29 +16,40 @@ permissions:
 
 env:
   # The Calx that builds the release. Bump it on purpose, not by accident.
-  CALX_VERSION: 0.1.0-nightly.202612170405
+  CALX_VERSION: 0.1.0-nightly.202612171854
 
 jobs:
   build:
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - asset: cinder-linux-x86_64
             runner: ubuntu-22.04
-          # Once Cinder runs there, and the Makefile fetches the matching Wasmtime:
-          # - asset: cinder-windows-x86_64.exe
-          #   runner: windows-2025
-          # - asset: cinder-macos-arm64
-          #   runner: macos-15
+          - asset: cinder-linux-arm64
+            runner: ubuntu-24.04-arm
+          - asset: cinder-windows-x86_64.exe
+            runner: windows-2025
+          - asset: cinder-windows-arm64.exe
+            runner: windows-11-arm
+          - asset: cinder-macos-arm64
+            runner: macos-15
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
 
       # wasm-ld, for the bundled wasm32 plugin. Calx's toolchain doesn't carry it on Linux.
-      - name: Install lld
+      - name: Install lld (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq lld
+
+      - name: Install lld (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v wasm-ld >/dev/null 2>&1; then
+            brew install -q lld
+            echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Install Calx
         if: runner.os != 'Windows'
@@ -63,8 +74,10 @@ jobs:
           fi
 
       - name: Build
+        env:
+          DIST_NAME: ${{ matrix.asset }}
         shell: bash
-        run: make dist DIST_NAME=${{ matrix.asset }}
+        run: calx run tools/build_dist.calx
 
       - uses: actions/upload-artifact@v7
         with:

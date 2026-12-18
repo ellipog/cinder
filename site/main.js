@@ -6,7 +6,7 @@ const SYSTEMS = ["linux", "macos", "windows"];
 
 const ARCH_LABELS = {
   linux: { x86_64: "x86_64", arm64: "arm64" },
-  macos: { x86_64: "Intel", arm64: "Apple silicon" },
+  macos: { arm64: "Apple silicon" },
   windows: { x86_64: "x64", arm64: "Arm64" },
 };
 
@@ -35,8 +35,9 @@ let hardwareArch = /aarch64|arm64|armv8/i.test(platform + " " + ua) ? "arm64" : 
 let current = SYSTEMS.includes(location.hash.slice(1)) ? location.hash.slice(1) : detected;
 
 function archFor(system) {
+  if (system === "macos") return "arm64";
   if (system === detected && hardwareArch) return hardwareArch;
-  return system === "macos" ? "arm64" : "x86_64";
+  return "x86_64";
 }
 
 function commandFor(system) {
@@ -69,9 +70,14 @@ function render() {
   cmd.replaceChildren(download + " ", tail);
   mainLink.href = binaryFor(current, arch);
   mainArch.textContent = labels[arch];
-  altLink.href = binaryFor(current, other);
-  altLink.textContent = labels[other];
-  altLink.setAttribute("aria-label", `Download for ${labels[other]}`);
+  if (labels[other]) {
+    altLink.hidden = false;
+    altLink.href = binaryFor(current, other);
+    altLink.textContent = labels[other];
+    altLink.setAttribute("aria-label", `Download for ${labels[other]}`);
+  } else {
+    altLink.hidden = true;
+  }
   resetCopy();
 }
 

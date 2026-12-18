@@ -207,6 +207,7 @@ int32_t cinder_wasm_text(const uint8_t *bytes, size_t len, int64_t memory_bytes,
  * found. */
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -246,29 +247,42 @@ static atomic_flag open_lock = ATOMIC_FLAG_INIT;
 #define WASMTIME_FILE "libwasmtime.so"
 #endif
 
-/* Where an installed Cinder keeps Wasmtime: build/ in the folder libcinder
- * was loaded from, as `make dist` lays it out. */
-static int beside_cinder(char *out, size_t cap) {
-    size_t n = 0;
-#ifdef _WIN32
-    HMODULE self = NULL;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCSTR)(void *)beside_cinder, &self))
-        return 0;
-    n = GetModuleFileNameA(self, out, (DWORD)cap);
-    if (n == 0 || n >= cap) return 0;
-#else
-    Dl_info info;
-    if (!dladdr((void *)beside_cinder, &info) || !info.dli_fname) return 0;
-    n = strlen(info.dli_fname);
+static int join_wasmtime(char *out, size_t cap, const char *path) {
+    size_t n = strlen(path);
     if (n >= cap) return 0;
-    memcpy(out, info.dli_fname, n + 1);
-#endif
+    memcpy(out, path, n + 1);
     while (n > 0 && out[n - 1] != '/' && out[n - 1] != '\\') n--;
     const char *rest = "build/" WASMTIME_FILE;
     if (n + strlen(rest) + 1 > cap) return 0;
     memcpy(out + n, rest, strlen(rest) + 1);
     return 1;
+}
+
+/* Where an installed Cinder keeps Wasmtime: build/ in the folder libcinder
+ * was loaded from, or next to CINDER_TOOL (needed on macOS where libcinder
+ * is copied into Discord.app/Contents/Frameworks/). */
+static int beside_cinder(char *out, size_t cap) {
+#ifdef _WIN32
+    HMODULE self = NULL;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)(void *)beside_cinder, &self)) {
+        char buf[4096];
+        DWORD n = GetModuleFileNameA(self, buf, sizeof buf);
+        if (n > 0 && n < sizeof buf && join_wasmtime(out, cap, buf)) return 1;
+    }
+#else
+    Dl_info info;
+    if (dladdr((void *)beside_cinder, &info) && info.dli_fname && join_wasmtime(out, cap, info.dli_fname)) {
+        FILE *f = fopen(out, "rb");
+        if (f) {
+            fclose(f);
+            return 1;
+        }
+    }
+#endif
+    const char *tool = getenv("CINDER_TOOL");
+    if (tool && tool[0] && join_wasmtime(out, cap, tool)) return 1;
+    return 0;
 }
 
 /* The interface version native/host_wasm.calx checks before it calls

@@ -2,7 +2,8 @@ module native.dispatch
 
 import native.discord.{call3}
 import native.dispatch_locate.{HEADER}
-import native.hook.{CodeArena, Statics, peek, poke, write_bytes}
+import native.hook.{CodeArena, Statics, os_mono_time, peek, poke, write_bytes}
+import std.env.{arch, os}
 import std.fs.{append_text}
 import std.toml.{Toml}
 
@@ -12,11 +13,27 @@ extern "C" fn cinder_ptr(addr: u64) -> *u8
 extern "C" {
     fn calloc(n: u64, size: u64) -> u64
     fn free(p: u64)
-    fn clock_gettime(clock: i32, ts: u64) -> i32
 }
 
-/// Rust's `Instant` on Linux.
-const CLOCK_MONOTONIC: i32 = 1
+/// Machine code for `fn(p: *u64)` that atomically increments `*p`.
+fn atomic_inc_thunk() -> List<u8> {
+    if arch() == "aarch64" {
+        // ldxr x1, [x0] ; add x1, x1, #1 ; stlxr w2, x1, [x0] ; cbnz w2, -12 ; ret
+        return [
+            0x01, 0x7C, 0x5F, 0xC8,
+            0x21, 0x04, 0x00, 0x91,
+            0x01, 0xFC, 0x02, 0xC8,
+            0xA2, 0xFF, 0xFF, 0x35,
+            0xC0, 0x03, 0x5F, 0xD6,
+        ]
+    }
+    if os() == "windows" {
+        // lock inc qword ptr [rcx] ; ret
+        return [0xF0, 0x48, 0xFF, 0x01, 0xC3]
+    }
+    // lock inc qword ptr [rdi] ; ret
+    return [0xF0, 0x48, 0xFF, 0x07, 0xC3]
+}
 /// How far into the App Cinder looks for its executors' dispatcher: `notify`
 /// reaches App+0x590, so the App is at least this big.
 const APP_BYTES: u64 = 0x598
@@ -69,12 +86,8 @@ impl MainPoster {
         // zero, which Runnable::drop also takes, should GPUI drop the task.
         poke(task + self.task_vtable, self.tasks)
         poke(task + self.location_at, self.location)
-        var ts: List<u64> = [0, 0]
-        unsafe {
-            _ = clock_gettime(CLOCK_MONOTONIC, u64(ts.as_mut_ptr().addr()))
-        }
-        poke(task + self.secs_at, ts[0])
-        let ns = u32.wrap(ts[1])
+        let (secs, ns) = os_mono_time()
+        poke(task + self.secs_at, secs)
         write_bytes(task + self.nanos_at, [u8.wrap(ns), u8.wrap(ns >> 8), u8.wrap(ns >> 16), u8.wrap(ns >> 24)])
         poke(task + HEADER, self.side)
         _ = call3(self.post_fn, self.dispatcher, task, self.priority)
@@ -152,7 +165,7 @@ pub fn make_dispatch(plan: Toml, base: u64, arena: mut CodeArena, statics: mut S
     let file = "cinder/native/dispatch.calx".to_bytes()
     let file_at = try statics.put(file.copy())
     let location = try statics.words([file_at, u64(file.len()), 1 | (1 << 32)])
-    let inc = try arena.put([0xF0, 0x48, 0xFF, 0x07, 0xC3])
+    let inc = try arena.put(atomic_inc_thunk())
     let jobs = Receiver<MainJob>()
     let to_main = jobs.sender()
     let d = Dispatch {

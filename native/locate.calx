@@ -1,6 +1,9 @@
 module native.locate
 
+import native.arm64
+import native.arm64.{Kind}
 import native.elf.{Image, Range}
+import native.layout.{Area, Layout}
 import native.x86.{Branch, decode}
 
 /// One instruction of interest in a function, decoded just far enough for
@@ -38,6 +41,78 @@ pub const RDX: u8 = 2
 pub const RSP: u8 = 4
 pub const RSI: u8 = 6
 pub const RDI: u8 = 7
+pub const R8: u8 = 8
+pub const R9: u8 = 9
+pub const ARM64_SP: u8 = 31
+
+/// Integer argument register `index` (0..5) for `image`'s calling convention.
+/// Returns 0xFF when that argument is passed on the stack.
+pub fn arg_reg(image: Image, index: u8) -> u8 {
+    if image.arch == "arm64" {
+        return if index < 8 { index } else { 0xFF }
+    }
+    if image.abi == "win64" {
+        return if index == 0 {
+            RCX
+        } else if index == 1 {
+            RDX
+        } else if index == 2 {
+            R8
+        } else if index == 3 {
+            R9
+        } else {
+            0xFF
+        }
+    }
+    return if index == 0 {
+        RDI
+    } else if index == 1 {
+        RSI
+    } else if index == 2 {
+        RDX
+    } else if index == 3 {
+        RCX
+    } else if index == 4 {
+        R8
+    } else if index == 5 {
+        R9
+    } else {
+        0xFF
+    }
+}
+
+/// Hidden struct-return (`sret`) register: arg 0 on x86-64, X8 on ARM64.
+pub fn sret_reg(image: Image) -> u8 {
+    if image.arch == "arm64" {
+        return arm64.X8
+    }
+    return arg_reg(image, 0)
+}
+
+/// Visible argument register `index` (0-based) for a function returning a
+/// large struct via hidden pointer: shifted by +1 on x86-64, unshifted on ARM64.
+pub fn sret_arg_reg(image: Image, index: u8) -> u8 {
+    if image.arch == "arm64" {
+        return arg_reg(image, index)
+    }
+    return arg_reg(image, index + 1)
+}
+
+/// Stack pointer register for `image`'s architecture.
+pub fn sp_reg(image: Image) -> u8 {
+    return if image.arch == "arm64" { ARM64_SP } else { RSP }
+}
+
+/// Integer return register (RAX on x86-64, X0 on ARM64).
+pub fn ret_reg(image: Image) -> u8 {
+    _ = image
+    return 0
+}
+
+/// Normalizes Windows backslash separators in Rust `Location` paths to `/`.
+pub fn normalize_path(path: String) -> String {
+    return path.replace("\\", "/")
+}
 
 fn sx32(v: u32) -> u64 {
     return u64.wrap(i64(i32.wrap(v)))
@@ -82,6 +157,9 @@ fn mem_operand(code: List<u8>, m: usize, rex: u8) -> (u8, u64) {
 }
 
 fn decode_steps(image: Image, range: Range, wide: bool) -> List<Step> {
+    if image.arch == "arm64" {
+        return decode_arm64_steps(image, range, wide)
+    }
     let code = image.slice_at(range.start, usize.wrap(range.end - range.start))
     var out: List<Step> = []
     var i: usize = 0
@@ -140,6 +218,218 @@ fn decode_steps(image: Image, range: Range, wide: bool) -> List<Step> {
             out.push(Step { at: at, kind: MOV_REG, target: 0, reg: dst, base: src, disp: 0 })
         }
         i += insn.len
+    }
+    return out
+}
+
+fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
+    let code = image.slice_at(range.start, usize.wrap(range.end - range.start))
+    var out: List<Step> = []
+    var pages: [u64; 31] = [0u64; 31]
+    var page_mask: u32 = 0
+    var got_slot: [u64; 31] = [0u64; 31]
+    var got_mask: u32 = 0
+    var imm_val: [u64; 31] = [0u64; 31]
+    var imm_mask: u32 = 0
+    var i: usize = 0
+    while i + 4 <= code.len() {
+        let pc = range.start + u64(i)
+        let insn = arm64.decode(code, i, pc)
+        match insn.kind {
+            Kind.Bl => {
+                out.push(Step { at: pc, kind: CALL, target: insn.target, reg: 0, base: 0, disp: 0 })
+                page_mask = 0
+                got_mask = 0
+                imm_mask = 0
+            },
+            Kind.B => {
+                out.push(Step { at: pc, kind: JUMP, target: insn.target, reg: 0, base: 0, disp: 0 })
+                page_mask = 0
+                got_mask = 0
+                imm_mask = 0
+            },
+            Kind.Adr => {
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    imm_mask = imm_mask & ~bit
+                }
+                out.push(Step { at: pc, kind: LEA_RIP, target: insn.target, reg: insn.rd, base: 0, disp: 0 })
+            },
+            Kind.Adrp => {
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    pages[usize(insn.rd)] = insn.target
+                    page_mask = page_mask | bit
+                    got_mask = got_mask & ~bit
+                    imm_mask = imm_mask & ~bit
+                }
+            },
+            Kind.LdrLit => {
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    imm_mask = imm_mask & ~bit
+                }
+                out.push(Step { at: pc, kind: LEA_RIP, target: insn.target, reg: insn.rd, base: 0, disp: 0 })
+            },
+            Kind.AddImm => {
+                let from_page = insn.rn < 31 and (page_mask & (1u32 << u32(insn.rn))) != 0
+                let target = if from_page { pages[usize(insn.rn)].wrapping_add(insn.imm) } else { 0 }
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    imm_mask = imm_mask & ~bit
+                }
+                if from_page {
+                    out.push(Step { at: pc, kind: LEA_RIP, target: target, reg: insn.rd, base: 0, disp: 0 })
+                } else if insn.imm == 0 and wide {
+                    out.push(Step { at: pc, kind: MOV_REG, target: 0, reg: insn.rd, base: insn.rn, disp: 0 })
+                } else {
+                    out.push(Step { at: pc, kind: LEA, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
+                }
+            },
+            Kind.Ldr => {
+                let from_page = insn.wide and insn.rn < 31 and (page_mask & (1u32 << u32(insn.rn))) != 0
+                let slot = if from_page { pages[usize(insn.rn)].wrapping_add(insn.imm) } else { 0 }
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    imm_mask = imm_mask & ~bit
+                    if from_page {
+                        got_slot[usize(insn.rd)] = slot
+                        got_mask = got_mask | bit
+                    } else {
+                        got_mask = got_mask & ~bit
+                    }
+                }
+                if from_page {
+                    out.push(Step { at: pc, kind: LEA_RIP, target: slot, reg: insn.rd, base: 0, disp: 0 })
+                } else {
+                    out.push(Step { at: pc, kind: LOAD, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
+                }
+            },
+            Kind.Str => {
+                out.push(Step { at: pc, kind: STORE, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
+            },
+            Kind.Ldrb => {
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    imm_mask = imm_mask & ~bit
+                }
+                if wide {
+                    out.push(Step { at: pc, kind: LOAD8, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
+                }
+            },
+            Kind.Strb => {
+                if insn.rd == 31 {
+                    out.push(Step { at: pc, kind: STORE_IMM8, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
+                } else if (imm_mask & (1u32 << u32(insn.rd))) != 0 {
+                    out.push(Step { at: pc, kind: STORE_IMM8, target: imm_val[usize(insn.rd)] & 0xFF, reg: insn.rd, base: insn.rn, disp: insn.imm })
+                }
+                if wide {
+                    out.push(Step { at: pc, kind: STORE8, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
+                }
+            },
+            Kind.Ldp => {
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    imm_mask = imm_mask & ~bit
+                }
+                if insn.rt2 < 31 {
+                    let bit = 1u32 << u32(insn.rt2)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    imm_mask = imm_mask & ~bit
+                }
+                out.push(Step { at: pc, kind: LOAD, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
+                out.push(Step { at: pc, kind: LOAD, target: 0, reg: insn.rt2, base: insn.rn, disp: insn.imm.wrapping_add(8) })
+            },
+            Kind.Stp => {
+                out.push(Step { at: pc, kind: STORE, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
+                out.push(Step { at: pc, kind: STORE, target: 0, reg: insn.rt2, base: insn.rn, disp: insn.imm.wrapping_add(8) })
+            },
+            Kind.Movz => {
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    imm_val[usize(insn.rd)] = insn.imm
+                    imm_mask = imm_mask | bit
+                }
+                out.push(Step { at: pc, kind: MOV_IMM, target: 0, reg: insn.rd, base: 0, disp: insn.imm })
+            },
+            Kind.Movn => {
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    imm_val[usize(insn.rd)] = insn.imm
+                    imm_mask = imm_mask | bit
+                }
+                out.push(Step { at: pc, kind: MOV_IMM, target: 0, reg: insn.rd, base: 0, disp: insn.imm })
+            },
+            Kind.Movk => {
+                var val = insn.imm << u64(insn.shift)
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    if (imm_mask & bit) != 0 {
+                        let mask = ~(0xFFFFu64 << u64(insn.shift))
+                        val = (imm_val[usize(insn.rd)] & mask) | val
+                        imm_val[usize(insn.rd)] = val
+                    }
+                }
+                out.push(Step { at: pc, kind: MOV_IMM, target: 0, reg: insn.rd, base: 0, disp: val })
+            },
+            Kind.MovReg => {
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    if insn.rn < 31 and (imm_mask & (1u32 << u32(insn.rn))) != 0 {
+                        imm_val[usize(insn.rd)] = imm_val[usize(insn.rn)]
+                        imm_mask = imm_mask | bit
+                    } else {
+                        imm_mask = imm_mask & ~bit
+                    }
+                }
+                if wide {
+                    out.push(Step { at: pc, kind: MOV_REG, target: 0, reg: insn.rd, base: insn.rn, disp: 0 })
+                }
+            },
+            Kind.Blr => {
+                if insn.rn < 31 and (got_mask & (1u32 << u32(insn.rn))) != 0 {
+                    let slot = got_slot[usize(insn.rn)]
+                    out.push(Step { at: pc, kind: CALL, target: image.u64_at(slot), reg: 0, base: 0, disp: slot })
+                }
+                page_mask = 0
+                got_mask = 0
+                imm_mask = 0
+            },
+            Kind.Br => {
+                if insn.rn < 31 and (got_mask & (1u32 << u32(insn.rn))) != 0 {
+                    let slot = got_slot[usize(insn.rn)]
+                    out.push(Step { at: pc, kind: JUMP, target: image.u64_at(slot), reg: 0, base: 0, disp: slot })
+                }
+                page_mask = 0
+                got_mask = 0
+                imm_mask = 0
+            },
+            Kind.Ret => {
+                page_mask = 0
+                got_mask = 0
+                imm_mask = 0
+            },
+            _ => {},
+        }
+        i += 4
     }
     return out
 }
@@ -203,17 +493,27 @@ pub fn function_loading(image: Image, text: String) -> Range? {
     return none
 }
 
+fn path_variants(image: Image, path: String) -> List<String> {
+    var out: List<String> = [path.copy()]
+    if image.format == "pe" and path.contains("/") {
+        out.push(path.replace("/", "\\"))
+    }
+    return out
+}
+
 /// Functions with code that loads a `Location` in a file whose path ends
 /// with `path`.
 pub fn functions_at(image: Image, path: String) -> List<Range> {
     var slots: List<u64> = []
-    let n = u64(path.to_bytes().len())
-    for h in image.find_bytes(".rodata", path.to_bytes()) {
-        let lo = if h > 512 { h - 512 } else { 0 }
-        for pair in image.pointers_into(lo, h + 1) {
-            let ends = image.u64_at(pair.1) + image.u64_at(pair.1 + 8) == h + n
-            if ends and is_location(image, pair.1) {
-                slots.push(pair.1)
+    for want in path_variants(image, path) {
+        let n = u64(want.to_bytes().len())
+        for h in image.find_bytes(".rodata", want.to_bytes()) {
+            let lo = if h > 512 { h - 512 } else { 0 }
+            for pair in image.pointers_into(lo, h + 1) {
+                let ends = image.u64_at(pair.1) + image.u64_at(pair.1 + 8) == h + n
+                if ends and is_location(image, pair.1) {
+                    slots.push(pair.1)
+                }
             }
         }
     }
@@ -239,14 +539,16 @@ pub fn functions_at(image: Image, path: String) -> List<Range> {
 /// `path` is the end of the source path.
 pub fn location_slots_at_line(image: Image, path: String, line: u32, col: u32) -> List<u64> {
     var slots: List<u64> = []
-    let n = u64(path.to_bytes().len())
-    for h in image.find_bytes(".rodata", path.to_bytes()) {
-        let lo = if h > 512 { h - 512 } else { 0 }
-        for pair in image.pointers_into(lo, h + 1) {
-            let s = pair.1
-            let ends = image.u64_at(s) + image.u64_at(s + 8) == h + n
-            if ends and is_location(image, s) and image.u32_at(s + 16) == line and image.u32_at(s + 20) == col {
-                slots.push(s)
+    for want in path_variants(image, path) {
+        let n = u64(want.to_bytes().len())
+        for h in image.find_bytes(".rodata", want.to_bytes()) {
+            let lo = if h > 512 { h - 512 } else { 0 }
+            for pair in image.pointers_into(lo, h + 1) {
+                let s = pair.1
+                let ends = image.u64_at(s) + image.u64_at(s + 8) == h + n
+                if ends and is_location(image, s) and image.u32_at(s + 16) == line and image.u32_at(s + 20) == col {
+                    slots.push(s)
+                }
             }
         }
     }
@@ -328,7 +630,7 @@ pub fn locate_div(image: Image, found: mut Found) -> bool {
             }
             m += 1
         }
-        let loc = lea_before(ss, cs[k], RSI, 6)
+        let loc = lea_before(ss, cs[k], sret_arg_reg(image, 0), 6)
         if repeats >= 2 and a != b and b != c and loc != 0 and is_location(image, loc) {
             div_new = a
             flex = b
@@ -373,16 +675,19 @@ pub fn locate_div(image: Image, found: mut Found) -> bool {
         }
         var j = gc[0]
         var off: u64 = 0
+        let a0 = arg_reg(image, 0)
+        let sp = sp_reg(image)
         while j < gc[1] {
-            if gs[j].kind == LEA and gs[j].reg == RDI and gs[j].base != RSP and gs[j].disp > 0 {
+            if gs[j].kind == LEA and gs[j].reg == a0 and gs[j].base != sp and gs[j].disp > 0 {
                 off = gs[j].disp
             }
             j += 1
         }
         var size: u64 = 0
         var q = gc[1]
+        let a2 = arg_reg(image, 2)
         while q < gc[2] {
-            if gs[q].kind == MOV_IMM and gs[q].reg == RDX {
+            if gs[q].kind == MOV_IMM and gs[q].reg == a2 {
                 size = gs[q].disp
             }
             q += 1
@@ -429,8 +734,9 @@ pub fn locate_composer(image: Image, found: mut Found, hooks: mut List<String>) 
     let ss = steps_in(image, f)
     var new_at: usize? = none
     var icon: u64 = 0
+    let icon_reg = sret_arg_reg(image, 2)
     for k in 0..ss.len() {
-        if ss[k].kind == LEA_RIP and ss[k].reg == RCX {
+        if ss[k].kind == LEA_RIP and ss[k].reg == icon_reg {
             let p = image.u64_at(ss[k].target)
             let head = image.slice_at(p, 13)
             if head == "lottie/icons/".to_bytes() {
@@ -450,8 +756,9 @@ pub fn locate_composer(image: Image, found: mut Found, hooks: mut List<String>) 
     let element_id = next_call(ss, id_text) else return false
     let button_id = next_call(ss, element_id) else return false
     let into_any = next_call(ss, button_id) else return false
-    let hit_edges = lea_before(ss, hit, RDX, 8)
-    let button_loc = lea_before(ss, into_any, RDX, 8)
+    let arg1 = sret_arg_reg(image, 1)
+    let hit_edges = lea_before(ss, hit, arg1, 8)
+    let button_loc = lea_before(ss, into_any, arg1, 8)
     // on_click is the last call before the id: it boxes the handler into
     // self + click and then moves self, which gives the struct size.
     var on_click: u64 = 0
@@ -466,13 +773,14 @@ pub fn locate_composer(image: Image, found: mut Found, hooks: mut List<String>) 
     let os = steps(image, on_click)
     var click: u64 = 0
     var size: u64 = 0
+    let copy_len = arg_reg(image, 2)
     for k in 0..os.len() {
         if os[k].kind == STORE and os[k].disp >= 0x100 and os[k].disp < 0x4000 and k + 2 < os.len() {
             if os[k + 1].kind == LEA_RIP and os[k + 2].kind == STORE and os[k + 2].disp == os[k].disp + 8 {
                 click = os[k].disp
             }
         }
-        if os[k].kind == MOV_IMM and os[k].reg == RDX and os[k].disp > click and click > 0 {
+        if os[k].kind == MOV_IMM and os[k].reg == copy_len and os[k].disp > click and click > 0 {
             size = os[k].disp
         }
     }
@@ -523,8 +831,9 @@ fn locate_button_gap(image: Image, found: mut Found) -> bool {
     let pane = function_loading(image, "composer-area") else return false
     let ss = steps_in(image, pane)
     var hits: List<(u64, u64)> = []
+    let a0 = arg_reg(image, 0)
     for k in 0..ss.len() {
-        if ss[k].kind != MOV_IMM or ss[k].reg != RDI or ss[k].disp == 0 or ss[k].disp > 64 {
+        if ss[k].kind != MOV_IMM or ss[k].reg != a0 or ss[k].disp == 0 or ss[k].disp > 64 {
             continue
         }
         if k + 1 >= ss.len() or ss[k + 1].kind != CALL {
@@ -573,8 +882,10 @@ pub fn locate_style(image: Image, found: mut Found) -> bool {
     let ss = steps_in(image, f)
     var align_items: u64 = 0
     var gap: u64 = 0
+    let name_reg = arg_reg(image, 1)
+    let val_reg = arg_reg(image, 3)
     for k in 0..ss.len() {
-        if ss[k].kind != LEA_RIP or ss[k].reg != RSI {
+        if ss[k].kind != LEA_RIP or ss[k].reg != name_reg {
             continue
         }
         var off: u64 = 0
@@ -583,7 +894,7 @@ pub fn locate_style(image: Image, found: mut Found) -> bool {
         while j > 0 and back < 4 {
             j -= 1
             back += 1
-            if ss[j].kind == LEA and ss[j].reg == RCX {
+            if ss[j].kind == LEA and ss[j].reg == val_reg {
                 off = ss[j].disp
             }
         }
@@ -603,4 +914,45 @@ pub fn locate_style(image: Image, found: mut Found) -> bool {
     found.lines.push("style_align_items = {hexs(align_items)}")
     found.lines.push("style_gap = {hexs(gap)}")
     return true
+}
+
+@test
+fn decodes_arm64_steps_and_abis() {
+    assert(normalize_path(String("discord-desktop-apps\\src\\chat\\foo.rs")) == "discord-desktop-apps/src/chat/foo.rs")
+    // Verify ABI register mappings across SysV, Win64, and ARM64.
+    let sysv = Image.from_layout([], Layout.new("elf", "x86_64", "sysv", 0))
+    let win64 = Image.from_layout([], Layout.new("pe", "x86_64", "win64", 0x140000000))
+    let a64 = Image.from_layout([], Layout.new("macho", "arm64", "apple-arm64", 0x100000000))
+    assert(arg_reg(sysv, 0) == RDI and arg_reg(sysv, 1) == RSI and arg_reg(sysv, 2) == RDX and arg_reg(sysv, 3) == RCX and sp_reg(sysv) == RSP)
+    assert(arg_reg(win64, 0) == RCX and arg_reg(win64, 1) == RDX and arg_reg(win64, 2) == R8 and arg_reg(win64, 3) == R9 and sp_reg(win64) == RSP)
+    assert(arg_reg(a64, 0) == 0 and arg_reg(a64, 1) == 1 and arg_reg(a64, 2) == 2 and arg_reg(a64, 3) == 3 and sp_reg(a64) == ARM64_SP)
+    assert(sret_reg(sysv) == RDI and sret_arg_reg(sysv, 0) == RSI)
+    assert(sret_reg(win64) == RCX and sret_arg_reg(win64, 0) == RDX)
+    assert(sret_reg(a64) == 8 and sret_arg_reg(a64, 0) == 0)
+
+    // Verify ARM64 step decoding: ADRP+ADD -> LEA_RIP, MOVZ+STRB -> STORE_IMM8, LDR -> LOAD, BL -> CALL.
+    var code: List<u8> = []
+    let words: List<u32> = [
+        0xD0000001u32, // ADRP x1, 0x3000 (from pc=0x1000)
+        0x91048C21u32, // ADD  x1, x1, #0x123 -> LEA_RIP x1, 0x3123
+        0x52800022u32, // MOVZ w2, #1
+        0x3909DC02u32, // STRB w2, [x0, #0x277] -> STORE_IMM8(target=1, disp=0x277)
+        0xF9402020u32, // LDR  x0, [x1, #0x40]
+        arm64.encode_b(0x1014, 0x1040, true), // BL 0x1040
+    ]
+    for w in words {
+        code.push(u8.wrap(w))
+        code.push(u8.wrap(w >> 8))
+        code.push(u8.wrap(w >> 16))
+        code.push(u8.wrap(w >> 24))
+    }
+    var l = Layout.new("macho", "arm64", "apple-arm64", 0x1000)
+    l.sections.push(Area { name: ".text", addr: 0x1000, offset: 0, size: u64(code.len()), flags: 0 })
+    l.segments.push(Area { name: ".text", addr: 0x1000, offset: 0, size: u64(code.len()), flags: 5 })
+    let img = Image.from_layout(code, l)
+    let ss = steps_in(img, Range { start: 0x1000, end: 0x1000 + u64(words.len() * 4) })
+    assert(ss.any(|s| s.kind == LEA_RIP and s.reg == 1 and s.target == 0x3123))
+    assert(ss.any(|s| s.kind == STORE_IMM8 and s.target == 1 and s.disp == 0x277))
+    assert(ss.any(|s| s.kind == LOAD and s.reg == 0 and s.base == 1 and s.disp == 0x40))
+    assert(ss.any(|s| s.kind == CALL and s.target == 0x1040))
 }

@@ -174,7 +174,10 @@ fn locate_path_fn(image: Image, refs: List<(u64, u64)>, records: u64) -> u64? {
         if not ss.any(|s| s.kind == LEA_RIP and s.target == records) or loads.len() != 3 {
             continue
         }
-        if loads[0].disp == LAYERS and loads[1].reg == RAX and loads[1].disp == LAYER_PATH and loads[2].reg == RDX and loads[2].disp == LAYER_PATH + 8 {
+        let ret0: u8 = if image.arch == "arm64" { 0 } else { RAX }
+        let ret1: u8 = if image.arch == "arm64" { 1 } else { RDX }
+        let pair_ok = (loads[1].reg == ret0 and loads[2].reg == ret1) or image.abi == "win64"
+        if loads[0].disp == LAYERS and pair_ok and loads[1].disp == LAYER_PATH and loads[2].disp == LAYER_PATH + 8 {
             return some(f.start)
         }
     }

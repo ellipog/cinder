@@ -8,13 +8,9 @@ module native.media_target
 // strings by their text, sizes by their shape. Every read goes through
 // `safe_read`, so a wrong offset gives nothing instead of a crash.
 
+import native.hook.{os_safe_read}
 import std.json.{Json}
 import std.toml.{Toml}
-
-extern "C" {
-    fn getpid() -> i32
-    fn process_vm_readv(pid: i32, local: u64, liovcnt: u64, remote: u64, riovcnt: u64, flags: u64) -> i64
-}
 
 /// Where the message menu's input keeps the media pointer and the link.
 pub struct MediaOffsets {
@@ -73,20 +69,7 @@ pub fn read_media_offsets(plan: Toml) -> MediaOffsets? {
 
 /// `n` bytes at `addr`, or none when any of them can't be read.
 pub fn safe_read(addr: u64, n: usize) -> List<u8>? {
-    if addr < 0x10000 or addr >= 0x800000000000 or n == 0 {
-        return none
-    }
-    var out: List<u8> = [0u8; n]
-    var local: List<u64> = [0, u64(n)]
-    let remote: List<u64> = [addr, u64(n)]
-    unsafe {
-        local[0] = u64(out.as_mut_ptr().addr())
-        let got = process_vm_readv(getpid(), u64(local.as_ptr().addr()), 1, u64(remote.as_ptr().addr()), 1, 0)
-        if got != i64.wrap(n) {
-            return none
-        }
-    }
-    return some(out)
+    return os_safe_read(addr, n)
 }
 
 fn word(b: List<u8>, at: usize) -> u64 {

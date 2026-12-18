@@ -1,0 +1,14 @@
+module native.win.dll_all
+
+// Entry module for the full Windows cinder.dll staticlib: pulls in both
+// the Windows CreateProcessW restart hook (native.win.cinder_dll) and the
+// cross-platform Cinder framework (native.inject) under one Calx runtime.
+
+import native.inject.{cache_dir}
+import native.win.cinder_dll.{win_dll_ready}
+
+@export_c("cinder_win_bundle_ready")
+fn bundle_ready() -> i32 {
+    _ = cache_dir()
+    return win_dll_ready()
+}

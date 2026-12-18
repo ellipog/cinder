@@ -20,39 +20,44 @@
 #include <sys/mman.h>
 #include <ucontext.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #endif
 
 /* The manager's address, for bus providers, which Calx calls with no
  * pointer of ours. */
-static volatile unsigned long native_state;
+static volatile uint64_t native_state;
 
 /* An address as a pointer, which Calx can't make (libcinder's cinder_ptr
  * lives in preload.c, which tests don't link). */
-void *cinder_native_ptr(unsigned long addr) { return (void *)addr; }
+void *cinder_native_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
 
-void cinder_native_set_state(unsigned long addr) { native_state = addr; }
-unsigned long cinder_native_state(void) { return native_state; }
+void cinder_native_set_state(uint64_t addr) { native_state = addr; }
+uint64_t cinder_native_state(void) { return native_state; }
 
-unsigned long cinder_native_cas(unsigned long addr, unsigned long old, unsigned long new_value) {
-    unsigned long expected = old;
-    __atomic_compare_exchange_n((unsigned long *)addr, &expected, new_value, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+uint64_t cinder_native_cas(uint64_t addr, uint64_t old, uint64_t new_value) {
+    uint64_t expected = old;
+    __atomic_compare_exchange_n((uint64_t *)(uintptr_t)addr, &expected, new_value, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     return expected;
 }
 
-void cinder_native_store(unsigned long addr, unsigned long value) {
-    __atomic_store_n((unsigned long *)addr, value, __ATOMIC_SEQ_CST);
+void cinder_native_store(uint64_t addr, uint64_t value) {
+    __atomic_store_n((uint64_t *)(uintptr_t)addr, value, __ATOMIC_SEQ_CST);
 }
 
-unsigned long cinder_native_invoke(unsigned long fn, unsigned long ctx, unsigned long nstack);
+uint64_t cinder_native_invoke(uint64_t fn, uint64_t ctx, uint64_t nstack);
 
 /* The addresses plugins get in their API table: Calx can't take the address
  * of a C function. */
-void cinder_native_fns(unsigned long *out) {
-    out[0] = (unsigned long)cinder_native_invoke;
-    out[1] = (unsigned long)cinder_native_cas;
+void cinder_native_fns(uint64_t *out) {
+    out[0] = (uint64_t)(uintptr_t)cinder_native_invoke;
+    out[1] = (uint64_t)(uintptr_t)cinder_native_cas;
 }
 
-#if defined(__x86_64__) && !defined(_WIN32)
+#if defined(__x86_64__) && defined(__linux__)
 /* cinder_native_invoke(fn, ctx, nstack): calls `fn` with the argument
  * registers in `ctx` (native/hook.calx's layout: words 0..5 rdi rsi rdx rcx
  * r8 r9, 6..21 xmm0..xmm7) and `nstack` stack words copied from the address
@@ -195,13 +200,13 @@ int cinder_native_guard_install(const char *dir, size_t len) {
     return 0;
 }
 #else
-unsigned long cinder_native_invoke(unsigned long fn, unsigned long ctx, unsigned long nstack) {
+uint64_t cinder_native_invoke(uint64_t fn, uint64_t ctx, uint64_t nstack) {
     (void)fn;
     (void)ctx;
     (void)nstack;
     return 0;
 }
-void cinder_native_guard_add(unsigned long lo, unsigned long hi, const char *name, size_t len) {
+void cinder_native_guard_add(uint64_t lo, uint64_t hi, const char *name, size_t len) {
     (void)lo;
     (void)hi;
     (void)name;
@@ -226,7 +231,7 @@ int cinder_native_guard_install(const char *dir, size_t len) {
  * protection. */
 #define PATCH_MAX 4096
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(_M_X64) || defined(_M_ARM64)
 static volatile int patch_lock;
 
 static void relax(void) {
@@ -237,6 +242,20 @@ static void relax(void) {
 #endif
 }
 
+static void flush_icache(uint64_t addr, size_t n) {
+#ifdef _WIN32
+    FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)addr, n);
+#elif defined(__APPLE__)
+    sys_icache_invalidate((void *)(uintptr_t)addr, n);
+#elif defined(__aarch64__)
+    __builtin___clear_cache((char *)(uintptr_t)addr, (char *)(uintptr_t)(addr + n));
+#else
+    (void)addr;
+    (void)n;
+#endif
+}
+
+#if defined(__x86_64__)
 static int cas16(uint64_t at, uint64_t *expect, const uint64_t *value) {
     unsigned char ok;
     __asm__ __volatile__("lock cmpxchg16b %1\n\tsete %0"
@@ -245,14 +264,18 @@ static int cas16(uint64_t at, uint64_t *expect, const uint64_t *value) {
                          : "memory", "cc");
     return ok;
 }
+#endif
 
 /* Swaps `n` writable bytes at `addr` from `old` (NULL: whatever is there)
- * to `now`, in code other threads may be running: one aligned 8- or 16-byte
- * compare-and-swap when the bytes sit inside one, so no thread runs half a
- * patch; byte by byte otherwise. Gives 0 when swapped, 1 when the bytes
- * there weren't `old`. */
+ * to `now`, in code other threads may be running: one aligned 4-, 8- or
+ * 16-byte compare-and-swap when the bytes sit inside one, so no thread runs
+ * half a patch; byte by byte otherwise. Gives 0 when swapped, 1 when the
+ * bytes there weren't `old`. */
 static int swap_bytes(uint64_t addr, const unsigned char *old, const unsigned char *now, size_t n) {
-    uint64_t block = (addr & 7) + n <= 8 ? 8 : (addr & 15) + n <= 16 ? 16 : 0;
+    uint64_t block = (addr & 3) + n <= 4 ? 4 : (addr & 7) + n <= 8 ? 8 : 0;
+#if defined(__x86_64__)
+    if (block == 0 && (addr & 15) + n <= 16) block = 16;
+#endif
     if (block == 0) {
         if (old && memcmp((void *)(uintptr_t)addr, old, n) != 0) return 1;
         memcpy((void *)(uintptr_t)addr, now, n);
@@ -261,13 +284,25 @@ static int swap_bytes(uint64_t addr, const unsigned char *old, const unsigned ch
     uint64_t at = addr & ~(block - 1), k = addr - at;
     /* Retried while only bytes beside the patch change under it. */
     for (int tries = 0; tries < 1000; tries++) {
-        uint64_t seen[2], next[2];
-        memcpy(seen, (void *)(uintptr_t)at, block);
+        uint64_t seen[2] = {0, 0}, next[2] = {0, 0};
+        memcpy(seen, (void *)(uintptr_t)at, (size_t)block);
         if (old && memcmp((unsigned char *)seen + k, old, n) != 0) return 1;
-        memcpy(next, seen, block);
+        memcpy(next, seen, (size_t)block);
         memcpy((unsigned char *)next + k, now, n);
-        int swapped = block == 8 ? __atomic_compare_exchange_n((uint64_t *)(uintptr_t)at, &seen[0], next[0], 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
-                                 : cas16(at, seen, next);
+        int swapped = 0;
+        if (block == 4) {
+            uint32_t s32, n32;
+            memcpy(&s32, seen, 4);
+            memcpy(&n32, next, 4);
+            swapped = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)at, &s32, n32, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        } else if (block == 8) {
+            swapped = __atomic_compare_exchange_n((uint64_t *)(uintptr_t)at, &seen[0], next[0], 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        }
+#if defined(__x86_64__)
+        else {
+            swapped = cas16(at, seen, next);
+        }
+#endif
         if (swapped) return 0;
     }
     return 1;
@@ -339,6 +374,22 @@ static int maps_prot(uint64_t addr) {
     close(m.fd);
     return prot;
 }
+#elif defined(__APPLE__)
+static void forget_maps(void) {}
+static int maps_prot(uint64_t addr) {
+    mach_vm_address_t region = (mach_vm_address_t)addr;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+                       (vm_region_info_t)&info, &count, &obj) != KERN_SUCCESS)
+        return -1;
+    if (addr < (uint64_t)region || addr >= (uint64_t)(region + size)) return -1;
+    return ((info.protection & VM_PROT_READ) ? PROT_READ : 0) |
+           ((info.protection & VM_PROT_WRITE) ? PROT_WRITE : 0) |
+           ((info.protection & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
+}
 #else
 static void forget_maps(void) {}
 #ifndef _WIN32
@@ -376,7 +427,7 @@ static int patch_locked(uint64_t addr, const unsigned char *old, const unsigned 
         if (last != first && !VirtualProtect((void *)(uintptr_t)last, 4096, p1, &back) && rc == 0) rc = 2;
     }
     if (!VirtualProtect((void *)(uintptr_t)first, 4096, p0, &back) && rc == 0) rc = 2;
-    FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)addr, n);
+    if (rc == 0) flush_icache(addr, n);
     return rc;
 #else
     uint64_t size = (uint64_t)sysconf(_SC_PAGESIZE);
@@ -391,6 +442,7 @@ static int patch_locked(uint64_t addr, const unsigned char *old, const unsigned 
         if (last != first && mprotect((void *)(uintptr_t)last, size, p1) != 0 && rc == 0) rc = 2;
     }
     if (mprotect((void *)(uintptr_t)first, size, p0) != 0 && rc == 0) rc = 2;
+    if (rc == 0) flush_icache(addr, n);
     return rc;
 #endif
 }

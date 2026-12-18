@@ -1,6 +1,7 @@
 module native.discord
 
 import native.hook.{Statics, copy_mem, peek, poke, read_mem, write_bytes}
+import std.env.{arch, os}
 
 // Made by the preload shim: Calx has no way to turn an address into a pointer.
 extern "C" fn cinder_ptr(addr: u64) -> *u8
@@ -428,8 +429,30 @@ impl Menu {
 }
 
 /// Machine code for `pair(f, a, b, out)`: calls `f(a, b)` and stores the
-/// two words it returns in rax and rdx at `out`.
+/// two words it returns at `out`.
 pub fn pair_thunk() -> List<u8> {
+    if arch() == "aarch64" {
+        // ARM64: (x0=f, x1=a, x2=b, x3=out) -> f(a, b) returns (x0, x1).
+        return [
+            0xF3, 0x7B, 0xBF, 0xA9,
+            0xF3, 0x03, 0x03, 0xAA,
+            0xE9, 0x03, 0x00, 0xAA,
+            0xE0, 0x03, 0x01, 0xAA,
+            0xE1, 0x03, 0x02, 0xAA,
+            0x20, 0x01, 0x3F, 0xD6,
+            0x60, 0x06, 0x00, 0xA9,
+            0xF3, 0x7B, 0xC1, 0xA8,
+            0xC0, 0x03, 0x5F, 0xD6,
+        ]
+    }
+    if os() == "windows" {
+        // Win64 x86_64: 16-byte struct returns use hidden sret in rcx.
+        return [
+            0x48, 0x89, 0xC8,
+            0x4C, 0x89, 0xC9,
+            0xFF, 0xE0,
+        ]
+    }
     return [
         0x53,
         0x48, 0x89, 0xCB,

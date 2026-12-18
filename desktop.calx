@@ -227,8 +227,44 @@ fn allowed(text: String) -> List<String> ! Error {
 
 const WORKER_MEMORY: u64 = 512 * 1024 * 1024
 
+fn is_abs_path(p: String) -> bool {
+    if p.starts_with("/") {
+        return true
+    }
+    if os() == "windows" {
+        if p.starts_with("\\\\") {
+            return true
+        }
+        if p.len() >= 3 and p.byte_at(1) == 0x3a {
+            let sep = p.byte_at(2)
+            return sep == 0x5c or sep == 0x2f
+        }
+    }
+    return false
+}
+
+fn runner_bin(root: String) -> String {
+    return if os() == "windows" { "{root}\\build\\runner.exe" } else { "{root}/build/runner" }
+}
+
+fn prepend_path(dir: String) -> String {
+    let cur = variable("PATH") ?? String()
+    if cur.is_empty() {
+        return dir.copy()
+    }
+    return "{dir};{cur}"
+}
+
 fn limited(command: List<String>, timeout: u64, memory: u64) -> Output ! Error {
     let lib = variable("CINDER_LIB") ?? "{try fs.current_dir()}/build"
+    if os() == "windows" {
+        let cmd = Command.new(command[0].copy()).args(command[1..])
+        return try cmd.env("PATH", prepend_path(lib)).stdin(Stdio.Null).timeout(timeout).output()
+    }
+    if os() == "macos" {
+        let cmd = Command.new(command[0].copy()).args(command[1..])
+        return try cmd.env("DYLD_LIBRARY_PATH", lib).stdin(Stdio.Null).timeout(timeout).output()
+    }
     let cmd = Command.new("prlimit").args(["--as={memory}", "--core=0", "--"]).args(command)
     return try cmd.env("LD_LIBRARY_PATH", lib).stdin(Stdio.Null).timeout(timeout).output()
 }
@@ -237,10 +273,21 @@ fn limited(command: List<String>, timeout: u64, memory: u64) -> Output ! Error {
 /// with the same limits as accent plugins and an empty environment.
 fn menu_worker(root: String, base: String, export: String, id: String, extra: String) -> String ! Error {
     let lib = variable("CINDER_LIB") ?? "{root}/build"
-    let runner = "{root}/build/runner"
-    let command: List<String> = [runner, "--action", "{base}.toml", "{base}.wasm", export.copy(), id.copy(), extra.copy()]
-    let cmd = Command.new("prlimit").args(["--as={WORKER_MEMORY}", "--core=0", "--"]).args(command).env_clear()
-    let result = try cmd.env("LD_LIBRARY_PATH", lib).stdin(Stdio.Null).timeout(2000).output()
+    let runner = runner_bin(root)
+    let args: List<String> = ["--action", "{base}.toml", "{base}.wasm", export.copy(), id.copy(), extra.copy()]
+    let result = if os() == "windows" {
+        let sysroot = variable("SYSTEMROOT") ?? String("C:\\Windows")
+        let cmd = Command.new(runner).args(args).env_clear().env("PATH", "{lib};{sysroot}\\System32").env("SYSTEMROOT", sysroot)
+        try cmd.stdin(Stdio.Null).timeout(2000).output()
+    } else if os() == "macos" {
+        let cmd = Command.new(runner).args(args).env_clear().env("DYLD_LIBRARY_PATH", lib)
+        try cmd.stdin(Stdio.Null).timeout(2000).output()
+    } else {
+        var command: List<String> = [runner]
+        command.extend(args)
+        let cmd = Command.new("prlimit").args(["--as={WORKER_MEMORY}", "--core=0", "--"]).args(command).env_clear()
+        try cmd.env("LD_LIBRARY_PATH", lib).stdin(Stdio.Null).timeout(2000).output()
+    }
     if result.status.timed_out {
         fail "Plugin timed out"
     }
@@ -279,7 +326,8 @@ fn try_menu_plugin(root: String, dir: String, name: String) ! Error {
 
 fn worker(manifest: String, wasm: String, light: bool) -> String ! Error {
     let grant = if light { "--grant-light" } else { "--grant-dark" }
-    let result = try limited(["./build/runner", manifest.copy(), wasm.copy(), String(grant)], 2000, WORKER_MEMORY)
+    let runner = if os() == "windows" { String(".\\build\\runner.exe") } else { String("./build/runner") }
+    let result = try limited([runner, manifest.copy(), wasm.copy(), String(grant)], 2000, WORKER_MEMORY)
     if result.status.timed_out {
         fail "Plugin timed out"
     }
@@ -399,8 +447,11 @@ fn change(dir: String, name: String, enable: bool) ! Error {
 /// config folder, as native/config.calx finds it inside Discord.
 pub fn config_dir(home: String) -> String {
     let chosen = variable("CINDER_CONFIG") ?? String()
-    if chosen.starts_with("/") {
+    if is_abs_path(chosen) {
         return chosen
+    }
+    if os() == "windows" {
+        return "{home}\\.config\\cinder"
     }
     let base = variable("XDG_CONFIG_HOME") ?? String()
     return if base.starts_with("/") { "{base}/cinder" } else { "{home}/.config/cinder" }
@@ -410,7 +461,7 @@ pub fn config_dir(home: String) -> String {
 // name a different folder there than here.
 fn check_config_env() ! Error {
     if let chosen = variable("CINDER_CONFIG") {
-        if not chosen.starts_with("/") {
+        if not is_abs_path(chosen) {
             fail "CINDER_CONFIG must be an absolute path"
         }
     }

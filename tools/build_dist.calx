@@ -1,0 +1,571 @@
+module tools.build_dist
+
+// Cross-platform release builder for Cinder: fetches and verifies Wasmtime
+// for the current OS and architecture, compiles the C runtime libraries,
+// native shared library (libcinder.so / libcinder.dylib / cinder.dll),
+// plugin worker, bundled Wasm plugin, and CLI, then packs the single-file
+// release binary and SHA256SUMS into build/dist/.
+
+import std.bytes.{hex, put_u32_be, u16_le, u32_le}
+import std.env.{arch, args, os, variable}
+import std.fs
+import std.hash.{Algorithm, file_digest}
+import std.http.{Header, get_to_file}
+import std.path.{parent_dir}
+import std.process.{Command, Stdio}
+
+const WASMTIME_VERSION: str = "48.0.11"
+
+struct WasmtimeSpec {
+    pkg: String
+    ext: String
+    sha256: String
+    lib_name: String
+}
+
+fn wasmtime_spec() -> WasmtimeSpec ! Error {
+    let sys = os()
+    let cpu = arch()
+    if sys == "linux" and cpu == "x86_64" {
+        return WasmtimeSpec {
+            pkg: "wasmtime-v{WASMTIME_VERSION}-x86_64-linux-c-api",
+            ext: String("tar.xz"),
+            sha256: String("e19c436df3926a5e7010fd2540e21e6d6d6e4542278bb4e8a332c8020844b8b6"),
+            lib_name: String("libwasmtime.so"),
+        }
+    }
+    if sys == "linux" and cpu == "aarch64" {
+        return WasmtimeSpec {
+            pkg: "wasmtime-v{WASMTIME_VERSION}-aarch64-linux-c-api",
+            ext: String("tar.xz"),
+            sha256: String("38131da38244a637381e984a5423272f0049a89c0153cfd5e13ceee057d017b4"),
+            lib_name: String("libwasmtime.so"),
+        }
+    }
+    if sys == "macos" and cpu == "aarch64" {
+        return WasmtimeSpec {
+            pkg: "wasmtime-v{WASMTIME_VERSION}-aarch64-macos-c-api",
+            ext: String("tar.xz"),
+            sha256: String("b9136e7a23ba1755546630808ebee3a23492f27acfdf9eb0630a582738bcede4"),
+            lib_name: String("libwasmtime.dylib"),
+        }
+    }
+    if sys == "windows" and cpu == "x86_64" {
+        return WasmtimeSpec {
+            pkg: "wasmtime-v{WASMTIME_VERSION}-x86_64-mingw-c-api",
+            ext: String("zip"),
+            sha256: String("f6cf72cbca961533140062193607f08265bf3ae235779f914197d99409aa0489"),
+            lib_name: String("wasmtime.dll"),
+        }
+    }
+    if sys == "windows" and cpu == "aarch64" {
+        return WasmtimeSpec {
+            pkg: "wasmtime-v{WASMTIME_VERSION}-aarch64-windows-c-api",
+            ext: String("zip"),
+            sha256: String("69a49641f11a9df159439e337b55ad152160ba7d75212a7bdb99cb16268d4091"),
+            lib_name: String("wasmtime.dll"),
+        }
+    }
+    fail "Unsupported host target: {sys}-{cpu}"
+}
+
+fn run_with_env(prog: String, argv: List<String>, extra_env: List<(String, String)>) ! Error {
+    println("+ {prog} {argv.join(" ")}")
+    var cmd = Command.new(prog.copy()).args(argv.copy())
+    for (k, v) in extra_env {
+        cmd = cmd.env(k.copy(), v.copy())
+    }
+    let status = try cmd.status()
+    if not status.success() {
+        fail "Command failed: {prog} {argv.join(" ")}"
+    }
+}
+
+fn run(prog: String, argv: List<String>) ! Error {
+    try run_with_env(prog, argv, [])
+}
+
+fn find_exe(names: List<String>) -> String? {
+    let finder = if os() == "windows" { String("where.exe") } else { String("which") }
+    for name in names {
+        if let ok(st) = Command.new(finder.copy()).args([name.copy()]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).status() {
+            if st.success() {
+                return some(name.copy())
+            }
+        }
+    }
+    return none
+}
+
+fn calx_toolchain_bin() -> String? {
+    let home = variable("USERPROFILE") ?? variable("HOME") ?? String()
+    if home.is_empty() {
+        return none
+    }
+    let dirs: List<String> = [
+        "{home}\\.calx\\toolchain\\bin",
+        "{home}\\.calx\\llvm-mingw\\bin",
+        "{home}\\.calx\\bin",
+    ]
+    for d in dirs {
+        if fs.is_file("{d}\\clang.exe") or fs.is_file("{d}\\x86_64-w64-mingw32-clang.exe") or fs.is_file("{d}\\aarch64-w64-mingw32-clang.exe") {
+            return some(d.copy())
+        }
+    }
+    return none
+}
+
+fn find_cc() -> String ! Error {
+    if let env_cc = variable("CC") {
+        if not env_cc.is_empty() {
+            return env_cc
+        }
+    }
+    if os() == "windows" {
+        if let dir = calx_toolchain_bin() {
+            let prefixed = if arch() == "aarch64" { "{dir}\\aarch64-w64-mingw32-clang.exe" } else { "{dir}\\x86_64-w64-mingw32-clang.exe" }
+            if fs.is_file(prefixed) {
+                return prefixed
+            }
+            if fs.is_file("{dir}\\clang.exe") {
+                return "{dir}\\clang.exe"
+            }
+        }
+        if let found = find_exe(["clang.exe", "gcc.exe", "cc.exe"]) {
+            return found
+        }
+        fail "No C compiler found on Windows (expected clang.exe or gcc.exe)."
+    }
+    return String("cc")
+}
+
+fn find_ar() -> String? {
+    if let env_ar = variable("AR") {
+        if not env_ar.is_empty() {
+            return some(env_ar)
+        }
+    }
+    if os() == "windows" {
+        if let dir = calx_toolchain_bin() {
+            if fs.is_file("{dir}\\llvm-ar.exe") {
+                return some("{dir}\\llvm-ar.exe")
+            }
+            if fs.is_file("{dir}\\ar.exe") {
+                return some("{dir}\\ar.exe")
+            }
+        }
+        return find_exe(["llvm-ar.exe", "ar.exe"])
+    }
+    return some(String("ar"))
+}
+
+fn pad_ascii(text: String, width: usize) -> List<u8> {
+    var out = text.to_bytes()
+    while out.len() < width {
+        out.push(0x20)
+    }
+    if out.len() > width {
+        out.truncate(width)
+    }
+    return out
+}
+
+/// Reads externally-defined COFF symbol names from a Windows `.o` file so
+/// our pure-Calx `.a` writer can emit the `/` symbol table `ld.lld` expects.
+fn coff_defined_symbols(data: List<u8>) -> List<String> {
+    var out: List<String> = []
+    if data.len() < 20 {
+        return out
+    }
+    let sym_off = usize(u32_le(data, 8))
+    let nsyms = usize(u32_le(data, 12))
+    let str_off = sym_off + nsyms * 18
+    if sym_off == 0 or nsyms == 0 or str_off > data.len() {
+        return out
+    }
+    var i: usize = 0
+    while i < nsyms {
+        let at = sym_off + i * 18
+        let sec = i16.wrap(u16_le(data, at + 12))
+        let cls = data[at + 16]
+        let aux = usize(data[at + 17])
+        if sec > 0 and cls == 2 {
+            var name = String()
+            if u32_le(data, at) == 0 {
+                let off = usize(u32_le(data, at + 4))
+                let start = str_off + off
+                if start < data.len() {
+                    var end = start
+                    while end < data.len() and data[end] != 0 {
+                        end += 1
+                    }
+                    name = String.from_utf8(data[start..end]) ?? String()
+                }
+            } else {
+                var end = at
+                while end < at + 8 and data[end] != 0 {
+                    end += 1
+                }
+                name = String.from_utf8(data[at..end]) ?? String()
+            }
+            if not name.is_empty() {
+                out.push(name)
+            }
+        }
+        i += 1 + aux
+    }
+    return out
+}
+
+/// Writes a standard GNU `ar` archive with a `/` symbol index (accepted
+/// directly by ld.lld without needing an external `ar` binary on Windows).
+fn write_ar_archive(lib: String, objs: List<String>) ! Error {
+    var members: List<(String, List<u8>, List<String>)> = []
+    var sym_count: usize = 0
+    var names_bytes: List<u8> = []
+    for obj in objs {
+        let data = try fs.read(obj.copy())
+        let parts = obj.replace("\\", "/").split("/")
+        let base = parts[parts.len() - 1].copy()
+        let syms = coff_defined_symbols(data.copy())
+        for s in syms {
+            names_bytes.extend(s.to_bytes())
+            names_bytes.push(0)
+            sym_count += 1
+        }
+        members.push((base, data, syms))
+    }
+    let idx_body_len = 4 + sym_count * 4 + names_bytes.len()
+    let idx_padded = idx_body_len + (idx_body_len % 2)
+    // Archive magic (8) + "/" header (60) + index body (padded).
+    var next_off: u32 = u32.wrap(68usize + idx_padded)
+    var offsets: List<u32> = []
+    for (_, data, syms) in members {
+        for _ in syms {
+            offsets.push(next_off)
+        }
+        let mlen = data.len() + (data.len() % 2)
+        next_off += u32.wrap(60 + mlen)
+    }
+    var out: List<u8> = String("!<arch>\n").to_bytes()
+    out.extend(pad_ascii(String("/"), 16))
+    out.extend(pad_ascii(String("0"), 12))
+    out.extend(pad_ascii(String("0"), 6))
+    out.extend(pad_ascii(String("0"), 6))
+    out.extend(pad_ascii(String("0"), 8))
+    out.extend(pad_ascii("{idx_body_len}", 10))
+    out.push(0x60)
+    out.push(0x0a)
+    put_u32_be(mut out, u32.wrap(sym_count))
+    for off in offsets {
+        put_u32_be(mut out, off)
+    }
+    out.extend(names_bytes)
+    if idx_body_len % 2 == 1 {
+        out.push(0x0a)
+    }
+    for (base, data, _) in members {
+        out.extend(pad_ascii("{base}/", 16))
+        out.extend(pad_ascii(String("0"), 12))
+        out.extend(pad_ascii(String("0"), 6))
+        out.extend(pad_ascii(String("0"), 6))
+        out.extend(pad_ascii(String("100644"), 8))
+        out.extend(pad_ascii("{data.len()}", 10))
+        out.push(0x60)
+        out.push(0x0a)
+        out.extend(data)
+        if data.len() % 2 == 1 {
+            out.push(0x0a)
+        }
+    }
+    try fs.write(lib, out)
+}
+
+fn ensure_wasm_ld_env() -> List<(String, String)> ! Error {
+    if find_exe([if os() == "windows" { String("wasm-ld.exe") } else { String("wasm-ld") }]) != none {
+        return []
+    }
+    if os() == "windows" {
+        if let dir = calx_toolchain_bin() {
+            let lld = "{dir}\\ld.lld.exe"
+            if fs.is_file(lld) {
+                let toolbin = "{try fs.current_dir()}\\build\\toolbin"
+                try fs.make_dir_all(toolbin)
+                let dst = "{toolbin}\\wasm-ld.exe"
+                if not fs.is_file(dst) {
+                    try fs.copy(lld, dst)
+                }
+                let cur = variable("PATH") ?? String()
+                return [(String("PATH"), "{toolbin};{cur}")]
+            }
+        }
+    }
+    return []
+}
+
+fn ensure_wasmtime(spec: WasmtimeSpec) -> String ! Error {
+    try fs.make_dir_all("build")
+    let dir = "build/{spec.pkg}"
+    let archive = "{dir}.{spec.ext}"
+    if not fs.is_file(archive) {
+        let url = "https://github.com/bytecodealliance/wasmtime/releases/download/v{WASMTIME_VERSION}/{spec.pkg}.{spec.ext}"
+        println("Downloading {url}")
+        let headers: List<Header> = [Header { name: "User-Agent", value: "cinder-build" }]
+        var req = get_to_file(url, headers, archive.copy(), 300000, read_timeout_ms: 60000)
+        let resp = try req.wait()
+        if resp.status != 200 {
+            fail "Couldn't download Wasmtime: HTTP {resp.status}"
+        }
+    }
+    let got = hex(try file_digest(Algorithm.Sha256, archive.copy()))
+    if got != spec.sha256 {
+        fail "Wasmtime SHA-256 mismatch: expected {spec.sha256}, got {got}"
+    }
+    if not fs.is_file("{dir}/include/wasmtime.h") or not fs.is_file("{dir}/LICENSE") {
+        try run(String("tar"), ["-xf", archive, "-C", "build"])
+    }
+    // On Windows arm64, Wasmtime ships wasmtime.dll.lib; mirror it as wasmtime.lib so -lwasmtime resolves it.
+    if os() == "windows" and fs.is_file("{dir}/lib/wasmtime.dll.lib") and not fs.is_file("{dir}/lib/wasmtime.lib") {
+        try fs.copy("{dir}/lib/wasmtime.dll.lib", "{dir}/lib/wasmtime.lib")
+    }
+    return dir
+}
+
+fn find_wasmtime_runtime(wt_dir: String, lib_name: String) -> String ! Error {
+    for sub in ["lib", "bin"] {
+        let p = "{wt_dir}/{sub}/{lib_name}"
+        if fs.is_file(p) {
+            return p
+        }
+    }
+    fail "Missing {lib_name} under {wt_dir}"
+}
+
+fn win_target_flags() -> List<String> {
+    if os() != "windows" {
+        return []
+    }
+    let triple = if arch() == "aarch64" { "aarch64-w64-windows-gnu" } else { "x86_64-w64-windows-gnu" }
+    return ["--target={triple}"]
+}
+
+fn compile_c(cc: String, src: String, obj: String, extra: List<String>) ! Error {
+    var argv: List<String> = []
+    argv.extend(win_target_flags())
+    argv.extend(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+    if os() != "windows" {
+        argv.push("-fPIC")
+    }
+    argv.extend(extra)
+    argv.extend(["-c", src.copy(), "-o", obj.copy()])
+    try run(cc, argv)
+}
+
+fn archive_lib(ar: String?, lib: String, objs: List<String>) ! Error {
+    if let tool = ar {
+        var argv: List<String> = ["rcs", lib.copy()]
+        argv.extend(objs)
+        try run(tool, argv)
+        return
+    }
+    try write_ar_archive(lib, objs)
+}
+
+fn copy_file_mode(src: String, dst: String, mode: u32) ! Error {
+    if let dir = parent_dir(dst) {
+        try fs.make_dir_all(dir)
+    }
+    try fs.copy(src, dst)
+    if os() != "windows" {
+        try fs.set_mode(dst, mode)
+    }
+}
+
+fn default_dist_name() -> String {
+    let cpu = if arch() == "aarch64" { String("arm64") } else { arch() }
+    let suffix = if os() == "windows" { ".exe" } else { "" }
+    return "cinder-{os()}-{cpu}{suffix}"
+}
+
+fn main() ! Error {
+    let argv = args()
+    let dist_name = (variable("DIST_NAME") ?? (if argv.len() >= 1 { argv[0].copy() } else { default_dist_name() })).trim().copy()
+    let version = (variable("CINDER_VERSION") ?? String("0.0.0-dev")).trim().copy()
+    let spec = try wasmtime_spec()
+    let wt_dir = try ensure_wasmtime(spec)
+    let cc = try find_cc()
+    let ar = find_ar()
+
+    try fs.make_dir_all("build/native")
+    try fs.make_dir_all("build/standalone")
+    try fs.make_dir_all("build/dist")
+
+    // 1. Compile all C runtime static libraries.
+    let c_units: List<(String, String, String)> = [
+        ("native/host_core.c", "build/host_core.o", "build/libcinder_host.a"),
+        ("native/app_core.c", "build/app_core.o", "build/libcinder_app.a"),
+        ("native/ui_core.c", "build/ui_core.o", "build/libcinder_ui.a"),
+        ("native/theme_rt.c", "build/theme_rt.o", "build/libcinder_theme_rt.a"),
+        ("native/views_rt.c", "build/views_rt.o", "build/libcinder_views.a"),
+        ("native/video_core.c", "build/video_core.o", "build/libcinder_video.a"),
+        ("native/native_plugins_rt.c", "build/native_plugins_rt.o", "build/libcinder_native_rt.a"),
+        ("native/net_core.c", "build/net_core.o", "build/libcinder_net.a"),
+        ("native/experiments_rt.c", "build/experiments_rt.o", "build/libcinder_experiments.a"),
+        ("native/panic_rt.c", "build/panic_rt.o", "build/libcinder_panic.a"),
+        ("native/app_test.c", "build/cinder_ptr.o", "build/libcinder_ptr.a"),
+    ]
+    for (src, obj, lib) in c_units {
+        try compile_c(cc.copy(), src.copy(), obj.copy(), [])
+        try archive_lib(ar.copy(), lib.copy(), [obj.copy()])
+    }
+    try compile_c(cc.copy(), String("native/audio_core.c"), String("build/audio_core.o"), [])
+    try archive_lib(ar.copy(), String("build/libcinder_audio.a"), [String("build/audio_core.o"), String("build/native_plugins_rt.o")])
+
+    let wt_inc = "-I{wt_dir}/include"
+    try compile_c(cc.copy(), String("wasmtime_bridge.c"), String("build/wasm_host.o"), [String("-DCINDER_WASMTIME_DLOPEN"), wt_inc.copy()])
+    try archive_lib(ar.copy(), String("build/libcinder_wasm.a"), [String("build/wasm_host.o")])
+
+    try compile_c(cc.copy(), String("wasmtime_bridge.c"), String("build/wasmtime_bridge.o"), [wt_inc.copy()])
+    try archive_lib(ar.copy(), String("build/libcinder_bridge.a"), [String("build/wasmtime_bridge.o")])
+
+    let cpu_flags: List<String> = if arch() == "x86_64" { [String("--cpu"), String("x86-64")] } else { [] }
+
+    let rt_libs: List<String> = [
+        "build/libcinder_host.a",
+        "build/libcinder_wasm.a",
+        "build/libcinder_native_rt.a",
+        "build/libcinder_ui.a",
+        "build/libcinder_theme_rt.a",
+        "build/libcinder_views.a",
+        "build/libcinder_video.a",
+        "build/libcinder_app.a",
+        "build/libcinder_audio.a",
+        "build/libcinder_net.a",
+        "build/libcinder_experiments.a",
+        "build/libcinder_panic.a",
+    ]
+    let native_lib_name = if os() == "windows" {
+        String("cinder.dll")
+    } else if os() == "macos" {
+        String("libcinder.dylib")
+    } else {
+        String("libcinder.so")
+    }
+    let native_lib_path = "build/native/{native_lib_name}"
+
+    if os() == "windows" {
+        try compile_c(cc.copy(), String("native/preload.c"), String("build/preload.o"), [])
+        try archive_lib(ar.copy(), String("build/libcinder_preload.a"), [String("build/preload.o")])
+        var dll_cmd: List<String> = ["build", "--cdylib", "--release"]
+        dll_cmd.extend(cpu_flags.copy())
+        dll_cmd.extend([
+            "-L", "build",
+            "-l", "cinder_preload",
+            "-l", "cinder_host",
+            "-l", "cinder_wasm",
+            "-l", "cinder_native_rt",
+            "-l", "cinder_ui",
+            "-l", "cinder_theme_rt",
+            "-l", "cinder_views",
+            "-l", "cinder_video",
+            "-l", "cinder_app",
+            "-l", "cinder_audio",
+            "-l", "cinder_net",
+            "-l", "cinder_experiments",
+            "-l", "cinder_panic",
+            "-o", native_lib_path.copy(),
+            "native/win/dll_all.calx",
+        ])
+        try run(String("calx"), dll_cmd)
+    } else if os() == "macos" {
+        var native_cmd: List<String> = ["build", "--staticlib", "--release"]
+        native_cmd.extend(cpu_flags.copy())
+        native_cmd.extend(["-o", "build/native/libcinder_native.a", "native/inject.calx"])
+        try run(String("calx"), native_cmd)
+        var link_args: List<String> = ["-O2", "-Wall", "-Wextra", "-dynamiclib", "-fPIC", "-install_name", "@executable_path/../Frameworks/libcinder.dylib", "-o", native_lib_path.copy(), "native/preload.c", "-Wl,-force_load,build/native/libcinder_native.a"]
+        link_args.extend(rt_libs)
+        link_args.extend(["-Wl,-exported_symbols_list,native/exports_macos.txt", "-framework", "Security", "-framework", "CoreFoundation", "-framework", "SystemConfiguration", "-lpthread", "-lm"])
+        try run(cc.copy(), link_args)
+    } else {
+        var native_cmd: List<String> = ["build", "--staticlib", "--release"]
+        native_cmd.extend(cpu_flags.copy())
+        native_cmd.extend(["-o", "build/native/libcinder_native.a", "native/inject.calx"])
+        try run(String("calx"), native_cmd)
+        var link_args: List<String> = ["-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-o", native_lib_path.copy(), "native/preload.c", "-Wl,--whole-archive", "build/native/libcinder_native.a", "-Wl,--no-whole-archive"]
+        link_args.extend(rt_libs)
+        link_args.extend(["-Wl,--version-script=native/exports.map", "-ldl", "-lpthread", "-lm"])
+        try run(cc.copy(), link_args)
+    }
+
+    // 3. Build runner, bundled accent plugin, and standalone cinder binary.
+    let runner_name = if os() == "windows" { String("runner.exe") } else { String("runner") }
+    let runner_path = "build/{runner_name}"
+    let runner_cmd: List<String> = ["build", "-L", "build", "-L", "{wt_dir}/lib", "-o", runner_path.copy(), "runner.calx"]
+    try run(String("calx"), runner_cmd)
+
+    let wasm_env = try ensure_wasm_ld_env()
+    try run_with_env(String("calx"), ["build", "--target", "wasm32", "-o", "build/cinder_accent.wasm", "examples/cinder_accent.calx"], wasm_env)
+
+    let exe_name = if os() == "windows" { String("cinder.exe") } else { String("cinder") }
+    let core_path = "build/standalone/{exe_name}"
+    var core_cmd: List<String> = ["build", "--release"]
+    core_cmd.extend(cpu_flags)
+    core_cmd.extend(["-L", "build", "-l", "cinder_ptr", "-o", core_path.copy(), "core.calx"])
+    try run(String("calx"), core_cmd)
+
+    // 4. Stage release files, strip binaries, and pack.
+    let stage = "build/dist-stage"
+    if fs.exists(stage) {
+        try fs.remove_dir_all(stage)
+    }
+    try fs.make_dir_all(stage)
+
+    let wt_runtime = try find_wasmtime_runtime(wt_dir.copy(), spec.lib_name.copy())
+    let staged_exe = "{stage}/{exe_name}"
+    try copy_file_mode(core_path, staged_exe.copy(), 0o755)
+    try copy_file_mode(native_lib_path, "{stage}/{native_lib_name}", if os() == "windows" { 0o755 } else { 0o644 })
+    try copy_file_mode(runner_path, "{stage}/build/{runner_name}", 0o755)
+    try copy_file_mode(wt_runtime, "{stage}/build/{spec.lib_name}", if os() == "windows" { 0o755 } else { 0o644 })
+    try copy_file_mode(String("build/cinder_accent.wasm"), "{stage}/build/cinder_accent.wasm", 0o644)
+    try copy_file_mode(String("examples/cinder_accent.toml"), "{stage}/examples/cinder_accent.toml", 0o644)
+    try copy_file_mode(String("brand/cinder-logo.svg"), "{stage}/cinder.svg", 0o644)
+    try copy_file_mode(String("sdk.calx"), "{stage}/sdk.calx", 0o644)
+    try copy_file_mode(String("LICENSE"), "{stage}/LICENSE", 0o644)
+    try copy_file_mode("{wt_dir}/LICENSE", "{stage}/Wasmtime-LICENSE", 0o644)
+
+    if os() == "linux" {
+        try run(String("strip"), [staged_exe.copy(), "{stage}/build/{runner_name}"])
+        try run(String("strip"), ["--strip-unneeded", "{stage}/{native_lib_name}", "{stage}/build/{spec.lib_name}"])
+    } else if os() == "macos" {
+        try run(String("strip"), ["-x", staged_exe.copy(), "{stage}/build/{runner_name}", "{stage}/{native_lib_name}", "{stage}/build/{spec.lib_name}"])
+    } else if os() == "windows" {
+        if let dir = calx_toolchain_bin() {
+            let strip_bin = "{dir}\\llvm-strip.exe"
+            if fs.is_file(strip_bin) {
+                if let err(_) = run(strip_bin, ["--strip-unneeded", staged_exe.copy(), "{stage}/build/{runner_name}", "{stage}/{native_lib_name}"]) {
+                    // Best-effort strip on Windows.
+                }
+            }
+        }
+    }
+
+    let payload: List<String> = [
+        native_lib_name,
+        "build/{runner_name}",
+        "build/{spec.lib_name}",
+        String("build/cinder_accent.wasm"),
+        String("examples/cinder_accent.toml"),
+        String("cinder.svg"),
+        String("sdk.calx"),
+        String("LICENSE"),
+        String("Wasmtime-LICENSE"),
+    ]
+    let out = "build/dist/{dist_name}"
+    var pack_args: List<String> = ["run", "--release", "tools/pack.calx", "--", out.copy(), staged_exe, version, "9", String(stage)]
+    pack_args.extend(payload)
+    try run(String("calx"), pack_args)
+
+    let digest = hex(try file_digest(Algorithm.Sha256, out))
+    try fs.write_text("build/dist/SHA256SUMS", "{digest}  {dist_name}\n")
+    println("SHA256: {digest}  {dist_name}")
+}

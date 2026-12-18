@@ -1,7 +1,7 @@
 module native.views_locate
 
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, STORE8, Step, function_loading, functions_at, functions_at_line, hexs, is_location, steps, steps_in, steps_wide}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, STORE8, Step, arg_reg, function_loading, functions_at, functions_at_line, hexs, is_location, normalize_path, sp_reg, steps, steps_in, steps_wide}
 import native.x86.{decode}
 
 extern "C" {
@@ -86,6 +86,25 @@ fn set_before(ss: List<Step>, k: usize, kind: u8, reg: u8, window: usize) -> u64
     return none
 }
 
+/// Fallback for Win64 where the 6th argument (closure vtable) is passed on the
+/// stack via a temporary register: finds the last `LEA_RIP` before `k` other
+/// than `skip`.
+fn set_before_any_rip(ss: List<Step>, k: usize, window: usize, skip: u64) -> u64? {
+    var j = k
+    var seen: usize = 0
+    while j > 0 and seen < window {
+        j -= 1
+        seen += 1
+        if ss[j].kind == CALL {
+            return none
+        }
+        if ss[j].kind == LEA_RIP and ss[j].target != skip {
+            return some(ss[j].target)
+        }
+    }
+    return none
+}
+
 /// The `Render::render` a view's update closure calls: the last direct call
 /// before the closure loads the `Location` of its `into_any_element`.
 fn render_in_closure(image: Image, closure: u64) -> u64 {
@@ -115,21 +134,23 @@ fn render_in_closure(image: Image, closure: u64) -> u64 {
 }
 
 fn location_path(image: Image, slot: u64) -> String {
-    return image.text_at(image.u64_at(slot), usize.wrap(image.u64_at(slot + 8)))
+    return normalize_path(image.text_at(image.u64_at(slot), usize.wrap(image.u64_at(slot + 8))))
 }
 
-/// A view's render wrapper in `f`: a call that gets a type name in rdx and
-/// rcx and the update closure's vtable in r9. Gives the view and how it
-/// calls the entity update.
+/// A view's render wrapper in `f`: a call that gets a type name and the
+/// update closure's vtable. Gives the view and how it calls the entity update.
 fn wrapper_in(image: Image, f: Range) -> (ViewInfo, Update)? {
     let ss = steps_in(image, f)
+    let r_name = arg_reg(image, 2)
+    let r_len = arg_reg(image, 3)
+    let r_vt = arg_reg(image, 5)
     for k in 0..ss.len() {
         if ss[k].kind != CALL {
             continue
         }
-        let name_at = set_before(ss, k, LEA_RIP, RDX, 12) else continue
-        let len = set_before(ss, k, MOV_IMM, RCX, 12) else continue
-        let vtable = set_before(ss, k, LEA_RIP, R9, 12) else continue
+        let name_at = set_before(ss, k, LEA_RIP, r_name, 12) else continue
+        let len = set_before(ss, k, MOV_IMM, r_len, 12) else continue
+        let vtable = if r_vt != 0xFF { set_before(ss, k, LEA_RIP, r_vt, 12) } else { set_before_any_rip(ss, k, 12, name_at) } else continue
         if len == 0 or len > 512 {
             continue
         }
@@ -580,16 +601,17 @@ pub fn closure_slots(image: Image, closures: List<ClosureInfo>) -> List<List<u64
 }
 
 /// Where StyleRefinement keeps `visibility` and `opacity`, read from its
-/// Debug impl as native/ui_locate.calx reads the others: each field is
-/// printed with its name in rsi, the name's length in edx and the field's
-/// address in rcx. Zero for one not found.
+/// Debug impl as native/ui_locate.calx reads the others. Zero for one not found.
 pub fn style_fields(image: Image) -> (u64, u64) {
     let f = function_loading(image, "StyleRefinement") else return (0, 0)
     let ss = steps_in(image, f)
     var visibility: u64 = 0
     var opacity: u64 = 0
+    let name_reg = arg_reg(image, 1)
+    let len_reg = arg_reg(image, 2)
+    let val_reg = arg_reg(image, 3)
     for k in 0..ss.len() {
-        if ss[k].kind != LEA_RIP or ss[k].reg != RSI {
+        if ss[k].kind != LEA_RIP or ss[k].reg != name_reg {
             continue
         }
         var off: u64 = 0
@@ -597,10 +619,10 @@ pub fn style_fields(image: Image) -> (u64, u64) {
         let lo = if k >= 5 { k - 5 } else { 0 }
         let hi = if k + 4 < ss.len() { k + 4 } else { ss.len() }
         for j in lo..hi {
-            if ss[j].kind == LEA and ss[j].reg == RCX and off == 0 {
+            if ss[j].kind == LEA and ss[j].reg == val_reg and off == 0 {
                 off = ss[j].disp
             }
-            if j > k and ss[j].kind == MOV_IMM and ss[j].reg == RDX {
+            if j > k and ss[j].kind == MOV_IMM and ss[j].reg == len_reg {
                 len = ss[j].disp
             }
         }
@@ -660,7 +682,10 @@ fn compact_box(image: Image, v: u64) -> bool {
         return false
     }
     let inner = steps(image, image.u64_at(v + 0x18))
-    if not inner.any(|s| s.kind == LEA and s.base == RDI and s.disp == 0x68) {
+    let a0 = arg_reg(image, 0)
+    let a1 = arg_reg(image, 1)
+    let sp = sp_reg(image)
+    if not inner.any(|s| s.kind == LEA and s.base == a0 and s.disp == 0x68) {
         return false
     }
     let layout = through_thunk(image, image.u64_at(v + 0x20))
@@ -670,13 +695,13 @@ fn compact_box(image: Image, v: u64) -> bool {
             continue
         }
         let args = ss[k - 5..k]
-        if not args.any(|s| s.kind == LEA and s.reg == RSI and s.base == 3 and s.disp == 0x98) or not args.any(|s| s.kind == LOAD and s.reg == RDI and s.base == 3 and s.disp == 0x90) {
+        if not args.any(|s| s.kind == LEA and s.reg == a1 and s.disp == 0x98) or not args.any(|s| s.kind == LOAD and s.reg == a0 and s.disp == 0x90) {
             continue
         }
         let f = image.function(ss[k].target) else continue
         let fields = steps_wide(image, f)
         for off in [0x275u64, 0x277, 0x278] {
-            if not fields.any(|s| s.kind == LOAD8 and s.base == 12 and s.disp == off + 16) or not fields.any(|s| s.kind == STORE8 and s.base == RSP and s.disp == off) {
+            if not fields.any(|s| s.kind == LOAD8 and s.disp == off + 16) or not fields.any(|s| s.kind == STORE8 and s.base == sp and s.disp == off) {
                 return false
             }
         }

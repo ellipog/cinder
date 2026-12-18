@@ -5,18 +5,53 @@ module native.media_dbus
 // what the xdg desktop portal's file chooser needs, and Calx has no D-Bus
 // library yet (CLX-763). Linux only; nothing else calls it elsewhere.
 
-import std.env.{variable}
+import std.c.{CLibrary}
+import std.env.{os, variable}
 import std.time.{Instant}
 
-// Addresses go to libc as integers, as in native/hook.calx.
-extern "C" {
-    fn socket(domain: i32, kind: i32, protocol: i32) -> i32
-    fn connect(fd: i32, addr: u64, len: u32) -> i32
-    fn send(fd: i32, buf: u64, n: usize, flags: i32) -> i64
-    fn recv(fd: i32, buf: u64, n: usize, flags: i32) -> i64
-    fn poll(fds: u64, n: u64, timeout: i32) -> i32
-    fn close(fd: i32) -> i32
-    fn getuid() -> u32
+fn libc() -> CLibrary? {
+    if os() != "linux" {
+        return none
+    }
+    return match unsafe { CLibrary.open("libc.so.6") } {
+        ok(l) => some(l),
+        err(_) => none,
+    }
+}
+
+fn socket(domain: i32, kind: i32, protocol: i32) -> i32 {
+    let lib = libc() else return -1
+    return unsafe { lib.symbol("socket").to_fn<extern "C" fn(i32, i32, i32) -> i32>()(domain, kind, protocol) }
+}
+
+fn connect(fd: i32, addr: u64, len: u32) -> i32 {
+    let lib = libc() else return -1
+    return unsafe { lib.symbol("connect").to_fn<extern "C" fn(i32, u64, u32) -> i32>()(fd, addr, len) }
+}
+
+fn send(fd: i32, buf: u64, n: usize, flags: i32) -> i64 {
+    let lib = libc() else return -1
+    return unsafe { lib.symbol("send").to_fn<extern "C" fn(i32, u64, usize, i32) -> i64>()(fd, buf, n, flags) }
+}
+
+fn recv(fd: i32, buf: u64, n: usize, flags: i32) -> i64 {
+    let lib = libc() else return -1
+    return unsafe { lib.symbol("recv").to_fn<extern "C" fn(i32, u64, usize, i32) -> i64>()(fd, buf, n, flags) }
+}
+
+fn poll(fds: u64, n: u64, timeout: i32) -> i32 {
+    let lib = libc() else return -1
+    return unsafe { lib.symbol("poll").to_fn<extern "C" fn(u64, u64, i32) -> i32>()(fds, n, timeout) }
+}
+
+fn close(fd: i32) -> i32 {
+    let lib = libc() else return -1
+    return unsafe { lib.symbol("close").to_fn<extern "C" fn(i32) -> i32>()(fd) }
+}
+
+fn getuid() -> u32 {
+    let lib = libc() else return 0
+    return unsafe { lib.symbol("getuid").to_fn<extern "C" fn() -> u32>()() }
 }
 
 const AF_UNIX: i32 = 1
@@ -555,16 +590,16 @@ pub fn session() -> Bus ! String {
     if not place.1 {
         addr.push(0)
     }
-    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM_CLOEXEC, 0) }
+    let fd = socket(AF_UNIX, SOCK_STREAM_CLOEXEC, 0)
     if fd < 0 {
         fail "no socket for the bus"
     }
     if unsafe { connect(fd, u64(addr.as_ptr().addr()), u32.wrap(addr.len())) } != 0 {
-        _ = unsafe { close(fd) }
+        _ = close(fd)
         fail "can't connect to the session bus"
     }
     var bus = Bus { fd: fd, serial: 0, name: String(""), inbox: [], pending: [] }
-    let uid = unsafe { getuid() }
+    let uid = getuid()
     var hello: List<u8> = [0]
     hello.extend("AUTH EXTERNAL {hex_text("{uid}")}\r\n".to_bytes())
     if let err(e) = send_all(fd, hello) {
@@ -603,7 +638,7 @@ pub fn session() -> Bus ! String {
 
 impl Bus {
     pub fn close(self) {
-        _ = unsafe { close(self.fd) }
+        _ = close(self.fd)
     }
 
     /// Calls `member` and waits up to `ms` for its reply. An error reply

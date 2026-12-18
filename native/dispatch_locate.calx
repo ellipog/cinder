@@ -1,7 +1,9 @@
 module native.dispatch_locate
 
+import native.arm64
+import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LOAD, MOV_IMM, MOV_REG, RDI, RDX, RSI, RSP, Step, function_loading, functions_at, hexs, steps_in, steps_wide}
+import native.locate.{CALL, Found, JUMP, LOAD, MOV_IMM, MOV_REG, Step, arg_reg, function_loading, functions_at, hexs, sp_reg, steps_in, steps_wide}
 
 /// The panic message of GPUI Linux's `LinuxDispatcher::dispatch`, which
 /// panics when its background queue is gone.
@@ -79,10 +81,10 @@ fn method(image: Image, addr: u64) -> List<Step>? {
 
 /// Whether `ss` calls `send`, then tail-jumps (the event loop's ping), and
 /// passes its own priority along rather than a fixed one.
-fn posts_main(ss: List<Step>, send: u64) -> bool {
+fn posts_main(ss: List<Step>, send: u64, prio_reg: u8) -> bool {
     var sent = false
     for s in ss {
-        if s.kind == MOV_IMM and s.reg == RSI and not sent {
+        if s.kind == MOV_IMM and s.reg == prio_reg and not sent {
             return false
         }
         if s.kind == CALL and s.target == send {
@@ -96,10 +98,10 @@ fn posts_main(ss: List<Step>, send: u64) -> bool {
 }
 
 /// The fixed priority `ss` passes to `send`, when it does.
-fn fixed_priority(ss: List<Step>, send: u64) -> u64? {
+fn fixed_priority(ss: List<Step>, send: u64, prio_reg: u8) -> u64? {
     var imm: u64? = none
     for s in ss {
-        if s.kind == MOV_IMM and s.reg == RSI {
+        if s.kind == MOV_IMM and s.reg == prio_reg {
             imm = some(s.disp)
         }
         if s.kind == CALL and s.target == send {
@@ -128,6 +130,7 @@ fn dispatcher(image: Image) -> Methods ! String {
         fail "dispatch at {hexs(dispatch.start)} sends nothing"
     }
     var out: List<Methods> = []
+    let prio_reg = arg_reg(image, 1)
     for slot in image.pointers_to(dispatch.start) {
         let v = vtable_start(image, slot) else continue
         // PlatformDispatcher's methods begin is_main_thread, dispatch,
@@ -138,7 +141,7 @@ fn dispatcher(image: Image) -> Methods ! String {
         let is_main = image.u64_at(v + 0x18)
         let main_ss = method(image, image.u64_at(v + 0x28)) else continue
         let is_main_ss = method(image, is_main) else continue
-        if not posts_main(main_ss, send) or is_main_ss.any(|s| s.kind == CALL and s.target == send) {
+        if not posts_main(main_ss, send, prio_reg) or is_main_ss.any(|s| s.kind == CALL and s.target == send) {
             continue
         }
         // dispatch_on_main_thread_when_idle: the same send with a fixed priority.
@@ -146,7 +149,7 @@ fn dispatcher(image: Image) -> Methods ! String {
         var at = v + 0x30
         while at < v + 0x18 + 16 * 8 and priority == none {
             let ss = method(image, image.u64_at(at)) else break
-            priority = fixed_priority(ss, send)
+            priority = fixed_priority(ss, send, prio_reg)
             at += 8
         }
         let p = priority else continue
@@ -162,26 +165,45 @@ fn dispatcher(image: Image) -> Methods ! String {
     return out[0]
 }
 
-/// `async_task`'s `Runnable::run`, `mov rax, [rdi+d1]; jmp [rax+d2]`, as
-/// the header's vtable offset and the vtable's `run` offset.
+/// `async_task`'s `Runnable::run`, `mov rax, [arg0+d1]; jmp [rax+d2]` (or
+/// ARM64 `ldr xN, [x0, #d1]; ldr xM, [xN, #d2]; br xM`), as the header's
+/// vtable offset and the vtable's `run` offset.
 fn run_offsets(image: Image, addr: u64) -> (u64, u64)? {
     if not image.is_function_start(addr) {
         return none
     }
+    if image.arch == "arm64" {
+        let b = image.slice_at(addr, 12)
+        if b.len() != 12 {
+            return none
+        }
+        let i0 = arm64.decode(b, 0, addr)
+        let i1 = arm64.decode(b, 4, addr + 4)
+        let i2 = arm64.decode(b, 8, addr + 8)
+        if i0.kind == Kind.Ldr and i0.wide and i0.rn == 0 and i1.kind == Kind.Ldr and i1.wide and i1.rn == i0.rd and i2.kind == Kind.Br and i2.rn == i1.rd {
+            return some((i0.imm, i1.imm))
+        }
+        return none
+    }
     let b = image.slice_at(addr, 7)
-    if b.len() != 7 or b[0] != 0x48 or b[1] != 0x8B or b[2] != 0x47 or b[4] != 0xFF or b[5] != 0x60 or b[3] >= 0x80 or b[6] >= 0x80 {
+    let modrm: u8 = if image.abi == "win64" { 0x41 } else { 0x47 }
+    if b.len() != 7 or b[0] != 0x48 or b[1] != 0x8B or b[2] != modrm or b[4] != 0xFF or b[5] != 0x60 or b[3] >= 0x80 or b[6] >= 0x80 {
         return none
     }
     return some((u64(b[3]), u64(b[6])))
 }
 
 /// The metadata loads before the profiler call at `j`, from the register
-/// that call `k` then runs: the location into rdx, the spawn time's
-/// seconds into rdi and nanoseconds into esi.
-fn metadata(ss: List<Step>, j: usize, k: usize) -> (u64, u64, u64)? {
+/// that call `k` then runs: the location into arg2, the spawn time's
+/// seconds into arg0 and nanoseconds into arg1.
+fn metadata(image: Image, ss: List<Step>, j: usize, k: usize) -> (u64, u64, u64)? {
+    let a0 = arg_reg(image, 0)
+    let a1 = arg_reg(image, 1)
+    let a2 = arg_reg(image, 2)
+    let sp = sp_reg(image)
     var task: u8? = none
     for i in j + 1..k {
-        if ss[i].kind == MOV_REG and ss[i].reg == RDI {
+        if ss[i].kind == MOV_REG and ss[i].reg == a0 {
             task = some(ss[i].base)
         }
     }
@@ -198,14 +220,14 @@ fn metadata(ss: List<Step>, j: usize, k: usize) -> (u64, u64, u64)? {
         if s.kind == CALL {
             break
         }
-        if s.kind != LOAD or s.base != r or s.base == RSP {
+        if s.kind != LOAD or s.base != r or s.base == sp {
             continue
         }
-        if s.reg == RDX and location == none {
+        if s.reg == a2 and location == none {
             location = some(s.disp)
-        } else if s.reg == RDI and secs == none {
+        } else if s.reg == a0 and secs == none {
             secs = some(s.disp)
-        } else if s.reg == RSI and nanos == none {
+        } else if s.reg == a1 and nanos == none {
             nanos = some(s.disp)
         }
     }
@@ -215,9 +237,20 @@ fn metadata(ss: List<Step>, j: usize, k: usize) -> (u64, u64, u64)? {
     return some((l, sc, n))
 }
 
+fn platform_file(image: Image) -> String {
+    if image.format == "pe" {
+        return String("windows/platform.rs")
+    }
+    if image.format == "macho" {
+        return String("macos/platform.rs")
+    }
+    return String(PLATFORM)
+}
+
 fn task_shape(image: Image) -> TaskShape ! String {
     var out: List<TaskShape> = []
-    for f in functions_at(image, PLATFORM) {
+    let source = platform_file(image)
+    for f in functions_at(image, source.copy()) {
         let ss = steps_wide(image, f)
         var last_call: usize? = none
         for k in 0..ss.len() {
@@ -226,7 +259,7 @@ fn task_shape(image: Image) -> TaskShape ! String {
             }
             if let j = last_call {
                 if let run = run_offsets(image, ss[k].target) {
-                    if let meta = metadata(ss, j, k) {
+                    if let meta = metadata(image, ss, j, k) {
                         out.push(TaskShape { vtable: run.0, run: run.1, location: meta.0, secs: meta.1, nanos: meta.2 })
                     }
                 }
@@ -235,7 +268,7 @@ fn task_shape(image: Image) -> TaskShape ! String {
         }
     }
     if out.is_empty() {
-        fail "the main loop's task call wasn't found in {PLATFORM}"
+        fail "the main loop's task call wasn't found in {source}"
     }
     let t = out[0]
     for o in out {

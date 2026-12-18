@@ -197,7 +197,8 @@ pub fn plan(image: Image) -> (String, List<String>) {
             hooks.push(h.copy())
         }
     }
-    var text = "plan_version = {PLAN_VERSION}\nbuild_id = \"{image.build_id}\"\nimage_size = {hexs(image_end(image))}\n\n[gpui]\n"
+    let base_line = if image.base != 0 { "image_base = {hexs(image.base)}\n" } else { String() }
+    var text = "plan_version = {PLAN_VERSION}\nbuild_id = \"{image.build_id}\"\n{base_line}image_size = {hexs(image_end(image))}\n\n[gpui]\n"
     for l in gpui.lines {
         text.push_str("{l}\n")
     }
@@ -348,11 +349,12 @@ pub fn plan(image: Image) -> (String, List<String>) {
 }
 
 fn image_end(image: Image) -> u64 {
-    var end: u64 = 0
+    var end: u64 = image.base
     for s in image.sections {
         if s.addr + s.size > end {
             end = s.addr + s.size
         }
     }
-    return (end + 0xFFF) & ~(0xFFF)
+    let span = end.wrapping_sub(image.base)
+    return (span + 0xFFF) & ~(0xFFF)
 }

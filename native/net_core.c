@@ -476,7 +476,7 @@ static void hold_unspin(void) { atomic_flag_clear_explicit(&hold_lock, memory_or
 
 static struct waker waker_clone(uint64_t cx) {
     struct waker none = {0, 0};
-#if defined(__x86_64__) && defined(__linux__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(_M_X64) || defined(_M_ARM64)
     if (!cx) return none;
     const uint64_t *w = (const uint64_t *)(uintptr_t) * (const uint64_t *)(uintptr_t)cx;
     if (!w || !w[0]) return none;

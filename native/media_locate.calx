@@ -4,12 +4,14 @@ module native.media_locate
 // keeps the media and the link under the pointer.
 
 import native.elf.{Image}
-import native.locate.{CALL, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RSI, RSP, STORE, Found, Step, function_loading, hexs, steps_in, steps_wide}
+import native.locate.{CALL, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, Found, Step, arg_reg, function_loading, hexs, sp_reg, sret_arg_reg, steps_in, steps_wide}
 
 /// The stack slot the message menu keeps its input pointer in.
-fn input_slot(ss: List<Step>) -> u64? {
+fn input_slot(image: Image, ss: List<Step>) -> u64? {
+    let inp = sret_arg_reg(image, 0)
+    let sp = sp_reg(image)
     for s in ss {
-        if s.kind == STORE and s.reg == RSI and s.base == RSP {
+        if s.kind == STORE and s.reg == inp and s.base == sp {
             return some(s.disp)
         }
     }
@@ -34,9 +36,11 @@ fn names_media(image: Image, target: u64) -> bool {
 /// loaded from the input whose value the menu hands, in rsi, to the
 /// extension helper.
 fn locate_menu_media(image: Image, ss: List<Step>, input: u64) -> u64 ! String {
+    let sp = sp_reg(image)
+    let a1 = arg_reg(image, 1)
     for k in 0..ss.len() {
         let s = ss[k]
-        if s.kind != LOAD or s.base != RSP or s.disp != input or k + 1 >= ss.len() {
+        if s.kind != LOAD or s.base != sp or s.disp != input or k + 1 >= ss.len() {
             continue
         }
         let field = ss[k + 1]
@@ -46,7 +50,7 @@ fn locate_menu_media(image: Image, ss: List<Step>, input: u64) -> u64 ! String {
         var j = k + 2
         while j < ss.len() and j < k + 48 {
             let m = ss[j]
-            if m.kind == MOV_REG and m.reg == RSI and m.base == field.reg {
+            if m.kind == MOV_REG and m.reg == a1 and m.base == field.reg {
                 var c = j + 1
                 while c < ss.len() and c < j + 4 and ss[c].kind != CALL {
                     c += 1
@@ -65,14 +69,11 @@ fn locate_menu_media(image: Image, ss: List<Step>, input: u64) -> u64 ! String {
     fail "media pointer not found"
 }
 
-/// The offset of the link in the message menu's input. The menu reads it
-/// where it also reads the media pointer, for its link items: a word that's
-/// all ones for none, the text's pointer and length (copied whole), and a
-/// byte after them, the one field of it that's read on its own.
-fn locate_menu_link(ss: List<Step>, input: u64, media: u64) -> u64 ! String {
+fn locate_menu_link(image: Image, ss: List<Step>, input: u64, media: u64) -> u64 ! String {
+    let sp = sp_reg(image)
     for k in 0..ss.len() {
         let s = ss[k]
-        if s.kind != LOAD or s.base != RSP or s.disp != input {
+        if s.kind != LOAD or s.base != sp or s.disp != input {
             continue
         }
         var tail: u64? = none
@@ -100,7 +101,7 @@ pub fn locate_media(image: Image, found: mut Found) -> bool {
         return false
     }
     let ss = steps_wide(image, message)
-    let input = input_slot(ss) else {
+    let input = input_slot(image, ss) else {
         found.problems.push("media: message menu input not found")
         return false
     }
@@ -112,7 +113,7 @@ pub fn locate_media(image: Image, found: mut Found) -> bool {
         },
     }
     found.lines.push("menu_media = {hexs(media)}")
-    match locate_menu_link(ss, input, media) {
+    match locate_menu_link(image, ss, input, media) {
         ok(l) => found.lines.push("menu_link = {hexs(l)}"),
         err(e) => found.problems.push("media: {e}"),
     }

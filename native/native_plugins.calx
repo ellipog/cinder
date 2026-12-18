@@ -14,13 +14,13 @@ module native.native_plugins
 import native.bus
 import native.config.{config_dir, plugin_on, set_plugin}
 import native.dispatch_locate.{HEADER}
-import native.hook.{peek, poke, read_mem, relocate, stub, write_bytes}
+import native.hook.{PROT_EXEC, PROT_READ, os_alloc_rw, os_current_exe, os_dlsym_self, os_free, os_mono_time, os_page_size, os_protect, os_set_env, os_yield, peek, poke, read_mem, relocate, stub, write_bytes}
 import native.native_plugins_abi.{ABI_SYSV_X64, API_VERSION, ENTRY_BYTES, E_ACTIVE, E_AFTER, E_BEFORE, E_PLUGIN, E_RECORD, E_REPLACE, E_USER, HOOK_CALL, HOOK_FUNCTION, HOOK_SLOT, MAX_ENTRIES, OP_BUS_CALL, OP_BUS_EMIT, OP_BUS_FILTER, OP_BUS_OFFER, OP_BUS_PERMISSION, OP_BUS_PROVIDE, OP_BUS_WANTS, OP_HOOK, OP_LOG, OP_MODULE, OP_ON_MODULE, OP_POST_MAIN, OP_TEXT, OP_UNHOOK, PHASE_AFTER, PHASE_BEFORE, PHASE_REPLACE, RECORD_BYTES, R_ABI, R_COUNT, R_ENTRIES_AT, R_INVOKE, R_KIND, R_ORIGINAL, R_STACK, R_TARGET, SKIP, TABLE_WORDS, TEXT_BUILD_ID, TEXT_CACHE, TEXT_DATA, TEXT_EXE, TEXT_LIBRARY, TEXT_NAME, TEXT_PLAN}
 import native.plan.{PLAN_VERSION}
 import manifest.{PluginManifest, load_v3, plugins_v3}
 import std.c.{CLibrary}
 import std.env.{os, variable}
-import std.fs.{FsError, append_text, copy as copy_file, exists, list, make_dir_all, metadata, read_link, read_text, remove_dir_all, remove_file, temp_dir, write_text}
+import std.fs.{FsError, append_text, copy as copy_file, exists, list, make_dir_all, metadata, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.thread.{Task, sleep}
 import std.time.{Timestamp}
 import std.toml.{Toml, parse}
@@ -41,20 +41,8 @@ extern "C" {
     fn malloc(n: u64) -> u64
     fn free(p: u64)
     fn strlen(p: u64) -> u64
-    fn mmap(addr: u64, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64
-    fn munmap(addr: u64, len: usize) -> i32
-    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
-    fn dlsym(handle: u64, name: u64) -> u64
-    fn sched_yield() -> i32
-    fn clock_gettime(clock: i32, ts: u64) -> i32
 }
 
-const PROT_READ: i32 = 1
-const PROT_WRITE: i32 = 2
-const PROT_EXEC: i32 = 4
-const MAP_PRIVATE: i32 = 0x02
-const MAP_ANONYMOUS: i32 = 0x20
-const MAP_FIXED_NOREPLACE: i32 = 0x100000
 const PAGE: u64 = 4096
 /// What a plugin's note says when it waits for Discord to restart, to
 /// start or to unload.
@@ -62,7 +50,6 @@ pub const RESTART_TO_START: str = "Restart Discord to start it."
 pub const RESTART_TO_UNLOAD: str = "Off. Restart Discord to unload it."
 /// How far from a hook site its stub may be: a rel32 reaches 2 GiB.
 const NEAR: u64 = 0x70000000
-const CLOCK_MONOTONIC: i32 = 1
 
 // A record's private words, after the ones native_plugins_abi.calx names.
 /// The bytes the patch replaced (up to 24) and how many.
@@ -209,7 +196,7 @@ fn lock() -> u64 {
     while unsafe { cinder_native_cas(root, 0, 1) } != 0 {
         spins += 1
         if spins > 64 {
-            _ = unsafe { sched_yield() }
+            os_yield()
         }
     }
     return root
@@ -556,9 +543,10 @@ impl Task for Settled {
 // Loaded libraries, from the dynamic loader's `r_debug` list.
 
 fn r_debug() -> u64 {
-    var name = "_r_debug".to_bytes()
-    name.push(0)
-    return unsafe { dlsym(0, ptr_bytes(name)) }
+    if os() != "linux" {
+        return 0
+    }
+    return os_dlsym_self(String("_r_debug"))
 }
 
 fn loaded_modules(rd: u64) -> List<Module> {
@@ -643,21 +631,22 @@ fn code_space(m: mut Manager, near: u64, need: u64) -> u64 ! String {
         m.pages[i] = (pg.0, at + need)
         return pg.0 + at
     }
+    let page_sz = os_page_size()
     let start = near & ~(0xFFFF)
     var k: u64 = 1
     while k * 0x10000 < NEAR {
         for hint in [start - k * 0x10000, start + k * 0x10000] {
-            let got = unsafe { mmap(hint, usize.wrap(PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) }
-            if got == hint {
-                if unsafe { mprotect(got, usize.wrap(PAGE), PROT_READ | PROT_EXEC) } != 0 {
-                    fail "cannot make hook memory executable"
+            let got = os_alloc_rw(hint, usize.wrap(page_sz), true)
+            if got != 0 {
+                let dist = if got >= near { got - near } else { near - got }
+                if dist <= NEAR {
+                    if not os_protect(got, usize.wrap(page_sz), PROT_READ | PROT_EXEC) {
+                        fail "cannot make hook memory executable"
+                    }
+                    m.pages.push((got, need))
+                    return got
                 }
-                m.pages.push((got, need))
-                return got
-            }
-            // A kernel older than MAP_FIXED_NOREPLACE takes it as a hint.
-            if got != u64.MAX {
-                _ = unsafe { munmap(got, usize.wrap(PAGE)) }
+                _ = os_free(got, usize.wrap(page_sz))
             }
         }
         k += 1
@@ -1127,12 +1116,8 @@ fn post_task(p: Poster, f: u64, data: u64, status: u64) -> bool {
     }
     poke(task + p.task_vtable, p.tasks)
     poke(task + p.location_at, p.location)
-    var ts: List<u64> = [0, 0]
-    unsafe {
-        _ = clock_gettime(CLOCK_MONOTONIC, u64(ts.as_mut_ptr().addr()))
-    }
-    poke(task + p.secs_at, ts[0])
-    let ns = u32.wrap(ts[1])
+    let (secs, ns) = os_mono_time()
+    poke(task + p.secs_at, secs)
     write_bytes(task + p.nanos_at, [u8.wrap(ns), u8.wrap(ns >> 8), u8.wrap(ns >> 16), u8.wrap(ns >> 24)])
     poke(task + HEADER, f)
     poke(task + HEADER + 8, data)
@@ -1454,8 +1439,8 @@ fn bus_request(op: u64, req: u64) -> i64 {
 }
 
 fn exe_path() -> String {
-    return match read_link("/proc/self/exe") {
-        ok(l) => if let t = l { t.target } else { String() },
+    return match os_current_exe() {
+        ok(p) => p,
         err(_) => String(),
     }
 }
@@ -1982,7 +1967,7 @@ fn call2(f: u64, a: u64, b: u64) -> u64 {
 @test
 fn hooks() {
     assert(init_manager(Toml.Table(LinkedMap()), 0, "test", "/tmp", "/dev/null"))
-    let code = unsafe { mmap(0, usize.wrap(PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+    let code = os_alloc_rw(0, usize.wrap(PAGE), false)
     // add: lea rax, [rdi + rsi]; ret. caller (at +64): call add; ret.
     var bytes: List<u8> = [0x48, 0x8D, 0x04, 0x37, 0xC3]
     while bytes.len() < 64 {
@@ -2000,7 +1985,7 @@ fn hooks() {
     }
     write_bytes(code, bytes)
     poke(code + 128, code)
-    _ = unsafe { mprotect(code, usize.wrap(PAGE), PROT_READ | PROT_EXEC) }
+    _ = os_protect(code, usize.wrap(PAGE), PROT_READ | PROT_EXEC)
     let slot = unsafe { calloc(1, 8) }
     poke(slot, code)
     assert(call2(code, 2, 3) == 5)
@@ -2095,19 +2080,8 @@ fn dev_logs() ! FsError {
 /// Points `config_dir()` at `dir`. Each test runs in a process of its own,
 /// so this reaches no other test.
 fn test_config(dir: String) {
-    var name = "setenv".to_bytes()
-    name.push(0)
-    var key = "CINDER_CONFIG".to_bytes()
-    key.push(0)
-    var value = dir.to_bytes()
-    value.push(0)
-    let f = unsafe { dlsym(0, ptr_bytes(name)) }
-    assert(f != 0)
-    let rc = unsafe {
-        let g = cinder_native_ptr(f).to_fn<extern "C" fn(u64, u64, i32) -> i32>()
-        g(ptr_bytes(key), ptr_bytes(value), 1)
-    }
-    assert(rc == 0 and config_dir() == dir)
+    os_set_env("CINDER_CONFIG", dir.copy())
+    assert(config_dir() == dir)
 }
 
 /// The crash guard over restarts, as inject's start-up calls it: a start
@@ -2262,9 +2236,9 @@ fn crash_guard_names_the_cause() ! FsError {
 fn switch_off() ! FsError {
     let cache = try temp_dir()
     assert(init_manager(Toml.Table(LinkedMap()), 0, "test", cache.copy(), "/dev/null"))
-    let code = unsafe { mmap(0, usize.wrap(PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+    let code = os_alloc_rw(0, usize.wrap(PAGE), false)
     write_bytes(code, [0x48, 0x8D, 0x04, 0x37, 0xC3])
-    _ = unsafe { mprotect(code, usize.wrap(PAGE), PROT_READ | PROT_EXEC) }
+    _ = os_protect(code, usize.wrap(PAGE), PROT_READ | PROT_EXEC)
     let after_fn: extern "C" fn(u64, u64, u64) -> i32 = test_after
     let after = unsafe { u64(after_fn.addr()) }
     let running = test_plugin("Live")
@@ -2435,7 +2409,7 @@ fn fixture_plugin() ! FsError {
     try write_text("{config}/native.toml", "[plugins]\nFixture = true\n")
     // add at 0 and 32: lea rax, [rdi + rsi]; ret. At 72: call [rip + d]
     // through the slot at 128; ret. At 136, a slot of its own.
-    let code = unsafe { mmap(0, usize.wrap(PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+    let code = os_alloc_rw(0, usize.wrap(PAGE), false)
     var bytes: List<u8> = []
     for at in [0u64, 32] {
         while u64(bytes.len()) < at {
@@ -2450,7 +2424,7 @@ fn fixture_plugin() ! FsError {
     write_bytes(code, bytes)
     poke(code + 128, code + 32)
     poke(code + 136, code + 32)
-    _ = unsafe { mprotect(code, usize.wrap(PAGE), PROT_READ | PROT_EXEC) }
+    _ = os_protect(code, usize.wrap(PAGE), PROT_READ | PROT_EXEC)
     try write_text("{config}/targets", "[{code},{code + 72},{code + 136}]")
     assert(bus.provide("test.targets", "", test_targets))
     // The dispatcher: its vtable (align 8 at 16, the method at 24) and the

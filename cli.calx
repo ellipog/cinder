@@ -4,7 +4,7 @@
 import gui.{run_window}
 import platform.{notify}
 import setup.{Installed, Opened, Question, Step, Ui, check_update, install, open_discord, status, uninstall, update, version}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.io.{Lines, flush, is_terminal}
 import std.path.{parent_dir}
 import std.term.{cooked, raw}
@@ -52,6 +52,9 @@ fn stdin_terminal() -> bool {
 }
 
 fn home_dir() -> String {
+    if os() == "windows" {
+        return variable("USERPROFILE") ?? variable("HOME") ?? String()
+    }
     return variable("HOME") ?? String()
 }
 

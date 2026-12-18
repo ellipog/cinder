@@ -42,12 +42,18 @@ fn not_yet() -> String {
 
 /// Fails with a clear message where Cinder can't install or run yet.
 pub fn check_supported() ! Error {
-    if os() != "linux" {
-        fail not_yet()
+    let sys = os()
+    let cpu = arch()
+    if sys == "linux" and (cpu == "x86_64" or cpu == "aarch64") {
+        return
     }
-    if arch() != "x86_64" {
-        fail "Cinder isn't available for {target()} yet. It runs on Linux x86_64 for now."
+    if sys == "windows" and (cpu == "x86_64" or cpu == "aarch64") {
+        return
     }
+    if sys == "macos" and cpu == "aarch64" {
+        return
+    }
+    fail "Cinder isn't available for {target()} yet."
 }
 
 pub fn paths() -> Paths ! Error {
@@ -73,6 +79,9 @@ pub fn add_launcher(p: Paths) -> Placed ! Error {
     if os() == "linux" {
         return try linux.add_launcher(p)
     }
+    if os() == "windows" {
+        return try windows.add_launcher(p)
+    }
     if os() == "macos" {
         return try macos.add_launcher(p)
     }
@@ -83,6 +92,9 @@ pub fn add_launcher(p: Paths) -> Placed ! Error {
 pub fn remove_launcher(p: Paths) -> bool ! Error {
     if os() == "linux" {
         return try linux.remove_launcher(p)
+    }
+    if os() == "windows" {
+        return try windows.remove_launcher(p)
     }
     if os() == "macos" {
         return try macos.remove_launcher(p)
@@ -95,6 +107,9 @@ pub fn add_command(p: Paths) -> Placed ! Error {
     if os() == "linux" {
         return try linux.add_command(p)
     }
+    if os() == "windows" {
+        return try windows.add_command(p)
+    }
     if os() == "macos" {
         return try macos.add_command(p)
     }
@@ -105,6 +120,9 @@ pub fn add_command(p: Paths) -> Placed ! Error {
 pub fn remove_command(p: Paths) -> bool ! Error {
     if os() == "linux" {
         return try linux.remove_command(p)
+    }
+    if os() == "windows" {
+        return try windows.remove_command(p)
     }
     if os() == "macos" {
         return try macos.remove_command(p)
@@ -126,22 +144,36 @@ pub fn phoenix_version(home: String) -> String ! Error {
     fail not_yet()
 }
 
-/// The installed Phoenix's executable, where Cinder reads Discord's UI
-/// from it ahead of its start: Linux only for now.
+/// The installed Phoenix's executable, so Cinder can pre-locate Discord's UI.
 pub fn phoenix_exe(home: String) -> String? {
-    if os() != "linux" {
-        return none
+    if os() == "linux" {
+        return match linux.phoenix_exe(home) {
+            ok(exe) => some(exe),
+            err(_) => none,
+        }
     }
-    return match linux.phoenix_exe(home) {
-        ok(exe) => some(exe),
-        err(_) => none,
+    if os() == "windows" {
+        return match windows.phoenix_exe() {
+            ok(exe) => some(exe),
+            err(_) => none,
+        }
     }
+    if os() == "macos" {
+        return match macos.phoenix_exe(home) {
+            ok(exe) => some(exe),
+            err(_) => none,
+        }
+    }
+    return none
 }
 
 /// The Phoenix client that's running, if one is.
 pub fn running_phoenix(home: String) -> Process? ! Error {
     if os() == "linux" {
         return try linux.running_phoenix(home)
+    }
+    if os() == "windows" {
+        return try windows.running_phoenix()
     }
     if os() == "macos" {
         return try macos.running_phoenix(home)
@@ -154,6 +186,9 @@ pub fn loaded_release(pid: u32) -> String? {
     if os() == "linux" {
         return linux.loaded_release(pid)
     }
+    if os() == "windows" {
+        return windows.loaded_release(pid)
+    }
     if os() == "macos" {
         return macos.loaded_release(pid)
     }
@@ -164,6 +199,10 @@ pub fn loaded_release(pid: u32) -> String? {
 pub fn close_phoenix(home: String, client: Process) ! Error {
     if os() == "linux" {
         try linux.close_phoenix(home, client)
+        return
+    }
+    if os() == "windows" {
+        try windows.close_phoenix(client)
         return
     }
     if os() == "macos" {
@@ -195,6 +234,10 @@ pub fn launch(home: String) ! Error {
 pub fn launch_url(home: String, url: String) ! Error {
     if os() == "linux" {
         try linux.launch_args(home, ["--url", "--", url.copy()])
+        return
+    }
+    if os() == "windows" {
+        try windows.launch_args(["--url", "--", url.copy()])
         return
     }
     try launch(home)
@@ -233,6 +276,8 @@ pub fn discord_backup(p: Paths) -> String {
 pub fn notify(text: String) {
     if os() == "linux" {
         linux.notify(text)
+    } else if os() == "windows" {
+        windows.notify(text)
     } else if os() == "macos" {
         macos.notify(text)
     }

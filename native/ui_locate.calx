@@ -1,7 +1,7 @@
 module native.ui_locate
 
 import native.elf.{Image}
-import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RCX, RDX, RSI, STORE8, function_loading, hexs, is_location, steps_in, steps_wide}
+import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, STORE8, arg_reg, function_loading, hexs, is_location, sret_arg_reg, sret_reg, steps_in, steps_wide}
 
 /// The StyleRefinement fields plugin layouts set, as the plan names them,
 /// and the names its Debug impl prints them as.
@@ -17,8 +17,11 @@ fn style_offsets(image: Image) -> List<(String, u64)> {
     var out: List<(String, u64)> = []
     let f = function_loading(image, "StyleRefinement") else return out
     let ss = steps_in(image, f)
+    let name_reg = arg_reg(image, 1)
+    let len_reg = arg_reg(image, 2)
+    let val_reg = arg_reg(image, 3)
     for k in 0..ss.len() {
-        if ss[k].kind != LEA_RIP or ss[k].reg != RSI {
+        if ss[k].kind != LEA_RIP or ss[k].reg != name_reg {
             continue
         }
         var off: u64 = 0
@@ -28,7 +31,7 @@ fn style_offsets(image: Image) -> List<(String, u64)> {
         while j > 0 and back < 6 {
             j -= 1
             back += 1
-            if ss[j].kind == LEA and ss[j].reg == RCX and not have_off {
+            if ss[j].kind == LEA and ss[j].reg == val_reg and not have_off {
                 off = ss[j].disp
                 have_off = true
             }
@@ -37,7 +40,7 @@ fn style_offsets(image: Image) -> List<(String, u64)> {
             continue
         }
         // A name is the field's only if its length is the one moved into
-        // edx next to it, so "size" isn't taken from "size_hint".
+        // len_reg next to it, so "size" isn't taken from "size_hint".
         let lo = if k >= 4 { k - 4 } else { 0 }
         let hi = if k + 4 < ss.len() { k + 4 } else { ss.len() }
         for name in STYLE_FIELDS {
@@ -45,7 +48,7 @@ fn style_offsets(image: Image) -> List<(String, u64)> {
             if out.any(|p| p.0 == name) or image.text_at(ss[k].target, n) != name {
                 continue
             }
-            if ss[lo..hi].any(|s| s.kind == MOV_IMM and s.reg == RDX and s.disp == u64(n)) {
+            if ss[lo..hi].any(|s| s.kind == MOV_IMM and s.reg == len_reg and s.disp == u64(n)) {
                 out.push((String(name), off))
             }
         }
@@ -71,8 +74,9 @@ fn text_parts(image: Image, desc_text: u64, text_new: u64) -> (u64, u64) {
     let ss = steps_in(image, f)
     var loc: u64 = 0
     var call_end: u64 = 0
+    let loc_reg = sret_arg_reg(image, 2)
     for k in 0..ss.len() {
-        if ss[k].kind == LEA_RIP and ss[k].reg == RCX and is_location(image, ss[k].target) {
+        if ss[k].kind == LEA_RIP and ss[k].reg == loc_reg and is_location(image, ss[k].target) {
             loc = ss[k].target
         }
         if ss[k].kind == CALL and ss[k].target == text_new and loc != 0 {
@@ -104,7 +108,9 @@ fn is_indicator_new(image: Image, f: u64) -> bool {
     if r.start != f or r.end - r.start > 0x80 {
         return false
     }
-    return steps_wide(image, r).any(|s| s.kind == STORE8 and s.reg == RDX and s.base == 7)
+    let out_reg = sret_reg(image)
+    let checked_reg = sret_arg_reg(image, 1)
+    return steps_wide(image, r).any(|s| s.kind == STORE8 and s.reg == checked_reg and s.base == out_reg)
 }
 
 /// Each indicator's `into_any` and `new`. Several functions load a type

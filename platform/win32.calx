@@ -16,6 +16,10 @@ const WAIT_OBJECT_0: u32 = 0
 const STARTUPINFO_SIZE: usize = 104
 /// How long each step in the new process may take, in milliseconds.
 const STEP_MS: u32 = 30000
+pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000
+pub const PROCESS_VM_READ: u32 = 0x0010
+pub const SYNCHRONIZE: u32 = 0x00100000
 /// GetCurrentProcess(): this process.
 pub const SELF: u64 = 0xFFFFFFFFFFFFFFFF
 
@@ -42,11 +46,13 @@ pub struct Kernel32 {
     pub module_handle_ex: extern "C" fn(u32, u64, *u64) -> i32
     pub image_name: extern "C" fn(u64, u32, *u16, *u32) -> i32
     pub set_variable: extern "C" fn(*const u16, *const u16) -> i32
+    pub open_proc: extern "C" fn(u32, i32, u32) -> u64
+    pub enum_processes: extern "C" fn(*u32, u32, *u32) -> i32
     /// LoadLibraryW, which a thread in another process starts at.
     pub load_library: u64
 }
 
-const NAMES: [str; 22] = [
+const NAMES: [str; 24] = [
     "CreateProcessW",
     "ResumeThread",
     "TerminateProcess",
@@ -68,6 +74,8 @@ const NAMES: [str; 22] = [
     "GetModuleHandleExW",
     "QueryFullProcessImageNameW",
     "SetEnvironmentVariableW",
+    "OpenProcess",
+    "K32EnumProcesses",
     "LoadLibraryW",
 ]
 
@@ -105,6 +113,8 @@ impl Kernel32 {
                 module_handle_ex: lib.symbol("GetModuleHandleExW").to_fn<extern "C" fn(u32, u64, *u64) -> i32>(),
                 image_name: lib.symbol("QueryFullProcessImageNameW").to_fn<extern "C" fn(u64, u32, *u16, *u32) -> i32>(),
                 set_variable: lib.symbol("SetEnvironmentVariableW").to_fn<extern "C" fn(*const u16, *const u16) -> i32>(),
+                open_proc: lib.symbol("OpenProcess").to_fn<extern "C" fn(u32, i32, u32) -> u64>(),
+                enum_processes: lib.symbol("K32EnumProcesses").to_fn<extern "C" fn(*u32, u32, *u32) -> i32>(),
                 load_library: u64(lib.symbol("LoadLibraryW").addr()),
             }
         }
@@ -239,6 +249,55 @@ impl Kernel32 {
         let n = usize(needed[0]) / 8
         list.truncate(n)
         return list
+    }
+
+    /// Lists running process IDs on Windows.
+    pub fn list_processes(self) -> List<u32> ! Error {
+        var pids: List<u32> = [0; 4096]
+        var needed: List<u32> = [0]
+        if unsafe { (self.enum_processes)(pids.as_mut_ptr(), u32.wrap(pids.len() * 4), needed.as_mut_ptr()) } == 0 {
+            fail "can't list processes (error {self.error()})"
+        }
+        let n = usize(needed[0]) / 4
+        pids.truncate(n)
+        return pids
+    }
+
+    /// Opens a process handle by PID, or 0 if it can't be opened.
+    pub fn open_process(self, access: u32, pid: u32) -> u64 {
+        return unsafe { (self.open_proc)(access, 0, pid) }
+    }
+
+    /// Waits up to `timeout_ms` for process `pid` to exit.
+    pub fn wait_pid(self, pid: u32, timeout_ms: u32) -> bool {
+        let h = self.open_process(SYNCHRONIZE, pid)
+        if h == 0 {
+            return true
+        }
+        let got = unsafe { (self.wait)(h, timeout_ms) }
+        self.close(h)
+        return got == WAIT_OBJECT_0
+    }
+
+    /// The full path of the module whose file name matches `name` in `process`.
+    pub fn module_path_named(self, process: u64, name: String) -> String? {
+        let want = name.to_lower_root()
+        let mods = match self.modules(process) {
+            ok(m) => m,
+            err(_) => return none,
+        }
+        for handle in mods {
+            var buf: List<u16> = [0; 32768]
+            let n = unsafe { (self.module_file_name_ex)(process, handle, buf.as_mut_ptr(), 32768) }
+            if n == 0 or n >= 32768 {
+                continue
+            }
+            let full = from_wide(buf, usize(n))
+            if file_name(same_form(full.copy())) == want {
+                return some(full)
+            }
+        }
+        return none
     }
 
     /// The load address of the module at `path` in `process`.

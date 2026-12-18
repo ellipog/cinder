@@ -7,6 +7,7 @@ module native.media_dialog
 // dialog shows is passed in environment variables, never in script text,
 // so a file name can't change the script.
 
+import native.hook.{os_mono_ns, os_pid}
 import native.media_dbus.{Bus, Value, dict_get, option, session, value_text}
 import std.env.{os, variable}
 import std.fs.{exists, read_text, remove_dir_all, temp_dir, write}
@@ -135,18 +136,7 @@ pub fn open_dialog(title: String, multiple: bool, folders: bool, filters: List<F
 /// A token for a portal request, unique in this process: letters, digits
 /// and `_` only, as an object path's part must be.
 fn token() -> String {
-    return "cinder_{unsafe { getpid() }}_{clock()}"
-}
-
-extern "C" {
-    fn clock_gettime(id: i32, ts: u64) -> i32
-    fn getpid() -> i32
-}
-
-fn clock() -> u64 {
-    var ts: List<u64> = [0, 0]
-    _ = unsafe { clock_gettime(1, u64(ts.as_mut_ptr().addr())) }
-    return ts[0] * 1000000000 + ts[1]
+    return "cinder_{os_pid()}_{os_mono_ns()}"
 }
 
 /// A NUL-terminated byte array, as the portal takes folders.

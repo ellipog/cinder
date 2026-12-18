@@ -20,7 +20,7 @@ module native.video_send
 //   Discord frees the new one as it would its own.
 
 import native.bus
-import native.hook.{CodeArena, copy_mem, ctx_get, image_base, peek, poke, read_mem, stub}
+import native.hook.{CodeArena, PROT_READ, copy_mem, ctx_get, image_base, os_alloc_rw, os_free, os_protect, os_set_env, os_unset_env, peek, poke, read_mem, stub}
 import native.video_codecs.{TEXT_MAX, Rules, apply_codecs, apply_rules, codecs_payload, is_select_protocol, rules_from, video_names}
 import std.env.{variable}
 import std.fs.{append_text, read_text}
@@ -224,7 +224,8 @@ fn swap_word(at: u64, from: u64, to: u64) -> i32 {
 /// The stub, in its own executable page near the image, and the patched
 /// word that calls it.
 fn build_stub(h: SendHook) -> u64 ! String {
-    var arena = try CodeArena.near(h.base, h.image_size, 4096)
+    let near = image_base()
+    var arena = try CodeArena.near(if near != 0 { near } else { h.base }, h.image_size, 4096)
     // The stub's state: Discord's alloc and dealloc.
     var words: List<u8> = []
     for w in [h.alloc, h.dealloc] {
@@ -365,12 +366,6 @@ fn patch_word_swaps_only_the_call() {
 extern "C" {
     fn malloc(n: u64) -> u64
     fn free(p: u64)
-    // std.env can't set a variable yet (CLX-767).
-    fn setenv(name: u64, value: u64, overwrite: i32) -> i32
-    fn unsetenv(name: u64) -> i32
-    fn mmap(addr: u64, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64
-    fn munmap(addr: u64, len: usize) -> i32
-    fn mprotect(addr: u64, len: usize, prot: i32) -> i32
 }
 
 /// The permissions /proc/self/maps gives the page at `addr`, as "r-xp".
@@ -400,14 +395,14 @@ fn test_perms(addr: u64) -> String {
 @test
 fn swaps_words_and_gives_protection_back() {
     // A read-only page, which must stay read-only after a swap.
-    let page = unsafe { mmap(0, 4096, 3, 0x22, -1, 0) }
+    let page = os_alloc_rw(0, 4096, false)
     poke(page + 8, 0x1111)
-    assert(unsafe { mprotect(page, 4096, 1) } == 0)
+    assert(os_protect(page, 4096, PROT_READ))
     assert(swap_word(page + 8, 0x2222, 0x3333) == 1)
     assert(swap_word(page + 8, 0x1111, 0x3333) == 0)
     assert(peek(page + 8) == 0x3333)
     assert(test_perms(page) == "r--p")
-    _ = unsafe { munmap(page, 4096) }
+    _ = os_free(page, 4096)
     // Unmapped now: nothing to read the protection of.
     assert(swap_word(page + 8, 0x3333, 0x1111) == 2)
 }
@@ -418,12 +413,6 @@ fn rust_string(text: str) -> List<u64> {
     let buffer = unsafe { malloc(n + 16) }
     copy_mem(buffer, unsafe { u64(text.as_ptr().addr()) }, n)
     return [n + 16, buffer, n]
-}
-
-fn c_text(text: str) -> List<u8> {
-    var b = String(text).to_bytes()
-    b.push(0)
-    return b
 }
 
 /// Calls the test's caller code with `s` in rdi.
@@ -451,9 +440,7 @@ fn patch_routes_the_send_through_the_hook_and_back() {
     let first_at = unsafe { u64(first.as_mut_ptr().addr()) }
     assert(run_caller(caller, first_at) == u64(op1.len()))
 
-    let name = c_text("CINDER_VIDEO_DROP_CODECS")
-    let value = c_text("H265")
-    _ = unsafe { setenv(u64(name.as_ptr().addr()), u64(value.as_ptr().addr()), 1) }
+    os_set_env("CINDER_VIDEO_DROP_CODECS", "H265")
     let alloc_fn: extern "C" fn(u64) -> u64 = malloc
     let free_fn: extern "C" fn(u64) = free
     var h = SendHook {
@@ -493,7 +480,7 @@ fn patch_routes_the_send_through_the_hook_and_back() {
     let third_buffer = third[1]
     assert(run_caller(caller, unsafe { u64(third.as_mut_ptr().addr()) }) == u64(op1.len()))
     assert(third[1] == third_buffer)
-    _ = unsafe { unsetenv(u64(name.as_ptr().addr())) }
+    os_unset_env("CINDER_VIDEO_DROP_CODECS")
     unsafe {
         free(first[1])
         free(second[1])

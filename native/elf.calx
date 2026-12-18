@@ -1,5 +1,7 @@
 module native.elf
 
+import native.arm64
+import native.arm64.{Kind}
 import native.layout.{Area, Layout}
 import native.macho
 import native.pe
@@ -89,7 +91,8 @@ fn try_mmap_elf(path: String) -> (u64, usize) {
             return (0, 0)
         }
         let p = addr_ptr(addr)
-        if p.read() != 0x7F or p.add(1).read() != 0x45 or p.add(2).read() != 0x4C or p.add(3).read() != 0x46 or p.add(4).read() != 2 or ptr_u16_le(p, 18) != 62 {
+        let em = ptr_u16_le(p, 18)
+        if p.read() != 0x7F or p.add(1).read() != 0x45 or p.add(2).read() != 0x4C or p.add(3).read() != 0x46 or p.add(4).read() != 2 or (em != 62 and em != 183) {
             _ = munmap_fn(addr, size)
             return (0, 0)
         }
@@ -186,7 +189,10 @@ pub struct Range {
     pub end: u64
 }
 
-const RELATIVE: u64 = 8
+const RELATIVE_X86_64: u64 = 8
+const RELATIVE_AARCH64: u64 = 1027
+const EM_X86_64: u16 = 62
+const EM_AARCH64: u16 = 183
 
 impl Image {
     pub fn open(path: String) -> Image ! String {
@@ -223,10 +229,19 @@ impl Image {
         let raw_addr = if mapped != 0 { mapped } else { unsafe { u64(bytes.as_ptr().addr()) } }
         var sections: List<Section> = []
         var segments: List<Segment> = []
+        var elf_arch = String("x86_64")
+        var elf_abi = String("sysv")
         unsafe {
             let p = addr_ptr(raw_addr)
-            if total < 64 or p.read() != 0x7F or p.add(1).read() != 0x45 or p.add(4).read() != 2 or ptr_u16_le(p, 18) != 62 {
-                fail "not an x86-64 ELF executable"
+            if total < 64 or p.read() != 0x7F or p.add(1).read() != 0x45 or p.add(4).read() != 2 {
+                fail "not a 64-bit ELF executable"
+            }
+            let machine = ptr_u16_le(p, 18)
+            if machine == EM_AARCH64 {
+                elf_arch = String("arm64")
+                elf_abi = String("linux-arm64")
+            } else if machine != EM_X86_64 {
+                fail "ELF machine 0x{machine:x} is neither x86-64 nor ARM64"
             }
             let shoff = usize.wrap(ptr_u64_le(p, 40))
             let shentsize = usize(ptr_u16_le(p, 58))
@@ -281,8 +296,8 @@ impl Image {
             fdes: [],
             pointers: [],
             format: "elf",
-            arch: "x86_64",
-            abi: "sysv",
+            arch: elf_arch,
+            abi: elf_abi,
             base: 0,
             ends: [],
             aliases: [],
@@ -352,7 +367,7 @@ impl Image {
         }
     }
 
-    fn from_layout(bytes: own List<u8>, found: own Layout) -> Image {
+    pub fn from_layout(bytes: own List<u8>, found: own Layout) -> Image {
         let l = found
         return Image {
             bytes: bytes,
@@ -478,9 +493,10 @@ impl Image {
             var last_vaddr: u64 = 0
             var last_end: u64 = 0
             var last_off: u64 = 0
+            let rel_type = if self.arch == "arm64" { RELATIVE_AARCH64 } else { RELATIVE_X86_64 }
             for i in 0..count {
                 let at = start + i * 24
-                if ptr_u64_le(rp, at + 8) & 0xFFFFFFFF != RELATIVE {
+                if ptr_u64_le(rp, at + 8) & 0xFFFFFFFF != rel_type {
                     continue
                 }
                 let slot = ptr_u64_le(rp, at)
@@ -686,7 +702,13 @@ impl Image {
     /// since `0x15` and `0x25` both have `(modrm & 0xC7) == 0x05`.
     pub fn slot_branches(self, slots: List<u64>, include_jmp: bool) -> List<u64> {
         var out: List<u64> = []
-        if self.arch != "x86_64" or slots.is_empty() {
+        if slots.is_empty() {
+            return out
+        }
+        if self.arch == "arm64" {
+            return self.arm64_slot_branches(slots, include_jmp)
+        }
+        if self.arch != "x86_64" {
             return out
         }
         let text = self.section(".text") else return out
@@ -767,13 +789,18 @@ impl Image {
         return out
     }
 
-    /// Code addresses whose RIP-relative 32-bit displacement reaches one of
-    /// `targets` (sorted), as `(target, displacement address)`. x86-64
-    /// only: an arm64 image gives none, since its references are ADRP
-    /// pairs that need an AArch64 decoder.
+    /// Code addresses whose PC-relative reference reaches one of `targets`
+    /// (sorted), as `(target, site)`. On x86-64 `site` is the 32-bit
+    /// displacement address; on arm64 `site` is the instruction address.
     pub fn rip_refs(self, targets: List<u64>) -> List<(u64, u64)> {
         var out: List<(u64, u64)> = []
-        if self.arch != "x86_64" or targets.is_empty() {
+        if targets.is_empty() {
+            return out
+        }
+        if self.arch == "arm64" {
+            return self.arm64_rip_refs(targets)
+        }
+        if self.arch != "x86_64" {
             return out
         }
         if self.idx_ready {
@@ -839,12 +866,17 @@ impl Image {
         return scan_rip_chunk(raw_addr, start, end, delta, targets)
     }
 
-    /// Call sites (`E8 rel32`) and tail jumps (`E9 rel32`) reaching one of
-    /// `targets` (sorted), as `(target, instruction address)`. x86-64 only,
-    /// as `rip_refs` is: an arm64 image gives none (BL/B need a decoder).
+    /// Direct call sites and tail jumps reaching one of `targets` (sorted),
+    /// as `(target, instruction address)`.
     pub fn branches_to(self, targets: List<u64>) -> List<(u64, u64)> {
         var out: List<(u64, u64)> = []
-        if self.arch != "x86_64" or targets.is_empty() {
+        if targets.is_empty() {
+            return out
+        }
+        if self.arch == "arm64" {
+            return self.arm64_branches_to(targets)
+        }
+        if self.arch != "x86_64" {
             return out
         }
         if self.idx_ready {
@@ -890,6 +922,237 @@ impl Image {
         let base = text.addr - u64(start)
         let raw_addr = unsafe { u64(self.raw_ptr().addr()) }
         return scan_branch_chunk(raw_addr, start, end, base, targets)
+    }
+
+    fn arm64_branches_to(self, targets: List<u64>) -> List<(u64, u64)> {
+        var out: List<(u64, u64)> = []
+        let text = self.section(".text") else return out
+        if text.size < 4 {
+            return out
+        }
+        let start = usize.wrap(text.offset)
+        let end = start + usize.wrap(text.size)
+        let low = targets[0]
+        let span = targets[targets.len() - 1] - low
+        var pc = text.addr
+        var pos = start
+        unsafe {
+            let p = self.raw_ptr()
+            while pos + 4 <= end {
+                let w = ptr_u32_le(p, pos)
+                let op = w >> 26
+                if op == 0x05 or op == 0x25 {
+                    let insn = arm64.decode_word(w, pc)
+                    if insn.target.wrapping_sub(low) <= span and contains(targets, insn.target) {
+                        out.push((insn.target, pc))
+                    }
+                }
+                pos += 4
+                pc += 4
+            }
+        }
+        return out
+    }
+
+    fn arm64_rip_refs(self, targets: List<u64>) -> List<(u64, u64)> {
+        var out: List<(u64, u64)> = []
+        let text = self.section(".text") else return out
+        if text.size < 4 {
+            return out
+        }
+        let start = usize.wrap(text.offset)
+        let end = start + usize.wrap(text.size)
+        let low = targets[0]
+        let high = targets[targets.len() - 1]
+        let low_page = low & ~0xFFFu64
+        let page_span = (high & ~0xFFFu64) - low_page
+        let span = high - low
+        var pages: [u64; 31] = [0u64; 31]
+        var active: u32 = 0
+        var pc = text.addr
+        var pos = start
+        unsafe {
+            let p = self.raw_ptr()
+            while pos + 4 <= end {
+                let w = ptr_u32_le(p, pos)
+                let insn = arm64.decode_word(w, pc)
+                match insn.kind {
+                    Kind.Adrp => {
+                        if insn.rd < 31 {
+                            let bit = 1u32 << u32(insn.rd)
+                            if insn.target.wrapping_sub(low_page) <= page_span {
+                                pages[usize(insn.rd)] = insn.target
+                                active = active | bit
+                            } else {
+                                active = active & ~bit
+                            }
+                        }
+                    },
+                    Kind.Adr => {
+                        if insn.rd < 31 {
+                            active = active & ~(1u32 << u32(insn.rd))
+                        }
+                        if insn.target.wrapping_sub(low) <= span and contains(targets, insn.target) {
+                            out.push((insn.target, pc))
+                        }
+                    },
+                    Kind.LdrLit => {
+                        if insn.rd < 31 {
+                            active = active & ~(1u32 << u32(insn.rd))
+                        }
+                        if insn.target.wrapping_sub(low) <= span and contains(targets, insn.target) {
+                            out.push((insn.target, pc))
+                        }
+                    },
+                    Kind.AddImm => {
+                        if insn.rn < 31 and (active & (1u32 << u32(insn.rn))) != 0 {
+                            let target = pages[usize(insn.rn)].wrapping_add(insn.imm)
+                            if target.wrapping_sub(low) <= span and contains(targets, target) {
+                                out.push((target, pc))
+                            }
+                        }
+                        if insn.rd < 31 {
+                            active = active & ~(1u32 << u32(insn.rd))
+                        }
+                    },
+                    Kind.Ldr => {
+                        if insn.rn < 31 and (active & (1u32 << u32(insn.rn))) != 0 {
+                            let target = pages[usize(insn.rn)].wrapping_add(insn.imm)
+                            if target.wrapping_sub(low) <= span and contains(targets, target) {
+                                out.push((target, pc))
+                            }
+                        }
+                        if insn.rd < 31 {
+                            active = active & ~(1u32 << u32(insn.rd))
+                        }
+                    },
+                    Kind.Ldrb => {
+                        if insn.rn < 31 and (active & (1u32 << u32(insn.rn))) != 0 {
+                            let target = pages[usize(insn.rn)].wrapping_add(insn.imm)
+                            if target.wrapping_sub(low) <= span and contains(targets, target) {
+                                out.push((target, pc))
+                            }
+                        }
+                        if insn.rd < 31 {
+                            active = active & ~(1u32 << u32(insn.rd))
+                        }
+                    },
+                    Kind.Bl => active = 0,
+                    Kind.B => active = 0,
+                    Kind.Ret => active = 0,
+                    Kind.Br => active = 0,
+                    Kind.Blr => active = 0,
+                    _ => {
+                        if insn.rd < 31 {
+                            match insn.kind {
+                                Kind.Movz => active = active & ~(1u32 << u32(insn.rd)),
+                                Kind.Movn => active = active & ~(1u32 << u32(insn.rd)),
+                                Kind.MovReg => active = active & ~(1u32 << u32(insn.rd)),
+                                Kind.Ldp => {
+                                    active = active & ~(1u32 << u32(insn.rd))
+                                    if insn.rt2 < 31 {
+                                        active = active & ~(1u32 << u32(insn.rt2))
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                }
+                pos += 4
+                pc += 4
+            }
+        }
+        return out
+    }
+
+    fn arm64_slot_branches(self, slots: List<u64>, include_jmp: bool) -> List<u64> {
+        var out: List<u64> = []
+        let text = self.section(".text") else return out
+        if text.size < 4 {
+            return out
+        }
+        let start = usize.wrap(text.offset)
+        let end = start + usize.wrap(text.size)
+        let low = slots[0]
+        let high = slots[slots.len() - 1]
+        let low_page = low & ~0xFFFu64
+        let page_span = (high & ~0xFFFu64) - low_page
+        let span = high - low
+        var pages: [u64; 31] = [0u64; 31]
+        var page_mask: u32 = 0
+        var slot_mask: u32 = 0
+        var pc = text.addr
+        var pos = start
+        unsafe {
+            let p = self.raw_ptr()
+            while pos + 4 <= end {
+                let w = ptr_u32_le(p, pos)
+                let insn = arm64.decode_word(w, pc)
+                match insn.kind {
+                    Kind.Adrp => {
+                        if insn.rd < 31 {
+                            let bit = 1u32 << u32(insn.rd)
+                            slot_mask = slot_mask & ~bit
+                            if insn.target.wrapping_sub(low_page) <= page_span {
+                                pages[usize(insn.rd)] = insn.target
+                                page_mask = page_mask | bit
+                            } else {
+                                page_mask = page_mask & ~bit
+                            }
+                        }
+                    },
+                    Kind.Ldr => {
+                        if insn.wide and insn.rn < 31 and (page_mask & (1u32 << u32(insn.rn))) != 0 {
+                            let addr = pages[usize(insn.rn)].wrapping_add(insn.imm)
+                            if insn.rd < 31 {
+                                let bit = 1u32 << u32(insn.rd)
+                                page_mask = page_mask & ~bit
+                                if addr.wrapping_sub(low) <= span and contains(slots, addr) {
+                                    slot_mask = slot_mask | bit
+                                } else {
+                                    slot_mask = slot_mask & ~bit
+                                }
+                            }
+                        } else if insn.rd < 31 {
+                            let bit = 1u32 << u32(insn.rd)
+                            page_mask = page_mask & ~bit
+                            slot_mask = slot_mask & ~bit
+                        }
+                    },
+                    Kind.Blr => {
+                        if insn.rn < 31 and (slot_mask & (1u32 << u32(insn.rn))) != 0 {
+                            out.push(pc)
+                        }
+                        page_mask = 0
+                        slot_mask = 0
+                    },
+                    Kind.Br => {
+                        if include_jmp and insn.rn < 31 and (slot_mask & (1u32 << u32(insn.rn))) != 0 {
+                            out.push(pc)
+                        }
+                        page_mask = 0
+                        slot_mask = 0
+                    },
+                    Kind.Bl => {
+                        page_mask = 0
+                        slot_mask = 0
+                    },
+                    Kind.B => {
+                        page_mask = 0
+                        slot_mask = 0
+                    },
+                    Kind.Ret => {
+                        page_mask = 0
+                        slot_mask = 0
+                    },
+                    _ => {},
+                }
+                pos += 4
+                pc += 4
+            }
+        }
+        return out
     }
 }
 
@@ -1418,15 +1681,25 @@ pub fn contains(sorted: List<u64>, x: u64) -> bool {
     return false
 }
 
-/// The GNU build id of the ELF executable at `path`, which Cinder names its
-/// plans by, read from its notes without reading the rest of the file.
+/// The build id of the executable at `path` (ELF GNU build id, Mach-O LC_UUID,
+/// or PE CodeView RSDS), which Cinder names its plans by.
 pub fn file_build_id(path: String) -> String ! String {
     let head = match read_part(path.copy(), 0, 64) {
         ok(b) => b,
         err(e) => fail "cannot read {path}: {e}",
     }
+    if head.len() >= 32 and macho.is_macho(head) {
+        return try macho_build_id(path, head)
+    }
+    if head.len() >= 64 and pe.is_pe(head) {
+        let img = try Image.open(path)
+        if img.build_id.is_empty() {
+            fail "PE executable has no build id"
+        }
+        return img.build_id
+    }
     if head.len() < 64 or head[0] != 0x7F or head[1] != 0x45 or head[4] != 2 {
-        fail "{path} isn't a 64-bit ELF file"
+        fail "{path} isn't a 64-bit ELF, PE or Mach-O file"
     }
     let size = usize(u16_le(head, 54))
     let count = usize(u16_le(head, 56))
@@ -1505,8 +1778,65 @@ fn reads_the_build_id_from_the_notes() ! Error {
     assert(id == "000102030405060708090a0b0c0d0e0f10111213")
 }
 
+fn macho_build_id(path: String, head: List<u8>) -> String ! String {
+    let ncmds = usize(u32_le(head, 16))
+    let sizeofcmds = usize(u32_le(head, 20))
+    if sizeofcmds == 0 or sizeofcmds > 1024 * 1024 {
+        fail "{path} has invalid Mach-O load commands"
+    }
+    let cmds = match read_part(path.copy(), 32, sizeofcmds) {
+        ok(b) => b,
+        err(e) => fail "cannot read {path}: {e}",
+    }
+    var at: usize = 0
+    for _ in 0..ncmds {
+        if at + 8 > cmds.len() {
+            break
+        }
+        let cmd = u32_le(cmds, at)
+        let size = usize(u32_le(cmds, at + 4))
+        if size < 8 or at + size > cmds.len() {
+            break
+        }
+        if cmd == 0x1B and size >= 24 {
+            return hex(cmds[at + 8..at + 24])
+        }
+        at += size
+    }
+    fail "{path} has no LC_UUID"
+}
+
 fn zeros(bytes: mut List<u8>, len: usize) {
     while bytes.len() < len {
         bytes.push(0)
     }
+}
+
+@test
+fn scans_arm64_refs_and_branches() {
+    // Synthetic arm64 image with .text at 0x1000 and .rodata at 0x3000.
+    // 0x1000: ADRP x1, 0x3000          -> 0xD0000001
+    // 0x1004: ADD  x1, x1, #0x123      -> 0x91048C21 (target 0x3123)
+    // 0x1008: BL   0x1040              -> encode_b(0x1008, 0x1040, true)
+    // 0x100C: ADRP x16, 0x3000         -> 0xD0000010
+    // 0x1010: LDR  x16, [x16, #0x40]   -> 0xF9402210 (slot 0x3040)
+    // 0x1014: BLR  x16                 -> 0xD63F0200
+    var bytes: List<u8> = []
+    let words: List<u32> = [0xD0000001u32, 0x91048C21u32, arm64.encode_b(0x1008, 0x1040, true), 0xD0000010u32, 0xF9402210u32, 0xD63F0200u32]
+    for w in words {
+        bytes.push(u8.wrap(w))
+        bytes.push(u8.wrap(w >> 8))
+        bytes.push(u8.wrap(w >> 16))
+        bytes.push(u8.wrap(w >> 24))
+    }
+    var l = Layout.new("macho", "arm64", "apple-arm64", 0x1000)
+    l.sections.push(Area { name: ".text", addr: 0x1000, offset: 0, size: u64(bytes.len()), flags: 0 })
+    l.segments.push(Area { name: ".text", addr: 0x1000, offset: 0, size: u64(bytes.len()), flags: 5 })
+    let img = Image.from_layout(bytes, l)
+    let refs = img.rip_refs([0x3123u64])
+    assert(refs == [(0x3123u64, 0x1004u64)])
+    let brs = img.branches_to([0x1040u64])
+    assert(brs == [(0x1040u64, 0x1008u64)])
+    let slots = img.slot_branches([0x3040u64], false)
+    assert(slots == [0x1014u64])
 }

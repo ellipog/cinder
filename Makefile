@@ -11,7 +11,7 @@ app: build/runner build/cinder_accent.wasm
 # cinder-core, the program inside every release (see dist).
 CORE := build/standalone
 
-NATIVE :=manifest.calx readme.calx native/assets.calx native/assets_locate.calx native/assets/cinder-icon.svg native/assets/cinder-icon.json native/assets/translate-icon.json native/assets/wallpaper-icon.json native/composer.calx native/composer_locate.calx native/config.calx native/discord.calx native/dispatch.calx native/dispatch_locate.calx native/elf.calx native/layout.calx native/macho.calx native/pe.calx native/hook.calx native/inject.calx native/locate.calx native/media.calx native/media_clip.calx native/media_dbus.calx native/media_dialog.calx native/media_locate.calx native/media_target.calx native/menu_locate.calx native/plan.calx native/settings.calx native/settings_art.calx native/settings_kit.calx native/settings_locate.calx native/settings_model.calx native/settings_pages.calx native/setting_values.calx native/sidebar.calx native/tile_art.calx native/store_page.calx native/theme.calx native/theme_file.calx native/theme_locate.calx native/video.calx native/video_locate.calx native/video_codecs.calx native/video_send.calx native/video_send_locate.calx native/ui_locate.calx native/ui_mount.calx native/ui_render.calx native/ui_settings.calx native/ui_state.calx native/ui_tree.calx native/ui_views.calx native/views.calx native/views_locate.calx native/views_spec.calx native/x86.calx
+NATIVE :=manifest.calx readme.calx native/arm64.calx native/assets.calx native/assets_locate.calx native/assets/cinder-icon.svg native/assets/cinder-icon.json native/assets/translate-icon.json native/assets/wallpaper-icon.json native/composer.calx native/composer_locate.calx native/config.calx native/discord.calx native/dispatch.calx native/dispatch_locate.calx native/elf.calx native/layout.calx native/macho.calx native/pe.calx native/hook.calx native/inject.calx native/locate.calx native/media.calx native/media_clip.calx native/media_dbus.calx native/media_dialog.calx native/media_locate.calx native/media_target.calx native/menu_locate.calx native/plan.calx native/settings.calx native/settings_art.calx native/settings_kit.calx native/settings_locate.calx native/settings_model.calx native/settings_pages.calx native/setting_values.calx native/sidebar.calx native/tile_art.calx native/store_page.calx native/theme.calx native/theme_file.calx native/theme_locate.calx native/video.calx native/video_locate.calx native/video_codecs.calx native/video_send.calx native/video_send_locate.calx native/ui_locate.calx native/ui_mount.calx native/ui_render.calx native/ui_settings.calx native/ui_state.calx native/ui_tree.calx native/ui_views.calx native/views.calx native/views_locate.calx native/views_spec.calx native/x86.calx
 
 NATIVE += $(wildcard native/assets/*.png) native/assets/translate-on.json
 build/native/libcinder_native.a: $(NATIVE)
@@ -144,7 +144,7 @@ og: | build
 CINDER_VERSION ?= dev
 CLI := cli.calx gui.calx migration.calx platform.calx platform/paths.calx platform/linux.calx platform/windows.calx platform/win32.calx platform/macos.calx native/macho_patch.calx setup.calx
 DIST := build/dist
-DIST_NAME := cinder-linux-x86_64
+DIST_NAME ?= cinder-linux-x86_64
 PAYLOAD := libcinder.so sdk.calx build/runner build/libwasmtime.so build/cinder_accent.wasm examples/cinder_accent.toml cinder.svg LICENSE Wasmtime-LICENSE
 PAYLOAD_INPUTS := build/native/libcinder.so sdk.calx build/runner build/cinder_accent.wasm $(WASMTIME)/LICENSE examples/cinder_accent.toml brand/cinder-logo.svg LICENSE tools/pack.calx
 INSTALL_TEST := build/install-test
@@ -166,13 +166,8 @@ install -Dm644 $(WASMTIME)/LICENSE $(1)/Wasmtime-LICENSE
 endef
 
 # Repacked on every run, so CINDER_VERSION always takes effect.
-dist: $(CORE)/cinder $(PAYLOAD_INPUTS)
-	$(call stage,build/dist-stage)
-	install -Dm755 $(CORE)/cinder build/dist-stage/cinder
-	strip build/dist-stage/cinder build/dist-stage/build/runner
-	strip --strip-unneeded build/dist-stage/libcinder.so build/dist-stage/build/libwasmtime.so
-	calx run --release tools/pack.calx -- $(DIST)/$(DIST_NAME) build/dist-stage/cinder $(CINDER_VERSION) 9 build/dist-stage $(PAYLOAD)
-	cd $(DIST) && sha256sum $(DIST_NAME) > SHA256SUMS
+dist:
+	CINDER_VERSION=$(CINDER_VERSION) DIST_NAME=$(DIST_NAME) calx run tools/build_dist.calx
 
 # Two packed debug builds with test versions, for tests/install.calx.
 $(INSTALL_TEST)/v1/$(DIST_NAME) $(INSTALL_TEST)/v2/$(DIST_NAME) &: $(PLUGIN_TEST)/cinder $(PAYLOAD_INPUTS)
@@ -186,7 +181,7 @@ $(INSTALL_TEST)/pgrep: tests/fixture_pgrep.calx
 
 test: test-install
 test-install: $(INSTALL_TEST)/v1/$(DIST_NAME) $(INSTALL_TEST)/v2/$(DIST_NAME) $(INSTALL_TEST)/pgrep
-	calx fmt --check $(CLI) window.calx window platform native/win tests/win tools/pack.calx tools/subset_font.calx tools/logo_mask.calx tests/install.calx
+	calx fmt --check $(CLI) window.calx window platform native/win tests/win tools/pack.calx tools/build_dist.calx tools/subset_font.calx tools/logo_mask.calx tests/install.calx
 	calx test migration.calx
 	calx test setup.calx
 	calx test platform/linux.calx
