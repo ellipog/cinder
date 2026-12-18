@@ -328,9 +328,11 @@ fn ensure_wasmtime(spec: WasmtimeSpec) -> String ! Error {
             try run(String("tar"), ["-xf", archive, "-C", "build"])
         }
     }
-    // On Windows arm64, Wasmtime ships wasmtime.dll.lib; mirror it as wasmtime.lib so -lwasmtime resolves it.
-    if os() == "windows" and fs.is_file("{dir}/lib/wasmtime.dll.lib") and not fs.is_file("{dir}/lib/wasmtime.lib") {
-        try fs.copy("{dir}/lib/wasmtime.dll.lib", "{dir}/lib/wasmtime.lib")
+    // On Windows arm64, Wasmtime ships both a static MSVC wasmtime.lib (which
+    // pulls in LIBCMT/OLDNAMES) and the DLL import lib wasmtime.dll.lib. Copy
+    // wasmtime.dll.lib to libwasmtime.dll.a so MinGW ld.lld prefers the DLL import lib.
+    if os() == "windows" and fs.is_file("{dir}/lib/wasmtime.dll.lib") and not fs.is_file("{dir}/lib/libwasmtime.dll.a") {
+        try fs.copy("{dir}/lib/wasmtime.dll.lib", "{dir}/lib/libwasmtime.dll.a")
     }
     return dir
 }
