@@ -1,13 +1,12 @@
-/* Cinder's LD_PRELOAD entry. Calx has no library constructors, so this
- * starts the Calx runtime before Phoenix's main and takes Cinder back out of
- * LD_PRELOAD once it is inside Phoenix, so the processes Phoenix starts run
- * without it. Anything else it lands in, such as a launcher shell, is left alone.
+/* Cinder's entry shim. Calx has no library constructors, so this starts the
+ * Calx runtime before Phoenix's main on Linux (LD_PRELOAD) and macOS
+ * (LC_LOAD_DYLIB), and provides cinder_ptr on every platform.
  *
- * Phoenix restarts itself (after an update, or from "Restart Discord") by
- * starting its own executable, its `Discord` script or Discord's launcher.
- * Those starts get Cinder back in LD_PRELOAD, so a restarted Discord still
- * has Cinder. */
+ * On Linux, it also takes Cinder back out of LD_PRELOAD once inside Phoenix
+ * and puts it back when Phoenix spawns or execs itself on restart. */
+#define _GNU_SOURCE
 #include <stdint.h>
+
 #ifdef _WIN32
 
 typedef struct calx_panic calx_panic;
@@ -21,17 +20,40 @@ __declspec(dllexport) void cinder_win_install_panic_hook(void) {
 /* Calx can't turn an integer address into a pointer, so it asks C. */
 void *cinder_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
 
+#elif defined(__APPLE__)
+
+#include <mach-o/dyld.h>
+#include <string.h>
+
+void calx_init(void);
+int cinder_native_start(void);
+typedef struct calx_panic calx_panic;
+void calx_on_panic(void (*hook)(void *ctx, const calx_panic *panic), void *ctx);
+void cinder_panic_hook(void *ctx, const calx_panic *panic); /* native/panic_rt.c */
+
+__attribute__((constructor)) static void cinder_preload(void) {
+    char exe[4096];
+    uint32_t size = sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) != 0) return;
+    const char *base = strrchr(exe, '/');
+    base = base ? base + 1 : exe;
+    if (strcmp(base, "Discord") != 0 && strcmp(base, "discord-phoenix") != 0) return;
+    calx_on_panic(cinder_panic_hook, 0);
+    calx_init();
+    cinder_native_start();
+}
+
+/* Calx can't turn an integer address into a pointer, so it asks C. */
+void *cinder_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
+
 #else
-#define _GNU_SOURCE
+
 #include <dlfcn.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 
 void calx_init(void);
 int cinder_native_start(void);
@@ -72,7 +94,8 @@ static void unpreload(void) {
                 memcpy(self, p, len);
                 self_len = len;
             }
-        } else if (len && n + len + 1 < sizeof kept) {
+        } else if (len) {
+            if (n + len + 2 >= sizeof kept) return;
             if (n) kept[n++] = ':';
             memcpy(kept + n, p, len);
             n += len;
@@ -80,31 +103,34 @@ static void unpreload(void) {
         p = *end ? end + 1 : end;
     }
     kept[n] = 0;
-    self[self_len] = 0;
-    preload_entry[0] = 0;
     if (self_len) {
-        if (n) snprintf(preload_entry, sizeof preload_entry, "LD_PRELOAD=%s:%s", self, kept);
-        else snprintf(preload_entry, sizeof preload_entry, "LD_PRELOAD=%s", self);
+        self[self_len] = 0;
+        if (n)
+            snprintf(preload_entry, sizeof preload_entry, "LD_PRELOAD=%s:%s", self, kept);
+        else
+            snprintf(preload_entry, sizeof preload_entry, "LD_PRELOAD=%s", self);
     }
-    if (n) setenv("LD_PRELOAD", kept, 1);
-    else unsetenv("LD_PRELOAD");
+    if (n)
+        setenv("LD_PRELOAD", kept, 1);
+    else
+        unsetenv("LD_PRELOAD");
 }
 
-/* Whether `path` starts Discord again: Phoenix itself, the `Discord` script
- * that starts it, or Discord's launcher, which a restart after an update can
- * go through. Cinder only starts inside Phoenix, so in the others it stays in
- * LD_PRELOAD and does nothing. Called after fork too, so no malloc. */
+static int ends_with(const char *s, const char *tail) {
+    size_t n = strlen(s), m = strlen(tail);
+    return n >= m && memcmp(s + n - m, tail, m) == 0;
+}
+
 static int starts_discord(const char *path) {
     if (!path || !preload_entry[0]) return 0;
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
-    if (strcmp(base, "discord-phoenix") == 0 || strcmp(base, "Discord") == 0 || strcmp(base, "discord") == 0)
-        return 1;
-    const char *launcher = getenv("DISCORD_LAUNCHER_PATH");
-    return launcher && launcher[0] && strcmp(path, launcher) == 0;
+    if (strcmp(base, "discord-phoenix") == 0) return 1;
+    if (strcmp(base, "Discord") == 0) return 1;
+    return ends_with(path, "/Discord") || ends_with(path, "/discord-phoenix");
 }
 
-/* `env` with LD_PRELOAD replaced by Cinder's entry, in `out` (room for `cap`). */
+/* Copies `env` into `out` with `preload_entry` in place of any LD_PRELOAD. */
 static int with_cinder(char *const env[], char **out, size_t cap) {
     size_t n = 0;
     for (size_t i = 0; env && env[i]; i++) {
@@ -169,17 +195,6 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
 }
 
 __attribute__((constructor)) static void cinder_preload(void) {
-#ifdef __APPLE__
-    char exe[4096];
-    uint32_t size = sizeof exe;
-    if (_NSGetExecutablePath(exe, &size) != 0) return;
-    const char *base = strrchr(exe, '/');
-    base = base ? base + 1 : exe;
-    if (strcmp(base, "Discord") != 0 && strcmp(base, "discord-phoenix") != 0) return;
-    calx_on_panic(cinder_panic_hook, 0);
-    calx_init();
-    cinder_native_start();
-#else
     real_execvpe = (execvpe_fn)dlsym(RTLD_NEXT, "execvpe");
     real_execve = (execve_fn)dlsym(RTLD_NEXT, "execve");
     char exe[4096];
@@ -193,7 +208,6 @@ __attribute__((constructor)) static void cinder_preload(void) {
     calx_on_panic(cinder_panic_hook, 0);
     calx_init();
     cinder_native_start();
-#endif
 }
 
 /* Calx can't turn an integer address into a pointer, so it asks C. */
