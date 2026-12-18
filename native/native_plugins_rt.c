@@ -18,7 +18,9 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
+#if defined(__x86_64__) && defined(__linux__)
 #include <ucontext.h>
+#endif
 #include <unistd.h>
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>

@@ -146,15 +146,9 @@ fn find_ar() -> String? {
         }
     }
     if os() == "windows" {
-        if let dir = calx_toolchain_bin() {
-            if fs.is_file("{dir}\\llvm-ar.exe") {
-                return some("{dir}\\llvm-ar.exe")
-            }
-            if fs.is_file("{dir}\\ar.exe") {
-                return some("{dir}\\ar.exe")
-            }
-        }
-        return find_exe(["llvm-ar.exe", "ar.exe"])
+        // Always use our pure-Calx COFF archive writer on Windows so we never
+        // pick up a wrong-architecture MSYS2/Git ar.exe from PATH.
+        return none
     }
     return some(String("ar"))
 }
@@ -322,7 +316,17 @@ fn ensure_wasmtime(spec: WasmtimeSpec) -> String ! Error {
         fail "Wasmtime SHA-256 mismatch: expected {spec.sha256}, got {got}"
     }
     if not fs.is_file("{dir}/include/wasmtime.h") or not fs.is_file("{dir}/LICENSE") {
-        try run(String("tar"), ["-xf", archive, "-C", "build"])
+        if spec.ext == "zip" and os() == "windows" {
+            let sysroot = variable("SYSTEMROOT") ?? String("C:\\Windows")
+            let bsdtar = "{sysroot}\\System32\\tar.exe"
+            if fs.is_file(bsdtar) {
+                try run(bsdtar, ["-xf", archive, "-C", "build"])
+            } else {
+                try run(String("powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", "Expand-Archive -LiteralPath '{archive}' -DestinationPath 'build' -Force"])
+            }
+        } else {
+            try run(String("tar"), ["-xf", archive, "-C", "build"])
+        }
     }
     // On Windows arm64, Wasmtime ships wasmtime.dll.lib; mirror it as wasmtime.lib so -lwasmtime resolves it.
     if os() == "windows" and fs.is_file("{dir}/lib/wasmtime.dll.lib") and not fs.is_file("{dir}/lib/wasmtime.lib") {
