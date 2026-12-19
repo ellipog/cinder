@@ -417,6 +417,11 @@ pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, c
         change_vtable: change_vtable,
         ids: ids_at,
         occlude: word(table(plan, "views"), "occlude"),
+        img_source: if word(st, "img_source") != 0 { word(st, "img_source") } else { 0x4f0 },
+        img_fit: if word(st, "img_fit") != 0 { word(st, "img_fit") } else { 0x530 },
+        img_id: if word(table(plan, "views"), "id_offset") != 0 { word(table(plan, "views"), "id_offset") } else { 0x390 },
+        button_variant: if word(st, "button_variant") != 0 { word(st, "button_variant") } else { 0x32c },
+        button_size: if word(st, "button_size") != 0 { word(st, "button_size") } else { 0x325 },
     }
     // Composer button icons, as inject.calx's make_button makes Cinder's.
     let segments = base + word(g, "icon_segments")

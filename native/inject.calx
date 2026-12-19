@@ -916,6 +916,12 @@ fn read_settings(plan: Toml, base: u64) -> Settings? {
         return none
     }
     let rows_body = word(t, "rows_body", 0)
+    let views_t = plan.get("views")
+    let img_source = word(t, "img_source", 0)
+    let img_fit = word(t, "img_fit", 0)
+    let img_id = if let vt = views_t { word(vt, "id_offset", 0) } else { 0 }
+    let button_variant = word(t, "button_variant", 0)
+    let button_size = word(t, "button_size", 0)
     return some(Settings {
         page: word(t, "page", 0),
         plugins_page: word(t, "plugins_page", 0),
@@ -952,6 +958,11 @@ fn read_settings(plan: Toml, base: u64) -> Settings? {
         switch_indicator_any: if sw_ind == 0 { 0 } else { base + sw_ind },
         toggle_on_vtable: 0,
         toggle_off_vtable: 0,
+        img_source: if img_source != 0 { img_source } else { 0x4f0 },
+        img_fit: if img_fit != 0 { img_fit } else { 0x530 },
+        img_id: if img_id != 0 { img_id } else { 0x390 },
+        button_variant: if button_variant != 0 { button_variant } else { 0x32c },
+        button_size: if button_size != 0 { button_size } else { 0x325 },
     })
 }
 

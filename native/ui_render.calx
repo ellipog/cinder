@@ -93,6 +93,12 @@ pub struct Kit {
     /// `HANDLERS` element ids, `ID_STRIDE` bytes apart: "cinder-ui-N".
     pub ids: u64
     pub occlude: u64 = 0
+    /// Layout offsets for GPUI Img and Mana Button, located per build.
+    pub img_source: u64 = 0x4f0
+    pub img_fit: u64 = 0x530
+    pub img_id: u64 = 0x390
+    pub button_variant: u64 = 0x32c
+    pub button_size: u64 = 0x325
 }
 
 /// Bytes set aside for a GPUI Img (0x560), where it keeps its source and
@@ -102,11 +108,6 @@ pub struct Kit {
 const IMG: u64 = 0x600
 const IMG_SOURCE: u64 = 0x4f0
 const IMG_FIT: u64 = 0x530
-/// Img initializes the ObjectFit and grayscale flag together.
-const IMG_GRAYSCALE: u64 = IMG_FIT + 1
-/// The Img's element id, an `Option<ElementId>` that `img` leaves `None`,
-/// and `ElementId::Name`'s tag (as in native/discord.calx).
-const IMG_ID: u64 = 0x390
 const ELEMENT_NAME: u64 = 2
 const SOURCE_EMBEDDED: u64 = 2
 const SOURCE_PATH: u64 = 1
@@ -121,15 +122,10 @@ pub const ID_STRIDE: u64 = 16
 pub const MAGIC: u64 = 0xC1DE0001
 
 /// Bytes set aside for each Discord value: a Div is 0x88, a Text 0x328,
-/// a Switch 0x258 and a Button 0x330.
+/// a Switch 0x258 and a Button 0x360.
 const DIV: u64 = 0x100
 const PIECE: u64 = 0x400
 const ANY: u64 = 0x20
-/// Where a Mana Button keeps its look.
-const BUTTON_VARIANT: u64 = 0x32c
-/// Where a Mana Button keeps its size: 0 small, 1 medium, 2 large (as in
-/// native/settings_kit.calx).
-const BUTTON_SIZE: u64 = 0x325
 
 const TRACK_LABEL: f32 = 64.0
 const TRACK_GAP: f32 = 10.0
@@ -934,21 +930,21 @@ impl Kit {
         let bytes = path.to_bytes()
         // GPUI frees the Arc with the Img, with the size and alignment
         // Rust gives it.
-        let arc = if takes_path(piece.at()) { call2(self.alloc, path_arc_size(u64(bytes.len())), 8) } else { 0u64 }
+        let arc = if takes_path(piece.at(), self.img_source) { call2(self.alloc, path_arc_size(u64(bytes.len())), 8) } else { 0u64 }
         if arc == 0 {
             var spare = Scratch.new(ANY)
             _ = call2(self.img_any, spare.at(), piece.at())
             drop_any(spare.at())
             return false
         }
-        use_path(piece.at(), arc, bytes, n.fit)
+        use_path(piece.at(), arc, bytes, n.fit, self.img_source, self.img_fit)
         if n.grayscale {
-            poke_u8(piece.at() + IMG_GRAYSCALE, 1)
+            poke_u8(piece.at() + self.img_fit + 1, 1)
         }
         // Static wallpaper doesn't need GPUI's per-element hover/frame state.
         // Animated files do, with a separate timeline per preview.
         if not mount.starts_with("ui.chat_background\n") or not (path.ends_with(".jpg") or path.ends_with(".png") or path.ends_with(".jpeg")) {
-            let id = piece.at() + IMG_ID
+            let id = piece.at() + self.img_id
             poke(id, ELEMENT_NAME)
             self.shared(id + 8, image_id(mount, n.path, path))
             poke(id + 32, 0)
@@ -975,8 +971,8 @@ fn focused(n: Node) -> bool {
 
 /// Whether the Img at `img`, from `img("x")`, has an embedded source with
 /// its name inline, so nothing is lost when a path takes its place.
-fn takes_path(img: u64) -> bool {
-    let source = img + IMG_SOURCE
+fn takes_path(img: u64, source_at: u64 = IMG_SOURCE) -> bool {
+    let source = img + source_at
     return peek(source) == SOURCE_EMBEDDED and (peek(source + 8) & 0xff) <= 0x17
 }
 
@@ -987,17 +983,17 @@ fn path_arc_size(len: u64) -> u64 {
 
 /// Fills the Arc<Path> at `arc` (its two counts, then the bytes) with
 /// `path`, and makes it the source of the Img at `img`, with fit `fit`.
-fn use_path(img: u64, arc: u64, path: List<u8>, fit: u8) {
+fn use_path(img: u64, arc: u64, path: List<u8>, fit: u8, source_at: u64 = IMG_SOURCE, fit_at: u64 = IMG_FIT) {
     let len = u64(path.len())
     poke(arc, 1)
     poke(arc + 8, 1)
     write_bytes(arc + 16, path)
-    let source = img + IMG_SOURCE
+    let source = img + source_at
     poke(source, SOURCE_PATH)
     poke(source + 8, arc)
     poke(source + 16, len)
     poke(source + 24, 0)
-    poke_u8(img + IMG_FIT, FITS[usize(fit) % 3])
+    poke_u8(img + fit_at, FITS[usize(fit) % 3])
 }
 
 /// The value a click on checkbox `n` sends, as JSON: the other one.
@@ -1144,9 +1140,9 @@ impl Painter {
                 poke(piece.at() + k.button_click + 8, k.click_vtable)
             }
         }
-        poke_u8(piece.at() + BUTTON_VARIANT, variant)
+        poke_u8(piece.at() + k.button_variant, variant)
         if small {
-            poke_u8(piece.at() + BUTTON_SIZE, 0)
+            poke_u8(piece.at() + k.button_size, 0)
         }
         _ = call2(k.div_new, a.at(), k.div_loc)
         _ = call3(k.child_button, b.at(), a.at(), piece.at())

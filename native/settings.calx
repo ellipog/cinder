@@ -62,6 +62,12 @@ pub struct Settings {
     /// Click-event vtables that forward to `switch_changed` with checked=1 / 0.
     pub toggle_on_vtable: u64 = 0
     pub toggle_off_vtable: u64 = 0
+    /// Layout offsets for GPUI Img and Mana Button, located per build.
+    pub img_source: u64 = 0x4f0
+    pub img_fit: u64 = 0x530
+    pub img_id: u64 = 0x390
+    pub button_variant: u64 = 0x32c
+    pub button_size: u64 = 0x325
 }
 
 /// Which of Cinder's pages a settings page is.
@@ -152,8 +158,6 @@ pub const SWITCH_WORDS: u64 = 2
 const DIV: u64 = 0x100
 const PIECE: u64 = 0x400
 const ANY: u64 = 0x20
-/// Where a Button keeps its look.
-const BUTTON_VARIANT: u64 = 0x32c
 
 impl Settings {
     /// Which of Cinder's pages the page in the low byte of `page` is.
@@ -405,7 +409,7 @@ impl Settings {
         _ = call4(self.button_new, at, id.ptr, id.len, text.at())
         poke(at + self.button_click, rc)
         poke(at + self.button_click + 8, self.button_vtable)
-        poke_u8(at + BUTTON_VARIANT, variant)
+        poke_u8(at + self.button_variant, variant)
     }
 
     /// Adds `more` to the end of the row Div at `row`, built in `piece`, and

@@ -85,19 +85,8 @@ const ANY: u64 = 0x20
 /// that overrides it.
 const TEXT_TONE: u64 = 0x2d8
 const TEXT_COLOR: u64 = 0x98
-/// Where a Button keeps its look and its size. Its render picks its height
-/// from the size, 24, 32 or 40 pixels, and Button::new makes it 2.
-const BUTTON_VARIANT: u64 = 0x32c
-const BUTTON_SIZE: u64 = 0x325
-/// Where an Img keeps its style.
-const IMG_STYLE: u64 = 0x410
-/// Where an Img keeps its element id, its source and its ObjectFit, and the
-/// source's tags: `Resource::Embedded`, which `img("x")` makes, and
-/// `Resource::Path`, which GPUI's loader reads from disk. Without an id an
-/// animated image shows its first frame only.
-const IMG_ID: u64 = 0x390
-const IMG_SOURCE: u64 = 0x4f0
-const IMG_FIT: u64 = 0x530
+/// Source tags and fit for GPUI's Img (`Resource::Embedded`, which `img("x")`
+/// makes, and `Resource::Path`, which GPUI's loader reads from disk).
 const SOURCE_EMBEDDED: u64 = 2
 const SOURCE_PATH: u64 = 1
 const FIT_CONTAIN: u8 = 1
@@ -196,12 +185,14 @@ impl Kit {
         var mem = Scratch.new(PIECE)
         let at = mem.at()
         _ = call4(self.st.img_new, at, path.ptr, path.len, self.gpui.div_loc)
-        let style = peek(at + IMG_STYLE)
+        let style = peek(at + self.gpui.style_box)
         let size = self.gpui.style_gap + 0x30
-        poke(style + size, px(w))
-        poke(style + size + 8, px(h))
-        // flex_shrink: Some(0.0)
-        poke(style + self.gpui.style_gap - 0xc0, 1)
+        if style != 0 {
+            poke(style + size, px(w))
+            poke(style + size + 8, px(h))
+            // flex_shrink: Some(0.0)
+            poke(style + self.gpui.style_gap - 0xc0, 1)
+        }
         var out = Scratch.new(ANY)
         _ = call2(self.st.img_any, out.at(), at)
         return Element.read(out.at())
@@ -217,7 +208,7 @@ impl Kit {
         unsafe {
             _ = call4(self.st.img_new, at, u64(stub.as_ptr().addr()), u64(stub.len()), self.gpui.div_loc)
         }
-        let source = at + IMG_SOURCE
+        let source = at + self.st.img_source
         // The stub's name sits inside the source, so nothing is lost when
         // the path takes its place. GPUI frees the Arc<Path> with the Img.
         if self.st.alloc != 0 and peek(source) == SOURCE_EMBEDDED and (peek(source + 8) & 0xff) <= 0x17 {
@@ -232,16 +223,18 @@ impl Kit {
                 poke(source + 8, arc)
                 poke(source + 16, len)
                 poke(source + 24, 0)
-                poke_u8(at + IMG_FIT, FIT_CONTAIN)
-                element_name(at + IMG_ID, id)
+                poke_u8(at + self.st.img_fit, FIT_CONTAIN)
+                element_name(at + self.st.img_id, id)
             }
         }
-        let style = peek(at + IMG_STYLE)
+        let style = peek(at + self.gpui.style_box)
         let size = self.gpui.style_gap + 0x30
-        poke(style + size, px(w))
-        poke(style + size + 8, px(h))
-        // flex_shrink: Some(0.0)
-        poke(style + self.gpui.style_gap - 0xc0, 1)
+        if style != 0 {
+            poke(style + size, px(w))
+            poke(style + size + 8, px(h))
+            // flex_shrink: Some(0.0)
+            poke(style + self.gpui.style_gap - 0xc0, 1)
+        }
         var out = Scratch.new(ANY)
         _ = call2(self.st.img_any, out.at(), at)
         return Element.read(out.at())
@@ -279,8 +272,8 @@ impl Kit {
             poke(at + self.st.button_click, rc)
             poke(at + self.st.button_click + 8, h.vtable)
         }
-        poke_u8(at + BUTTON_VARIANT, variant)
-        poke_u8(at + BUTTON_SIZE, if size > LARGE { LARGE } else { size })
+        poke_u8(at + self.st.button_variant, variant)
+        poke_u8(at + self.st.button_size, if size > LARGE { LARGE } else { size })
         return self.wrap(at, self.st.child_button)
     }
 

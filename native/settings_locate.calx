@@ -1,7 +1,7 @@
 module native.settings_locate
 
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, STORE8, Step, arg_reg, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, location_slots_at, location_slots_at_line, next_call, sp_reg, sret_arg_reg, sret_reg, steps_wide}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, STORE8, STORE_IMM8, Step, arg_reg, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, location_slots_at, location_slots_at_line, next_call, sp_reg, sret_arg_reg, sret_reg, steps_wide}
 import native.x86.{Branch, decode}
 
 /// Bytes the hook engine may overwrite at a function's entry: it copies the
@@ -772,6 +772,8 @@ fn kit_pieces(image: Image, div_new: u64, out: mut Values) {
     let imgs = find_img_new(image, size, found.1)
     if imgs.len() == 1 {
         out.lines.push("img_new = {hexs(imgs[0])}")
+        out.lines.push("img_source = {hexs(size)}")
+        out.lines.push("img_fit = {hexs(size + 0x40)}")
         let any = find_img_any(image, imgs[0], size)
         if any != 0 {
             out.lines.push("img_any = {hexs(any)}")
@@ -1210,6 +1212,20 @@ fn settings(image: Image) -> Values ! String {
         }
     }
     let click = button else fail "Button on_click setter not found"
+    // Button::variant (Secondary = 1) is set directly after Button::new on the
+    // upload-logs button; Button::size sits 7 bytes before variant.
+    var button_variant: u64 = 0
+    for k in button_k + 1..click_k {
+        let s = us[k]
+        if s.kind == STORE_IMM8 and s.target == 1 and s.disp >= 0x200 and s.disp < 0x500 {
+            button_variant = s.disp
+            break
+        }
+    }
+    var button_size: u64 = 0
+    if button_variant >= 7 {
+        button_size = button_variant - 7
+    }
     var action_row: u64 = 0
     var row_k: usize = 0
     for k in ucs {
@@ -1516,6 +1532,12 @@ fn settings(image: Image) -> Values ! String {
     out.lines.push("text_block = {hexs(text_block)}")
     out.lines.push("mana_button = {hexs(mana_button)}")
     out.lines.push("button_click = {hexs(click.offset)}")
+    if button_variant != 0 {
+        out.lines.push("button_variant = {hexs(button_variant)}")
+    }
+    if button_size != 0 {
+        out.lines.push("button_size = {hexs(button_size)}")
+    }
     out.lines.push("action_row = {hexs(action_row)}")
     if let sw = mana_switch {
         out.lines.push("switch_new = {hexs(sw.new_fn)}")
