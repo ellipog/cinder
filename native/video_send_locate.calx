@@ -15,8 +15,8 @@ module native.video_send_locate
 // `__rust_alloc(size, align)` is the function that ends where it starts,
 // and both load the allocator's state.
 
-import native.elf.{Image, Range}
-import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, Step, arg_reg, function_loading, hexs, sp_reg, sret_arg_reg, steps, steps_in}
+import native.elf.{Image}
+import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, Step, arg_reg, functions_loading, hexs, sp_reg, sret_arg_reg, steps, steps_in}
 
 /// The driver's log text for a message it sends.
 const SENT: str = "voice gateway ->"
@@ -92,8 +92,9 @@ fn dealloc_shape_regs(ss: List<Step>, k: usize, size_reg: u8, align_reg: u8) -> 
 }
 
 /// The hook site from the driver's steps: the first GOT call after the
-/// Formatter flags at `flags` must be `Display`, and the next must be
-/// `Message::Text` with arg0 (after sret) pointing at a String on the stack.
+/// Formatter flags at `flags` must be `Display`, followed within a few
+/// calls (e.g. a logging helper) by `Message::Text` with arg0 (after sret)
+/// pointing at a String on the stack.
 fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
     var k: usize = 0
     while k < ss.len() and (ss[k].at <= flags or ss[k].kind != CALL) {
@@ -104,22 +105,28 @@ fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
     }
     let str_reg = sret_arg_reg(image, 0)
     let sp = sp_reg(image)
-    var string_on_stack = false
     var j = k + 1
-    while j < ss.len() and ss[j].kind != CALL {
-        if ss[j].kind == LEA and ss[j].reg == str_reg and ss[j].base == sp {
-            string_on_stack = true
+    var calls_seen: usize = 0
+    while j < ss.len() and calls_seen < 6 {
+        var string_on_stack = false
+        while j < ss.len() and ss[j].kind != CALL {
+            if ss[j].kind == LEA and ss[j].reg == str_reg and ss[j].base == sp {
+                string_on_stack = true
+            }
+            j += 1
+        }
+        if j >= ss.len() {
+            break
+        }
+        calls_seen += 1
+        let site = ss[j].at
+        let text_ok = image.arch != "x86_64" or (image.slice_at(site, 2) == [0xFF, 0x15] and is_text_message(image.slice_at(ss[j].target, 21)))
+        if string_on_stack and ss[j].disp != 0 and text_ok {
+            return some(site)
         }
         j += 1
     }
-    if j >= ss.len() or not string_on_stack or ss[j].disp == 0 {
-        return none
-    }
-    let site = ss[j].at
-    if image.arch == "x86_64" and (image.slice_at(site, 2) != [0xFF, 0x15] or not is_text_message(image.slice_at(ss[j].target, 21))) {
-        return none
-    }
-    return some(site)
+    return none
 }
 
 /// `__rust_dealloc`: the GOT call target the driver calls most often in
@@ -188,17 +195,22 @@ fn find_alloc(image: Image, dealloc: u64) -> u64? {
 /// Adds `voice_send`, `voice_alloc` and `voice_dealloc` to video's plan
 /// lines. Gives false, with a problem, when any of them isn't found.
 pub fn locate_voice_send(image: Image, found: mut Found) -> bool {
-    let driver: Range = function_loading(image, SENT) else {
+    let drivers = functions_loading(image, SENT)
+    if drivers.is_empty() {
         found.problems.push("video: the voice gateway send isn't found")
         return false
     }
-    let code = image.slice_at(driver.start, usize.wrap(driver.end - driver.start))
-    let ss = steps_in(image, driver)
     var sites: List<u64> = []
-    for at in find_all(code, formatter_flags()) {
-        if let site = send_site(image, ss, driver.start + u64(at)) {
-            if not sites.contains(site) {
-                sites.push(site)
+    var site_steps: List<Step> = []
+    for driver in drivers {
+        let code = image.slice_at(driver.start, usize.wrap(driver.end - driver.start))
+        let ss = steps_in(image, driver)
+        for at in find_all(code, formatter_flags()) {
+            if let site = send_site(image, ss, driver.start + u64(at)) {
+                if not sites.contains(site) {
+                    sites.push(site)
+                    site_steps = ss.copy()
+                }
             }
         }
     }
@@ -206,7 +218,7 @@ pub fn locate_voice_send(image: Image, found: mut Found) -> bool {
         found.problems.push("video: {sites.len()} voice gateway send sites, want 1")
         return false
     }
-    let dealloc = find_dealloc(image, ss) else {
+    let dealloc = find_dealloc(image, site_steps) else {
         found.problems.push("video: Discord's dealloc isn't found")
         return false
     }

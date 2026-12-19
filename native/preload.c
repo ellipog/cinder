@@ -127,7 +127,8 @@ static int starts_discord(const char *path) {
     base = base ? base + 1 : path;
     if (strcmp(base, "discord-phoenix") == 0) return 1;
     if (strcmp(base, "Discord") == 0) return 1;
-    return ends_with(path, "/Discord") || ends_with(path, "/discord-phoenix");
+    if (strcmp(base, "discord") == 0) return 1;
+    return ends_with(path, "/Discord") || ends_with(path, "/discord-phoenix") || ends_with(path, "/discord");
 }
 
 /* Copies `env` into `out` with `preload_entry` in place of any LD_PRELOAD. */

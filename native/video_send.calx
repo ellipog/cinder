@@ -50,12 +50,11 @@ struct SendHook {
     base: u64
     image_size: u64
     /// The call instruction, the callee its GOT slot holds, and the
-    /// aligned word holding the call, as it was and as patched.
+    /// 6 call bytes as they were and as patched.
     site: u64
     callee: u64
-    word: u64
-    original: u64
-    patched: u64
+    original: List<u8>
+    patched: List<u8>
     /// Discord's `__rust_alloc` and `__rust_dealloc`.
     alloc: u64
     dealloc: u64
@@ -110,6 +109,21 @@ pub fn patch_word(site: u64, now: u64, entry: u64) -> u64? {
     return some((now & ~mask) | ((call << shift) & mask))
 }
 
+/// The 6 patched bytes (`nop; call entry`) for a 6-byte `call *slot(%rip)`
+/// at `site`, at any alignment. None when `code` isn't that call or `entry`
+/// is out of a rel32's reach.
+pub fn patch_call(site: u64, code: List<u8>, entry: u64) -> List<u8>? {
+    if code.len() != 6 or code[0] != 0xFF or code[1] != 0x15 {
+        return none
+    }
+    let d = i64.wrap(entry - (site + 6))
+    if d < -0x80000000 or d > 0x7FFFFFFF {
+        return none
+    }
+    let w = u32.wrap(d)
+    return some([0x90, 0xE8, u8.wrap(w), u8.wrap(w >> 8), u8.wrap(w >> 16), u8.wrap(w >> 24)])
+}
+
 /// Reads the op 1 hook from the plan's `[video]` section and keeps it,
 /// off. Called once from Cinder's start-up, before Phoenix's main. With
 /// an explicit flag set, the hook goes in now, for checking it in a real
@@ -133,8 +147,7 @@ pub fn prepare_send(plan: Toml, base: u64, log: String) {
     let disp = u64(code[2]) | (u64(code[3]) << 8) | (u64(code[4]) << 16) | (u64(code[5]) << 24)
     let slot = at + 6 + (if (code[5] & 0x80) != 0 { disp | 0xFFFFFFFF00000000 } else { disp })
     let callee = peek(slot)
-    let aligned = at & ~(7)
-    if callee < base or callee >= base + size or patch_word(at, peek(aligned), at + 6) == none {
+    if callee < base or callee >= base + size or patch_call(at, code.copy(), at + 6) == none {
         note(log, "video: the voice gateway send can't be patched; video.codecs is off")
         return
     }
@@ -144,9 +157,8 @@ pub fn prepare_send(plan: Toml, base: u64, log: String) {
         image_size: size,
         site: at,
         callee: callee,
-        word: aligned,
-        original: peek(aligned),
-        patched: 0,
+        original: code,
+        patched: [],
         alloc: base + alloc,
         dealloc: base + dealloc,
         on: false,
@@ -192,7 +204,7 @@ fn turn(h: mut SendHook, on: bool) {
     if on == h.on or (not on and h.forced) {
         return
     }
-    if on and h.patched == 0 {
+    if on and h.patched.is_empty() {
         match build_stub(h) {
             ok(p) => h.patched = p,
             err(why) => {
@@ -201,7 +213,7 @@ fn turn(h: mut SendHook, on: bool) {
             },
         }
     }
-    let rc = if on { swap_word(h.word, h.original, h.patched) } else { swap_word(h.word, h.patched, h.original) }
+    let rc = if on { swap_call(h.site, h.original.copy(), h.patched.copy()) } else { swap_call(h.site, h.patched.copy(), h.original.copy()) }
     if rc != 0 {
         let why = if rc == 1 { "the code there changed" } else { "the page can't be written" }
         note(h.log.copy(), "video: video.codecs hook not turned {if on { "on" } else { "off" }}: {why}")
@@ -209,6 +221,21 @@ fn turn(h: mut SendHook, on: bool) {
     }
     h.on = on
     note(h.log.copy(), "video: video.codecs hook {if on { "on" } else { "off" }}")
+}
+
+/// Swaps the 6 call bytes at `at` from `from` to `to` through
+/// `cinder_native_patch` (8- or 16-byte atomic CAS on x86_64).
+fn swap_call(at: u64, from: List<u8>, to: List<u8>) -> i32 {
+    if from.len() != 6 or to.len() != 6 {
+        return 1
+    }
+    var old: u64 = 0
+    var now: u64 = 0
+    for k in 0usize..6 {
+        old = old | (u64(from[k]) << u64(k * 8))
+        now = now | (u64(to[k]) << u64(k * 8))
+    }
+    return unsafe { cinder_native_patch(at, u64(addr_of(mut old).addr()), u64(addr_of(mut now).addr()), 6, -1) }
 }
 
 /// Swaps the aligned code word at `at` from `from` to `to` in one atomic
@@ -221,9 +248,9 @@ fn swap_word(at: u64, from: u64, to: u64) -> i32 {
     return unsafe { cinder_native_patch(at, u64(addr_of(mut old).addr()), u64(addr_of(mut now).addr()), 8, -1) }
 }
 
-/// The stub, in its own executable page near the image, and the patched
-/// word that calls it.
-fn build_stub(h: SendHook) -> u64 ! String {
+/// The stub, in its own executable page near the image, and the 6 patched
+/// bytes that call it.
+fn build_stub(h: SendHook) -> List<u8> ! String {
     let near = image_base()
     var arena = try CodeArena.near(if near != 0 { near } else { h.base }, h.image_size, 4096)
     // The stub's state: Discord's alloc and dealloc.
@@ -240,7 +267,7 @@ fn build_stub(h: SendHook) -> u64 ! String {
     let post = unsafe { u64(post_fn.addr()) }
     let entry = try arena.put(stub(0, state, pre, post, h.callee, 0))
     try arena.seal()
-    let p = patch_word(h.site, h.original, entry) else fail "the stub is out of reach"
+    let p = patch_call(h.site, h.original.copy(), entry) else fail "the stub is out of reach"
     return p
 }
 
@@ -449,9 +476,8 @@ fn patch_routes_the_send_through_the_hook_and_back() {
         image_size: 0x4000000,
         site: site,
         callee: callee,
-        word: site & ~(7),
-        original: peek(site & ~(7)),
-        patched: 0,
+        original: read_mem(site, 6),
+        patched: [],
         alloc: unsafe { u64(alloc_fn.addr()) },
         dealloc: unsafe { u64(free_fn.addr()) },
         on: false,
@@ -485,6 +511,55 @@ fn patch_routes_the_send_through_the_hook_and_back() {
         free(first[1])
         free(second[1])
         free(third[1])
+    }
+}
+
+@test
+fn patch_handles_unaligned_call_site() {
+    // Call site at offset 7 mod 8 (crossing an 8-byte word boundary), as in
+    // Phoenix 2.0.101989 (`0x16a4b827`).
+    var arena = CodeArena.near(image_base(), 0x4000000, 4096)!
+    let callee = arena.put([0x48, 0x8B, 0x46, 0x10, 0xC3])!
+    // 1 nop + push %rbx; mov %rdi,%rsi; xor %edi,%edi -> call sits at +7.
+    var code: List<u8> = [0x90, 0x53, 0x48, 0x89, 0xFE, 0x31, 0xFF, 0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0x5B, 0xC3]
+    for k in 0u64..8 {
+        code.push(u8.wrap(callee >> (k * 8)))
+    }
+    let caller = arena.put(code)!
+    arena.seal()!
+    let site = caller + 7
+    assert((site & 7) > 2)
+    assert(patch_call(site, read_mem(site, 6), site + 6) != none)
+    let op1 = #"{"op":1,"d":{"codecs":[{"name":"opus","type":"audio","priority":1000,"payload_type":120},{"name":"H265","type":"video","priority":1000,"payload_type":103,"encode":true,"decode":true},{"name":"H264","type":"video","priority":2000,"payload_type":105,"encode":true,"decode":true}]}}"#
+    var msg = rust_string(op1)
+    let msg_at = unsafe { u64(msg.as_mut_ptr().addr()) }
+    os_set_env("CINDER_VIDEO_DROP_CODECS", "H265")
+    let alloc_fn: extern "C" fn(u64) -> u64 = malloc
+    let free_fn: extern "C" fn(u64) = free
+    var h = SendHook {
+        log: String(),
+        base: image_base(),
+        image_size: 0x4000000,
+        site: site,
+        callee: callee,
+        original: read_mem(site, 6),
+        patched: [],
+        alloc: unsafe { u64(alloc_fn.addr()) },
+        dealloc: unsafe { u64(free_fn.addr()) },
+        on: false,
+        forced: false,
+    }
+    turn(mut h, true)
+    assert(h.on)
+    assert(read_mem(site, 2) == [0x90, 0xE8])
+    let now = apply_rules(String(op1), rules_from(String("H265"), String())) ?? String()
+    assert(run_caller(caller, msg_at) == u64(now.len()))
+    turn(mut h, false)
+    assert(not h.on)
+    assert(read_mem(site, 2) == [0xFF, 0x15])
+    os_unset_env("CINDER_VIDEO_DROP_CODECS")
+    unsafe {
+        free(msg[1])
     }
 }
 

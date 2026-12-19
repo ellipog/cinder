@@ -474,23 +474,32 @@ pub fn is_location(image: Image, slot: u64) -> bool {
     return line > 0 and line < 100000 and image.text_at(p, usize.wrap(len)).ends_with(".rs")
 }
 
-/// The first function that loads the address of `text` in .rodata.
-pub fn function_loading(image: Image, text: String) -> Range? {
+/// Every function that loads the address of `text` in .rodata.
+pub fn functions_loading(image: Image, text: String) -> List<Range> {
+    var out: List<Range> = []
     let hits = image.find_bytes(".rodata", text.to_bytes())
     if hits.is_empty() {
-        return none
+        return out
     }
     let refs = image.rip_refs(hits)
     for h in hits {
         for r in refs {
             if r.0 == h {
                 if let f = image.function(r.1) {
-                    return some(f)
+                    if not out.any(|g| g.start == f.start) {
+                        out.push(f)
+                    }
                 }
             }
         }
     }
-    return none
+    return out
+}
+
+/// The first function that loads the address of `text` in .rodata.
+pub fn function_loading(image: Image, text: String) -> Range? {
+    let fs = functions_loading(image, text)
+    return if fs.is_empty() { none } else { some(fs[0]) }
 }
 
 fn path_variants(image: Image, path: String) -> List<String> {
@@ -501,9 +510,9 @@ fn path_variants(image: Image, path: String) -> List<String> {
     return out
 }
 
-/// Functions with code that loads a `Location` in a file whose path ends
+/// Every `Location` slot in `.data.rel.ro` naming a file whose path ends
 /// with `path`.
-pub fn functions_at(image: Image, path: String) -> List<Range> {
+pub fn location_slots_at(image: Image, path: String) -> List<u64> {
     var slots: List<u64> = []
     for want in path_variants(image, path) {
         let n = u64(want.to_bytes().len())
@@ -518,6 +527,13 @@ pub fn functions_at(image: Image, path: String) -> List<Range> {
         }
     }
     slots.sort()
+    return slots
+}
+
+/// Functions with code that loads a `Location` in a file whose path ends
+/// with `path`.
+pub fn functions_at(image: Image, path: String) -> List<Range> {
+    let slots = location_slots_at(image, path)
     var out: List<Range> = []
     for r in image.rip_refs(slots) {
         if let f = image.function(r.1) {
