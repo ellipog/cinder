@@ -6,7 +6,12 @@
  *     panic_host <empty folder> */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 typedef struct calx_panic calx_panic;
 void calx_init(void);
@@ -15,6 +20,7 @@ int32_t panic_lib_number(int32_t i);
 void cinder_panic_hook(void *ctx, const calx_panic *panic);
 void cinder_panic_log(const char *path);
 void cinder_panic_guard(const char *path, const char *text);
+void cinder_panic_guard_prev(const char *prev);
 int cinder_start_good(void);
 
 static int failed;
@@ -44,6 +50,57 @@ int main(int argc, char **argv) {
     snprintf(log, sizeof log, "%s/native.log", argv[1]);
     snprintf(guard, sizeof guard, "%s/build.starts", argv[1]);
     const char *marked = "1\nrelease\n";
+
+#if defined(__linux__) && defined(__GLIBC__)
+    /* Clean exit(0) before Settled restores the previous guard state, while
+     * non-zero exit keeps the incremented count. */
+    {
+        char g0[4096];
+        snprintf(g0, sizeof g0, "%s/clean0.starts", argv[1]);
+        FILE *f = fopen(g0, "w");
+        if (!f) return 2;
+        fputs("1\nrelease\n", f);
+        fclose(f);
+        pid_t p = fork();
+        if (p == 0) {
+            cinder_panic_guard_prev("");
+            cinder_panic_guard(g0, "1\nrelease\n");
+            exit(0);
+        }
+        int st = 0;
+        waitpid(p, &st, 0);
+        check(slurp(g0, text, sizeof text)[0] == 0, "clean exit(0) clears first start");
+
+        snprintf(g0, sizeof g0, "%s/clean1.starts", argv[1]);
+        f = fopen(g0, "w");
+        if (!f) return 2;
+        fputs("2\nrelease\n", f);
+        fclose(f);
+        p = fork();
+        if (p == 0) {
+            cinder_panic_guard_prev("1\nrelease\n");
+            cinder_panic_guard(g0, "2\nrelease\n");
+            exit(0);
+        }
+        waitpid(p, &st, 0);
+        check(strcmp(slurp(g0, text, sizeof text), "1\nrelease\n") == 0, "clean exit(0) restores prior start count");
+
+        snprintf(g0, sizeof g0, "%s/fail1.starts", argv[1]);
+        f = fopen(g0, "w");
+        if (!f) return 2;
+        fputs("2\nrelease\n", f);
+        fclose(f);
+        p = fork();
+        if (p == 0) {
+            cinder_panic_guard_prev("1\nrelease\n");
+            cinder_panic_guard(g0, "2\nrelease\n");
+            exit(1);
+        }
+        waitpid(p, &st, 0);
+        check(strcmp(slurp(g0, text, sizeof text), "2\nrelease\n") == 0, "non-zero exit keeps incremented start count");
+    }
+#endif
+
     FILE *g = fopen(guard, "w");
     if (!g) return 2;
     fputs(marked, g);

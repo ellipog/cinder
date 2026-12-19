@@ -319,8 +319,17 @@ pub fn launch(home: String) ! Error {
 
 /// `launch`, passing `args` on to Phoenix.
 pub fn launch_args(home: String, args: List<String>) ! Error {
-    let root = discord_root(home)
-    let version = try installed(root)
+    let root = discord_root(home.copy())
+    let version = try installed(root.copy())
+    let exe = "{root}/phoenix-{version}/bin/discord-phoenix"
+    // When Phoenix is already running, this process only forwards focus or a
+    // discord:// URL and exits immediately. Skipping LD_PRELOAD avoids
+    // overwriting native.log or tripping the startup guard.
+    if let ok(some(_)) = active_client(home) {
+        let cmd = Command.new(exe).args(args)
+        _ = try cmd.stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn()
+        return
+    }
     var tool = current_exe()
     var dir = parent_dir(tool) else fail "Cannot locate Cinder."
     if not fs.is_file("{dir}/libcinder.so") {
@@ -335,7 +344,6 @@ pub fn launch_args(home: String, args: List<String>) ! Error {
     let lib = "{dir}/libcinder.so"
     let others = variable("LD_PRELOAD") ?? String()
     let preload = if others.is_empty() { lib.copy() } else { "{lib}:{others}" }
-    let exe = "{root}/phoenix-{version}/bin/discord-phoenix"
     let cmd = Command.new(exe).args(args).env("LD_PRELOAD", preload).env("CINDER_TOOL", tool)
     _ = try cmd.stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn()
 }

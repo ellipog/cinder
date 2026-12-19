@@ -47,6 +47,7 @@ extern "C" fn cinder_ptr(addr: u64) -> *u8
 extern "C" {
     fn cinder_panic_log(path: *const u8)
     fn cinder_panic_guard(path: *const u8, text: *const u8)
+    fn cinder_panic_guard_prev(prev: *const u8)
     fn cinder_start_good() -> i32
 }
 
@@ -1146,9 +1147,15 @@ fn guard(build: String) -> String ! String {
         fail "cannot write {path}"
     }
     // A panic later writes it back, if the start was marked good by then.
+    // A clean exit before Settled restores what the file held before this start.
+    let prev = if same and n > 0 { "{n}\n{key}\n" } else { String() }
     let path_c = c_text(path.copy())
     let marked_c = c_text(marked)
-    unsafe { cinder_panic_guard(path_c.as_ptr(), marked_c.as_ptr()) }
+    let prev_c = c_text(prev)
+    unsafe {
+        cinder_panic_guard_prev(prev_c.as_ptr())
+        cinder_panic_guard(path_c.as_ptr(), marked_c.as_ptr())
+    }
     return path
 }
 

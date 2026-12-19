@@ -8,8 +8,10 @@
  * in native/inject.calx, which keeps Cinder out of a build after two starts
  * that didn't settle: the guard's file is written back if the start was
  * already marked good, and cinder_start_good won't mark it after. */
+#define _GNU_SOURCE
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* As calx_panic in the header calx build --staticlib writes. */
@@ -27,7 +29,9 @@ static atomic_flag lock = ATOMIC_FLAG_INIT;
 static char log_path[PATH_CAP];
 static char guard_path[PATH_CAP];
 static char guard_text[PATH_CAP];
+static char guard_prev[PATH_CAP];
 static int panicked;
+static int settled;
 
 static void take(void) {
     while (atomic_flag_test_and_set_explicit(&lock, memory_order_acquire)) {
@@ -35,6 +39,28 @@ static void take(void) {
 }
 
 static void drop(void) { atomic_flag_clear_explicit(&lock, memory_order_release); }
+
+#if defined(__linux__) && defined(__GLIBC__)
+static int exit_hooked;
+
+static void cinder_on_exit(int status, void *arg) {
+    (void)arg;
+    if (status != 0) return;
+    take();
+    if (!panicked && !settled && guard_path[0]) {
+        if (guard_prev[0]) {
+            FILE *g = fopen(guard_path, "w");
+            if (g) {
+                fputs(guard_prev, g);
+                fclose(g);
+            }
+        } else {
+            remove(guard_path);
+        }
+    }
+    drop();
+}
+#endif
 
 /* A path cut short would name another file, so one too long is dropped. */
 static void keep(char *to, const char *s) {
@@ -51,11 +77,27 @@ void cinder_panic_log(const char *path) {
     drop();
 }
 
+/* What the crash guard's file held before this start, so a clean exit
+ * (status 0, no panic, e.g. a single-instance forwarder or quick quit) can
+ * restore it instead of counting as a crash. */
+void cinder_panic_guard_prev(const char *prev) {
+    take();
+    keep(guard_prev, prev);
+    drop();
+}
+
 /* The crash guard's file and what this start wrote in it. */
 void cinder_panic_guard(const char *path, const char *text) {
     take();
     keep(guard_path, path);
     keep(guard_text, text);
+    settled = 0;
+#if defined(__linux__) && defined(__GLIBC__)
+    if (!exit_hooked && guard_path[0]) {
+        exit_hooked = 1;
+        on_exit(cinder_on_exit, 0);
+    }
+#endif
     drop();
 }
 
@@ -100,6 +142,7 @@ void cinder_panic_hook(void *ctx, const calx_panic *p) {
 int cinder_start_good(void) {
     take();
     int rc = panicked ? 1 : guard_path[0] && remove(guard_path) == 0 ? 0 : -1;
+    if (rc == 0) settled = 1;
     drop();
     return rc;
 }

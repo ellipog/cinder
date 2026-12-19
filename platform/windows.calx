@@ -238,7 +238,16 @@ pub fn launch() ! Error {
 /// `launch`, passing `args` on to Phoenix.
 pub fn launch_args(args: List<String>) ! Error {
     let root = try discord_root()
-    let version = try installed(root)
+    let version = try installed(root.copy())
+    let phoenix = "{root}\\phoenix-{version}"
+    // When Phoenix is already running, this process only forwards focus or a
+    // discord:// URL and exits immediately. Skipping DLL injection avoids
+    // overwriting native.log or tripping the startup guard.
+    if let ok(some(_)) = running_phoenix() {
+        let cmd = Command.new("{phoenix}\\Discord.exe").args(args).dir(phoenix)
+        _ = try cmd.stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn()
+        return
+    }
     var tool = current_exe()
     var dir = parent_dir(tool) else fail "Cannot locate Cinder."
     if not fs.is_file("{dir}\\cinder.dll") {
@@ -252,7 +261,6 @@ pub fn launch_args(args: List<String>) ! Error {
         tool = "{dir}\\cinder.exe"
     }
     let dll = "{dir}\\cinder.dll"
-    let phoenix = "{root}\\phoenix-{version}"
     let k = try Kernel32.open()
     // Phoenix and the Phoenix it restarts as inherit it, as on Linux.
     try k.set_env("CINDER_TOOL", tool)
