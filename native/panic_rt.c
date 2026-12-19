@@ -29,9 +29,11 @@ static atomic_flag lock = ATOMIC_FLAG_INIT;
 static char log_path[PATH_CAP];
 static char guard_path[PATH_CAP];
 static char guard_text[PATH_CAP];
-static char guard_prev[PATH_CAP];
 static int panicked;
+#if defined(__linux__) && defined(__GLIBC__)
+static char guard_prev[PATH_CAP];
 static int settled;
+#endif
 
 static void take(void) {
     while (atomic_flag_test_and_set_explicit(&lock, memory_order_acquire)) {
@@ -81,9 +83,13 @@ void cinder_panic_log(const char *path) {
  * (status 0, no panic, e.g. a single-instance forwarder or quick quit) can
  * restore it instead of counting as a crash. */
 void cinder_panic_guard_prev(const char *prev) {
+#if defined(__linux__) && defined(__GLIBC__)
     take();
     keep(guard_prev, prev);
     drop();
+#else
+    (void)prev;
+#endif
 }
 
 /* The crash guard's file and what this start wrote in it. */
@@ -91,8 +97,8 @@ void cinder_panic_guard(const char *path, const char *text) {
     take();
     keep(guard_path, path);
     keep(guard_text, text);
-    settled = 0;
 #if defined(__linux__) && defined(__GLIBC__)
+    settled = 0;
     if (!exit_hooked && guard_path[0]) {
         exit_hooked = 1;
         on_exit(cinder_on_exit, 0);
@@ -142,7 +148,9 @@ void cinder_panic_hook(void *ctx, const calx_panic *p) {
 int cinder_start_good(void) {
     take();
     int rc = panicked ? 1 : guard_path[0] && remove(guard_path) == 0 ? 0 : -1;
+#if defined(__linux__) && defined(__GLIBC__)
     if (rc == 0) settled = 1;
+#endif
     drop();
     return rc;
 }
