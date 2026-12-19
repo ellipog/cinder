@@ -20,7 +20,7 @@ module native.app_locate
 //   called once with the App, which gives Cinder the App early.
 
 import native.elf.{Image, Range}
-import native.locate.{Found, functions_at_line, hexs}
+import native.locate.{Found, functions_at_line, hexs, location_slots_at}
 
 /// `mov %rdx,%r14; mov %rsi,%r15; mov %rdi,%rbx; mov disp32(%rdi),%rdi`.
 fn title_start() -> List<u8> {
@@ -142,6 +142,113 @@ fn one_at(image: Image, file: str, line: u32, col: u32, what: str) -> u64 ! Stri
     return fs[0].start
 }
 
+/// Counts distinct source lines referenced by each function in `path`,
+/// optionally restricted to column `col` (0 for any column).
+fn lines_per_function(image: Image, path: str, col: u32) -> List<(u64, List<u32>)> {
+    var slots: List<u64> = []
+    for s in location_slots_at(image, String(path)) {
+        if col == 0 or image.u32_at(s + 20) == col {
+            slots.push(s)
+        }
+    }
+    var out: List<(u64, List<u32>)> = []
+    if slots.is_empty() {
+        return out
+    }
+    for r in image.rip_refs(slots) {
+        let f = image.function(r.1) else continue
+        let line = image.u32_at(r.0 + 16)
+        var found = false
+        for i in 0..out.len() {
+            if out[i].0 == f.start {
+                if not out[i].1.contains(line) {
+                    out[i].1.push(line)
+                }
+                found = true
+                break
+            }
+        }
+        if not found {
+            out.push((f.start, [line]))
+        }
+    }
+    return out
+}
+
+/// `workspace_nav.rs`'s channel navigation function: prefers its known
+/// line:col, then falls back to the unique function in `workspace_nav.rs`
+/// with multiple source locations (or the earliest line in the file).
+fn locate_navigate(image: Image) -> u64 ! String {
+    if let ok(f) = one_at(image, "discord-desktop-workspace/src/nav/workspace_nav.rs", 37, 27, "navigate") {
+        return f
+    }
+    let by = lines_per_function(image, "workspace_nav.rs", 0)
+    var multi: List<u64> = []
+    for entry in by {
+        if entry.1.len() >= 2 {
+            multi.push(entry.0)
+        }
+    }
+    if multi.len() == 1 {
+        return multi[0]
+    }
+    var best: u64 = 0
+    var min_line: u32 = u32.MAX
+    var tie = false
+    for entry in by {
+        var lo: u32 = u32.MAX
+        for l in entry.1 {
+            if l < lo {
+                lo = l
+            }
+        }
+        if lo < min_line {
+            min_line = lo
+            best = entry.0
+            tie = false
+        } else if lo == min_line {
+            tie = true
+        }
+    }
+    if best == 0 or tie {
+        fail "navigate: 0 candidates"
+    }
+    return best
+}
+
+/// The workspace host's start-up function: prefers its known line:col,
+/// then falls back to the function in `workspace/host.rs` that holds the
+/// sequential subsystem init locations (>= 3 distinct lines, preferring
+/// column 11 first).
+fn locate_init(image: Image) -> u64 ! String {
+    if let ok(f) = one_at(image, "discord-desktop/src/workspace/host.rs", 45, 11, "start-up") {
+        return f
+    }
+    for col in [11u32, 0u32] {
+        let by = lines_per_function(image, "workspace/host.rs", col)
+        var best: u64 = 0
+        var best_n: usize = 0
+        var tie = false
+        for entry in by {
+            let n = entry.1.len()
+            if n < 3 {
+                continue
+            }
+            if n > best_n {
+                best = entry.0
+                best_n = n
+                tie = false
+            } else if n == best_n {
+                tie = true
+            }
+        }
+        if best != 0 and not tie {
+            return best
+        }
+    }
+    fail "start-up: 0 candidates"
+}
+
 /// Fills `found` with the [app] table and `hooks` with the app hooks.
 /// Gives whether any of them was found.
 pub fn locate_app(image: Image, found: mut Found, hooks: mut List<String>) -> bool {
@@ -173,7 +280,7 @@ pub fn locate_app(image: Image, found: mut Found, hooks: mut List<String>) -> bo
         },
         err(e) => found.problems.push("app: {e}"),
     }
-    match one_at(image, "discord-desktop-workspace/src/nav/workspace_nav.rs", 37, 27, "navigate") {
+    match locate_navigate(image) {
         ok(f) => {
             found.lines.push("navigate = {hexs(f)}")
             hooks.push(hook("app.navigate", "app_nav", f, 0))
@@ -181,7 +288,7 @@ pub fn locate_app(image: Image, found: mut Found, hooks: mut List<String>) -> bo
         },
         err(e) => found.problems.push("app: {e}"),
     }
-    match one_at(image, "discord-desktop/src/workspace/host.rs", 45, 11, "start-up") {
+    match locate_init(image) {
         ok(f) => {
             found.lines.push("init = {hexs(f)}")
             hooks.push(hook("app.init", "app_init", f, 8))

@@ -308,11 +308,15 @@ pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, c
     let m = table(plan, "menu")
     let u = table(plan, "ui")
     let c = table(plan, "composer")
-    let need: List<(str, str)> = [("gpui", "div_new"), ("gpui", "flex"), ("gpui", "div_loc"), ("gpui", "push_any"), ("gpui", "div_into_any"), ("settings", "text_new"), ("settings", "text_any"), ("settings", "flex_col"), ("settings", "mana_button"), ("settings", "switch_new"), ("settings", "switch_div"), ("settings", "divider"), ("settings", "notify"), ("menu", "alloc"), ("menu", "smol_new"), ("ui", "text_loc"), ("ui", "style_padding")]
+    let need: List<(str, str)> = [("gpui", "div_new"), ("gpui", "flex"), ("gpui", "div_loc"), ("gpui", "push_any"), ("gpui", "div_into_any"), ("settings", "text_new"), ("settings", "text_any"), ("settings", "flex_col"), ("settings", "mana_button"), ("settings", "divider"), ("settings", "notify"), ("menu", "alloc"), ("menu", "smol_new"), ("ui", "text_loc"), ("ui", "style_padding")]
     for n in need {
         if word(table(plan, n.0), n.1) == 0 {
             fail "the plan has no {n.1}"
         }
+    }
+    let has_switch = word(st, "switch_new") != 0 and word(st, "switch_div") != 0
+    if not has_switch and word(st, "switch_indicator_any") == 0 {
+        fail "the plan has no switch_new or switch_indicator_any"
     }
     var statics = try Statics.new(1024 * 1024)
     // Element ids: "cinder-ui-N", one per handler slot.
@@ -370,13 +374,14 @@ pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, c
         mana_button: base + word(st, "mana_button"),
         button_click: word(st, "button_click"),
         child_button: base + word(st, "child_button"),
-        switch_new: base + word(st, "switch_new"),
-        switch_label: base + word(st, "switch_label"),
-        switch_desc: base + word(st, "switch_desc"),
-        switch_div: base + word(st, "switch_div"),
+        switch_new: address(base, word(st, "switch_new")),
+        switch_label: address(base, word(st, "switch_label")),
+        switch_desc: address(base, word(st, "switch_desc")),
+        switch_div: address(base, word(st, "switch_div")),
         switch_change: word(st, "switch_change"),
         switch_base: word(st, "switch_base"),
-        child_switch: base + word(st, "child_switch"),
+        child_switch: address(base, word(st, "child_switch")),
+        switch_indicator_any: address(base, word(st, "switch_indicator_any")),
         divider: base + word(st, "divider"),
         notify: base + word(st, "notify"),
         alloc: alloc,
@@ -402,6 +407,7 @@ pub fn make_ui(plan: Toml, base: u64, gpui: Gpui?, menu: Menu?, dispatch: u64, c
         div_id: address(base, word(st, "div_id")),
         clicks: word(st, "clicks"),
         checkbox_new: address(base, word(u, "checkbox_new")),
+        checkbox_str_new: address(base, word(u, "checkbox_str_new")),
         checkbox_any: address(base, word(u, "checkbox_any")),
         radio_new: address(base, word(u, "radio_new")),
         radio_any: address(base, word(u, "radio_any")),

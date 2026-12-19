@@ -135,7 +135,8 @@ fn poke_hsla(addr: u64, c: Hsla) {
 impl Kit {
     /// Whether this build has every piece.
     pub fn ready(self) -> bool {
-        return self.st.text_new != 0 and self.st.img_new != 0 and self.st.img_any != 0 and self.st.div_id != 0 and self.st.clicks != 0 and self.st.child_button != 0 and self.st.child_switch != 0 and self.gpui.style_gap != 0 and self.gpui.style_align_items != 0 and self.gpui.div_children != 0
+        let has_switch = (self.st.switch_new != 0 and self.st.child_switch != 0) or self.st.switch_indicator_any != 0
+        return self.st.text_new != 0 and self.st.img_new != 0 and self.st.img_any != 0 and self.st.div_id != 0 and self.st.clicks != 0 and self.st.child_button != 0 and has_switch and self.gpui.style_gap != 0 and self.gpui.style_align_items != 0 and self.gpui.div_children != 0
     }
 
     /// A box laid out as a flex column.
@@ -283,17 +284,33 @@ impl Kit {
         return self.wrap(at, self.st.child_button)
     }
 
-    /// A Mana switch, on or off.
+    /// A Mana switch, on or off. Uses Mana's Switch when present, or wraps
+    /// Mana's SwitchIndicator in a clickable box otherwise.
     pub fn switch(self, id: Text, on: bool, h: Handler) -> Element {
-        var mem = Scratch.new(PIECE)
-        let at = mem.at()
-        _ = call4(self.st.switch_new, at, id.ptr, id.len, if on { 1 } else { 0 })
-        let rc = self.payload(h)
-        if rc != 0 {
-            poke(at + self.st.switch_change, rc)
-            poke(at + self.st.switch_change + 8, h.vtable)
+        if self.st.switch_new != 0 and self.st.child_switch != 0 {
+            var mem = Scratch.new(PIECE)
+            let at = mem.at()
+            _ = call4(self.st.switch_new, at, id.ptr, id.len, if on { 1 } else { 0 })
+            let rc = self.payload(h)
+            if rc != 0 {
+                poke(at + self.st.switch_change, rc)
+                poke(at + self.st.switch_change + 8, h.vtable)
+            }
+            return self.wrap(at, self.st.child_switch)
         }
-        return self.wrap(at, self.st.child_switch)
+        var ind = Scratch.new(0x40)
+        var any = Scratch.new(ANY)
+        element_name(ind.at(), id)
+        poke_u8(ind.at() + 0x28, 2)
+        poke_u8(ind.at() + 0x29, if on { 1 } else { 0 })
+        poke_u8(ind.at() + 0x2a, 0)
+        poke_u8(ind.at() + 0x2b, 0)
+        _ = call3(self.st.switch_indicator_any, any.at(), ind.at(), self.gpui.div_loc)
+        var click_h = h
+        if click_h.vtable == self.st.vtable and self.st.toggle_on_vtable != 0 and self.st.toggle_off_vtable != 0 {
+            click_h.vtable = if on { self.st.toggle_off_vtable } else { self.st.toggle_on_vtable }
+        }
+        return self.row().fixed().click(id, click_h).child(Element.read(any.at())).done()
     }
 
     /// The Mana piece at `piece` in a box of its own, by `child`.

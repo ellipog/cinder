@@ -1,7 +1,7 @@
 module native.settings_locate
 
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, STORE8, Step, arg_reg, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, location_slots_at_line, next_call, sp_reg, sret_arg_reg, sret_reg, steps_wide}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, STORE8, Step, arg_reg, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, location_slots_at, location_slots_at_line, next_call, sp_reg, sret_arg_reg, sret_reg, steps_wide}
 import native.x86.{Branch, decode}
 
 /// Bytes the hook engine may overwrite at a function's entry: it copies the
@@ -10,7 +10,10 @@ const HOOK_COVER: usize = 14
 
 /// The strings the settings locators start from.
 const NAME_KEY: str = "DESKTOP_PHOENIX_DEV"
-const SECTION_TEXT: str = "privacy-loading"
+/// Section host loading placeholders, preferred first. Discord occasionally
+/// removes or renames one page's placeholder; any unique loader with a jump
+/// table identifies the section host.
+const SECTION_TEXTS: [str; 4] = ["developer-options-loading", "accessibility-loading", "billing-loading", "privacy-loading"]
 const UPLOAD_TEXT: str = "phoenix-upload-logs"
 const SYSTEM_TEXT: str = "system-start-minimized"
 const SIDEBAR_TEXT: str = "us-logout"
@@ -384,7 +387,14 @@ fn builders_at(image: Image, anchors: List<(str, u32, u32)>) -> List<u64> ! Stri
     var per_anchor: List<List<u64>> = []
     var all_loc_slots: List<u64> = []
     for a in anchors {
-        let ls = location_slots_at_line(image, String(a.0), a.1, a.2)
+        var ls = location_slots_at_line(image, String(a.0), a.1, a.2)
+        if ls.is_empty() {
+            for s in location_slots_at(image, String(a.0)) {
+                if image.u32_at(s + 20) == a.2 {
+                    ls.push(s)
+                }
+            }
+        }
         for s in ls {
             all_loc_slots.push(s)
         }
@@ -786,10 +796,197 @@ fn kit_pieces(image: Image, div_new: u64, out: mut Values) {
     }
 }
 
+/// Mana's SwitchIndicator `into_any` (`fn(out, &SwitchIndicator, loc)`),
+/// used when Discord no longer ships the composite `mana_gpui::components::switch::Switch`.
+fn find_switch_indicator_any(image: Image) -> u64 {
+    let type_name = "mana_gpui::components::switch::SwitchIndicator"
+    var targets: List<u64> = []
+    for h in image.find_bytes(".rodata", type_name.to_bytes()) {
+        targets.push(h)
+    }
+    targets.sort()
+    if targets.is_empty() {
+        return 0
+    }
+    var fns: List<u64> = []
+    for r in image.rip_refs(targets) {
+        let f = image.function(r.1) else continue
+        if f.end - f.start <= 0x200 and not fns.contains(f.start) {
+            fns.push(f.start)
+        }
+    }
+    var best: u64 = 0
+    var best_n: usize = 0
+    for l in fns {
+        let n = callers_of(image, l).len()
+        if n > best_n {
+            best = l
+            best_n = n
+        }
+    }
+    return best
+}
+
+/// The composite Mana Switch builder functions from `system-start-minimized`,
+/// when this Phoenix build still ships `mana_gpui::components::switch::Switch`.
+struct SwitchFns {
+    new_fn: u64
+    label: u64
+    desc: u64
+    div: u64
+    change: u64
+    checked: u64
+    base: u64
+    size: u64
+    sd: List<Step>
+}
+
+fn find_mana_switch(image: Image, sy: List<Step>, hits: List<(usize, u64)>, div_new: u64) -> SwitchFns? {
+    var sid_at: usize? = none
+    for k in 0..sy.len() {
+        if sy[k].kind == LEA_RIP and hits.any(|h| h.0 == 2 and h.1 == sy[k].target) {
+            sid_at = some(k)
+            break
+        }
+    }
+    let sid_k = sid_at else return none
+    let switch_k = next_call(sy, sid_k) else return none
+    let switch_new = sy[switch_k].target
+    let sw = body(image, switch_new, 1000) else return none
+    var checked_regs: List<u8> = [sret_arg_reg(image, 2)]
+    var switch_checked: u64 = 0
+    for s in sw {
+        if s.kind == MOV_REG and checked_regs.contains(s.base) and not checked_regs.contains(s.reg) {
+            checked_regs.push(s.reg)
+        }
+        if s.kind == STORE8 and checked_regs.contains(s.reg) {
+            switch_checked = s.disp
+            break
+        }
+    }
+    if switch_checked == 0 {
+        return none
+    }
+    let tr_k = next_call(sy, switch_k) else return none
+    let translate = sy[tr_k].target
+    var after: List<u64> = []
+    var k = tr_k
+    while after.len() < 4 {
+        let nk = next_call(sy, k) else break
+        k = nk
+        let t = sy[nk].target
+        if t != 0 and t != translate and not after.contains(t) {
+            after.push(t)
+        }
+    }
+    if after.len() < 4 {
+        return none
+    }
+    let switch_label = after[0]
+    let switch_desc = after[1]
+    let change = body(image, after[2], 600) else return none
+    let on_change = callback_setter(image, change) else return none
+    let switch_div = after[3]
+    let sd = body(image, switch_div, 1000) else return none
+    if calls_to(sd, div_new) == 0 {
+        return none
+    }
+    var switch_size_ok = false
+    for k2 in calls(sd) {
+        if sd[k2].target == 0 and copied_before(image, sd, k2 + 1) == on_change.size {
+            switch_size_ok = true
+        }
+    }
+    if not switch_size_ok {
+        return none
+    }
+    var switch_base: u64 = 0
+    for t in [switch_label, switch_desc] {
+        let ls = body(image, t, 600) else return none
+        for k2 in calls(ls) {
+            let size = if ls[k2].target == 0 { copied_before(image, ls, k2 + 1) } else { 0 }
+            if size >= 0x100 and size < on_change.offset {
+                if switch_base != 0 and switch_base != size {
+                    return none
+                }
+                switch_base = size
+            }
+        }
+    }
+    if switch_base == 0 {
+        return none
+    }
+    return some(SwitchFns {
+        new_fn: switch_new,
+        label: switch_label,
+        desc: switch_desc,
+        div: switch_div,
+        change: on_change.offset,
+        checked: switch_checked,
+        base: switch_base,
+        size: on_change.size,
+        sd: sd,
+    })
+}
+
+/// Targets of `cx.notify()` calls or tail-jumps inside `fs`: loads
+/// `(cx.app, cx.entity_lo, cx.entity_hi)` from offsets `0`, `8`, `0xc` of
+/// the same base register into `arg0`, `arg1`, `arg2`, then calls or jumps
+/// to `App::notify`. When `tail_only` is true, keeps only GOT tail-jumps.
+fn cx_notify_targets(image: Image, fs: List<Step>, tail_only: bool) -> List<u64> {
+    var out: List<u64> = []
+    let a0 = arg_reg(image, 0)
+    let a1 = arg_reg(image, 1)
+    let a2 = arg_reg(image, 2)
+    for k in 0..fs.len() {
+        let s = fs[k]
+        if s.target == 0 {
+            continue
+        }
+        if tail_only {
+            if s.kind != JUMP or s.disp == 0 {
+                continue
+            }
+        } else if s.kind != CALL and s.kind != JUMP {
+            continue
+        }
+        let lo = if k > 6 { k - 6 } else { 0 }
+        var base0: u8? = none
+        var base1: u8? = none
+        var base2: u8? = none
+        for j in lo..k {
+            let t = fs[j]
+            if t.kind != LOAD {
+                continue
+            }
+            if t.reg == a0 and t.disp == 0 {
+                base0 = some(t.base)
+            } else if t.reg == a1 and t.disp == 8 {
+                base1 = some(t.base)
+            } else if t.reg == a2 and t.disp == 12 {
+                base2 = some(t.base)
+            }
+        }
+        if let b0 = base0 {
+            if let b1 = base1 {
+                if let b2 = base2 {
+                    if b0 == b1 and b1 == b2 and not out.contains(s.target) {
+                        out.push(s.target)
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
 fn settings(image: Image) -> Values ! String {
     var out = Values { lines: [], hooks: [], notes: [] }
-    let needles: List<str> = [NAME_KEY, SECTION_TEXT, UPLOAD_TEXT, SYSTEM_TEXT, SIDEBAR_TEXT]
-    let hits = find_texts(image, needles)
+    var needles: List<str> = [NAME_KEY, UPLOAD_TEXT, SYSTEM_TEXT, SIDEBAR_TEXT]
+    for s in SECTION_TEXTS {
+        needles.push(s)
+    }
+    let hits = find_texts(image, needles.copy())
     var targets: List<u64> = []
     for h in hits {
         targets.push(h.1)
@@ -832,12 +1029,28 @@ fn settings(image: Image) -> Values ! String {
     }
     let page = pages[0]
 
-    // Section host: the one function that loads "privacy-loading". It
-    // switches on the current page byte through a jump table.
-    if by[1].len() != 1 {
-        fail "{by[1].len()} loaders of {SECTION_TEXT}"
+    // Section host: prefers a unique loader of a known page-loading
+    // placeholder that switches on the page byte through a jump table, then
+    // falls back to `settings/user/host/section.rs`.
+    var section_opt: Range? = none
+    for idx in 4..needles.len() {
+        if by[idx].len() == 1 and not jump_tables(image, by[idx][0]).is_empty() {
+            section_opt = some(by[idx][0])
+            break
+        }
     }
-    let section = by[1][0]
+    if section_opt == none {
+        var host_fns: List<Range> = []
+        for f in functions_at(image, "settings/user/host/section.rs") {
+            if not jump_tables(image, f).is_empty() {
+                host_fns.push(f)
+            }
+        }
+        if host_fns.len() == 1 {
+            section_opt = some(host_fns[0])
+        }
+    }
+    let section = section_opt else fail "section host not found"
     let ss_section = steps_wide(image, section)
     let section_tables = jump_tables(image, section)
     var page_offset: u64 = 0
@@ -854,9 +1067,9 @@ fn settings(image: Image) -> Values ! String {
 
     // Sidebar render: the biggest loader of "us-logout". It reads the page
     // too, names pages with the name fn and asks is_page_visible, a small
-    // leaf that rebases the page by 9 for its jump tables.
+    // leaf that rebases the page (usually by 9) for its jump tables.
     var sidebar: Range? = none
-    for f in by[4] {
+    for f in by[3] {
         if let g = sidebar {
             if f.end - f.start > g.end - g.start {
                 sidebar = some(f)
@@ -874,18 +1087,28 @@ fn settings(image: Image) -> Values ! String {
         fail "sidebar doesn't read the page at {hexs(page_offset)}"
     }
     var visible: List<u64> = []
+    var visible_any: List<u64> = []
     for k in calls(ss_bar) {
         let t = ss_bar[k].target
-        if visible.contains(t) {
+        if visible.contains(t) or visible_any.contains(t) {
             continue
         }
         let vs = body(image, t, 400) else continue
-        if calls(vs).is_empty() and vs.any(|s| s.kind == LEA and s.disp == u64.MAX - 8) {
-            let f = image.function(t) else continue
-            if not jump_tables(image, f).is_empty() {
-                visible.push(t)
-            }
+        if not calls(vs).is_empty() {
+            continue
         }
+        let f = image.function(t) else continue
+        if jump_tables(image, f).is_empty() {
+            continue
+        }
+        if vs.any(|s| s.kind == LEA and s.disp == u64.MAX - 8) {
+            visible.push(t)
+        } else if vs.any(|s| s.kind == LEA and s.disp >= u64.MAX - 64) {
+            visible_any.push(t)
+        }
+    }
+    if visible.is_empty() {
+        visible = visible_any
     }
     if visible.len() != 1 {
         fail "{visible.len()} is_page_visible candidates"
@@ -893,15 +1116,15 @@ fn settings(image: Image) -> Values ! String {
 
     // Upload-logs row: Button::new(id = "phoenix-upload-logs"), Text::new,
     // div().flex().flex_col(), a form title, and the ActionRow.
-    if by[2].is_empty() {
+    if by[1].is_empty() {
         fail "{UPLOAD_TEXT} not loaded"
     }
-    let upload = by[2][0]
+    let upload = by[1][0]
     let us = steps_wide(image, upload)
     let ucs = calls(us)
     var id_at: usize? = none
     for k in 0..us.len() {
-        if us[k].kind == LEA_RIP and hits.any(|h| h.0 == 2 and h.1 == us[k].target) {
+        if us[k].kind == LEA_RIP and hits.any(|h| h.0 == 1 and h.1 == us[k].target) {
             id_at = some(k)
             break
         }
@@ -1031,118 +1254,55 @@ fn settings(image: Image) -> Values ! String {
         fail "description text not found"
     }
 
-    // System page: Switch::new(id = "system-start-minimized", checked), a
-    // translated label and description, an on_change setter, and the row
-    // that wraps the switch in a padded div.
-    if by[3].is_empty() {
-        fail "{SYSTEM_TEXT} not loaded"
+    // Switch: prefer Mana's composite Switch from the System page when
+    // present; fall back to Mana's SwitchIndicator::into_any when Discord
+    // migrated settings toggles to Leyline + SwitchIndicator.
+    var sy: List<Step> = []
+    if not by[2].is_empty() {
+        sy = steps_wide(image, by[2][0])
     }
-    let system = by[3][0]
-    let sy = steps_wide(image, system)
-    var sid_at: usize? = none
-    for k in 0..sy.len() {
-        if sy[k].kind == LEA_RIP and hits.any(|h| h.0 == 3 and h.1 == sy[k].target) {
-            sid_at = some(k)
-            break
-        }
-    }
-    let sid_k = sid_at else fail "system switch id not found"
-    let switch_k = next_call(sy, sid_k) else fail "Switch::new not found"
-    let switch_new = sy[switch_k].target
-    let sw = body(image, switch_new, 1000) else fail "Switch::new body not found"
-    var checked_regs: List<u8> = [sret_arg_reg(image, 2)]
-    var switch_checked: u64 = 0
-    for s in sw {
-        if s.kind == MOV_REG and checked_regs.contains(s.base) and not checked_regs.contains(s.reg) {
-            checked_regs.push(s.reg)
-        }
-        if s.kind == STORE8 and checked_regs.contains(s.reg) {
-            switch_checked = s.disp
-            break
-        }
-    }
-    if switch_checked == 0 {
-        fail "Switch checked field not found"
-    }
-    let tr_k = next_call(sy, switch_k) else fail "switch label text not found"
-    let translate = sy[tr_k].target
-    var after: List<u64> = []
-    var k = tr_k
-    while after.len() < 4 {
-        let nk = next_call(sy, k) else break
-        k = nk
-        let t = sy[nk].target
-        if t != 0 and t != translate and not after.contains(t) {
-            after.push(t)
-        }
-    }
-    if after.len() < 4 {
-        fail "switch setters not found"
-    }
-    let switch_label = after[0]
-    let switch_desc = after[1]
-    let change = body(image, after[2], 600) else fail "Switch on_change setter not found"
-    let on_change = callback_setter(image, change) else fail "Switch on_change layout not found"
-    let switch_div = after[3]
-    let sd = body(image, switch_div, 1000) else fail "switch row not found"
-    if calls_to(sd, div_new) == 0 {
-        fail "switch row doesn't build a Div"
-    }
-    var switch_size_ok = false
-    for k2 in calls(sd) {
-        if sd[k2].target == 0 and copied_before(image, sd, k2 + 1) == on_change.size {
-            switch_size_ok = true
-        }
-    }
-    if not switch_size_ok {
-        fail "switch row doesn't move a {hexs(on_change.size)}-byte Switch"
-    }
-    var switch_base: u64 = 0
-    for t in [switch_label, switch_desc] {
-        let ls = body(image, t, 600) else fail "switch label or description setter has an unknown shape"
-        for k2 in calls(ls) {
-            let size = if ls[k2].target == 0 { copied_before(image, ls, k2 + 1) } else { 0 }
-            if size >= 0x100 and size < on_change.offset {
-                if switch_base != 0 and switch_base != size {
-                    fail "switch setters move {hexs(switch_base)} and {hexs(size)} bytes"
-                }
-                switch_base = size
-            }
-        }
-    }
-    if switch_base == 0 {
-        fail "switch base size not found"
+    let mana_switch = if not sy.is_empty() { find_mana_switch(image, sy.copy(), hits.copy(), div_new) } else { none }
+    let switch_indicator_any = if mana_switch == none { find_switch_indicator_any(image) } else { 0 }
+    if mana_switch == none and switch_indicator_any == 0 {
+        fail "neither Mana Switch nor SwitchIndicator found"
     }
 
-    // div.child(AnyElement) and Div::into_any, from the System page: the
-    // child call whose into_any is a leaf, and the stub that jumps to the
-    // Div into_any that child::<Div> uses.
+    // div.child(AnyElement) and Div::into_any, from the System page, the
+    // upload-logs page, or the sidebar: the child call whose into_any is a
+    // leaf, and the stub that jumps to the Div into_any that child::<Div>
+    // uses.
     var child_any: List<u64> = []
     var into_any_outer: List<u64> = []
-    for k2 in calls(sy) {
-        let t = sy[k2].target
-        if t == 0 or child_any.contains(t) or into_any_outer.contains(t) {
-            continue
-        }
-        if let shape = child_shape(image, t) {
-            if shape.1 == push_raw and shape.0 != text_any {
-                if let leaf = body(image, shape.0, 64) {
-                    if calls(leaf).is_empty() {
-                        child_any.push(t)
+    for scan in [sy.copy(), us.copy(), ss_bar.copy()] {
+        for k2 in calls(scan) {
+            let t = scan[k2].target
+            if t == 0 or child_any.contains(t) or into_any_outer.contains(t) {
+                continue
+            }
+            if let shape = child_shape(image, t) {
+                if shape.1 == push_raw and shape.0 != text_any {
+                    if let leaf = body(image, shape.0, 64) {
+                        if calls(leaf).is_empty() {
+                            child_any.push(t)
+                        }
                     }
                 }
+            } else if let stub = body(image, t, 16) {
+                if stub.len() == 1 and stub[0].kind == JUMP and stub[0].target == div_shape.0 {
+                    into_any_outer.push(t)
+                }
             }
-        } else if let stub = body(image, t, 16) {
-            if stub.len() == 1 and stub[0].kind == JUMP and stub[0].target == div_shape.0 {
-                into_any_outer.push(t)
-            }
+        }
+        if not child_any.is_empty() and not into_any_outer.is_empty() {
+            break
         }
     }
     if child_any.len() != 1 {
         fail "{child_any.len()} child::<AnyElement> candidates"
     }
-    if into_any_outer.len() != 1 {
-        fail "{into_any_outer.len()} Div::into_any candidates"
+    if into_any_outer.is_empty() {
+        // Fallback: use Div::into_any directly when no outer jump stub is called here.
+        into_any_outer.push(div_shape.0)
     }
 
     // The optional two take a second pass over .text, for the calls to the
@@ -1158,7 +1318,7 @@ fn settings(image: Image) -> Values ! String {
     slots.sort()
     let refs = scan_text(image, name.start, slots, page_offset)
 
-    // Setter: the small fn that stores the page from sil at the page
+    // Setter: prefer the small fn that stores the page from sil at the page
     // offset, calls page_changed and tail-calls notify through the GOT.
     var setters: List<u64> = []
     for at in refs.stores {
@@ -1180,6 +1340,78 @@ fn settings(image: Image) -> Values ! String {
             }
         }
     }
+    // Fallback: when the page store moved into a larger helper (e.g.
+    // `settings/user/host/load.rs`) whose callers call `cx.notify()`, locate
+    // the helper by its `STORE8` at `page_offset` and read `App::notify` from
+    // its callers' `cx.notify()` sequence.
+    if notifies.is_empty() {
+        var page_writers: List<u64> = []
+        for path in ["settings/user/host/load.rs", "settings/user/host/"] {
+            for f in functions_at(image, path) {
+                if page_writers.contains(f.start) {
+                    continue
+                }
+                let fs = steps_wide(image, f)
+                if fs.any(|s| s.kind == STORE8 and s.disp == page_offset) {
+                    page_writers.push(f.start)
+                }
+            }
+            if not page_writers.is_empty() {
+                break
+            }
+        }
+        if not page_writers.is_empty() {
+            var wtargets = page_writers.copy()
+            wtargets.sort()
+            let wrefs = image.rip_refs(wtargets)
+            var callers_list: List<Range> = []
+            for r in wrefs {
+                let caller = image.function(r.1) else continue
+                if not callers_list.any(|g| g.start == caller.start) {
+                    callers_list.push(caller)
+                }
+            }
+            for caller in callers_list {
+                for nt in cx_notify_targets(image, steps_wide(image, caller), true) {
+                    if not notifies.contains(nt) {
+                        notifies.push(nt)
+                    }
+                }
+            }
+            if notifies.is_empty() {
+                var counts: List<(u64, usize)> = []
+                for caller in callers_list {
+                    for nt in cx_notify_targets(image, steps_wide(image, caller), false) {
+                        var found_c = false
+                        for idx in 0..counts.len() {
+                            if counts[idx].0 == nt {
+                                counts[idx] = (nt, counts[idx].1 + 1)
+                                found_c = true
+                                break
+                            }
+                        }
+                        if not found_c {
+                            counts.push((nt, 1))
+                        }
+                    }
+                }
+                var best: usize = 0
+                for c in counts {
+                    if c.1 > best {
+                        best = c.1
+                    }
+                }
+                for c in counts {
+                    if c.1 == best and best > 0 {
+                        notifies.push(c.0)
+                    }
+                }
+            }
+            if setters.is_empty() and page_writers.len() == 1 {
+                setters.push(page_writers[0])
+            }
+        }
+    }
     if notifies.len() != 1 {
         fail "{notifies.len()} notify candidates after the page setter"
     }
@@ -1192,27 +1424,55 @@ fn settings(image: Image) -> Values ! String {
     let divider = styles[1]
     // The rows body is generic over its rows; the copy that takes a
     // Vec<AnyElement> reads the Vec's third word through its second
-    // argument to move it, where the others pass the argument on.
+    // argument to move it, where the others pass the argument on. Prefer
+    // known lines in system.rs, then fall back to any function in system.rs
+    // that builds a flex_col Div and reads the Vec's third word.
     var bodies: List<u64> = []
-    for f in functions_at_line(image, "discord-desktop-app-api/src/nav/settings/user/system.rs", 225, 5) {
-        var held: List<u8> = [sret_arg_reg(image, 0)]
-        var reads = false
-        for s in steps_wide(image, f) {
-            if s.kind == MOV_REG and held.contains(s.base) and not held.contains(s.reg) {
-                held.push(s.reg)
+    for (line, col) in [(231u32, 5u32), (225u32, 5u32)] {
+        for f in functions_at_line(image, "discord-desktop-app-api/src/nav/settings/user/system.rs", line, col) {
+            var held: List<u8> = [sret_arg_reg(image, 0)]
+            var reads = false
+            for s in steps_wide(image, f) {
+                if s.kind == MOV_REG and held.contains(s.base) and not held.contains(s.reg) {
+                    held.push(s.reg)
+                }
+                if s.kind == LOAD and s.disp == 0x10 and held.contains(s.base) {
+                    reads = true
+                }
             }
-            if s.kind == LOAD and s.disp == 0x10 and held.contains(s.base) {
-                reads = true
+            if reads and not bodies.contains(f.start) {
+                bodies.push(f.start)
             }
         }
-        if reads {
-            bodies.push(f.start)
+        if not bodies.is_empty() {
+            break
         }
     }
-    if bodies.len() != 1 {
-        fail "{bodies.len()} rows bodies taking a Vec"
+    if bodies.is_empty() {
+        for f in functions_at(image, "nav/settings/user/system.rs") {
+            let fs = steps_wide(image, f)
+            if calls_to(fs, div_new) == 0 or calls_to(fs, flex_col) == 0 {
+                continue
+            }
+            var held: List<u8> = [sret_arg_reg(image, 0)]
+            var reads = false
+            for s in fs {
+                if s.kind == MOV_REG and held.contains(s.base) and not held.contains(s.reg) {
+                    held.push(s.reg)
+                }
+                if s.kind == LOAD and s.disp == 0x10 and held.contains(s.base) {
+                    reads = true
+                }
+            }
+            if reads and not bodies.contains(f.start) {
+                bodies.push(f.start)
+            }
+        }
     }
-    let rows_body = bodies[0]
+    if bodies.len() > 1 {
+        out.notes.push("{bodies.len()} rows bodies taking a Vec")
+    }
+    let rows_body = if bodies.len() == 1 { bodies[0] } else { 0 }
 
     // Title helper: a small fn that calls the parent page fn (a leaf), then
     // the name fn twice.
@@ -1257,21 +1517,28 @@ fn settings(image: Image) -> Values ! String {
     out.lines.push("mana_button = {hexs(mana_button)}")
     out.lines.push("button_click = {hexs(click.offset)}")
     out.lines.push("action_row = {hexs(action_row)}")
-    out.lines.push("switch_new = {hexs(switch_new)}")
-    out.lines.push("switch_label = {hexs(switch_label)}")
-    out.lines.push("switch_desc = {hexs(switch_desc)}")
-    out.lines.push("switch_div = {hexs(switch_div)}")
-    out.lines.push("switch_change = {hexs(on_change.offset)}")
-    out.lines.push("switch_checked = {hexs(switch_checked)}")
+    if let sw = mana_switch {
+        out.lines.push("switch_new = {hexs(sw.new_fn)}")
+        out.lines.push("switch_label = {hexs(sw.label)}")
+        out.lines.push("switch_desc = {hexs(sw.desc)}")
+        out.lines.push("switch_div = {hexs(sw.div)}")
+        out.lines.push("switch_change = {hexs(sw.change)}")
+        out.lines.push("switch_checked = {hexs(sw.checked)}")
+        out.lines.push("switch_base = {hexs(sw.base)}")
+    }
+    if switch_indicator_any != 0 {
+        out.lines.push("switch_indicator_any = {hexs(switch_indicator_any)}")
+    }
     out.lines.push("child_div = {hexs(child_div)}")
     out.lines.push("child_any = {hexs(child_any[0])}")
     out.lines.push("flex_col = {hexs(flex_col)}")
     out.lines.push("div_into_any_outer = {hexs(into_any_outer[0])}")
-    out.lines.push("switch_base = {hexs(switch_base)}")
     out.lines.push("notify = {hexs(notifies[0])}")
     out.lines.push("section_heading = {hexs(heading)}")
     out.lines.push("divider = {hexs(divider)}")
-    out.lines.push("rows_body = {hexs(rows_body)}")
+    if rows_body != 0 {
+        out.lines.push("rows_body = {hexs(rows_body)}")
+    }
     kit_pieces(image, div_new, mut out)
     // Without the group table Cinder keeps one page in the last group.
     match groups(image, page) {
@@ -1285,9 +1552,13 @@ fn settings(image: Image) -> Values ! String {
         },
         err(e) => out.notes.push("sidebar groups: {e}"),
     }
-    // `Div::child` for a Button and a Switch: the calls that take the moved
-    // Button in ActionRow and the moved Switch in the switch row.
-    for (child_key, ss, size) in [("child_button", rs.copy(), click.size), ("child_switch", sd.copy(), on_change.size)] {
+    // `Div::child` for a Button and (when present) a Switch: the calls that
+    // take the moved Button in ActionRow and the moved Switch in the switch row.
+    var child_targets: List<(str, List<Step>, u64)> = [("child_button", rs.copy(), click.size)]
+    if let sw = mana_switch {
+        child_targets.push(("child_switch", sw.sd.copy(), sw.size))
+    }
+    for (child_key, ss, size) in child_targets {
         var child: u64 = 0
         for k2 in calls(ss) {
             if ss[k2].target != 0 and copied_before(image, ss, k2) == size {

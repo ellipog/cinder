@@ -1,6 +1,6 @@
 module native.settings
 
-import native.discord.{Gpui, Scratch, Text, call2, call3, call4, poke_u8, shared_string}
+import native.discord.{Gpui, Scratch, Text, call2, call3, call4, element_name, poke_u8, shared_string}
 import native.hook.{copy_mem, peek, poke}
 
 /// Discord's User Settings functions and the Mana components Cinder's page
@@ -56,6 +56,12 @@ pub struct Settings {
     /// Cinder's vtables for switch and button handlers, filled in at start.
     pub vtable: u64
     pub button_vtable: u64
+    /// Mana's SwitchIndicator::into_any, used when Discord doesn't ship the
+    /// composite Mana Switch. 0 when not needed or not found.
+    pub switch_indicator_any: u64 = 0
+    /// Click-event vtables that forward to `switch_changed` with checked=1 / 0.
+    pub toggle_on_vtable: u64 = 0
+    pub toggle_off_vtable: u64 = 0
 }
 
 /// Which of Cinder's pages a settings page is.
@@ -216,26 +222,45 @@ impl Settings {
                 sec2 = t
             }
 
-            // The body takes a Vec<AnyElement>, in a buffer from Discord's
-            // allocator, which it frees.
-            let n = u64(end - start)
-            let buf = if n == 0 { 8u64 } else { call2(self.alloc, n * ANY, 8) }
-            var filled: u64 = 0
-            if buf != 0 {
+            if self.rows_body != 0 {
+                // The body takes a Vec<AnyElement>, in a buffer from Discord's
+                // allocator, which it frees.
+                let n = u64(end - start)
+                let buf = if n == 0 { 8u64 } else { call2(self.alloc, n * ANY, 8) }
+                var filled: u64 = 0
+                if buf != 0 {
+                    for r in rows[start..end] {
+                        if self.row(gpui, r, state, buf + filled * ANY, mut piece, mut tmp, mut holder) {
+                            filled += 1
+                        } else {
+                            built = false
+                        }
+                    }
+                } else {
+                    built = false
+                }
+                poke(vec.at(), if buf == 0 or n == 0 { 0 } else { n })
+                poke(vec.at() + 8, if buf == 0 { 8 } else { buf })
+                poke(vec.at() + 16, filled)
+                _ = call2(self.rows_body, holder.at(), vec.at())
+            } else {
+                // Fallback when Discord has no Vec<AnyElement> rows_body
+                // monomorphization: build a flex_col Div and push rows directly.
+                var body_a = Scratch.new(DIV)
+                var body_b = Scratch.new(DIV)
+                var elem = Scratch.new(ANY)
+                _ = call2(gpui.div_new, body_a.at(), gpui.div_loc)
+                _ = call2(gpui.flex, body_b.at(), body_a.at())
+                _ = call2(self.flex_col, body_a.at(), body_b.at())
                 for r in rows[start..end] {
-                    if self.row(gpui, r, state, buf + filled * ANY, mut piece, mut tmp, mut holder) {
-                        filled += 1
+                    if self.row(gpui, r, state, elem.at(), mut piece, mut tmp, mut holder) {
+                        _ = call2(gpui.push_any, body_a.at() + gpui.div_children, elem.at())
                     } else {
                         built = false
                     }
                 }
-            } else {
-                built = false
+                copy_mem(holder.at(), body_a.at(), DIV)
             }
-            poke(vec.at(), if buf == 0 or n == 0 { 0 } else { n })
-            poke(vec.at() + 8, if buf == 0 { 8 } else { buf })
-            poke(vec.at() + 16, filled)
-            _ = call2(self.rows_body, holder.at(), vec.at())
             _ = call3(self.child_div, sec2, sec, holder.at())
             _ = call3(self.child_div, spare, root, sec2)
             let t = root
@@ -245,6 +270,44 @@ impl Settings {
         }
         _ = call2(gpui.div_into_any, out, root)
         return built and peek(out) != 0
+    }
+
+    /// Builds a clickable Mana SwitchIndicator `Div` into `out_div` using
+    /// `self.switch_indicator_any`.
+    fn switch_indicator_div(self, gpui: Gpui, id: Text, on: bool, rc: u64, out_div: u64) {
+        var ind = Scratch.new(0x40)
+        var any = Scratch.new(ANY)
+        var tmp = Scratch.new(DIV)
+        var idm = Scratch.new(0x40)
+        element_name(ind.at(), id)
+        poke_u8(ind.at() + 0x28, 2)
+        poke_u8(ind.at() + 0x29, if on { 1 } else { 0 })
+        poke_u8(ind.at() + 0x2a, 0)
+        poke_u8(ind.at() + 0x2b, 0)
+        _ = call3(self.switch_indicator_any, any.at(), ind.at(), gpui.div_loc)
+        _ = call2(gpui.div_new, tmp.at(), gpui.div_loc)
+        _ = call2(gpui.push_any, tmp.at() + gpui.div_children, any.at())
+        if self.div_id != 0 and self.clicks != 0 {
+            element_name(idm.at(), id)
+            _ = call3(self.div_id, out_div, tmp.at(), idm.at())
+            let vec = peek(out_div + gpui.interactivity) + self.clicks
+            if rc != 0 and peek(vec + 16) == 0 and peek(vec) == 0 {
+                let buf = call2(self.alloc, 16, 8)
+                if buf != 0 {
+                    poke(buf, rc)
+                    poke(buf + 8, if on { self.toggle_off_vtable } else { self.toggle_on_vtable })
+                    poke(vec, 1)
+                    poke(vec + 8, buf)
+                    poke(vec + 16, 1)
+                }
+            }
+            if gpui.interactivity != 0 and gpui.style_box != 0 and gpui.style_align_items != 0 {
+                let style = peek(peek(out_div + gpui.interactivity) + gpui.style_box)
+                poke_u8(style + gpui.style_align_items + 4, 2)
+            }
+        } else {
+            copy_mem(out_div, tmp.at(), DIV)
+        }
     }
 
     /// Builds one row into the `AnyElement` at `at`.
@@ -265,13 +328,13 @@ impl Settings {
             shared_string(desc.at(), r.desc)
             self.button(r.id, r.button, r.variant, rc, piece.at())
             _ = call4(self.action_row, holder.at(), name.at(), desc.at(), piece.at())
-            if r.more.len() > 0 and self.child_button != 0 and self.child_switch != 0 {
+            if r.more.len() > 0 and self.child_button != 0 and (self.child_switch != 0 or self.switch_indicator_any != 0) {
                 var alt = Scratch.new(DIV)
                 let last = self.add_controls(gpui, r.more, state, piece.at(), holder.at(), alt.at())
                 _ = call2(gpui.div_into_any, at, last)
                 return true
             }
-        } else {
+        } else if self.switch_new != 0 {
             _ = call4(self.switch_new, piece.at(), r.id.ptr, r.id.len, if r.on { 1 } else { 0 })
             copy_mem(tmp.at(), piece.at(), self.switch_base)
             _ = call3(self.switch_label, piece.at(), tmp.at(), name.at())
@@ -284,6 +347,39 @@ impl Settings {
             poke(piece.at() + self.switch_change, rc)
             poke(piece.at() + self.switch_change + 8, self.vtable)
             _ = call2(self.switch_div, holder.at(), piece.at())
+        } else if self.switch_indicator_any != 0 {
+            var row_a = Scratch.new(DIV)
+            var col_a = Scratch.new(DIV)
+            var col_b = Scratch.new(DIV)
+            var sw_div = Scratch.new(DIV)
+            var any = Scratch.new(ANY)
+            _ = call2(gpui.div_new, row_a.at(), gpui.div_loc)
+            _ = call2(gpui.flex, holder.at(), row_a.at())
+            if gpui.interactivity != 0 and gpui.style_box != 0 and gpui.style_align_items != 0 {
+                let st = peek(peek(holder.at() + gpui.interactivity) + gpui.style_box)
+                poke_u8(st + gpui.style_align_items, 4)
+                poke_u8(st + gpui.style_align_items + 3, 6)
+            }
+            _ = call2(gpui.div_new, col_a.at(), gpui.div_loc)
+            _ = call2(gpui.flex, col_b.at(), col_a.at())
+            _ = call2(self.flex_col, col_a.at(), col_b.at())
+            _ = call2(self.desc_text, piece.at(), name.at())
+            _ = call2(self.text_any, any.at(), piece.at())
+            _ = call2(gpui.push_any, col_a.at() + gpui.div_children, any.at())
+            if r.desc.len > 0 {
+                var desc = Scratch.new(24)
+                shared_string(desc.at(), r.desc)
+                _ = call2(self.desc_text, piece.at(), desc.at())
+                _ = call2(self.text_any, any.at(), piece.at())
+                _ = call2(gpui.push_any, col_a.at() + gpui.div_children, any.at())
+            }
+            _ = call2(gpui.div_into_any, any.at(), col_a.at())
+            _ = call2(gpui.push_any, holder.at() + gpui.div_children, any.at())
+            self.switch_indicator_div(gpui, r.id, r.on, rc, sw_div.at())
+            _ = call2(gpui.div_into_any, any.at(), sw_div.at())
+            _ = call2(gpui.push_any, holder.at() + gpui.div_children, any.at())
+        } else {
+            return false
         }
         _ = call2(gpui.div_into_any, at, holder.at())
         return true
@@ -337,11 +433,20 @@ impl Settings {
             if c.kind == BUTTON {
                 self.button(c.id, c.label, c.variant, rc, piece)
                 _ = call3(self.child_button, next, cur, piece)
-            } else {
+            } else if self.switch_new != 0 and self.child_switch != 0 {
                 _ = call4(self.switch_new, piece, c.id.ptr, c.id.len, if c.on { 1 } else { 0 })
                 poke(piece + self.switch_change, rc)
                 poke(piece + self.switch_change + 8, self.vtable)
                 _ = call3(self.child_switch, next, cur, piece)
+            } else if self.switch_indicator_any != 0 {
+                var sw_div = Scratch.new(DIV)
+                var any = Scratch.new(ANY)
+                self.switch_indicator_div(gpui, c.id, c.on, rc, sw_div.at())
+                _ = call2(gpui.div_into_any, any.at(), sw_div.at())
+                _ = call2(gpui.push_any, cur + gpui.div_children, any.at())
+                continue
+            } else {
+                continue
             }
             let t = cur
             cur = next

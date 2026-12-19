@@ -8,9 +8,10 @@ import native.locate.{CALL, Found, JUMP, LOAD, MOV_IMM, MOV_REG, Step, arg_reg, 
 /// The panic message of GPUI Linux's `LinuxDispatcher::dispatch`, which
 /// panics when its background queue is gone.
 const ANCHOR: str = "blocking sender returned without value"
-/// GPUI Linux's platform file. Its event loop runs main-thread tasks in an
-/// idle callback that hands each task's metadata to the profiler first.
-const PLATFORM: str = "gpui-pre-linux/src/linux/platform.rs"
+/// GPUI Linux's platform file candidates, preferred first. Its event loop
+/// runs main-thread tasks in an idle callback that hands each task's
+/// metadata to the profiler first.
+const PLATFORM: str = "linux/platform.rs"
 /// Cinder keeps a word of its own right after a task's header
 /// (native/dispatch.calx), so every field Discord reads must come before it.
 pub const HEADER: u64 = 0x40
@@ -166,8 +167,9 @@ fn dispatcher(image: Image) -> Methods ! String {
 }
 
 /// `async_task`'s `Runnable::run`, `mov rax, [arg0+d1]; jmp [rax+d2]` (or
-/// ARM64 `ldr xN, [x0, #d1]; ldr xM, [xN, #d2]; br xM`), as the header's
-/// vtable offset and the vtable's `run` offset.
+/// `mov rax, [arg0]; jmp [rax+d2]` when `d1 == 0`, or ARM64 `ldr xN, [x0, #d1];
+/// ldr xM, [xN, #d2]; br xM`), as the header's vtable offset and the vtable's
+/// `run` offset.
 fn run_offsets(image: Image, addr: u64) -> (u64, u64)? {
     if not image.is_function_start(addr) {
         return none
@@ -186,11 +188,29 @@ fn run_offsets(image: Image, addr: u64) -> (u64, u64)? {
         return none
     }
     let b = image.slice_at(addr, 7)
-    let modrm: u8 = if image.abi == "win64" { 0x41 } else { 0x47 }
-    if b.len() != 7 or b[0] != 0x48 or b[1] != 0x8B or b[2] != modrm or b[4] != 0xFF or b[5] != 0x60 or b[3] >= 0x80 or b[6] >= 0x80 {
+    if b.len() < 5 or b[0] != 0x48 or b[1] != 0x8B {
         return none
     }
-    return some((u64(b[3]), u64(b[6])))
+    let modrm_disp: u8 = if image.abi == "win64" { 0x41 } else { 0x47 }
+    let modrm_zero: u8 = if image.abi == "win64" { 0x01 } else { 0x07 }
+    var d1: u64 = 0
+    var at: usize = 0
+    if b[2] == modrm_disp and b.len() >= 6 and b[3] < 0x80 {
+        d1 = u64(b[3])
+        at = 4
+    } else if b[2] == modrm_zero {
+        d1 = 0
+        at = 3
+    } else {
+        return none
+    }
+    if at + 2 <= b.len() and b[at] == 0xFF and b[at + 1] == 0x20 {
+        return some((d1, 0))
+    }
+    if at + 3 <= b.len() and b[at] == 0xFF and b[at + 1] == 0x60 and b[at + 2] < 0x80 {
+        return some((d1, u64(b[at + 2])))
+    }
+    return none
 }
 
 /// The metadata loads before the profiler call at `j`, from the register
@@ -237,20 +257,48 @@ fn metadata(image: Image, ss: List<Step>, j: usize, k: usize) -> (u64, u64, u64)
     return some((l, sc, n))
 }
 
-fn platform_file(image: Image) -> String {
+fn platform_files(image: Image) -> List<String> {
     if image.format == "pe" {
-        return String("windows/platform.rs")
+        return [String("windows/platform.rs")]
     }
     if image.format == "macho" {
-        return String("macos/platform.rs")
+        return [String("macos/platform.rs")]
     }
-    return String(PLATFORM)
+    return [
+        String("gpui_platform_linux/src/linux/platform.rs"),
+        String("gpui-pre-linux/src/linux/platform.rs"),
+        String(PLATFORM),
+    ]
 }
 
-fn task_shape(image: Image) -> TaskShape ! String {
-    var out: List<TaskShape> = []
-    let source = platform_file(image)
-    for f in functions_at(image, source.copy()) {
+fn callers_of_list(image: Image, targets: List<u64>) -> List<Range> {
+    var slots: List<u64> = []
+    var starts = targets.copy()
+    for t in targets {
+        slots.extend(image.pointers_to(t))
+    }
+    slots.sort()
+    starts.sort()
+    var sites: List<u64> = []
+    for r in image.rip_refs(slots) {
+        sites.push(r.1)
+    }
+    for r in image.branches_to(starts) {
+        sites.push(r.1)
+    }
+    var out: List<Range> = []
+    for site in sites {
+        if let f = image.function(site) {
+            if not out.any(|g| g.start == f.start) {
+                out.push(f)
+            }
+        }
+    }
+    return out
+}
+
+fn scan_task_shapes(image: Image, fs: List<Range>, out: mut List<TaskShape>) {
+    for f in fs {
         let ss = steps_wide(image, f)
         var last_call: usize? = none
         for k in 0..ss.len() {
@@ -267,8 +315,46 @@ fn task_shape(image: Image) -> TaskShape ! String {
             last_call = some(k)
         }
     }
+}
+
+fn task_shape(image: Image) -> TaskShape ! String {
+    var out: List<TaskShape> = []
+    let sources = platform_files(image)
+    for source in sources {
+        scan_task_shapes(image, functions_at(image, source.copy()), mut out)
+        if not out.is_empty() {
+            break
+        }
+    }
+    // Fallback when GPUI moved the main-loop task runner into a small
+    // callback without a platform.rs Location: follow callers of profiler.rs
+    // up to 3 hops to reach the task runner closures.
     if out.is_empty() {
-        fail "the main loop's task call wasn't found in {source}"
+        var frontier: List<u64> = []
+        for f in functions_at(image, String("profiler.rs")) {
+            if not frontier.contains(f.start) {
+                frontier.push(f.start)
+            }
+        }
+        var seen: List<u64> = frontier.copy()
+        for _hop in 0..3 {
+            if frontier.is_empty() or not out.is_empty() {
+                break
+            }
+            let callers = callers_of_list(image, frontier.copy())
+            scan_task_shapes(image, callers.copy(), mut out)
+            var next: List<u64> = []
+            for c in callers {
+                if c.end - c.start <= 0x800 and not seen.contains(c.start) {
+                    seen.push(c.start)
+                    next.push(c.start)
+                }
+            }
+            frontier = next
+        }
+    }
+    if out.is_empty() {
+        fail "the main loop's task call wasn't found in {sources[sources.len() - 1]}"
     }
     let t = out[0]
     for o in out {
