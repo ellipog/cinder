@@ -1,7 +1,7 @@
 module native.ui_locate
 
 import native.elf.{Image}
-import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, STORE8, arg_reg, function_loading, hexs, is_location, sret_arg_reg, sret_reg, steps_in, steps_wide}
+import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, STORE, STORE8, arg_reg, function_loading, hexs, is_location, sret_arg_reg, sret_reg, steps_in, steps_wide}
 
 /// The StyleRefinement fields plugin layouts set, as the plan names them,
 /// and the names its Debug impl prints them as.
@@ -113,11 +113,39 @@ fn is_indicator_new(image: Image, f: u64) -> bool {
     return steps_wide(image, r).any(|s| s.kind == STORE8 and s.reg == checked_reg and s.base == out_reg)
 }
 
-/// Each indicator's `into_any` and `new`. Several functions load a type
-/// name (its layout and paint too); `into_any` is the one most callers
-/// call right after `new`, the tiny function that fills the struct.
-fn indicators(image: Image) -> List<(u64, u64)> {
-    var out: List<(u64, u64)> = [(0, 0), (0, 0)]
+/// Whether `f` looks like an indicator's `new(out, &str_ptr, str_len, checked)`:
+/// stores `ElementId::Name` (`ptr` at +0x10, `len` at +0x18) and `checked`
+/// from `sret_arg_reg(2)` into `out`.
+fn is_indicator_str_new(image: Image, f: u64) -> bool {
+    let r = image.function(f) else return false
+    if r.start != f or r.end - r.start > 0x80 {
+        return false
+    }
+    let out_reg = sret_reg(image)
+    let ptr_reg = sret_arg_reg(image, 0)
+    let len_reg = sret_arg_reg(image, 1)
+    let checked_reg = sret_arg_reg(image, 2)
+    let ss = steps_wide(image, r)
+    let has_ptr = ss.any(|s| s.kind == STORE and s.base == out_reg and s.reg == ptr_reg and s.disp == 0x10)
+    let has_len = ss.any(|s| s.kind == STORE and s.base == out_reg and s.reg == len_reg and s.disp == 0x18)
+    let has_chk = ss.any(|s| s.kind == STORE8 and s.base == out_reg and s.reg == checked_reg and s.disp >= 0x20 and s.disp < 0x80)
+    return has_ptr and has_len and has_chk
+}
+
+/// Indicator constructors located for one indicator type:
+/// `(into_any, new(&ElementId, bool), str_new(&str, bool))`.
+struct IndicatorFns {
+    any: u64
+    new: u64
+    str_new: u64
+}
+
+/// Each indicator's `into_any` and constructor (`new(&ElementId, bool)` or
+/// `new(&str, bool)` when the `ElementId` overload was inlined). Several
+/// functions load a type name (its layout and paint too); `into_any` is the
+/// small function most callers call.
+fn indicators(image: Image) -> List<IndicatorFns> {
+    var out: List<IndicatorFns> = [IndicatorFns { any: 0, new: 0, str_new: 0 }, IndicatorFns { any: 0, new: 0, str_new: 0 }]
     var names: List<(u64, usize)> = []
     var targets: List<u64> = []
     for (i, t) in INDICATORS.enumerate() {
@@ -152,8 +180,10 @@ fn indicators(image: Image) -> List<(u64, u64)> {
     for r in image.branches_to(starts) {
         sites.push(r.1)
     }
-    // (loader, call before it, times)
+    // (loader, call before it, times) and total call count per loader.
     var tally: List<(u64, u64, usize)> = []
+    var loader_hits: List<(u64, usize)> = []
+    var child_wrappers: List<(u64, usize)> = []
     var seen: List<u64> = []
     for at in sites {
         let range = image.function(at) else continue
@@ -166,13 +196,31 @@ fn indicators(image: Image) -> List<(u64, u64)> {
             if ss[k].kind != CALL or not starts.contains(ss[k].target) {
                 continue
             }
+            let ldr = ss[k].target
+            var hit_counted = false
+            for h in 0..loader_hits.len() {
+                if loader_hits[h].0 == ldr {
+                    loader_hits[h].1 += 1
+                    hit_counted = true
+                }
+            }
+            if not hit_counted {
+                loader_hits.push((ldr, 1))
+            }
+            if range.end - range.start <= 0x100 {
+                if let l = loaders.find(|l| l.0 == ldr) {
+                    if not child_wrappers.any(|w| w.0 == range.start) {
+                        child_wrappers.push((range.start, l.1))
+                    }
+                }
+            }
             var j = k
             var back: usize = 0
             while j > 0 and back < 8 {
                 j -= 1
                 back += 1
                 if ss[j].kind == CALL {
-                    let pair = (ss[k].target, ss[j].target)
+                    let pair = (ldr, ss[j].target)
                     var counted = false
                     for t in 0..tally.len() {
                         if tally[t].0 == pair.0 and tally[t].1 == pair.1 {
@@ -193,7 +241,76 @@ fn indicators(image: Image) -> List<(u64, u64)> {
         let l = loaders.find(|l| l.0 == t.0) else continue
         if t.2 > best[l.1] and is_indicator_new(image, t.1) {
             best[l.1] = t.2
-            out[l.1] = (t.0, t.1)
+            out[l.1].any = t.0
+            out[l.1].new = t.1
+        }
+    }
+    // Fallback when `new(&ElementId, bool)` was inlined: still locate the
+    // most-called small `into_any` loader, and look for `new(&str, bool)`
+    // in callers of `into_any` or its `Div::child` wrappers.
+    for i in 0usize..2 {
+        if out[i].any != 0 {
+            continue
+        }
+        var best_any: u64 = 0
+        var best_n: usize = 0
+        for h in loader_hits {
+            let l = loaders.find(|l| l.0 == h.0) else continue
+            if l.1 != i {
+                continue
+            }
+            let r = image.function(h.0) else continue
+            if r.end - r.start <= 0x200 and h.1 > best_n {
+                best_any = h.0
+                best_n = h.1
+            }
+        }
+        if best_any == 0 {
+            continue
+        }
+        out[i].any = best_any
+        // Check `tally` directly first, then callers of `Div::child` wrappers.
+        for t in tally {
+            if t.0 == best_any and is_indicator_str_new(image, t.1) {
+                out[i].str_new = t.1
+                break
+            }
+        }
+        if out[i].str_new == 0 {
+            var wslots: List<u64> = []
+            var wstarts: List<u64> = []
+            for w in child_wrappers {
+                if w.1 == i {
+                    wslots.extend(image.pointers_to(w.0))
+                    wstarts.push(w.0)
+                }
+            }
+            wslots.sort()
+            wstarts.sort()
+            var wsites: List<u64> = []
+            for r in image.rip_refs(wslots) {
+                wsites.push(r.1)
+            }
+            for r in image.branches_to(wstarts) {
+                wsites.push(r.1)
+            }
+            var wseen: List<u64> = []
+            for at in wsites {
+                if out[i].str_new != 0 {
+                    break
+                }
+                let f = image.function(at) else continue
+                if wseen.contains(f.start) {
+                    continue
+                }
+                wseen.push(f.start)
+                for s in steps_in(image, f) {
+                    if s.kind == CALL and is_indicator_str_new(image, s.target) {
+                        out[i].str_new = s.target
+                        break
+                    }
+                }
+            }
         }
     }
     return out
@@ -226,11 +343,18 @@ pub fn locate_ui(image: Image, settings: List<String>, found: mut Found) -> bool
             found.problems.push("ui: Mana Text's colour wasn't found")
         }
     }
-    for (i, pair) in indicators(image).enumerate() {
+    for (i, ind) in indicators(image).enumerate() {
         let name = INDICATORS[i].0
-        if pair.0 != 0 {
-            found.lines.push("{name}_any = {hexs(pair.0)}")
-            found.lines.push("{name}_new = {hexs(pair.1)}")
+        if ind.any != 0 and (ind.new != 0 or ind.str_new != 0) {
+            found.lines.push("{name}_any = {hexs(ind.any)}")
+            if ind.new != 0 {
+                found.lines.push("{name}_new = {hexs(ind.new)}")
+            }
+            if ind.str_new != 0 {
+                found.lines.push("{name}_str_new = {hexs(ind.str_new)}")
+            }
+        } else if ind.any != 0 {
+            found.lines.push("{name}_any = {hexs(ind.any)}")
         } else {
             found.problems.push("ui: Mana's {name} indicator wasn't found")
         }

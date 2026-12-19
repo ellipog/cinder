@@ -11,10 +11,11 @@ extern "C" {
 const R8: u8 = 8
 const R9: u8 = 9
 
-/// The file GPUI's `AnyView` lives in. Each view type `V` gets its own
-/// `any_view::render::<V>`, which unwraps a downcast with a `Location` in
-/// this file and updates the entity under `type_name::<V>()`.
-const VIEW_FILE: str = "gpui-pre/src/view.rs"
+/// The file GPUI's `AnyView` lives in, preferred crate paths first. Each
+/// view type `V` gets its own `any_view::render::<V>`, which unwraps a
+/// downcast with a `Location` in this file and updates the entity under
+/// `type_name::<V>()`.
+const VIEW_FILES: [str; 3] = ["gpui/src/view.rs", "gpui-pre/src/view.rs", "src/view.rs"]
 
 /// Render closures are big: event handlers that update an entity are
 /// mostly smaller, and leaving them out keeps the scan short.
@@ -114,7 +115,7 @@ fn render_in_closure(image: Image, closure: u64) -> u64 {
             continue
         }
         let path = location_path(image, ss[k].target)
-        if not path.ends_with(VIEW_FILE) {
+        if not path.ends_with("/src/view.rs") and path != "src/view.rs" {
             continue
         }
         var j = k
@@ -175,25 +176,30 @@ fn wrapper_in(image: Image, f: Range) -> (ViewInfo, Update)? {
 pub fn find_views(image: Image) -> (List<ViewInfo>, Update) {
     var out: List<ViewInfo> = []
     var votes: List<(u64, u64, u32)> = []
-    for f in functions_at(image, VIEW_FILE) {
-        if f.end - f.start > 2048 {
-            continue
-        }
-        if let found = wrapper_in(image, f) {
-            let v = found.0
-            if not out.any(|o| o.wrapper == v.wrapper) {
-                out.push(v)
-                var counted = false
-                for c in mut votes {
-                    if c.0 == found.1.slot and c.1 == found.1.callee {
-                        c.2 += 1
-                        counted = true
+    for view_file in VIEW_FILES {
+        for f in functions_at(image, String(view_file)) {
+            if f.end - f.start > 2048 {
+                continue
+            }
+            if let found = wrapper_in(image, f) {
+                let v = found.0
+                if not out.any(|o| o.wrapper == v.wrapper) {
+                    out.push(v)
+                    var counted = false
+                    for c in mut votes {
+                        if c.0 == found.1.slot and c.1 == found.1.callee {
+                            c.2 += 1
+                            counted = true
+                        }
+                    }
+                    if not counted {
+                        votes.push((found.1.slot, found.1.callee, 1))
                     }
                 }
-                if not counted {
-                    votes.push((found.1.slot, found.1.callee, 1))
-                }
             }
+        }
+        if not out.is_empty() {
+            break
         }
     }
     out.sort_by(|a, b| a.name.cmp(b.name))
@@ -710,8 +716,8 @@ fn compact_box(image: Image, v: u64) -> bool {
     return false
 }
 
-fn row_box_vtable(image: Image) -> u64 {
-    for f in functions_at_line(image, "leyline/src/gpui_backend.rs", 3273, 17) {
+fn compact_box_in(image: Image, fs: List<Range>) -> u64 {
+    for f in fs {
         for call in steps_in(image, f) {
             if call.kind != CALL {
                 continue
@@ -728,6 +734,16 @@ fn row_box_vtable(image: Image) -> u64 {
         }
     }
     return 0
+}
+
+fn row_box_vtable(image: Image) -> u64 {
+    for (line, col) in [(3726u32, 17u32), (3273u32, 17u32)] {
+        let hit = compact_box_in(image, functions_at_line(image, "leyline/src/gpui_backend.rs", line, col))
+        if hit != 0 {
+            return hit
+        }
+    }
+    return compact_box_in(image, functions_at(image, "leyline/src/gpui_backend.rs"))
 }
 
 /// `Div`'s own `request_layout` and `prepaint` and where its element id

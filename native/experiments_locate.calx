@@ -6,9 +6,9 @@ module native.experiments_locate
 // Phoenix's static experiment definitions. docs/internals/experiments.md
 // says what each one is.
 
-import native.elf.{Image}
+import native.elf.{Image, Range}
 import native.experiments.{name_hash}
-import native.locate.{CALL, LEA_RIP, Found, Step, functions_at_line, hexs, steps_in}
+import native.locate.{CALL, LEA_RIP, Found, Step, functions_at, functions_at_line, hexs, steps_in}
 
 const SOURCE: str = "developer_overrides.rs"
 /// The location the override op's handler loads, `developer_overrides.rs:148:39`.
@@ -52,12 +52,10 @@ fn dated(s: String, sep: u8) -> bool {
     return b[0] == 0x32 and b[1] == 0x30 and m >= 1 and m <= 12
 }
 
-/// The override op's handler and, in its steps, the index of the call that
-/// reports a set override to Discord's analytics.
-fn handler(image: Image) -> (List<Step>, u64, usize)? {
-    for f in functions_at_line(image, String(SOURCE), LINE, COL) {
+fn handler_in(image: Image, fs: List<Range>) -> (List<Step>, u64, usize)? {
+    let want = SOURCE_TAG.to_bytes()
+    for f in fs {
         let ss = steps_in(image, f)
-        let want = SOURCE_TAG.to_bytes()
         for k in 0..ss.len() {
             if ss[k].kind != LEA_RIP or image.slice_at(ss[k].target, want.len()) != want {
                 continue
@@ -72,6 +70,16 @@ fn handler(image: Image) -> (List<Step>, u64, usize)? {
         }
     }
     return none
+}
+
+/// The override op's handler and, in its steps, the index of the call that
+/// reports a set override to Discord's analytics. Prefers the known line,
+/// falling back to any function in `developer_overrides.rs`.
+fn handler(image: Image) -> (List<Step>, u64, usize)? {
+    if let hit = handler_in(image, functions_at_line(image, String(SOURCE), LINE, COL)) {
+        return some(hit)
+    }
+    return handler_in(image, functions_at(image, String(SOURCE)))
 }
 
 /// The op's small wrappers: functions that call the handler once with an

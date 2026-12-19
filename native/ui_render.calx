@@ -47,6 +47,7 @@ pub struct Kit {
     pub switch_change: u64
     pub switch_base: u64
     pub child_switch: u64
+    pub switch_indicator_any: u64 = 0
     pub divider: u64
     pub notify: u64
     pub alloc: u64
@@ -75,9 +76,11 @@ pub struct Kit {
     pub element_id: u64
     pub div_id: u64
     pub clicks: u64
-    /// Mana's checkbox and radio indicators: `new(out, &ElementId, checked)`
-    /// and `into_any`. 0 when missing.
+    /// Mana's checkbox and radio indicators: `new(out, &ElementId, checked)`,
+    /// optional `new(out, ptr, len, checked)` when the `ElementId` overload
+    /// was inlined, and `into_any`. 0 when missing.
     pub checkbox_new: u64
+    pub checkbox_str_new: u64 = 0
     pub checkbox_any: u64
     pub radio_new: u64
     pub radio_any: u64
@@ -90,6 +93,12 @@ pub struct Kit {
     /// `HANDLERS` element ids, `ID_STRIDE` bytes apart: "cinder-ui-N".
     pub ids: u64
     pub occlude: u64 = 0
+    /// Layout offsets for GPUI Img and Mana Button, located per build.
+    pub img_source: u64 = 0x4f0
+    pub img_fit: u64 = 0x530
+    pub img_id: u64 = 0x390
+    pub button_variant: u64 = 0x32c
+    pub button_size: u64 = 0x325
 }
 
 /// Bytes set aside for a GPUI Img (0x560), where it keeps its source and
@@ -99,11 +108,6 @@ pub struct Kit {
 const IMG: u64 = 0x600
 const IMG_SOURCE: u64 = 0x4f0
 const IMG_FIT: u64 = 0x530
-/// Img initializes the ObjectFit and grayscale flag together.
-const IMG_GRAYSCALE: u64 = IMG_FIT + 1
-/// The Img's element id, an `Option<ElementId>` that `img` leaves `None`,
-/// and `ElementId::Name`'s tag (as in native/discord.calx).
-const IMG_ID: u64 = 0x390
 const ELEMENT_NAME: u64 = 2
 const SOURCE_EMBEDDED: u64 = 2
 const SOURCE_PATH: u64 = 1
@@ -118,15 +122,10 @@ pub const ID_STRIDE: u64 = 16
 pub const MAGIC: u64 = 0xC1DE0001
 
 /// Bytes set aside for each Discord value: a Div is 0x88, a Text 0x328,
-/// a Switch 0x258 and a Button 0x330.
+/// a Switch 0x258 and a Button 0x360.
 const DIV: u64 = 0x100
 const PIECE: u64 = 0x400
 const ANY: u64 = 0x20
-/// Where a Mana Button keeps its look.
-const BUTTON_VARIANT: u64 = 0x32c
-/// Where a Mana Button keeps its size: 0 small, 1 medium, 2 large (as in
-/// native/settings_kit.calx).
-const BUTTON_SIZE: u64 = 0x325
 
 const TRACK_LABEL: f32 = 64.0
 const TRACK_GAP: f32 = 10.0
@@ -590,6 +589,10 @@ impl Kit {
         return self.div_id != 0 and self.clicks != 0 and new != 0 and any != 0
     }
 
+    fn can_checkbox(self) -> bool {
+        return self.div_id != 0 and self.clicks != 0 and self.checkbox_any != 0 and (self.checkbox_new != 0 or self.checkbox_str_new != 0)
+    }
+
     /// Mana's indicator with `new` and `any`, checked or not, as an
     /// AnyElement at `at`. Its id is slot `slot`'s.
     fn mark(self, new: u64, any: u64, slot: usize, checked: bool, at: u64) {
@@ -600,6 +603,17 @@ impl Kit {
         _ = call3(new, piece.at(), id.at(), if checked { 1 } else { 0 })
         // `into_any` passes its caller's Location on to AnyElement::new.
         _ = call3(any, at, piece.at(), self.div_loc)
+    }
+
+    fn checkbox_mark(self, slot: usize, checked: bool, at: u64) {
+        if self.checkbox_new != 0 {
+            self.mark(self.checkbox_new, self.checkbox_any, slot, checked, at)
+            return
+        }
+        var piece = Scratch.new(MARK)
+        let text = self.id(slot)
+        _ = call4(self.checkbox_str_new, piece.at(), text.0, text.1, if checked { 1 } else { 0 })
+        _ = call3(self.checkbox_any, at, piece.at(), self.div_loc)
     }
 
     fn identify(self, div: u64, spare: u64, slot: usize) {
@@ -916,21 +930,21 @@ impl Kit {
         let bytes = path.to_bytes()
         // GPUI frees the Arc with the Img, with the size and alignment
         // Rust gives it.
-        let arc = if takes_path(piece.at()) { call2(self.alloc, path_arc_size(u64(bytes.len())), 8) } else { 0u64 }
+        let arc = if takes_path(piece.at(), self.img_source) { call2(self.alloc, path_arc_size(u64(bytes.len())), 8) } else { 0u64 }
         if arc == 0 {
             var spare = Scratch.new(ANY)
             _ = call2(self.img_any, spare.at(), piece.at())
             drop_any(spare.at())
             return false
         }
-        use_path(piece.at(), arc, bytes, n.fit)
+        use_path(piece.at(), arc, bytes, n.fit, self.img_source, self.img_fit)
         if n.grayscale {
-            poke_u8(piece.at() + IMG_GRAYSCALE, 1)
+            poke_u8(piece.at() + self.img_fit + 1, 1)
         }
         // Static wallpaper doesn't need GPUI's per-element hover/frame state.
         // Animated files do, with a separate timeline per preview.
         if not mount.starts_with("ui.chat_background\n") or not (path.ends_with(".jpg") or path.ends_with(".png") or path.ends_with(".jpeg")) {
-            let id = piece.at() + IMG_ID
+            let id = piece.at() + self.img_id
             poke(id, ELEMENT_NAME)
             self.shared(id + 8, image_id(mount, n.path, path))
             poke(id + 32, 0)
@@ -957,8 +971,8 @@ fn focused(n: Node) -> bool {
 
 /// Whether the Img at `img`, from `img("x")`, has an embedded source with
 /// its name inline, so nothing is lost when a path takes its place.
-fn takes_path(img: u64) -> bool {
-    let source = img + IMG_SOURCE
+fn takes_path(img: u64, source_at: u64 = IMG_SOURCE) -> bool {
+    let source = img + source_at
     return peek(source) == SOURCE_EMBEDDED and (peek(source + 8) & 0xff) <= 0x17
 }
 
@@ -969,17 +983,17 @@ fn path_arc_size(len: u64) -> u64 {
 
 /// Fills the Arc<Path> at `arc` (its two counts, then the bytes) with
 /// `path`, and makes it the source of the Img at `img`, with fit `fit`.
-fn use_path(img: u64, arc: u64, path: List<u8>, fit: u8) {
+fn use_path(img: u64, arc: u64, path: List<u8>, fit: u8, source_at: u64 = IMG_SOURCE, fit_at: u64 = IMG_FIT) {
     let len = u64(path.len())
     poke(arc, 1)
     poke(arc + 8, 1)
     write_bytes(arc + 16, path)
-    let source = img + IMG_SOURCE
+    let source = img + source_at
     poke(source, SOURCE_PATH)
     poke(source + 8, arc)
     poke(source + 16, len)
     poke(source + 24, 0)
-    poke_u8(img + IMG_FIT, FITS[usize(fit) % 3])
+    poke_u8(img + fit_at, FITS[usize(fit) % 3])
 }
 
 /// The value a click on checkbox `n` sends, as JSON: the other one.
@@ -1126,9 +1140,9 @@ impl Painter {
                 poke(piece.at() + k.button_click + 8, k.click_vtable)
             }
         }
-        poke_u8(piece.at() + BUTTON_VARIANT, variant)
+        poke_u8(piece.at() + k.button_variant, variant)
         if small {
-            poke_u8(piece.at() + BUTTON_SIZE, 0)
+            poke_u8(piece.at() + k.button_size, 0)
         }
         _ = call2(k.div_new, a.at(), k.div_loc)
         _ = call3(k.child_button, b.at(), a.at(), piece.at())
@@ -1136,8 +1150,23 @@ impl Painter {
     }
 
     /// A Mana Switch at `at`, with its label and description when given.
+    /// Uses Mana's composite Switch when present, or SwitchIndicator +
+    /// clickable row when Discord migrated switches to SwitchIndicator.
     fn switch(self, label: String, description: String, on: bool, slot: usize?, at: u64) {
         let k = self.kit
+        if k.switch_new == 0 and k.switch_indicator_any != 0 {
+            var ind = Scratch.new(0x40)
+            var mark = Scratch.new(ANY)
+            let id = k.id(slot ?? 0)
+            element_name(ind.at(), Text { ptr: id.0, len: id.1 })
+            poke_u8(ind.at() + 0x28, 2)
+            poke_u8(ind.at() + 0x29, if on { 1 } else { 0 })
+            poke_u8(ind.at() + 0x2a, 0)
+            poke_u8(ind.at() + 0x2b, 0)
+            _ = call3(k.switch_indicator_any, mark.at(), ind.at(), k.div_loc)
+            self.choice_row(label, description, mark.at(), slot, false, at)
+            return
+        }
         var piece = Scratch.new(PIECE)
         var tmp = Scratch.new(PIECE)
         var holder = Scratch.new(DIV)
@@ -1532,7 +1561,7 @@ impl Painter {
         let on = n.checked == 2
         let slot = self.slot(mut ui, n, EV_CHANGE, toggled(n))
         var mark = Scratch.new(ANY)
-        k.mark(k.checkbox_new, k.checkbox_any, slot ?? 0, on, mark.at())
+        k.checkbox_mark(slot ?? 0, on, mark.at())
         self.choice_row(n.label.copy(), n.description.copy(), mark.at(), slot, n.disabled, at)
     }
 
@@ -1725,10 +1754,10 @@ impl Painter {
             if n.kind == Kind.IconButton {
                 self.stand_in(n.kind)
             }
-        } else if n.kind == Kind.Checkbox and k.can_mark(k.checkbox_new, k.checkbox_any) {
+        } else if n.kind == Kind.Checkbox and k.can_checkbox() {
             self.checkbox(mut ui, n, target)
         } else if n.kind == Kind.Switch or n.kind == Kind.Checkbox {
-            let slot = self.slot(mut ui, n, EV_CHANGE, "")
+            let slot = self.slot(mut ui, n, EV_CHANGE, if k.switch_new == 0 { toggled(n) } else { String() })
             self.switch(n.label.copy(), n.description.copy(), n.checked == 2, slot, target)
             if n.kind == Kind.Checkbox {
                 self.stand_in(n.kind)

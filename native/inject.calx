@@ -672,6 +672,18 @@ fn switch_changed(data: u64, checked: u8, window: u64, app: u64) -> i32 {
     return 0
 }
 
+@export_c("cinder_switch_toggle_on", on_panic: 0)
+fn switch_toggle_on(data: u64, event: u64, window: u64, app: u64) -> i32 {
+    _ = event
+    return switch_changed(data, 1, window, app)
+}
+
+@export_c("cinder_switch_toggle_off", on_panic: 0)
+fn switch_toggle_off(data: u64, event: u64, window: u64, app: u64) -> i32 {
+    _ = event
+    return switch_changed(data, 0, window, app)
+}
+
 @export_c("cinder_post", on_panic: 0)
 fn post(id: u64, ctx: *u64, state: *u8) -> i32 {
     unsafe {
@@ -888,16 +900,28 @@ fn read_menu(plan: Toml, base: u64) -> Menu? {
 /// none when any is missing. `vtable` is filled in later.
 fn read_settings(plan: Toml, base: u64) -> Settings? {
     let t = plan.get("settings") else return none
-    let keys = ["page", "page_offset", "desc_text", "text_any", "child_text", "child_div", "flex_col", "section_heading", "rows_body", "divider", "switch_new", "switch_label", "switch_desc", "switch_div", "switch_change", "switch_base", "mana_button", "button_click", "action_row", "notify"]
+    let keys = ["page", "page_offset", "desc_text", "text_any", "child_text", "child_div", "flex_col", "section_heading", "divider", "mana_button", "button_click", "action_row", "notify"]
     for k in keys {
         if word(t, k, 0) == 0 {
             return none
         }
     }
+    let has_switch = word(t, "switch_new", 0) != 0 and word(t, "switch_label", 0) != 0 and word(t, "switch_desc", 0) != 0 and word(t, "switch_div", 0) != 0 and word(t, "switch_change", 0) != 0 and word(t, "switch_base", 0) != 0
+    let sw_ind = word(t, "switch_indicator_any", 0)
+    if not has_switch and sw_ind == 0 {
+        return none
+    }
     let alloc = word(plan.get("menu") ?? Toml.Table(LinkedMap()), "alloc", 0)
     if alloc == 0 {
         return none
     }
+    let rows_body = word(t, "rows_body", 0)
+    let views_t = plan.get("views")
+    let img_source = word(t, "img_source", 0)
+    let img_fit = word(t, "img_fit", 0)
+    let img_id = if let vt = views_t { word(vt, "id_offset", 0) } else { 0 }
+    let button_variant = word(t, "button_variant", 0)
+    let button_size = word(t, "button_size", 0)
     return some(Settings {
         page: word(t, "page", 0),
         plugins_page: word(t, "plugins_page", 0),
@@ -909,14 +933,14 @@ fn read_settings(plan: Toml, base: u64) -> Settings? {
         child_div: base + word(t, "child_div", 0),
         flex_col: base + word(t, "flex_col", 0),
         section_heading: base + word(t, "section_heading", 0),
-        rows_body: base + word(t, "rows_body", 0),
+        rows_body: if rows_body != 0 { base + rows_body } else { 0 },
         divider: base + word(t, "divider", 0),
-        switch_new: base + word(t, "switch_new", 0),
-        switch_label: base + word(t, "switch_label", 0),
-        switch_desc: base + word(t, "switch_desc", 0),
-        switch_div: base + word(t, "switch_div", 0),
-        switch_change: word(t, "switch_change", 0),
-        switch_base: word(t, "switch_base", 0),
+        switch_new: if has_switch { base + word(t, "switch_new", 0) } else { 0 },
+        switch_label: if has_switch { base + word(t, "switch_label", 0) } else { 0 },
+        switch_desc: if has_switch { base + word(t, "switch_desc", 0) } else { 0 },
+        switch_div: if has_switch { base + word(t, "switch_div", 0) } else { 0 },
+        switch_change: if has_switch { word(t, "switch_change", 0) } else { 0 },
+        switch_base: if has_switch { word(t, "switch_base", 0) } else { 0 },
         button_new: base + word(t, "mana_button", 0),
         button_click: word(t, "button_click", 0),
         action_row: base + word(t, "action_row", 0),
@@ -931,6 +955,14 @@ fn read_settings(plan: Toml, base: u64) -> Settings? {
         clicks: word(t, "clicks", 0),
         vtable: 0,
         button_vtable: 0,
+        switch_indicator_any: if sw_ind == 0 { 0 } else { base + sw_ind },
+        toggle_on_vtable: 0,
+        toggle_off_vtable: 0,
+        img_source: if img_source != 0 { img_source } else { 0x4f0 },
+        img_fit: if img_fit != 0 { img_fit } else { 0x530 },
+        img_id: if img_id != 0 { img_id } else { 0x390 },
+        button_variant: if button_variant != 0 { button_variant } else { 0x32c },
+        button_size: if button_size != 0 { button_size } else { 0x325 },
     })
 }
 
@@ -945,9 +977,17 @@ fn make_settings(st: Settings, s: mut State, statics: mut Statics) -> Settings !
     let button_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = button_clicked
     let button_addr = unsafe { u64(button_fn.addr()) }
     let button_vtable = try statics.words([0, SWITCH_WORDS * 8, 8, button_addr, button_addr, button_addr])
+    let on_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = switch_toggle_on
+    let on_addr = unsafe { u64(on_fn.addr()) }
+    let toggle_on_vtable = try statics.words([0, SWITCH_WORDS * 8, 8, on_addr, on_addr, on_addr])
+    let off_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = switch_toggle_off
+    let off_addr = unsafe { u64(off_fn.addr()) }
+    let toggle_off_vtable = try statics.words([0, SWITCH_WORDS * 8, 8, off_addr, off_addr, off_addr])
     var out = st
     out.vtable = vtable
     out.button_vtable = button_vtable
+    out.toggle_on_vtable = toggle_on_vtable
+    out.toggle_off_vtable = toggle_off_vtable
     return out
 }
 
