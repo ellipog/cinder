@@ -95,6 +95,29 @@ pub fn link_url(text: String) -> String ! String {
     fail "not a discord:// or discord.com link"
 }
 
+/// Whether a plugin may have Discord open `url` in place of the link that
+/// was clicked: a web address or one of Discord's own links, at most 2000
+/// bytes, with no spaces, controls or backslashes. Nothing else, such as
+/// `file:` or another program's scheme, goes to the system's opener.
+pub fn link_ok(url: String) -> bool {
+    if url.is_empty() or url.len() > 2000 {
+        return false
+    }
+    for i in 0usize..url.len() {
+        let b = url.byte_at(i)
+        if b <= 32 or b == 127 or b == 92 {
+            return false
+        }
+    }
+    let lower = url.to_lower_root()
+    for scheme in ["https://", "http://", "discord://"] {
+        if lower.starts_with(scheme) and lower.len() > scheme.len() {
+            return true
+        }
+    }
+    return false
+}
+
 /// The JSON for `nav.changed` and nav.location: the channel Discord last
 /// opened, or null before any, and the window's title, which names the
 /// page or channel shown now.
@@ -118,6 +141,16 @@ fn builds_links() {
     assert(refused("\{\}"))
     assert(location_json(5, "Friends - Discord") == "\{\"channel\":\"5\",\"title\":\"Friends - Discord\"\}")
     assert(is_id("1100000000000000030") and not is_id("") and not is_id("12345678901234567890123"))
+}
+
+@test
+fn replaced_links_stay_on_the_web() {
+    for good in ["https://example.com/a?b=1#c", "HTTP://example.com", "discord://-/channels/@me", "https://example.com/caf\u{e9}"] {
+        assert(link_ok(good))
+    }
+    for bad in ["", "https://", "file:///etc/passwd", "javascript:alert(1)", "steam://run/1", "\\\\host\\share", "https://a b.com/", "https://example.com/\nx", "ms-settings:", "/usr/bin/x", "https://evil.example\\.discord.com/"] {
+        assert(not link_ok(bad))
+    }
 }
 
 fn json_of(text: str) -> Json {

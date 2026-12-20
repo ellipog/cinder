@@ -58,7 +58,7 @@ const CLEAR_TEXT: str = "-# removed the chat wallpaper"
 /// The look a wallpaper has when nobody changed it.
 const PLAIN: str = "50-50-100-40"
 
-const READY: str = #"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"10","username":"me"},"users":[{"id":"20","username":"friend"},{"id":"30","username":"third"}],"guilds":[{"id":"1","properties":{"name":"Home"},"channels":[{"id":"100","name":"general","type":0}],"threads":[],"roles":[]}],"merged_members":[],"private_channels":[{"id":"500","type":1,"recipient_ids":["20"]},{"id":"600","type":3,"recipient_ids":["20","30"]}],"relationships":[]}}"#
+const READY: str = #"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"10","username":"me"},"users":[{"id":"20","username":"friend"},{"id":"30","username":"third"}],"guilds":[{"id":"1","properties":{"name":"Home"},"channels":[{"id":"100","name":"general","type":0}],"threads":[],"roles":[]}],"merged_members":[],"private_channels":[{"id":"500","type":1,"recipient_ids":["20"]},{"id":"600","type":3,"recipient_ids":["20","30"]}],"relationships":[{"id":"20","type":1,"user_id":"20"}]}}"#
 
 fn text_of(j: Json, key: String) -> String {
     return (j.get(key) ?? Json.Null).as_str() ?? ""
@@ -885,7 +885,19 @@ fn shares_wallpapers() ! String {
     try put_cdn(link("1210", GROUP, "0-100-200-60", "png", "d"), png(640, 480))
     let old = send(dispatch("MESSAGE_CREATE", old_marker("1200", GROUP, THIRD, "gif", "c")))
     assert(status_dispatch(old))
+    // The third person isn't a friend, so theirs is an offer: nothing is
+    // downloaded or drawn until its Use is clicked.
+    assert(body_is("1200", GROUP, "(image files:icons/set.png u30 changed the chat wallpaper. (Use wallpaper))"))
+    assert(lines_of("fetched").len() == 1 and shown(GROUP).is_empty() and no_file("walls/81200.gif"))
+    assert(stored_field("offer:1200", "a") == "81200" and stored_field("offer:1200", "w") == THIRD)
+    // A click that names a marker nobody offered does nothing.
+    _ = bus.ui_event(PLUGIN, "use.1199", click(BODY, body_context("1200", GROUP), "x"))
+    _ = bus.ui_event(PLUGIN, "use.../wall", click(BODY, body_context("1200", GROUP), "x"))
+    assert(shown(GROUP).is_empty() and lines_of("fetched").len() == 1)
+    _ = bus.ui_event(PLUGIN, "use.1200", click(BODY, body_context("1200", GROUP), "x"))
     assert(shows(GROUP, "walls/81200.gif"))
+    assert(stored_is(String("offer:1200"), String()))
+    assert(body_is("1200", GROUP, "(image files:icons/set.png u30 changed the chat wallpaper. image files:walls/81200.gif)"))
     assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("1210", GROUP, FRIEND, "0-100-200-60", "png", "d")))))
     assert(shows(GROUP, "walls/81210.png"))
     assert(no_file("walls/81200.gif"))

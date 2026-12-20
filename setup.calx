@@ -8,6 +8,7 @@
 // the data folder, `releases/VERSION-HASH`, with `current` linking to the
 // active one, so a running Discord keeps the files it started with.
 import migration.{bundled, old_core, remove_old_core, retire}
+import release as signing
 import native.elf.{file_build_id}
 import native.plan.{PLAN_VERSION}
 import platform.{add_command, add_discord_entry, add_launcher, asset, check_supported, close_phoenix, discord_backup, discord_entry, loaded_release, path_separator, paths, phoenix_copies, phoenix_exe, phoenix_version, prepare_phoenix, remove_command, remove_discord_entry, remove_launcher, remove_phoenix_copies, running_phoenix, target}
@@ -838,6 +839,62 @@ fn not_available() -> String {
     return "Cinder isn't available for {target()} yet."
 }
 
+/// The release keys this program trusts: the ones compiled in. Releases
+/// from somewhere else (CINDER_RELEASE_BASE) can name their own in
+/// CINDER_RELEASE_KEYS, as tests and forks do.
+fn release_keys() -> List<String> {
+    if variable("CINDER_RELEASE_BASE") != none {
+        // Other keys, never none: an empty list doesn't turn the check off.
+        let theirs = signing.keys_of(variable("CINDER_RELEASE_KEYS") ?? String())
+        if not theirs.is_empty() {
+            return theirs
+        }
+    }
+    return signing.keys_of(String(signing.KEYS))
+}
+
+/// The SHA256SUMS of the release at `base`.
+fn fetch_sums(base: String, headers: List<Header>) -> List<u8> ! Error {
+    var request = get("{base}/SHA256SUMS", headers, 60000, 1048576)
+    let response = try request.wait()
+    if response.status == 404 {
+        fail "No Cinder release found at {base}."
+    }
+    if response.status != 200 {
+        fail "Couldn't download {base}/SHA256SUMS: HTTP {response.status}."
+    }
+    return response.body
+}
+
+/// The version the release at `base` is signed as, after checking that a
+/// release key signed its SHA256SUMS (`sums`) and that it isn't older than
+/// this program. None for a build with no release keys, which has only
+/// SHA256SUMS to go by.
+fn signed_release(base: String, headers: List<Header>, sums: List<u8>) -> String? ! Error {
+    let keys = release_keys()
+    if keys.is_empty() {
+        return none
+    }
+    var request = get("{base}/SHA256SUMS.sig", headers, 60000, signing.SIG_LIMIT)
+    let response = try request.wait()
+    if response.status == 404 {
+        fail "The release at {base} isn't signed. Nothing was changed."
+    }
+    if response.status != 200 {
+        fail "Couldn't download {base}/SHA256SUMS.sig: HTTP {response.status}."
+    }
+    let file = String.from_utf8(response.body) else fail "SHA256SUMS.sig isn't text."
+    let signed = match signing.signed_version(keys, sums, file) {
+        ok(v) => v,
+        err(why) => fail "The release at {base} can't be trusted: {why}. Nothing was changed.",
+    }
+    let mine = version()
+    if signing.compare(signed.copy(), mine.copy()) < 0 {
+        fail "The release at {base} is {signed}, older than this Cinder ({mine}). Nothing was changed."
+    }
+    return some(signed)
+}
+
 /// Downloads the latest release for this system, checks it against the
 /// release's SHA256SUMS, and installs it with `cinder install`. A copy of
 /// Cinder outside its install is replaced too. Gives false when this program
@@ -849,20 +906,19 @@ pub fn update<U: Ui>(ui: U, yes: bool) -> bool ! Error {
     let name = asset()
     let headers: List<Header> = [Header { name: "User-Agent", value: AGENT }]
     ui.step(Step.Downloading, "{base}/SHA256SUMS")
-    var sums_request = get("{base}/SHA256SUMS", headers.copy(), 60000, 1048576)
-    let sums_response = try sums_request.wait()
-    if sums_response.status == 404 {
-        fail "No Cinder release found at {base}."
-    }
-    if sums_response.status != 200 {
-        fail "Couldn't download {base}/SHA256SUMS: HTTP {sums_response.status}."
-    }
-    let sums = String.from_utf8(sums_response.body) else fail "SHA256SUMS isn't text."
+    let sums_bytes = try fetch_sums(base.copy(), headers.copy())
+    let sums = String.from_utf8(sums_bytes.copy()) else fail "SHA256SUMS isn't text."
     let want = listed(sums, name) else fail not_available()
     let exe = current_exe()
     if want == (try digest(exe)) and (try read_record(p.data)) != none {
         ui.note("Cinder {version()} is the latest release.")
         return false
+    }
+    // Before anything is downloaded to run: the release key's signature of
+    // these checksums, and a version that isn't a step back.
+    ui.step(Step.Verifying, "the release's signature")
+    if (try signed_release(base.copy(), headers.copy(), sums_bytes)) == none {
+        ui.note("This build of Cinder has no release key, so the release is checked against SHA256SUMS only.")
     }
     let downloads = "{p.data}/downloads"
     let dir = "{downloads}/{Uuid.random()}"
@@ -912,17 +968,17 @@ const NOTES: usize = 6
 pub fn check_update() -> Check ! Error {
     let base = release_base()
     let headers: List<Header> = [Header { name: "User-Agent", value: AGENT }]
-    var sums_request = get("{base}/SHA256SUMS", headers.copy(), 60000, 1048576)
-    let sums_response = try sums_request.wait()
-    if sums_response.status == 404 {
-        fail "No Cinder release found at {base}."
-    }
-    if sums_response.status != 200 {
-        fail "Couldn't download {base}/SHA256SUMS: HTTP {sums_response.status}."
-    }
-    let sums = String.from_utf8(sums_response.body) else fail "SHA256SUMS isn't text."
+    let sums_bytes = try fetch_sums(base.copy(), headers.copy())
+    let sums = String.from_utf8(sums_bytes.copy()) else fail "SHA256SUMS isn't text."
     let want = listed(sums, asset()) else fail not_available()
     var check = Check { current: version(), latest: String(), update: want != (try digest(current_exe())), notes: [] }
+    // A release that isn't signed, or is older than this program, is an
+    // error here and never an update on offer.
+    let signed = if check.update { try signed_release(base.copy(), headers.copy(), sums_bytes) } else { none }
+    if let v = signed {
+        check.latest = v.copy()
+        check.update = signing.compare(v, check.current.copy()) > 0
+    }
     if base != RELEASES {
         return check
     }
@@ -941,7 +997,16 @@ pub fn check_update() -> Check ! Error {
         ok(d) => d,
         err(_) => return check,
     }
-    check.latest = described.tag_name.trim_prefix("v").copy()
+    let described_as = described.tag_name.trim_prefix("v").copy()
+    if let v = signed {
+        // The signed version is the one to go by. GitHub's notes are shown
+        // only when they're for that release.
+        if described_as == v {
+            check.notes = note_lines(described.body ?? String())
+        }
+        return check
+    }
+    check.latest = described_as
     check.notes = note_lines(described.body ?? String())
     // A build of the latest version made elsewhere isn't an update.
     if check.latest == check.current {

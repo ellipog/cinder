@@ -4,8 +4,13 @@
 #   curl -fsSL https://cinder.moe/install.sh | sh
 #
 # Arguments go on to `cinder install`: `sh -s -- --yes` closes Phoenix without
-# asking. CINDER_RELEASE_BASE replaces the download address, for tests.
+# asking. CINDER_RELEASE_BASE replaces the download address, and with it
+# CINDER_RELEASE_KEY the release key, for tests.
 set -eu
+
+# The key that signs Cinder's releases, as `cinder admin release-key` prints
+# it. With one, a release is installed only if this key signed its SHA256SUMS.
+RELEASE_KEY="AxlzVvvaOu+BTfIH8XQQbOfPt6QoRX/WTrTDDZjVchE="
 
 fail() {
     printf 'cinder: %s\n' "$*" >&2
@@ -14,7 +19,7 @@ fail() {
 
 cleanup() {
     if [ -n "${tmp:-}" ] && [ -d "$tmp" ]; then
-        rm -f -- "$tmp/SHA256SUMS" "$tmp/${asset:-cinder}"
+        rm -f -- "$tmp/SHA256SUMS" "$tmp/SHA256SUMS.sig" "$tmp/statement" "$tmp/key.pem" "$tmp/sig.bin" "$tmp/${asset:-cinder}"
         rmdir -- "$tmp" 2>/dev/null || true
     fi
 }
@@ -26,6 +31,36 @@ download() {
     else
         wget -S -O "$2" "$1" 2>&1 | awk '$1 ~ /^HTTP\// { code = $2 } END { print code }'
     fi
+}
+
+# Checks that the release key $1 signed the SHA256SUMS just downloaded, as
+# SHA256SUMS.sig says: a line `sig KEY SIGNATURE` over the release's version
+# and the SHA-256 of SHA256SUMS.
+verify_release() {
+    if ! command -v openssl >/dev/null 2>&1 || ! openssl pkeyutl -help 2>&1 | grep -q -- -rawin; then
+        printf 'cinder: no OpenSSL 3 here to check the release signature with; checking SHA256SUMS only\n' >&2
+        return 0
+    fi
+    unsigned="The release at $base isn't signed by Cinder's release key. Nothing was installed."
+    code="$(download "$base/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig")" || fail "Couldn't download $base/SHA256SUMS.sig."
+    case "$code" in
+        200) ;;
+        404) fail "The release at $base isn't signed. Nothing was installed." ;;
+        *) fail "Couldn't download $base/SHA256SUMS.sig (HTTP ${code:-error})." ;;
+    esac
+    [ "$(sed -n 1p "$tmp/SHA256SUMS.sig")" = cinder-release-v1 ] || fail "$unsigned"
+    version="$(awk '$1 == "version" && NF == 2 { print $2; exit }' "$tmp/SHA256SUMS.sig")"
+    sig="$(awk -v k="$1" '$1 == "sig" && $2 == k && NF == 3 { print $3; exit }' "$tmp/SHA256SUMS.sig")"
+    [ -n "$version" ] && [ -n "$sig" ] || fail "$unsigned"
+    case "$version" in
+        *[!0-9A-Za-z.-]*) fail "$unsigned" ;;
+    esac
+    sums_hash="$($hasher "$tmp/SHA256SUMS" | awk '{ print tolower($1) }')"
+    printf 'cinder-release-v1\n%s\n%s\n' "$version" "$sums_hash" > "$tmp/statement"
+    # An Ed25519 public key file is a fixed header and the key.
+    printf '%s\n%s%s\n%s\n' '-----BEGIN PUBLIC KEY-----' MCowBQYDK2VwAyEA "$1" '-----END PUBLIC KEY-----' > "$tmp/key.pem"
+    printf '%s\n' "$sig" | openssl base64 -d -A > "$tmp/sig.bin" 2>/dev/null || fail "$unsigned"
+    openssl pkeyutl -verify -pubin -inkey "$tmp/key.pem" -rawin -in "$tmp/statement" -sigfile "$tmp/sig.bin" >/dev/null 2>&1 || fail "$unsigned"
 }
 
 unavailable() {
@@ -78,6 +113,13 @@ main() {
         404) fail "No Cinder release found at $base." ;;
         *) fail "Couldn't download $base/SHA256SUMS (HTTP ${code:-error})." ;;
     esac
+    key="$RELEASE_KEY"
+    if [ -n "${CINDER_RELEASE_BASE:-}" ] && [ -n "${CINDER_RELEASE_KEY:-}" ]; then
+        key="$CINDER_RELEASE_KEY"
+    fi
+    if [ -n "$key" ]; then
+        verify_release "$key"
+    fi
     want="$(awk -v n="$asset" '$2 == n || $2 == "*" n { print tolower($1); exit }' "$tmp/SHA256SUMS")"
     [ -n "$want" ] || unavailable
 

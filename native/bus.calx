@@ -1036,6 +1036,21 @@ fn refusal(state: BusState, slot: usize, point: String) -> String? {
     return none
 }
 
+/// Why the running plugin `plugin` may not subscribe to `point`, or none if
+/// it may. For an area that takes a point's name as an argument, such as
+/// `ui.update`, so a plugin reaches no point there it couldn't subscribe to.
+pub fn refused(plugin: String, point: String) -> String? {
+    let state = lock_read() else return some(String("the bus isn't running"))
+    var why: String? = some("{plugin} isn't running")
+    for (i, slot) in state.value.slots.enumerate() {
+        if slot.jobs != none and slot.name == plugin {
+            why = refusal(state.value, i, point.copy())
+        }
+    }
+    unlock_read(state)
+    return why
+}
+
 /// Unsubscribes the plugin in `slot` from `point`.
 pub fn unsubscribe(slot: i32, point: String) {
     let index = unsafe { cinder_bus_find(point.as_ptr(), point.len()) }
@@ -1348,6 +1363,27 @@ fn plugins_keep_off_other_capabilities() ! String {
     detach(slot)
     assert(try call("demo.echo", "[1]") == #"{"plugin":"","json":[1]}"#)
     assert(not provided().any(|p| p.0 == "demo.own"))
+    reset()
+}
+
+@test
+fn points_by_name_are_held_to_subscribing() {
+    assert(offer("ui.panel", "ui.mount"))
+    assert(offer("element.*", "views.change"))
+    let jobs = Receiver<Job>()
+    let slot = attach("Drawer", ["ui.mount"], ["ui.panel", "element.*"], jobs.sender())
+    let bare = attach("Bare", [], ["ui.panel"], jobs.sender())
+    assert(slot >= 0 and bare >= 0)
+    assert(refused("Drawer", "ui.panel") == none)
+    // Listed without the permission, the permission without the listing,
+    // a point nobody offers, and a plugin that isn't running.
+    assert(refused("Drawer", "element.close/replace") != none)
+    assert(refused("Bare", "ui.panel") != none)
+    assert(refused("Drawer", "ui.other") != none)
+    assert(refused("Nobody", "ui.panel") != none)
+    detach(slot)
+    assert(refused("Drawer", "ui.panel") != none)
+    detach(bare)
     reset()
 }
 

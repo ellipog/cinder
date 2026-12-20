@@ -2,7 +2,9 @@ module tests.install
 
 // `cinder install`, `update`, `uninstall`, `status` and site/install.sh, run
 // from packed debug builds (make test-install) in a home folder of their own.
-import std.bytes.{hex}
+import release.{signature_file}
+import std.bytes.{base64, hex}
+import std.crypto.{Ed25519Key}
 import std.fs
 import std.hash.{Algorithm, file_digest}
 import std.http.server.{Server, from_dir}
@@ -49,9 +51,25 @@ fn home_with_phoenix() -> String ! Error {
     return home
 }
 
+/// The key the test releases are signed with, in place of Cinder's own.
+fn test_key() -> Ed25519Key {
+    var seed: List<u8> = []
+    for _ in 0..32 {
+        seed.push(7)
+    }
+    return Ed25519Key.from_seed(seed) ?? Ed25519Key.generate()
+}
+
+fn public_of(key: Ed25519Key) -> String {
+    return base64(key.public_key().bytes())
+}
+
+/// `exe` run in `home` with nothing of this machine's environment, trusting
+/// releases signed by `test_key` when they come from CINDER_RELEASE_BASE.
 fn cinder(home: String, exe: String) -> Command {
     let path = "{home}/.local/bin:{home}/bin:/usr/bin:/bin"
-    return Command.new(exe).dir(home).env_clear().env("HOME", home).env("PATH", path).env("TMPDIR", "{home}/tmp").stdin(Stdio.Null).timeout(120000)
+    let trusted = public_of(test_key())
+    return Command.new(exe).dir(home).env_clear().env("HOME", home).env("PATH", path).env("TMPDIR", "{home}/tmp").env("CINDER_RELEASE_KEYS", trusted.copy()).env("CINDER_RELEASE_KEY", trusted).stdin(Stdio.Null).timeout(120000)
 }
 
 fn run(cmd: Command) -> Ran ! Error {
@@ -315,12 +333,88 @@ fn updates_from_the_latest_release() ! Error {
     let v2 = try build("v2")
     let hash = try sha256_of(v2)
     var dirs = List<String>()
-    dirs.push(try release_dir(some(v2.copy()), NAME, "0".repeat(64)))
-    dirs.push(try release_dir(some(v2.copy()), "cinder-windows-x86_64.exe", hash.copy()))
-    dirs.push(try release_dir(none, NAME, hash.copy()))
-    dirs.push(try release_dir(some(v2.copy()), NAME, hash.copy()))
+    dirs.push(try signed(try release_dir(some(v2.copy()), NAME, "0".repeat(64)), test_key(), "1.0.1-test"))
+    dirs.push(try signed(try release_dir(some(v2.copy()), "cinder-windows-x86_64.exe", hash.copy()), test_key(), "1.0.1-test"))
+    dirs.push(try signed(try release_dir(none, NAME, hash.copy()), test_key(), "1.0.1-test"))
+    dirs.push(try signed(try release_dir(some(v2.copy()), NAME, hash.copy()), test_key(), "1.0.1-test"))
     dirs.push(try fs.temp_dir())
     let failure: String? = match updates(home, dirs) {
+        ok => none,
+        err(reason) => some("{reason}"),
+    }
+    try fs.remove_dir_all(home)
+    for dir in dirs {
+        try fs.remove_dir_all(dir)
+    }
+    if let reason = failure {
+        fail reason
+    }
+}
+
+/// A folder with `file` as this system's release, its SHA256SUMS, and
+/// SHA256SUMS.sig saying it's `version`, signed by `key`.
+fn signed_dir(file: String, key: Ed25519Key, version: String) -> String ! Error {
+    return try signed(try release_dir(some(file.copy()), NAME, try sha256_of(file)), key, version)
+}
+
+/// The release folder `dir` with a SHA256SUMS.sig saying it's `version`,
+/// signed by `key`.
+fn signed(dir: String, key: Ed25519Key, version: String) -> String ! Error {
+    let sums = try fs.read("{dir}/SHA256SUMS")
+    try fs.write_text("{dir}/SHA256SUMS.sig", signature_file(key, version, sums))
+    return dir.copy()
+}
+
+/// `cinder update` with a release key: 0 unsigned, 1 signed by another key,
+/// 2 signed and then changed, 3 the next release, 4 the one before it.
+fn signed_updates(home: String, dirs: List<String>, keys: String) ! Error {
+    let v1 = try build("v1")
+    try check((try run(cinder(home, v1).arg("install"))).ok, "install")
+    let old = try current(home)
+    let command = "{home}/.local/bin/cinder"
+    let unsigned = try served(dirs[0], cinder(home, command).env("CINDER_RELEASE_KEYS", keys).arg("update"))
+    try check(not unsigned.ok and unsigned.text.contains("isn't signed"), unsigned.text)
+    let theirs = try served(dirs[1], cinder(home, command).env("CINDER_RELEASE_KEYS", keys).arg("update"))
+    try check(not theirs.ok and theirs.text.contains("isn't signed by a key this Cinder knows"), theirs.text)
+    let changed = try served(dirs[2], cinder(home, command).env("CINDER_RELEASE_KEYS", keys).arg("update"))
+    try check(not changed.ok and changed.text.contains("isn't signed by a key this Cinder knows"), changed.text)
+    // Naming no key doesn't turn the check off: Cinder's own key is asked for.
+    let unnamed = try served(dirs[3], cinder(home, command).env("CINDER_RELEASE_KEYS", "").arg("update"))
+    try check(not unnamed.ok and unnamed.text.contains("isn't signed by a key this Cinder knows"), unnamed.text)
+    try check((try current(home)) == old and (try fs.kind("{data(home)}/downloads")) == none, "a release that wasn't signed changed the install")
+    // The check for updates says the same, and offers nothing.
+    let asked = try served(dirs[0], cinder(home, command).env("CINDER_RELEASE_KEYS", keys).arg("update").arg("--check"))
+    try check(not asked.ok and asked.text.contains("isn't signed"), asked.text)
+    let offered = try served(dirs[3], cinder(home, command).env("CINDER_RELEASE_KEYS", keys).arg("update").arg("--check"))
+    try check(offered.ok and offered.text.contains("latest = \"1.0.1-test\"") and offered.text.contains("update = true"), offered.text)
+
+    let updated = try served(dirs[3], cinder(home, command).env("CINDER_RELEASE_KEYS", keys).arg("update"))
+    try check(updated.ok and updated.text.contains("Cinder 1.0.1-test is installed."), updated.text)
+    let new = try current(home)
+    // The release before, signed as it was, isn't put back.
+    let back = try served(dirs[4], cinder(home, command).env("CINDER_RELEASE_KEYS", keys).arg("update"))
+    try check(not back.ok and back.text.contains("older than this Cinder (1.0.1-test)"), back.text)
+    let stale = try served(dirs[4], cinder(home, command).env("CINDER_RELEASE_KEYS", keys).arg("update").arg("--check"))
+    try check(not stale.ok and stale.text.contains("older than this Cinder"), stale.text)
+    try check((try current(home)) == new, "an older release was installed")
+}
+
+@test
+fn updates_only_from_signed_releases() ! Error {
+    let home = try home_with_phoenix()
+    let v1 = try build("v1")
+    let v2 = try build("v2")
+    let key = Ed25519Key.generate()
+    let other = Ed25519Key.generate()
+    var dirs = List<String>()
+    dirs.push(try release_dir(some(v2.copy()), NAME, try sha256_of(v2.copy())))
+    dirs.push(try signed_dir(v2.copy(), other, "1.0.1-test"))
+    let changed = try signed_dir(v2.copy(), key, "1.0.1-test")
+    try fs.write_text("{changed}/SHA256SUMS", "{try sha256_of(v2.copy())}  {NAME}\n{"0".repeat(64)}  cinder-macos-arm64\n")
+    dirs.push(changed)
+    dirs.push(try signed_dir(v2, key, "1.0.1-test"))
+    dirs.push(try signed_dir(v1, key, "1.0.0-test"))
+    let failure: String? = match signed_updates(home, dirs, base64(key.public_key().bytes())) {
         ok => none,
         err(reason) => some("{reason}"),
     }
@@ -361,11 +455,55 @@ fn script(home: String, dir: String) ! Error {
     try check((try fs.list("{home}/tmp")).is_empty(), "left temporary files")
 }
 
+/// site/install.sh with a release key: 0 signed, 1 unsigned, 2 signed by
+/// another key, 3 signed and then changed. Needs OpenSSL 3 on the PATH.
+fn signed_script(home: String, dirs: List<String>, key: String) ! Error {
+    let sh = try fs.absolute("site/install.sh")
+    let unsigned = try served(dirs[1], cinder(home, "/bin/sh").env("CINDER_RELEASE_KEY", key).arg(sh.copy()))
+    try check(not unsigned.ok and unsigned.text.contains("isn't signed. Nothing was installed."), unsigned.text)
+    for i in 2usize..4 {
+        let bad = try served(dirs[i], cinder(home, "/bin/sh").env("CINDER_RELEASE_KEY", key).arg(sh.copy()))
+        try check(not bad.ok and bad.text.contains("isn't signed by Cinder's release key"), bad.text)
+    }
+    let unnamed = try served(dirs[0], cinder(home, "/bin/sh").env("CINDER_RELEASE_KEY", "").arg(sh.copy()))
+    try check(not unnamed.ok and unnamed.text.contains("isn't signed by Cinder's release key"), unnamed.text)
+    try check((try fs.kind("{data(home)}/current")) == none, "a release that wasn't signed was installed")
+    try check((try fs.list("{home}/tmp")).is_empty(), "left temporary files")
+    let installed = try served(dirs[0], cinder(home, "/bin/sh").env("CINDER_RELEASE_KEY", key).arg(sh))
+    try check(installed.ok and installed.text.contains("Cinder 1.0.0-test is installed.") and not installed.text.contains("SHA256SUMS only"), installed.text)
+    try check((try fs.list("{home}/tmp")).is_empty(), "left temporary files")
+}
+
+@test
+fn install_script_checks_the_signature() ! Error {
+    let home = try home_with_phoenix()
+    let v1 = try build("v1")
+    let key = Ed25519Key.generate()
+    var dirs = List<String>()
+    dirs.push(try signed_dir(v1.copy(), key, "1.0.0-test"))
+    dirs.push(try release_dir(some(v1.copy()), NAME, try sha256_of(v1.copy())))
+    dirs.push(try signed_dir(v1.copy(), Ed25519Key.generate(), "1.0.0-test"))
+    let changed = try signed_dir(v1.copy(), key, "1.0.0-test")
+    try fs.write_text("{changed}/SHA256SUMS", "{try sha256_of(v1)}  {NAME}\n{"0".repeat(64)}  cinder-macos-arm64\n")
+    dirs.push(changed)
+    let failure: String? = match signed_script(home, dirs, base64(key.public_key().bytes())) {
+        ok => none,
+        err(reason) => some("{reason}"),
+    }
+    try fs.remove_dir_all(home)
+    for dir in dirs {
+        try fs.remove_dir_all(dir)
+    }
+    if let reason = failure {
+        fail reason
+    }
+}
+
 @test
 fn install_script_downloads_and_installs() ! Error {
     let home = try home_with_phoenix()
     let v1 = try build("v1")
-    let dir = try release_dir(some(v1.copy()), NAME, try sha256_of(v1))
+    let dir = try signed_dir(v1, test_key(), "1.0.0-test")
     let failure: String? = match script(home, dir) {
         ok => none,
         err(reason) => some("{reason}"),

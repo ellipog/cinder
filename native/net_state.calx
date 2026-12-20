@@ -360,6 +360,23 @@ fn or_null(s: String?) -> String {
     return String("null")
 }
 
+/// What plugins get of the account's own user: what anyone who sees the
+/// account sees. Discord sends the account its email, phone, sign-in and
+/// payment details in the same object, and those stay out of the cache.
+const ACCOUNT_FIELDS: [str; 14] = ["id", "username", "global_name", "discriminator", "avatar", "avatar_decoration_data", "banner", "banner_color", "accent_color", "bio", "bot", "public_flags", "primary_guild", "clan"]
+
+/// `user` with only its `ACCOUNT_FIELDS`.
+pub fn account_user(user: Json) -> Json {
+    let Json.Object(all) = user else return Json.Null
+    var kept = LinkedMap<String, Json>()
+    for name in ACCOUNT_FIELDS {
+        if let v = all.find(String(name)) {
+            kept.insert(String(name), v.copy())
+        }
+    }
+    return Json.Object(kept)
+}
+
 /// The lists a guild arrives with, kept apart from it.
 const GUILD_LISTS: [str; 13] = ["channels", "threads", "roles", "members", "presences", "voice_states", "stage_instances", "guild_scheduled_events", "activity_instances", "soundboard_sounds", "embedded_activities", "application_command_counts", "properties"]
 
@@ -709,7 +726,7 @@ pub fn apply(c: mut Cache, payload: String) -> List<(String, String)> {
             say(mut out, "state.relationship", change("remove", "relationship", before ?? "{d}"))
         }
     } else if t == "USER_UPDATE" {
-        let user = merged(parsed(c.user.copy()), d)
+        let user = account_user(merged(parsed(c.user.copy()), d))
         c.user = "{user}"
         if bus.wants("state.user") {
             say(mut out, "state.user", "\{\"user\":{c.user}\}")
@@ -771,7 +788,7 @@ fn ready(c: mut Cache, d: Json) {
     c.rows.clear()
     c.recent_rows.clear()
     c.row_aliases.clear()
-    c.user = "{d.get("user") ?? Json.Null}"
+    c.user = "{account_user(d.get("user") ?? Json.Null)}"
     c.guilds.clear()
     c.channels.clear()
     c.roles.clear()
@@ -1276,6 +1293,16 @@ fn ready_and_changes() {
     assert(text_of(parsed(copy_of(c.members, "1/10") ?? String()), "nick") == some(String("Still me")))
     _ = apply(mut c, #"{"t":"GUILD_DELETE","s":5,"op":0,"d":{"id":"1"}}"#)
     assert(c.guilds.is_empty() and c.channels.len() == 1 and c.members.is_empty())
+}
+
+@test
+fn the_accounts_private_details_stay_out() {
+    var c = empty_cache(false)
+    _ = apply(mut c, #"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"10","username":"me","global_name":"Me","avatar":"abc","email":"me@example.com","phone":"+4700000000","verified":true,"mfa_enabled":true,"flags":32,"public_flags":64,"premium_type":2,"purchased_flags":1,"nsfw_allowed":true},"guilds":[],"private_channels":[],"relationships":[]}}"#)
+    assert(c.user == #"{"id":"10","username":"me","global_name":"Me","avatar":"abc","public_flags":64}"#)
+    _ = apply(mut c, #"{"t":"USER_UPDATE","s":2,"op":0,"d":{"id":"10","username":"renamed","email":"new@example.com","phone":null,"bio":"hi"}}"#)
+    assert(c.user == #"{"id":"10","username":"renamed","global_name":"Me","avatar":"abc","bio":"hi","public_flags":64}"#)
+    assert(account_user(Json.Null) == Json.Null)
 }
 
 @test

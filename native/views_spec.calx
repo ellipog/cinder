@@ -27,6 +27,9 @@ pub const PROPS: u8 = 6
 /// fills it, later ones over earlier ones.
 pub const BACK: u8 = 7
 
+/// How the ids of Cinder's own elements start.
+const OWN_IDS: str = "cinder-"
+
 const PLACES: [(str, u8); 7] = [("replace", REPLACE), ("before", BEFORE), ("after", AFTER), ("inside", INSIDE), ("hide", HIDE), ("props", PROPS), ("back", BACK)]
 
 /// A `view.` or `element.` point, read.
@@ -56,9 +59,16 @@ pub fn read_point(point: String) -> Target? {
         return none
     }
     let word = rest[slash + 1..].copy()
+    let name = rest[..slash].copy()
+    // Cinder's own controls, and the ones it draws for plugins, have ids
+    // that start with `cinder-`: the Plugins page's switches and dialogs,
+    // the store's buttons. No plugin hides or replaces those.
+    if not view and name.starts_with(OWN_IDS) {
+        return none
+    }
     for p in PLACES {
         if word == p.0 {
-            return some(Target { view: view, name: rest[..slash].copy(), place: p.1 })
+            return some(Target { view: view, name: name, place: p.1 })
         }
     }
     return none
@@ -184,6 +194,11 @@ fn reads_points() {
         panic("no point")
     }
     assert(full.name == "discord_desktop_voice::voice::go_live::GoLivePicker" and full.place == AFTER)
+    // Cinder's own elements aren't points.
+    for theirs in ["element.cinder-switch-Translator/hide", "element.cinder-dialog-close/replace", "element.cinder-ui-3/props", "element.cinder-store-update-x/after"] {
+        assert(read_point(theirs) == none)
+    }
+    assert(read_point("element.cinderella/hide") != none and read_point("view.cinder-x/hide") != none)
     assert(read_point("view.GoLivePicker") == none)
     assert(read_point("view./hide") == none)
     assert(read_point("view.X/wobble") == none)

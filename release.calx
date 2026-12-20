@@ -1,0 +1,229 @@
+module release
+
+// Signed releases. A release's `SHA256SUMS` lists its files, and
+// `SHA256SUMS.sig` beside it says which version it is and holds the release
+// key's signature of both. `cinder update` installs a release only when a
+// key compiled in here signed it and it isn't older than this Cinder, so
+// neither a changed file nor an old release put back gets installed.
+//
+// Kept apart from registry/protocol.calx so the installer carries only this.
+
+import std.bytes.{base64, from_base64, hex}
+import std.crypto.{Ed25519Key, Ed25519PublicKey}
+import std.hash.{sha256}
+
+/// The public keys whose releases this Cinder installs, in base64 with a
+/// space between them, as `cinder admin release-key` prints them. A new key
+/// goes in beside the old one a release before it starts signing. Empty in a
+/// build with no release key, which checks SHA256SUMS alone.
+pub const KEYS: str = "AxlzVvvaOu+BTfIH8XQQbOfPt6QoRX/WTrTDDZjVchE="
+
+/// The first line of a release key's file.
+pub const KEY_HEADER: str = "cinder-release-key-v1"
+/// The first line of `SHA256SUMS.sig`.
+const SIG_HEADER: str = "cinder-release-v1"
+/// The most bytes of `SHA256SUMS.sig` read.
+pub const SIG_LIMIT: usize = 4096
+
+/// The keys in `text`, as `KEYS` lists them.
+pub fn keys_of(text: String) -> List<String> {
+    var out: List<String> = []
+    for k in text.split_whitespace() {
+        out.push(k.copy())
+    }
+    return out
+}
+
+/// What the release key signs: the version and the SHA-256 of SHA256SUMS,
+/// each on a line. Plain enough for `openssl` to check in install.sh.
+pub fn statement(version: String, sums: List<u8>) -> String {
+    return "{SIG_HEADER}\n{version}\n{hex(sha256(sums))}\n"
+}
+
+/// `SHA256SUMS.sig` for the release `version` whose SHA256SUMS is `sums`,
+/// signed by `key`.
+pub fn signature_file(key: Ed25519Key, version: String, sums: List<u8>) -> String {
+    let sig = base64(key.sign(statement(version.copy(), sums).to_bytes()))
+    return "{SIG_HEADER}\nversion {version}\nsig {base64(key.public_key().bytes())} {sig}\n"
+}
+
+/// The version `file` (a `SHA256SUMS.sig`) gives the release whose
+/// SHA256SUMS is `sums`, once one of `keys` is found to have signed it.
+/// The file may hold a signature by each of several keys.
+pub fn signed_version(keys: List<String>, sums: List<u8>, file: String) -> String ! String {
+    if file.len() > SIG_LIMIT {
+        fail "SHA256SUMS.sig is too long"
+    }
+    let lines = file.lines()
+    if lines.is_empty() or lines[0].trim() != SIG_HEADER {
+        fail "SHA256SUMS.sig isn't a Cinder release signature"
+    }
+    var version = String()
+    var pairs: List<(String, String)> = []
+    for i in 1usize..lines.len() {
+        let parts = lines[i].trim().split_whitespace()
+        if parts.is_empty() {
+            continue
+        }
+        if parts.len() == 2 and parts[0] == "version" and version.is_empty() {
+            version = parts[1].copy()
+        } else if parts.len() == 3 and parts[0] == "sig" {
+            pairs.push((parts[1].copy(), parts[2].copy()))
+        } else {
+            fail "SHA256SUMS.sig has a line that isn't a version or a signature"
+        }
+    }
+    if not valid_version(version.copy()) {
+        fail "SHA256SUMS.sig names no version"
+    }
+    let text = statement(version.copy(), sums).to_bytes()
+    for (key, sig) in pairs {
+        if not keys.contains(key) {
+            continue
+        }
+        let raw_key = from_base64(key) else continue
+        let public = Ed25519PublicKey.from_bytes(raw_key) else continue
+        let raw_sig = from_base64(sig) else continue
+        if public.verify(text.copy(), raw_sig) {
+            return version
+        }
+    }
+    fail "the release isn't signed by a key this Cinder knows"
+}
+
+/// A version's three numbers and what follows a `-`.
+struct Version {
+    core: [u64; 3]
+    pre: String
+}
+
+fn parse(v: String) -> Version? {
+    if v.is_empty() or v.len() > 64 {
+        return none
+    }
+    let (numbers, pre) = v.split_once("-") ?? (v.copy(), String())
+    if v.contains("-") and pre.is_empty() {
+        return none
+    }
+    let parts = numbers.split(".")
+    if parts.len() != 3 {
+        return none
+    }
+    var core: [u64; 3] = [0, 0, 0]
+    for i in 0usize..3 {
+        let p = parts[i].copy()
+        if p.is_empty() or p.len() > 9 {
+            return none
+        }
+        for j in 0usize..p.len() {
+            if p.byte_at(j) < 48 or p.byte_at(j) > 57 {
+                return none
+            }
+        }
+        core[i] = u64.parse(p) ?? 0
+    }
+    for j in 0usize..pre.len() {
+        let b = pre.byte_at(j)
+        let fine = (b >= 48 and b <= 57) or (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 46 or b == 45
+        if not fine {
+            return none
+        }
+    }
+    return some(Version { core: core, pre: pre })
+}
+
+/// Whether `v` is a version such as `1.2.3` or `1.2.3-rc.1`.
+pub fn valid_version(v: String) -> bool {
+    return parse(v) != none
+}
+
+/// -1, 0 or 1 as version `a` is older than, the same as or newer than `b`.
+/// A pre-release is older than its release. Anything that isn't a version,
+/// such as a build's `dev`, is older than any version.
+pub fn compare(a: String, b: String) -> i32 {
+    let x = parse(a) else return if parse(b) == none { 0 } else { -1 }
+    let y = parse(b) else return 1
+    for i in 0usize..3 {
+        if x.core[i] != y.core[i] {
+            return if x.core[i] < y.core[i] { -1 } else { 1 }
+        }
+    }
+    if x.pre == y.pre {
+        return 0
+    }
+    if x.pre.is_empty() {
+        return 1
+    }
+    if y.pre.is_empty() {
+        return -1
+    }
+    let xs = x.pre.split(".")
+    let ys = y.pre.split(".")
+    for i in 0..xs.len().min(ys.len()) {
+        if xs[i] == ys[i] {
+            continue
+        }
+        let n = u64.parse(xs[i].copy())
+        let m = u64.parse(ys[i].copy())
+        if let p = n {
+            if let q = m {
+                return if p < q { -1 } else { 1 }
+            }
+            return -1
+        }
+        if m != none {
+            return 1
+        }
+        return if xs[i] < ys[i] { -1 } else { 1 }
+    }
+    return if xs.len() < ys.len() { -1 } else { 1 }
+}
+
+@test
+fn signs_and_checks() ! String {
+    let key = Ed25519Key.generate()
+    let other = Ed25519Key.generate()
+    let public = base64(key.public_key().bytes())
+    let sums = "aa  cinder-linux-x86_64\nbb  cinder-macos-arm64\n".to_bytes()
+    let file = signature_file(key, "1.2.3", sums.copy())
+    assert(file.starts_with("cinder-release-v1\nversion 1.2.3\nsig {public} "))
+    assert(try signed_version([public.copy()], sums.copy(), file.copy()) == "1.2.3")
+    assert(try signed_version(keys_of(" other {public}\n"), sums.copy(), file.copy()) == "1.2.3")
+    // A changed SHA256SUMS, a changed version, another key's signature, an
+    // unknown key and no key at all.
+    let changed = "cc  cinder-linux-x86_64\nbb  cinder-macos-arm64\n".to_bytes()
+    let theirs = signature_file(other, "1.2.3", sums.copy())
+    let bads: List<(List<String>, List<u8>, String)> = [
+        ([public.copy()], changed, file.copy()),
+        ([public.copy()], sums.copy(), file.replace("version 1.2.3", "version 9.9.9")),
+        ([public.copy()], sums.copy(), theirs.copy()),
+        ([public.copy()], sums.copy(), theirs.replace(base64(other.public_key().bytes()), public.copy())),
+        ([], sums.copy(), file.copy()),
+        ([public.copy()], sums.copy(), String("version 1.2.3\n")),
+        ([public.copy()], sums.copy(), file.replace("version 1.2.3", "version latest")),
+        ([public.copy()], sums.copy(), "{file}extra\n"),
+        ([public.copy()], sums.copy(), String()),
+    ]
+    for (keys, body, sig) in bads {
+        if let ok(v) = signed_version(keys, body, sig) {
+            fail "took a bad signature for {v}"
+        }
+    }
+    // A file with two keys' signatures is good for either.
+    let both = "{file}{theirs.lines()[2]}\n"
+    assert(try signed_version([base64(other.public_key().bytes())], sums.copy(), both.copy()) == "1.2.3")
+    assert(try signed_version([public], sums, both) == "1.2.3")
+    assert(statement("1.2.3", "x".to_bytes()) == "cinder-release-v1\n1.2.3\n2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\n")
+}
+
+@test
+fn orders_versions() {
+    assert(compare("1.2.3", "1.2.3") == 0 and compare("1.2.3", "1.2.4") == -1 and compare("1.10.0", "1.9.9") == 1)
+    assert(compare("2.0.0", "1.99.99") == 1 and compare("0.3.0", "0.3.0-rc.1") == 1 and compare("0.3.0-rc.1", "0.3.0-rc.2") == -1)
+    assert(compare("0.3.0-rc.2", "0.3.0-rc.10") == -1 and compare("0.3.0-alpha", "0.3.0-beta") == -1 and compare("0.3.0-rc", "0.3.0-rc.1") == -1)
+    assert(compare("0.0.0-dev.abc123", "0.1.0") == -1 and compare("dev", "0.1.0") == -1 and compare("0.1.0", "dev") == 1 and compare("dev", "dev") == 0)
+    for bad in ["", "1.2", "1.2.3.4", "v1.2.3", "1.2.x", "1.2.3-", "1.2.3 ", "1.2.3-a b", "latest", "1..3"] {
+        assert(not valid_version(String(bad)))
+    }
+    assert(valid_version("0.3.0") and valid_version("0.0.0-dev.0123456789ab"))
+}

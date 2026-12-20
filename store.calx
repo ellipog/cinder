@@ -9,13 +9,14 @@ import registry.protocol.{
     ADMIN_KEY, AUTHOR_KEY, Build, Chain, Entry, GITHUB, Hosted, ImportRequest, Index, Menu, OFFICIAL_REPOSITORY, Pending,
     Problem, RejectRequest, ReviewRequest, RotateRequest, SOURCE_LIMIT, SourceFile, Submitted, WASM, admin_statement,
     build_ext, chain_extends, chain_key, check_files, check_index, check_not_official, compare_versions, create_key,
-    github_files, hosted_manifest, import_statement, index_text, official, pack, public_text, read_archive, read_key,
+    check_submission, github_files, hosted_manifest, import_statement, index_text, official, pack, public_text, read_archive, read_key,
     read_source, repository_url, rotation_statement, runtime_manifest, sha256_hex, sign, source_file, source_link,
     strip_wasm, submit_statement, valid_commit, valid_path, valid_public, valid_repo, verifies, write_source,
 }
 import registry.protocol.{drop_unshown, valid_sha256}
 import readme.{IMAGE_LIMIT, README_LIMIT, README_NAME, binary_line, image_ext, parse as parse_readme, plain_path, remote_images}
 import registry.protocol.{Source}
+import release as signing
 import std.crypto.{Ed25519Key}
 import std.env.{arch, os, variable}
 import std.diff
@@ -54,7 +55,7 @@ const STATS_TIMEOUT_MS: u32 = 10000
 /// The longest a local build may run, in milliseconds.
 const DEV_BUILD_MS: u64 = 120000
 
-const USAGE: str = "usage:\n  cinder store refresh | list | install NAME | update [NAME [--accept]] | remove NAME | readme NAME\n  cinder publish [DIR]\n  cinder publish --github OWNER/REPO@COMMIT [--path DIR]\n  cinder admin init [PATH] | rotate NEW_PATH | pending | log ID\n  cinder admin source ID [--open] | diff ID [--open] | approve ID | reject ID [REASON] | remove NAME\n  cinder admin origin NAME OWNER/REPO@COMMIT [--path DIR]\n  cinder dev add DIR | remove DIR | list | build DIR"
+const USAGE: str = "usage:\n  cinder store refresh | list | install NAME | update [NAME [--accept]] | remove NAME | readme NAME\n  cinder publish [DIR]\n  cinder publish --github OWNER/REPO@COMMIT [--path DIR]\n  cinder admin init [PATH] | rotate NEW_PATH | pending | log ID\n  cinder admin source ID [--open] | diff ID [--open] | approve ID | reject ID [REASON] | remove NAME\n  cinder admin origin NAME OWNER/REPO@COMMIT [--path DIR]\n  cinder admin release-key [PATH] | sign-release VERSION [SHA256SUMS]\n  cinder dev add DIR | remove DIR | list | build DIR"
 
 /// Whether `argv` is one of the store's commands.
 pub fn is_store_command(argv: List<String>) -> bool {
@@ -103,6 +104,8 @@ fn now() -> i64 {
 struct Settings {
     url: String
     admin_key: String
+    /// The key that signs releases, apart from the admin key.
+    release_key: String
     dev: List<String>
 }
 
@@ -126,7 +129,7 @@ fn native_doc() -> Toml ! String {
 
 fn settings() -> Settings ! String {
     let doc = try native_doc()
-    var s = Settings { url: String(DEFAULT_URL), admin_key: "{config_dir()}/admin.key", dev: [] }
+    var s = Settings { url: String(DEFAULT_URL), admin_key: "{config_dir()}/admin.key", release_key: "{config_dir()}/release.key", dev: [] }
     if let url = doc.path("store.url") {
         let u = url.as_str() else fail "[store] url in {native_path()} must be a string"
         if not u.starts_with("https://") and not u.starts_with("http://") {
@@ -144,6 +147,13 @@ fn settings() -> Settings ! String {
             fail "[store] admin_key in {native_path()} must be an absolute path"
         }
         s.admin_key = k
+    }
+    if let key = doc.path("store.release_key") {
+        let k = key.as_str() else fail "[store] release_key in {native_path()} must be a string"
+        if not k.starts_with("/") {
+            fail "[store] release_key in {native_path()} must be an absolute path"
+        }
+        s.release_key = k
     }
     if let folders = doc.path("dev.folders") {
         for i in 0..folders.len() {
@@ -800,7 +810,7 @@ fn github_checkout(dir: String) -> (String, String, String)? ! String {
 /// to `want`, the source the store says it built from. A store that showed
 /// one source and built another, or a repository changed after review, is
 /// caught before anything is signed.
-fn verify_github(repository: String, commit: String, path: String, want: String) ! String {
+fn github_source(repository: String, commit: String, path: String, want: String) -> List<SourceFile> ! String {
     if not repository.starts_with(GITHUB) or not valid_commit(commit.copy()) {
         fail "{repository} at {commit} isn't a GitHub repository at a commit"
     }
@@ -818,6 +828,29 @@ fn verify_github(repository: String, commit: String, path: String, want: String)
     if sha256_hex(pack(files)) != want {
         fail "the source the store built from isn't what GitHub has for {repo} at {commit}; refusing it"
     }
+    return files
+}
+
+fn verify_github(repository: String, commit: String, path: String, want: String) ! String {
+    _ = try github_source(repository, commit, path, want)
+}
+
+/// The source of submission `p`, from somewhere other than what the store
+/// says about it: GitHub's copy at the commit, or for an upload the archive
+/// `cinder admin source` shows. Either hashes to the source the entry names.
+fn reviewed_source(s: Settings, key: Ed25519Key, p: Pending) -> List<SourceFile> ! String {
+    if not p.repository.is_empty() {
+        return try github_source(p.repository.copy(), p.commit.copy(), p.path.copy(), p.source_sha256.copy())
+    }
+    let path = "/v1/submissions/{p.id}/source"
+    let a = try call("GET", "{s.url}{path}", admin_headers(key, "GET", path.copy()), [], SOURCE_LIMIT, TIMEOUT_MS)
+    if a.status != 200 {
+        fail "the store refused: {problem(a)}"
+    }
+    if sha256_hex(a.body.copy()) != p.source_sha256 {
+        fail "the source the store holds for submission {p.id} isn't the source it says it built; refusing it"
+    }
+    return try read_archive(a.body)
 }
 
 // What the store installed.
@@ -1559,6 +1592,10 @@ fn admin(args: List<String>) ! String {
     let s = try settings()
     if cmd == "init" and args.len() <= 2 {
         try admin_init(s, args)
+    } else if cmd == "release-key" and args.len() <= 2 {
+        try admin_release_key(s, args)
+    } else if cmd == "sign-release" and (args.len() == 2 or args.len() == 3) {
+        try admin_sign_release(s, args[1].copy(), if args.len() == 3 { args[2].copy() } else { String() })
     } else if cmd == "rotate" and args.len() == 2 {
         try admin_rotate(s, args[1].copy())
     } else if cmd == "pending" and args.len() == 1 {
@@ -1626,6 +1663,88 @@ fn admin_init(s: Settings, args: List<String>) ! String {
     }
     eprintln("made {path}: keep it secret and backed up. Its public key is below; give it to cinder-registry --root and set ROOT_KEY in store.calx to it")
     println(public_text(key))
+}
+
+/// Where a release's files are downloaded from, by tag.
+const RELEASE_FILES: str = "https://github.com/ellipog/cinder/releases/download"
+
+/// Makes the key that signs Cinder's releases, at `[store] release_key` or
+/// the path given, and prints its public key for release.calx and the
+/// install scripts.
+fn admin_release_key(s: Settings, args: List<String>) ! String {
+    var path = s.release_key.copy()
+    if args.len() == 2 {
+        path = try absolute(args[1].copy())
+    }
+    let key = try create_key(path.copy(), signing.KEY_HEADER)
+    if path != s.release_key {
+        try set_native("store", "release_key", Toml.Str(path.copy()))
+    }
+    eprintln("made {path}: keep it secret and backed up, apart from the admin key. Its public key is below; add it to KEYS in release.calx and RELEASE_KEY in site/install.sh")
+    println(public_text(key))
+}
+
+/// The release key, after checking only its owner can read it.
+fn release_key(s: Settings) -> Ed25519Key ! String {
+    let info = match fs.metadata(s.release_key.copy()) {
+        ok(i) => i,
+        err(e) => fail "cannot read the release key {s.release_key}: {e}; make one with cinder admin release-key",
+    }
+    if info.mode & 0o077 != 0 {
+        fail "{s.release_key} can be read by others; chmod 600 it"
+    }
+    return try read_key(s.release_key.copy(), signing.KEY_HEADER)
+}
+
+/// Checks that `sums` reads as a release's SHA256SUMS: a line for each of
+/// Cinder's files, a SHA-256 and the name.
+fn check_sums(sums: String) ! String {
+    var files: usize = 0
+    for line in sums.lines() {
+        let parts = line.split_whitespace()
+        if parts.len() != 2 or not valid_sha256(parts[0].copy()) or not parts[1].trim_prefix("*").starts_with("cinder-") {
+            fail "SHA256SUMS has a line that isn't a hash and one of Cinder's files: {line}"
+        }
+        files += 1
+    }
+    if files == 0 {
+        fail "SHA256SUMS lists no files"
+    }
+}
+
+/// Signs the release `version` with the release key and writes
+/// SHA256SUMS.sig to this folder. `file` is the release's SHA256SUMS, or ""
+/// to download the one published as the tag `v{version}`.
+fn admin_sign_release(s: Settings, version: String, file: String) ! String {
+    if not signing.valid_version(version.copy()) {
+        fail "{version} isn't a version such as 0.3.0"
+    }
+    let key = try release_key(s)
+    var sums: List<u8> = []
+    if file.is_empty() {
+        let url = "{RELEASE_FILES}/v{version}/SHA256SUMS"
+        var request = http.get(url.copy(), [Header { name: "User-Agent", value: "cinder" }], TIMEOUT_MS, 1048576)
+        let a = match request.wait() {
+            ok(r) => r,
+            err(e) => fail "cannot reach {url}: {e}",
+        }
+        if a.status != 200 {
+            fail "{url} answered {a.status}"
+        }
+        sums = a.body
+    } else {
+        sums = match fs.read(file.copy()) {
+            ok(b) => b,
+            err(e) => fail "cannot read {file}: {e}",
+        }
+    }
+    let text = String.from_utf8(sums.copy()) else fail "SHA256SUMS isn't text"
+    try check_sums(text.copy())
+    eprint(text)
+    try write_atomic(try absolute(String("SHA256SUMS.sig")), signing.signature_file(key, version.copy(), sums).to_bytes())
+    eprintln("signed these as {version} with {public_text(key)}; wrote SHA256SUMS.sig. To publish:")
+    println("gh release upload v{version} SHA256SUMS.sig --repo ellipog/cinder")
+    println("gh release edit v{version} --prerelease=false --latest --repo ellipog/cinder")
 }
 
 fn admin_rotate(s: Settings, new_path: String) ! String {
@@ -2012,12 +2131,12 @@ fn admin_approve(s: Settings, id: i64) ! String {
         try check_not_official(p.name.copy(), title, p.authors.copy())
     }
     // What was reviewed must be what anyone can read: GitHub's copy at the
-    // commit has to pack to the very source the store built.
+    // commit has to pack to the very source the store built. And what gets
+    // signed is what that source says, not what the store says about it.
     if p.repository.is_empty() {
         eprintln("{p.name} {p.version} was uploaded, so its source isn't public")
-    } else {
-        try verify_github(p.repository.copy(), p.commit.copy(), p.path.copy(), p.source_sha256.copy())
     }
+    try check_submission(p, try reviewed_source(s, key, p), admin_keys(v.chain))
     // The index without the plugin, which goes back in as the submission says.
     var next = Index { seq: 1, generated: now(), plugins: [], hosted: [] }
     if let index = v.index {

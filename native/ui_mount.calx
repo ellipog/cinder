@@ -808,6 +808,16 @@ fn ui_update(c: bus.Call) -> bus.Reply {
     if point.is_empty() or instance.is_empty() {
         return bus.Reply.Failed("ui.update needs point and instance")
     }
+    // A plugin draws only where it could subscribe, and on no settings page
+    // but its own. Cinder's own calls have no plugin.
+    if not c.plugin.is_empty() {
+        if let why = bus.refused(c.plugin.copy(), point.copy()) {
+            return bus.Reply.Failed("ui.update: {why}")
+        }
+        if point == "ui.settings" and instance != c.plugin {
+            return bus.Reply.Failed("ui.update draws only the plugin's own settings page")
+        }
+    }
     let tree = j.get("tree") ?? Json.Null
     var nodes: List<Node>? = none
     if tree != Json.Null {

@@ -1,7 +1,8 @@
 name: Release
 
 # A tag such as v0.2.0 builds a packed release for each system in the matrix
-# and publishes the binaries with their SHA256SUMS as that tag's GitHub release.
+# and publishes the binaries with their SHA256SUMS as that tag's GitHub release,
+# a pre-release until the release key has signed it (docs/security.md).
 # site/install.sh, site/install.ps1 and `cinder update` download from the
 # latest release.
 
@@ -110,5 +111,8 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --verify-tag
+            # A pre-release, so it isn't the latest that installs and updates
+            # download until `cinder admin sign-release` has signed its
+            # SHA256SUMS on the admin's machine and it's marked latest there.
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --verify-tag --prerelease
           fi

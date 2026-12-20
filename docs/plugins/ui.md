@@ -297,6 +297,7 @@ Cinder keeps each instance's last tree, so scrolling a message away and back doe
 { "point": "ui.message_accessory", "instance": "1312345678901234567", "tree": { "type": "text", "text": "Done" } }
 ```
 
+- `point` is one the plugin's manifest lists and holds the permission for, as subscribing needs. At `ui.settings`, `instance` is the plugin's own name. Anything else fails.
 - `tree: null` removes the contribution from that instance.
 - `"instance": "*"` with a tree puts that tree in every instance. With `tree: null` it drops every kept tree of this plugin at that point, and Cinder asks again the next time each instance draws.
 - A tree for an instance that hasn't drawn yet is kept for its first draw, so it shows on that first frame. Cinder still asks the plugins then, and the tree stays up until they answer.

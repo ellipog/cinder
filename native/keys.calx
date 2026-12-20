@@ -43,6 +43,13 @@ impl Combo {
         return "\{\"keys\":{Json.Str(self.text())},\"key\":{Json.Str(self.key.copy())},\"ctrl\":{self.ctrl},\"alt\":{self.alt},\"shift\":{self.shift},\"meta\":{self.meta}\}"
     }
 
+    /// Whether pressing it is typing: no Ctrl, Alt or Super held, and not a
+    /// function key. Shift alone still types. A plugin that binds such keys
+    /// sees and swallows what's typed, which is `keys.read`'s to allow.
+    pub fn types(self) -> bool {
+        return not self.ctrl and not self.alt and not self.meta and not function_key(self.key)
+    }
+
     pub fn same(self, other: Combo) -> bool {
         return self.key == other.key and self.ctrl == other.ctrl and self.alt == other.alt and self.shift == other.shift and self.meta == other.meta
     }
@@ -96,6 +103,20 @@ pub fn parse_combo(text: String, mac: bool) -> Combo ! String {
     return c
 }
 
+/// Whether `key` is F1 to F99, as GPUI names them.
+fn function_key(key: String) -> bool {
+    if not key.starts_with("f") or key.len() < 2 or key.len() > 3 {
+        return false
+    }
+    for i in 1usize..key.len() {
+        let b = key.byte_at(i)
+        if b < 48 or b > 57 {
+            return false
+        }
+    }
+    return true
+}
+
 /// GPUI's name for a key, from the names people write.
 fn key_name(word: String) -> String? {
     if word.len() == 1 {
@@ -144,6 +165,16 @@ fn reads_shortcuts() {
     assert(refused("Ctrl+Nope"))
     assert(refused(""))
     assert(a.json() == "\{\"keys\":\"ctrl+shift+k\",\"key\":\"k\",\"ctrl\":true,\"alt\":false,\"shift\":true,\"meta\":false\}")
+}
+
+@test
+fn tells_typing_from_shortcuts() {
+    for typed in ["a", "Shift+A", "Enter", "Space", "Backspace", "7", "Shift+Tab", "Escape", "f", "Shift+,"] {
+        assert(parse_combo(String(typed), false)!.types())
+    }
+    for shortcut in ["Ctrl+K", "Alt+Enter", "Super+A", "Mod+Shift+P", "F5", "Shift+F13", "f24"] {
+        assert(not parse_combo(String(shortcut), false)!.types())
+    }
 }
 
 fn refused(text: str) -> bool {

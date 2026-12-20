@@ -101,7 +101,8 @@ Not done yet:
 { "id": "toggle", "setting": "toggle_key" }
 ```
 
-- `id` is the plugin's own name for the shortcut, at most 64 bytes. Binding an id again replaces it.
+- `id` is the plugin's own name for the shortcut, at most 64 bytes. Binding an id again replaces it. A plugin keeps at most 64 shortcuts.
+- The shortcut holds Ctrl, Alt or Super, or is a function key. A key that types (`A`, `Shift+A`, `Enter`) can be bound only by a plugin that also holds `keys.read`.
 - `setting` names one of the plugin's `keybind` settings ([host.md](host.md#manifest)). Cinder reads its value when `keys.bind` is called. When someone changes the setting, the plugin gets `settings.changed` and calls `keys.bind` again with the same id.
 - It answers with the shortcut as Cinder reads it: `{ "keys": "ctrl+shift+k", "key": "k", "ctrl": true, "alt": false, "shift": true, "meta": false }`.
 
@@ -137,7 +138,7 @@ Both work once Discord has set the window's title, which it does as it starts.
 
 ## Links
 
-`links.open` is a filter on every link Discord opens through its own link handling: `discord://` links from the system or a second launch, and the links its pages open. The payload is `{ "url": "discord://-/channels/@me/1100000000000000001" }`. Replace it to open another link, or drop it to open nothing. Links opened with `nav.open` don't reach it.
+`links.open` is a filter on every link Discord opens through its own link handling: `discord://` links from the system or a second launch, and the links its pages open. The payload is `{ "url": "discord://-/channels/@me/1100000000000000001" }`. Replace it to open another link, or drop it to open nothing. A replacement is an `https://`, `http://` or `discord://` link of at most 2000 bytes with no spaces or backslashes; with any other, the link opens as it was. Links opened with `nav.open` don't reach it.
 
 ## Notifications
 

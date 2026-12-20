@@ -17,8 +17,9 @@ import std.bytes.{base64, from_base64}
 import std.env.{variable}
 import std.fs.{copy, exists, make_dir_all, metadata, read, remove_file, write}
 import std.http.{Header, Version, get, get_to_file, put, request}
-import std.image.{Filter as ImageFilter, Image}
+import std.image.{Color, Filter as ImageFilter, Image, Kind as PixelKind}
 import std.json.{Json, parse}
+import std.panic.{isolate}
 import std.http.server.{Response, Server}
 import std.thread.{Task}
 import std.url.{Url}
@@ -57,7 +58,7 @@ pub fn media_url(url: String) -> bool {
         ok(x) => x,
         err(_) => return false,
     }
-    if u.scheme != "https" or (u.port ?? 443) != 443 or u.user != none {
+    if u.scheme != "https" or (u.port ?? 443) != 443 or u.user != none or url.contains("\\") {
         return false
     }
     let host = u.host.copy() ?? String()
@@ -321,17 +322,133 @@ pub fn thumbnail(c: Call) -> Reply {
         ok(b) => b,
         err(_) => return Reply.Failed("cannot read thumbnail source"),
     }
-    let pic = match Image.decode(bytes, 8388608) {
-        ok(p) => p,
-        err(e) => return Reply.Failed(e),
-    }
     let blur = (args.get("blur") ?? Json.Null).as_bool() ?? false
     let radius = (args.get("radius") ?? Json.Float(7.0)).as_f64() ?? 7.0
     if blur and not (radius >= 0.0 and radius <= 16.0) {
         return Reply.Failed("blur radius must be between 0 and 16")
     }
+    if let err(why) = still_checked(bytes) {
+        return Reply.Failed(why)
+    }
+    // The file can come from anyone, so a panic in the decoder fails this
+    // call, not Cinder.
+    return match isolate(|| small_png(bytes, blur, radius)) {
+        ok((png, why)) => if why.is_empty() { Reply.Done(#"{"data":"#{base64(png)}"}"#) } else { Reply.Failed(why) },
+        err(_) => Reply.Failed("cannot read thumbnail source"),
+    }
+}
+
+/// The small PNG of the still in `bytes`, or no bytes and why not.
+fn small_png(bytes: List<u8>, blur: bool, radius: f64) -> (List<u8>, String) {
+    let pic = match Image.decode(bytes, 8388608) {
+        ok(p) => p,
+        err(e) => return ([], e),
+    }
     let small = if blur { pic.thumbnail(160, 160, ImageFilter.Box).blur(radius) } else { pic.thumbnail(48, 32, ImageFilter.Box) }
-    return Reply.Done(#"{"data":"#{base64(small.encode_png())}"}"#)
+    return (small.encode_png(), String())
+}
+
+/// Whether `bytes` may go to the decoder: a PNG, or a JPEG whose every scan
+/// uses Huffman tables the file defined, each with no more codes than fit.
+/// The decoder reads through a table a scan names without checking for it
+/// in some scans, which is a crash, not an error.
+pub fn still_checked(bytes: List<u8>) ! String {
+    let n = bytes.len()
+    if n >= 8 and bytes[0] == 0x89 and bytes[1] == 0x50 and bytes[2] == 0x4E and bytes[3] == 0x47 {
+        return
+    }
+    if n < 4 or bytes[0] != 0xFF or bytes[1] != 0xD8 {
+        fail String("thumbnail source isn't a PNG or JPEG file")
+    }
+    var dc: [bool; 4] = [false; 4]
+    var ac: [bool; 4] = [false; 4]
+    var progressive = false
+    var at: usize = 2
+    while at < n {
+        if bytes[at] != 0xFF {
+            at += 1
+            continue
+        }
+        while at < n and bytes[at] == 0xFF {
+            at += 1
+        }
+        if at >= n {
+            break
+        }
+        let m = bytes[at]
+        at += 1
+        if m == 0xD9 {
+            break
+        }
+        // A stuffed byte in a scan's data, a restart, or TEM: no segment.
+        if m == 0x00 or m == 0x01 or (m >= 0xD0 and m <= 0xD7) {
+            continue
+        }
+        if at + 2 > n {
+            fail String("the JPEG file ends in the middle of a marker")
+        }
+        let len = usize(bytes[at]) * 256 + usize(bytes[at + 1])
+        if len < 2 or at + len > n {
+            fail String("the JPEG file ends in the middle of a segment")
+        }
+        let body = at + 2
+        let end = at + len
+        at = end
+        if m == 0xC2 {
+            progressive = true
+        } else if m == 0xC4 {
+            var p = body
+            while p < end {
+                let class = u32(bytes[p]) >> 4
+                let id = usize(bytes[p] & 15)
+                if class > 1 or id > 3 or p + 17 > end {
+                    fail String("the JPEG's Huffman table is corrupt")
+                }
+                var code: u32 = 0
+                var total: usize = 0
+                for bits in 1u32..17 {
+                    let count = bytes[p + usize(bits)]
+                    code += u32(count)
+                    total += usize(count)
+                    if code > 1u32 << bits {
+                        fail String("the JPEG has a Huffman table with more codes than fit")
+                    }
+                    code <<= 1
+                }
+                if total > 256 or p + 17 + total > end {
+                    fail String("the JPEG's Huffman table is corrupt")
+                }
+                if class == 0 {
+                    dc[id] = true
+                } else {
+                    ac[id] = true
+                }
+                p += 17 + total
+            }
+        } else if m == 0xDA {
+            let count = usize(bytes[body])
+            if count == 0 or count > 4 or len != 6 + 2 * count {
+                fail String("the JPEG's scan header is corrupt")
+            }
+            let ss = bytes[body + 1 + 2 * count]
+            for i in 0usize..count {
+                let tables = bytes[body + 2 + 2 * i]
+                let d = usize(u32(tables) >> 4)
+                let a = usize(tables & 15)
+                if d > 3 or a > 3 {
+                    fail String("the JPEG's scan header is corrupt")
+                }
+                // A progressive scan reads the DC table from coefficient 0
+                // and the AC table past it. Any other scan reads both.
+                if (not progressive or ss == 0) and not dc[d] {
+                    fail String("the JPEG's scan uses a Huffman table it doesn't define")
+                }
+                if (not progressive or ss > 0) and not ac[a] {
+                    fail String("the JPEG's scan uses a Huffman table it doesn't define")
+                }
+            }
+        }
+    }
 }
 
 // --- media.fetch ----------------------------------------------------------------
@@ -702,6 +819,59 @@ fn snowflake(s: String) -> bool {
 }
 
 // --- tests ----------------------------------------------------------------------
+
+/// A JPEG of one 8 by 8 component with `sof` as its frame marker, the
+/// Huffman tables in `dht`, and one scan of coefficients `ss` to 63 with
+/// `ahal` as its approximation byte.
+fn tiny_jpeg(sof: u8, dht: List<u8>, ss: u8, ahal: u8) -> List<u8> {
+    var b: List<u8> = [0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0]
+    for _ in 0..64 {
+        b.push(1)
+    }
+    b.extend([0xFFu8, sof, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0])
+    b.extend(dht)
+    b.extend([0xFFu8, 0xDA, 0, 8, 1, 1, 0, ss, 63, ahal])
+    b.extend([0x12u8, 0x34, 0xFF, 0x00, 0x9A, 0xBC, 0xDE, 0x10, 0xFF, 0xD9])
+    return b
+}
+
+fn still_ok(bytes: List<u8>) -> bool {
+    return match still_checked(bytes) {
+        ok => true,
+        err(_) => false,
+    }
+}
+
+@test
+fn refuses_stills_the_decoder_cant_take() {
+    // A progressive refinement scan with no AC table: the decoder reads
+    // through the missing table.
+    assert(not still_ok(tiny_jpeg(0xC2, [], 1, 0x10)))
+    // A baseline scan with no tables at all.
+    assert(not still_ok(tiny_jpeg(0xC0, [], 0, 0)))
+    // A table with three codes of one bit, which is one more than fit.
+    var over: List<u8> = [0xFF, 0xC4, 0, 22, 0x10, 3]
+    for _ in 0..15 {
+        over.push(0)
+    }
+    over.extend([1u8, 2, 3])
+    assert(not still_ok(tiny_jpeg(0xC2, over, 1, 0x10)))
+    // Not a still at all, and an ICO, which the decoder would also take.
+    assert(not still_ok([0u8, 0, 1, 0, 1, 0, 16, 16]))
+    assert(not still_ok("GIF89a".to_bytes()))
+    assert(not still_ok([]))
+}
+
+@test
+fn takes_real_stills() {
+    let pic = Image.new(40, 24, PixelKind.Rgb, Color.rgb(200, 120, 40))
+    assert(still_ok(pic.encode_png()))
+    assert(still_ok(pic.encode_jpeg()))
+    assert(still_ok(pic.encode_jpeg(progressive: true)))
+    assert(still_ok(pic.encode_jpeg(optimize: true, progressive: true)))
+    let (png, why) = small_png(pic.encode_jpeg(progressive: true), false, 7.0)
+    assert(png.len() > 8 and why.is_empty())
+}
 
 @test
 fn checks_urls_and_names() {
