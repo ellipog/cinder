@@ -19,7 +19,7 @@ Windows (PowerShell):
 irm https://cinder.moe/install.ps1 | iex
 ```
 
-The script downloads the release for your system from [GitHub Releases](https://github.com/ellipog/cinder/releases), checks it against the release's `SHA256SUMS` and runs `cinder install`. Releases are built for Linux (`x86_64`, `arm64`), Windows (`x86_64`, `arm64`) and macOS (`arm64`).
+The script downloads the release for your system from [GitHub Releases](https://github.com/ellipog/cinder/releases), checks it against the release's `SHA256SUMS` and runs `cinder install`. `cinder update` installs only releases signed by Cinder's release key ([docs/security.md](docs/security.md#cinders-own-releases)). Releases are built for Linux (`x86_64`, `arm64`), Windows (`x86_64`, `arm64`) and macOS (`arm64`).
 
 You can also download the binary for your system from the latest release and run it. In a terminal it installs. Started without a terminal on Linux, for example by double-clicking it, it opens its installer window.
 
@@ -209,7 +209,7 @@ make build/phx                  # the reverse engineering tool used to write the
 
 `build/phx BINARY COMMAND` looks at one place in a Phoenix binary at a time: `str TEXT`, `xref ADDR`, `callers ADDR`, `dis ADDR`, `plan` and more. Run `build/phx` for the full list.
 
-`make dist CINDER_VERSION=1.2.3` sets the version the release reports. Pushing a `v*` tag builds the release files with [the release workflow](.github/workflows/release.yml) and publishes them on GitHub Releases.
+`make dist CINDER_VERSION=1.2.3` sets the version the release reports. Pushing a `v*` tag builds the release files with [the release workflow](.github/workflows/release.yml) and publishes them on GitHub Releases as a pre-release. `cinder admin sign-release VERSION` signs it, and prints the commands that upload the signature and make it the latest release.
 
 The Cinder code is MIT licensed.
 

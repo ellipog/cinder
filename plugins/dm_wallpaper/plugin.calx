@@ -71,6 +71,8 @@ pub const NO_EMBEDS: i64 = 4
 /// Channel types: a DM and a group DM.
 const DM: i64 = 1
 const GROUP_DM: i64 = 3
+/// A relationship's type for a friend.
+const FRIEND: i64 = 1
 
 /// The biggest file: Discord's upload limit without Nitro.
 pub const MAX_BYTES: u64 = 10485760
@@ -1051,7 +1053,7 @@ fn wallpaper_icons() {
     }
 }
 
-pub fn status_node(name: String, set: bool, thumb: Node?) -> Node {
+pub fn status_node(name: String, set: bool, thumb: Node?, offer: String = "") -> Node {
     var parts = List<Node>()
     let glyph = if set { "set" } else { "unset" }
     let who = if name.is_empty() { String("Someone") } else { name.copy() }
@@ -1060,6 +1062,10 @@ pub fn status_node(name: String, set: bool, thumb: Node?) -> Node {
     parts.push(text(String(said)).size("md").color("text-muted"))
     if let t = thumb {
         parts.push(if set { t.copy() } else { t.copy().opacity(0.6) })
+    }
+    // A wallpaper from someone who isn't a friend shows only once asked for.
+    if not offer.is_empty() {
+        parts.push(text_button("Use wallpaper", "use.{offer}", compact: true))
     }
     return chat_status(image("files:icons/{glyph}.png"), parts)
 }
@@ -1121,6 +1127,7 @@ fn note_seen(m: Marker) {
             }
         }
         forget_preview(ids[oldest])
+        drop_offer(ids[oldest].copy())
         _ = storage_delete("seen:{ids[oldest]}")
         _ = ids.remove(oldest)
     }
@@ -1195,7 +1202,8 @@ fn status_tree(id: String) -> Json {
     if let pic = source {
         thumb = some(pic.copy().width(Json.Int(THUMB_WIDTH)).height(Json.Int(THUMB_HEIGHT)).radius(3).shrink(0))
     }
-    return status_node(text_of(s, "n"), set, thumb).json()
+    let offer = if set and storage_get("offer:{id}") != none { id.copy() } else { String() }
+    return status_node(text_of(s, "n"), set, thumb, offer: offer).json()
 }
 
 // ---------------------------------------------------------------------------
@@ -1562,8 +1570,91 @@ fn on_cleared(channel: String, f: Finished) {
 // ---------------------------------------------------------------------------
 // Markers from others.
 
-/// Follows marker `m` when it's the newest in its DM.
+/// Whether a marker from `author` is followed without asking: yours, or a
+/// friend's. Anyone can write to a DM as a message request and anyone in a
+/// group DM can post, so a wallpaper from someone else waits for a click.
+fn trusted(author: String) -> bool {
+    if not is_id(author.copy()) {
+        return false
+    }
+    if storage_get("me") == none {
+        learn()
+    }
+    if storage_get("me") == some(author.copy()) {
+        return true
+    }
+    let got = match call_json("state.get", object([("kind", Json.Str("relationship")), ("id", Json.Str(author.copy()))])) {
+        ok(j) => j,
+        err(_) => return false,
+    }
+    return ((got.get("value") ?? Json.Null).get("type") ?? Json.Null).as_i64() == some(FRIEND)
+}
+
+/// Set marker `m` as an offer's text, kept as `offer:<id>` until it's
+/// used, deleted or pushed out of the seen list.
+pub fn offer_text(m: Marker) -> String {
+    return "{object([("c", Json.Str(m.channel.copy())), ("w", Json.Str(m.author.copy())), ("n", Json.Str(m.name.copy())), ("a", Json.Str(m.attachment.copy())), ("u", Json.Str(m.url.copy())), ("e", Json.Str(m.ext.copy())), ("l", Json.Str(look_text(m.look)))])}"
+}
+
+/// The set marker `id` an offer's text holds, or none when it isn't whole.
+pub fn offer_from(id: String, src: String) -> Marker? {
+    let o = parse(src)
+    let channel = text_of(o, "c")
+    let attachment = text_of(o, "a")
+    let url = text_of(o, "u")
+    let ext = text_of(o, "e")
+    let look = look_from(text_of(o, "l")) else return none
+    if not is_id(id.copy()) or not is_id(channel.copy()) or not is_id(attachment.copy()) or not url.starts_with("https://") or not known_ext(ext.copy()) {
+        return none
+    }
+    return some(Marker { id: id.copy(), channel: channel, author: text_of(o, "w"), name: text_of(o, "n"), set: true, attachment: attachment, url: url, ext: ext, look: look })
+}
+
+fn drop_offer(id: String) {
+    if storage_get("offer:{id}") != none {
+        _ = storage_delete("offer:{id}")
+    }
+}
+
+/// The click on an offer's Use: its marker is followed as a friend's is.
+fn accept(id: String) {
+    if not is_id(id.copy()) {
+        return
+    }
+    let src = storage_get("offer:{id}") else return
+    drop_offer(id.copy())
+    if let m = offer_from(id.copy(), src) {
+        if is_dm(m.channel.copy()) {
+            adopt(m)
+        }
+    }
+    redraw_status(id)
+}
+
+/// Follows marker `m` when it's the newest in its DM and comes from you or
+/// a friend. A wallpaper anyone else set is kept as an offer, with nothing
+/// downloaded, and what they remove stays.
 fn apply(m: Marker) {
+    if trusted(m.author.copy()) {
+        adopt(m)
+        return
+    }
+    if not m.set or storage_get("seen:{m.id}") == none {
+        return
+    }
+    // One that's in use already, or older than what is, has nothing to offer.
+    if not newer(m.id.copy(), (record_of(m.channel.copy()) ?? no_record()).marker) {
+        return
+    }
+    let offered = offer_text(m)
+    if storage_get("offer:{m.id}") != some(offered.copy()) {
+        note("offer:{m.id}", offered)
+        redraw_status(m.id.copy())
+    }
+}
+
+/// Follows marker `m` when it's the newest in its DM.
+fn adopt(m: Marker) {
     let old = record_of(m.channel.copy()) ?? no_record()
     if not newer(m.id.copy(), old.marker.copy()) {
         return
@@ -2081,6 +2172,7 @@ fn on_delete(payload: Json) {
     let id = text_of(d, "id")
     if is_id(id.copy()) and storage_get("seen:{id}") != none {
         forget_preview(id)
+        drop_offer(id.copy())
         _ = storage_delete("seen:{id}")
         redraw_status(id.copy())
     }
@@ -2247,6 +2339,11 @@ fn on_filter(point_len: i32, json_len: i32) -> i32 {
 
 fn on_click(e: UiEvent) -> i32 {
     let h = e.handler.copy()
+    // A status line's Use, which names its marker: the offer has the DM.
+    if h.starts_with("use.") {
+        accept(h[4..].copy())
+        return 0
+    }
     let channel = text_of(e.context, "channel_id")
     if not is_id(channel.copy()) or saving(channel.copy()) {
         return 0
@@ -2602,6 +2699,22 @@ fn draws() {
     let line = "{status_node(String("Friend"), true, none).json()}"
     assert(line.contains(#""text":"Friend""#) and line.contains(#""text":"changed the chat wallpaper.""#))
     assert("{status_node(String(), false, none).json()}".contains(#""text":"Someone""#))
+    // Only an offer has a Use, which names its marker.
+    assert(not line.contains("use."))
+    let offered = "{status_node(String("Stranger"), true, none, offer: String("903")).json()}"
+    assert(offered.contains(#""text":"Use wallpaper""#) and offered.contains(#""on_click":"use.903""#))
+}
+
+@test
+fn keeps_offers() {
+    let m = marker_of(json(set_marker("901", "500", "30", "cinder-wallpaper.10-20-200-70.png")))!
+    assert(described(offer_from(String("901"), offer_text(m))) == "901 500 u30 set 8901 png 10-20-200-70")
+    assert((offer_from(String("901"), offer_text(m))!).url == m.url)
+    // An offer that isn't whole is none: no id, another host's picture, no look.
+    assert(offer_from(String("x"), offer_text(m)) == none)
+    assert(offer_from(String("901"), offer_text(m).replace("https://", "http://")) == none)
+    assert(offer_from(String("901"), String(#"{"c":"500","a":"8901","u":"https://cdn.discordapp.com/a.png","e":"png","l":"nope"}"#)) == none)
+    assert(offer_from(String("901"), String()) == none)
 }
 
 fn run(from: i64, to: i64, channel: str) -> List<Json> {

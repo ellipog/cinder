@@ -764,6 +764,9 @@ fn host_of(url: String) -> String? {
         return none
     }
     let h = u.host else return none
+    if not host_ok(h) {
+        return none
+    }
     return some(h.to_lower_root())
 }
 
@@ -778,7 +781,7 @@ pub fn media_url(url: String) -> bool {
         return false
     }
     let h = (u.host ?? String()).to_lower_root()
-    return h == "cdn.discordapp.com" or h == "cdn.discord.com" or h.ends_with(".discordapp.net")
+    return host_ok(h) and not url.contains("\\") and (h == "cdn.discordapp.com" or h == "cdn.discord.com" or h.ends_with(".discordapp.net"))
 }
 
 fn discord_host(h: String) -> bool {
@@ -1076,7 +1079,7 @@ fn offer_request(b: u64, req: u64, url: String, method: u32) {
         err(_) => return,
     }
     if let next = (j.get("url") ?? Json.Null).as_str() {
-        if next != url and allowed_url(url, next) and put_vec(b, req + peek(b + B_URL), next.to_bytes()) {
+        if next != url and allowed_url(url, next, if method < 10 { String(METHODS[usize(method)]) } else { String("OTHER") }) and put_vec(b, req + peek(b + B_URL), next.to_bytes()) {
             // The answer comes back for the new URL, so that's where
             // `http.response` finds the method.
             unsafe { cinder_net_set_method(u64(next.as_ptr().addr()), next.len(), method) }
@@ -1093,7 +1096,15 @@ fn offer_request(b: u64, req: u64, url: String, method: u32) {
 
 /// Whether a plugin may send a request for `old` to `new` instead: https,
 /// and the same host or one of Discord's.
-pub fn allowed_url(old: String, new: String) -> bool {
+pub fn allowed_url(old: String, new: String, method: String) -> bool {
+    // Nothing two URL readers could take apart differently: Discord's own
+    // reads `\` as `/` and drops tabs and line breaks.
+    for i in 0usize..new.len() {
+        let b = new.byte_at(i)
+        if b <= 32 or b >= 127 or b == 92 or b == 35 {
+            return false
+        }
+    }
     let u = match Url.parse(new) {
         ok(x) => x,
         err(_) => return false,
@@ -1102,7 +1113,27 @@ pub fn allowed_url(old: String, new: String) -> bool {
         return false
     }
     let h = (u.host ?? String()).to_lower_root()
-    return some(h.copy()) == host_of(old) or discord_host(h)
+    if not host_ok(h) or not (some(h.copy()) == host_of(old) or discord_host(h)) {
+        return false
+    }
+    // The request keeps its token, so it goes nowhere `discord.request`
+    // wouldn't: not to signing in, the account's security or its own data.
+    return not secret_url(new) and net_request.refused(method, u.path.copy()) == none
+}
+
+/// Whether `h` is a plain host name: letters, digits, `.` and `-`.
+fn host_ok(h: String) -> bool {
+    if h.is_empty() or h.len() > 253 {
+        return false
+    }
+    for i in 0usize..h.len() {
+        let b = h.byte_at(i)
+        let plain = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 46
+        if not plain {
+            return false
+        }
+    }
+    return true
 }
 
 /// Sets a Content-Length header the request has to the body's new length.
@@ -1448,8 +1479,20 @@ fn pure_rules() {
     assert(image_ext("https://cdn.discordapp.com/avatars/1/abc") == some(String()))
     assert(image_ext("https://cdn.discordapp.com/attachments/1/2/a.mp4") == none)
     assert(media_url("https://media.discordapp.net/a.png") and not media_url("https://cdn.discordapp.com:8443/a.png") and not media_url("https://u@cdn.discordapp.com/a.png"))
-    assert(allowed_url("https://discord.com/api/v9/x", "https://discord.com/api/v9/y") and allowed_url("https://discord.com/x", "https://cdn.discordapp.com/y"))
-    assert(not allowed_url("https://discord.com/x", "http://discord.com/y") and not allowed_url("https://discord.com/x", "https://example.com/y"))
+    assert(allowed_url("https://discord.com/api/v9/x", "https://discord.com/api/v9/y", "GET") and allowed_url("https://discord.com/x", "https://cdn.discordapp.com/y", "GET"))
+    assert(not allowed_url("https://discord.com/x", "http://discord.com/y", "GET") and not allowed_url("https://discord.com/x", "https://example.com/y", "GET"))
+    // A rewrite keeps the request's token, so it reaches nothing that's
+    // hidden from plugins, however the path is written.
+    for hidden in ["https://discord.com/api/v9/auth/login", "https://discord.com/api/v9/users/%40me/billing", "https://discord.com/api/v9/users/@me/sessions/", "https://discord.com/api/v9//oauth2/authorize?x=1", "https://discord.com/api/v9/users/@me/mfa/totp/enable"] {
+        assert(not allowed_url("https://discord.com/api/v9/channels/1/typing", String(hidden), "POST"))
+    }
+    assert(not allowed_url("https://discord.com/api/v9/users/1/profile", "https://discord.com/api/v9/users/@me", "PATCH"))
+    assert(allowed_url("https://discord.com/api/v9/users/1/profile", "https://discord.com/api/v9/users/@me", "GET"))
+    // Hosts are plain names: nothing another URL reader would cut short.
+    for odd in ["https://evil.example\\.discord.com/x", "https://evil.example\\@discord.com/x", "https://discord.com/x#y", "https://discord.com/a b", "https://discord.com/\tx", "https://evil.example%2f.discord.com/x", "https://discord.com\u{e9}.example/x"] {
+        assert(not allowed_url("https://discord.com/x", String(odd), "GET"))
+    }
+    assert(not media_url("https://evil.example\\.discordapp.net/a.png"))
     assert(secret_header("authorization") and secret_header("x-captcha-key") and secret_header("x-discord-mfa-authorization") and not secret_header("content-type"))
     assert(secret_body(#"{"login":"a","password":"b"}"#) and not secret_body(#"{"content":"my \"password\" is"}"#))
     assert(secret_url("https://discord.com/api/v9/users/@me/billing/payment-sources?x=1") and secret_url("https://discord.com/api/v9/users/@me/sessions"))

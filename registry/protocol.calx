@@ -860,6 +860,73 @@ fn look_alike(r: rune) -> rune {
     return r
 }
 
+fn menus_text(menus: List<Menu>) -> String {
+    var out = String()
+    for m in menus {
+        out.push_str("{m.to_json()}\n")
+    }
+    return out
+}
+
+/// Checks that everything the store says about submission `p` is what its
+/// source `files` say: the name, version, permissions, trust, manifest and
+/// README that get signed. A store that lists one thing and built another
+/// is refused here, before the index is signed. `admins` are the admin keys:
+/// only they publish native code.
+pub fn check_submission(p: Pending, files: List<SourceFile>, admins: List<String>) ! String {
+    let src = try check_files(files)
+    let readme = try readme_of(files)
+    var wrong: List<str> = []
+    if src.name != p.name {
+        wrong.push("name")
+    }
+    if src.version != p.version {
+        wrong.push("version")
+    }
+    if src.description != p.description {
+        wrong.push("description")
+    }
+    if src.authors != p.authors {
+        wrong.push("authors")
+    }
+    if src.permissions != p.permissions {
+        wrong.push("permissions")
+    }
+    if menus_text(src.menus) != menus_text(p.menus) {
+        wrong.push("menus")
+    }
+    if src.abi != p.abi {
+        wrong.push("abi")
+    }
+    if src.trust != p.trust {
+        wrong.push("trust")
+    }
+    if src.hosts != p.hosts {
+        wrong.push("hosts")
+    }
+    if (if src.abi == 3 { src.manifest.copy() } else { String() }) != p.manifest {
+        wrong.push("manifest")
+    }
+    let shown = if let r = readme { "{r.to_json()}" } else { String() }
+    let listed = if let r = p.readme { "{r.to_json()}" } else { String() }
+    if shown != listed {
+        wrong.push("README")
+    }
+    if not wrong.is_empty() {
+        fail "the store's {wrong.join(", ")} for submission {p.id} isn't what its source says; refusing it"
+    }
+    if src.trust == "native" {
+        if not admins.contains(p.author_key) {
+            fail "{p.name} is native code, which only the store's admin key publishes; refusing it"
+        }
+        if p.platform == WASM {
+            fail "{p.name} is native code, but the store built it as WebAssembly; refusing it"
+        }
+    } else if p.platform != WASM {
+        fail "{p.name} is a WebAssembly plugin, but the store built it for {p.platform}; refusing it"
+    }
+}
+
 /// Checks that a plugin not signed by the admin key doesn't pass for one of
 /// Cinder's own: not one of their names, and no name, title or author that
 /// reads as Cinder.
@@ -1773,6 +1840,68 @@ fn hosted_sources() ! String {
     let script = native_script("/x/bin/calx", "examples/plugins/media_codecs/plugin.calx", nsrc.build)
     assert(script.contains("$(pkg-config --cflags 'gstreamer-audio-1.0')") and script.contains("-c 'examples/plugins/media_codecs/codec.c' -o /work/obj/0.o"))
     assert(script.contains("ar rcs '/work/lib/libmedia_codecs.a' /work/obj/0.o\n") and script.contains("calx build --cdylib --release --cpu x86-64 -L /work/lib -o /work/out/plugin.so 'examples/plugins/media_codecs/plugin.calx'"))
+}
+
+@test
+fn submissions_are_held_to_their_source() ! String {
+    let toml = "name = \"Translate\"\nversion = \"1.2.0\"\ndescription = \"Translates messages\"\nauthors = [\"Ada\"]\nabi = 3\npermissions = [\"network.fetch\"]\nhosts = [\"api.example.com\"]\n"
+    let files: List<SourceFile> = [SourceFile { name: "plugin.toml", bytes: toml.to_bytes() }, SourceFile { name: "plugin.calx", bytes: "module plugins.translate.plugin\n".to_bytes() }, SourceFile { name: "README.md", bytes: "# Translate\n".to_bytes() }]
+    let author = String("author-key")
+    let admin = String("admin-key")
+    let good = Pending { id: 7, name: "Translate", version: "1.2.0", description: "Translates messages", authors: ["Ada"], author_key: author.copy(), permissions: ["network.fetch"], menus: [], source_sha256: sha256_hex(pack(files)), source_size: 1, wasm_sha256: sha256_hex([1u8]), wasm_size: 1, status: "built", update_from: "", origin: "upload", created: 1, abi: 3, trust: "wasm", platform: "wasm32", manifest: String(toml), hosts: ["api.example.com"], readme: try readme_of(files) }
+    try check_submission(good, files, [admin.copy()])
+    // What a store could say that its source doesn't.
+    var lies: List<(str, Pending)> = []
+    var p = good.copy()
+    p.name = "Cinder Updater"
+    lies.push(("name", p.copy()))
+    p = good.copy()
+    p.version = "9.0.0"
+    lies.push(("version", p.copy()))
+    p = good.copy()
+    p.permissions = []
+    lies.push(("permissions", p.copy()))
+    p = good.copy()
+    p.trust = "native"
+    lies.push(("trust", p.copy()))
+    p = good.copy()
+    p.manifest = toml.replace("network.fetch", "discord.request")
+    lies.push(("manifest", p.copy()))
+    p = good.copy()
+    p.hosts = ["evil.example"]
+    lies.push(("hosts", p.copy()))
+    p = good.copy()
+    p.readme = none
+    lies.push(("README", p.copy()))
+    p = good.copy()
+    p.authors = ["Cinder"]
+    lies.push(("authors", p.copy()))
+    for (what, lie) in lies {
+        match check_submission(lie, files, [admin.copy()]) {
+            ok => fail "took a store's own {what}",
+            err(why) => assert(why.contains(what)),
+        }
+    }
+    // A WebAssembly plugin's build is WebAssembly.
+    p = good.copy()
+    p.platform = "linux-x86_64"
+    if let ok = check_submission(p, files, [admin.copy()]) {
+        fail "took a native build of a WebAssembly plugin"
+    }
+    // Native code is the admin's alone.
+    let native = "name = \"media_codecs\"\nversion = \"1.0.0\"\ndescription = \"Codecs\"\nauthors = [\"Ada\"]\nabi = 3\ntrust = \"native\"\n"
+    let nfiles: List<SourceFile> = [SourceFile { name: "plugin.toml", bytes: native.to_bytes() }, SourceFile { name: "plugin.calx", bytes: "module plugins.media_codecs.plugin\n".to_bytes() }]
+    var n = Pending { id: 8, name: "media_codecs", version: "1.0.0", description: "Codecs", authors: ["Ada"], author_key: author, permissions: [], menus: [], source_sha256: sha256_hex(pack(nfiles)), source_size: 1, wasm_sha256: sha256_hex([1u8]), wasm_size: 1, status: "built", update_from: "", origin: "upload", created: 1, abi: 3, trust: "native", platform: "linux-x86_64", manifest: String(native), hosts: [] }
+    match check_submission(n, nfiles, [admin.copy()]) {
+        ok => fail "took native code from a key that isn't the admin's",
+        err(why) => assert(why.contains("only the store's admin key")),
+    }
+    n.author_key = admin.copy()
+    try check_submission(n, nfiles, [admin.copy()])
+    n.platform = "wasm32"
+    if let ok = check_submission(n, nfiles, [admin]) {
+        fail "took a WebAssembly build of native code"
+    }
 }
 
 @test

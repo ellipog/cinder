@@ -64,6 +64,9 @@ The folder holds `plugin.toml` (or `manifest.toml`) and `plugin.calx`. A plugin 
 | `--root DIR` | Runs `calx build` in `DIR` |
 | `--once` | Builds and stages once, then exits |
 | `--stop NAME` | Stops the dev plugin `NAME` now |
+| `--off` | Turns dev mode off |
+
+Cinder runs dev builds only while dev mode is on: `enabled = true` under `[dev]` in `native.toml`. It's off until `cinder-dev` first runs, which turns it on and says so. Cinder reads it when Discord starts, so restart Discord after that first run. With it off, Cinder doesn't look in the dev folder at all.
 
 What you see:
 
@@ -84,7 +87,7 @@ changed, rebuilding
 - A build that fails prints calx's errors, and the last good build keeps running.
 - Each bus message shows its kind, its point, handler or capability, what the plugin answered (`keep`, `replace`, `drop`, `failed`, `timeout`, or `sent` for events, which get no answer), how long it took, what went in and what came out.
 - Ctrl-C stops `cinder-dev`, and Cinder stops the plugin within 5 seconds.
-- A dev plugin gets the permissions its manifest lists without the install prompt. Only you can start one: it comes from your own cache folder.
+- A dev plugin gets the permissions its manifest lists without the install prompt, and a native one runs as Discord itself. Anything that can write to your cache folder can start one while dev mode is on, so turn it off with `cinder-dev --off` when you're done.
 - If Discord goes down within 20 seconds of starting a build, the next Discord doesn't start that build, and its log says so. The next build starts as usual.
 
 ### Files

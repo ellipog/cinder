@@ -150,7 +150,8 @@ const ACCOUNT: [str; 11] = ["delete", "disable", "email", "phone", "password", "
 /// Why plugins may neither call `path` with `discord.request` nor see it in
 /// `http.request` and `http.response`, or none. One list for both. `path`
 /// is in lower case without its query; a whole URL works too.
-pub fn secret_path(path: String) -> String? {
+pub fn secret_path(given: String) -> String? {
+    let path = plain_path(given)
     if path.contains("remote-auth") {
         return some(String("discord.request doesn't reach sign-in and security endpoints"))
     }
@@ -170,14 +171,99 @@ pub fn secret_path(path: String) -> String? {
 /// Why `path` with `method` isn't for plugins, or none. These reach the
 /// account itself: signing in, its security, and changing or deleting it.
 pub fn refused(method: String, path: String) -> String? {
-    let p = path.to_lower_root()
+    let p = plain_path(path)
     if let why = secret_path(p.copy()) {
         return some(why)
     }
-    if (p == "/users/@me" or p.starts_with("/users/@me?")) and method != "GET" {
-        return some("discord.request doesn't change the account")
+    if p.contains("/../") or p.ends_with("/..") {
+        return some(String("discord.request's path has no .. in it"))
+    }
+    if (p == "/users/@me" or p.ends_with("/users/@me")) and method != "GET" {
+        return some(String("discord.request doesn't change the account"))
     }
     return none
+}
+
+/// `path` as a server reads it, for comparing: percent escapes decoded,
+/// escapes of escapes too; lower case; `\` as `/`; no empty or `.` parts
+/// and no `/` at the end. So `/users/%40me/Billing/` and `//auth/./login`
+/// are told for what they are. Bytes that aren't ASCII come out as `?`.
+pub fn plain_path(path: String) -> String {
+    var bytes = path.to_bytes()
+    for _ in 0..3 {
+        let next = unescaped(bytes)
+        if next.len() == bytes.len() {
+            break
+        }
+        bytes = next
+    }
+    var out: List<u8> = []
+    var part: List<u8> = []
+    let rooted = not bytes.is_empty() and (bytes[0] == 47 or bytes[0] == 92)
+    for i in 0usize..bytes.len() + 1 {
+        let b: u8 = if i < bytes.len() { bytes[i] } else { 47 }
+        if b != 47 and b != 92 {
+            part.push(if b >= 65 and b <= 90 { b + 32 } else if b < 32 or b >= 127 { 63 } else { b })
+            continue
+        }
+        if part.is_empty() or (part.len() == 1 and part[0] == 46) {
+            part.clear()
+            continue
+        }
+        if rooted or not out.is_empty() {
+            out.push(47)
+        }
+        for c in part {
+            out.push(c)
+        }
+        part.clear()
+    }
+    if out.is_empty() and rooted {
+        out.push(47)
+    }
+    return String.from_utf8(out) ?? String()
+}
+
+/// `bytes` with each `%XX` as the byte it stands for.
+fn unescaped(bytes: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    var i: usize = 0
+    while i < bytes.len() {
+        if bytes[i] == 37 and i + 2 < bytes.len() and hex(bytes[i + 1]) < 16 and hex(bytes[i + 2]) < 16 {
+            out.push(hex(bytes[i + 1]) * 16 + hex(bytes[i + 2]))
+            i += 3
+            continue
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    return out
+}
+
+/// Whether `text` can be a header's value: no control bytes, which std.http
+/// stops the program over.
+pub fn one_line(text: String) -> bool {
+    for i in 0usize..text.len() {
+        let b = text.byte_at(i)
+        if b < 32 or b == 127 {
+            return false
+        }
+    }
+    return true
+}
+
+/// A hex digit's value, or 16 if `b` isn't one.
+fn hex(b: u8) -> u8 {
+    if b >= 48 and b <= 57 {
+        return b - 48
+    }
+    if b >= 97 and b <= 102 {
+        return b - 87
+    }
+    if b >= 65 and b <= 70 {
+        return b - 55
+    }
+    return 16
 }
 
 /// Whether `url` is plain HTTP to this machine: http://127.0.0.1 or
@@ -482,13 +568,16 @@ pub fn discord_request(c: Call) -> Reply {
             if name != "content-type" and name != "x-audit-log-reason" {
                 return Reply.Failed("discord.request takes only the Content-Type and X-Audit-Log-Reason headers")
             }
-            if value.contains("\r") or value.contains("\n") {
+            if value.len() > 1024 or not one_line(value) {
                 return Reply.Failed("discord.request's header values are one line")
             }
             headers.retain(|h| h.name.to_lower_root() != name)
             headers.push(Header { name: k.copy(), value: value.copy() })
             shown.insert(name, Json.Str(value.copy()))
         }
+    }
+    if method == "GET" and not body.is_empty() {
+        return Reply.Failed("discord.request's GET takes no json or body_base64")
     }
     let secret = token()
     if secret.is_empty() {
@@ -518,7 +607,9 @@ pub fn discord_request(c: Call) -> Reply {
         }
     }
     headers.push(Header { name: "Authorization", value: secret })
-    var r = request(method, url, headers, body, TIMEOUT_MS, ANSWER_MAX)
+    // No redirects: the request carries the session's token, and one could
+    // lead to a path this refused, or off Discord's servers.
+    var r = request(method, url, headers, body, TIMEOUT_MS, ANSWER_MAX, redirects: 0)
     let resp = match r.wait() {
         ok(x) => x,
         err(e) => return Reply.Failed("discord.request failed: {e}"),
@@ -576,6 +667,25 @@ fn paths() {
     assert(secret_path("https://discord.com/api/v9/users/@me/billing/subscriptions") != none and secret_path("https://discord.com/api/v9/auth") != none)
     assert(secret_path("https://discord.com/api/v9/users/@me/email/verify-code") != none and secret_path("https://discord.com/api/v9/channels/1/messages") == none)
     assert(secret_path("https://discord.com/api/v9/users/@me/authorized-apps") == none)
+}
+
+@test
+fn paths_are_read_as_the_server_reads_them() {
+    assert(plain_path("/users/%40me/Billing/") == "/users/@me/billing")
+    assert(plain_path("//auth/./login") == "/auth/login" and plain_path("/a\\b") == "/a/b" and plain_path("/") == "/")
+    assert(plain_path("/users/%2540me") == "/users/@me" and plain_path("/%61uth/login") == "/auth/login")
+    assert(plain_path("/channels/1/messages/2/reactions/%F0%9F%91%8D/@me") == "/channels/1/messages/2/reactions/????/@me")
+    assert(plain_path("https://Discord.com/api/v9/Auth") == "https:/discord.com/api/v9/auth")
+    for hidden in ["/users/%40me/billing", "/users/%40ME/sessions", "/users/@me//email", "/users/@me/./phone", "/%61uth/login", "/auth/", "/AUTH", "/oauth2%2Fauthorize", "/users/%2540me/mfa/totp/enable", "/users/@me/connections/"] {
+        assert(refused("GET", String(hidden)) != none)
+    }
+    for change in ["/users/@me/", "/users/%40me", "//users/@me", "/users/@me/."] {
+        assert(refused("PATCH", String(change)) != none and refused("GET", String(change)) == none)
+    }
+    assert(refused("GET", "/channels/%2e%2e/users/@me") != none)
+    assert(refused("PUT", "/channels/1/messages/2/reactions/%F0%9F%91%8D/@me") == none)
+    assert(secret_path("https://discord.com/api/v9/users/%40me/billing/subscriptions") != none)
+    assert(one_line("application/json; charset=utf-8") and not one_line("a\0b") and not one_line("a\tb"))
 }
 
 @test

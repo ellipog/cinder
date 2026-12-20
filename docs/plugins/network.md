@@ -56,7 +56,7 @@ No plugin ever gets the token, in any payload or answer:
 
 Other credentials are held back or masked the same way, with one list for `discord.request` and the filters (`secret_path` in native/net_request.calx):
 
-- **Held back.** Requests and answers for these paths never reach `http.request` or `http.response`, and `discord.request` refuses them: anything with `/auth`, `/oauth2`, `/mfa` or `remote-auth` in its path, and under `/users/@me/`: `delete`, `disable`, `email`, `phone`, `password`, `harvest`, `billing`, `sessions`, `devices`, `connections` (with each connected account's `access-token`) and `settings-proto`. Request bodies with a `password`, `new_password` or any key ending in `token`, and an MFA `code` with its `ticket`, never reach `http.request`.
+- **Held back.** Requests and answers for these paths never reach `http.request` or `http.response`, and `discord.request` refuses them: anything with `/auth`, `/oauth2`, `/mfa` or `remote-auth` in its path, and under `/users/@me/`: `delete`, `disable`, `email`, `phone`, `password`, `harvest`, `billing`, `sessions`, `devices`, `connections` (with each connected account's `access-token`) and `settings-proto`. Request bodies with a `password`, `new_password` or any key ending in `token`, and an MFA `code` with its `ticket`, never reach `http.request`. Paths are compared as a server reads them: percent escapes decoded, any case, extra or trailing slashes dropped.
 - **Masked.** In what `gateway.receive`, `gateway.receive.<TYPE>` and `http.response` show, and in `discord.request`'s answers, every JSON key ending in `token` (in any case: `token`, `access_token`, `analytics_token` and so on) reads `"<token>"`, unless it's `null`. That covers `VOICE_SERVER_UPDATE` and `STREAM_SERVER_UPDATE`, whose `d.token` lets a client into a voice call or a stream.
 - **Phoenix gets the real values.** When a plugin returns a masked payload unchanged, or drops it, Phoenix reads what Discord sent. When it changes one, each `"<token>"` under a key ending in `token` is put back from the same place in the original. The change is ignored, and Phoenix reads the original, when a `"<token>"` has no token at its place, or a text, number, boolean or `null` beside a token was changed, added or removed: a plugin can't point a voice server's `endpoint`, or READY's `resume_gateway_url`, somewhere else. Lists and objects beside a token can change (READY's `guilds`, say).
 - A response body that looks like it holds a key ending in `token` but isn't JSON never reaches `http.response`.
@@ -113,7 +113,7 @@ A filter for Phoenix's HTTP requests, at their first poll, before they're sent:
 - `body` is the body as text when Phoenix gave it as one UTF-8 block of at most 1 MB, else `null`. `body_size` is its length in bytes, 0 for none, or -1 for a body Cinder can't read.
 - Return `null` (drop it) to cancel the request: Phoenix sends it to a closed local port instead, so it fails at once and nothing leaves.
 - Return it with a different `body` to send that. A `Content-Length` header is set to the new length. Only a body that was shown as text can change.
-- Return it with a different `url` to send it there. The new address must be `https` with no user name, on the same host or one of Discord's (`discord.com`, `discordapp.com`, `discordapp.net`, `discord.media` and their subdomains). Others are ignored.
+- Return it with a different `url` to send it there. The new address must be `https` with no user name, on the same host or one of Discord's (`discord.com`, `discordapp.com`, `discordapp.net`, `discord.media` and their subdomains). It can't be a held-back path, or change `/users/@me`, since the request keeps the session's token. Others are ignored.
 - `method` and `headers` are read-only.
 - `discord.request` calls run through this filter too, before they leave. There a drop cancels the call; changes are ignored.
 
@@ -208,7 +208,8 @@ A request to Discord's HTTP API as the signed-in user, with Phoenix's session:
 - `json` sends a JSON body with `Content-Type: application/json`. `body_base64` sends bytes as given.
 - `headers` takes only `Content-Type` and `X-Audit-Log-Reason`. Cinder adds the token and the headers Phoenix sends with its own requests (user agent, `X-Super-Properties`, locale, time zone, language, origin and referer).
 - The answer has `status`, the `content-type`, `retry-after` and `x-ratelimit-*` headers, and `json` for a JSON body (with every key ending in `token` reading `"<token>"`), else `body_base64`. Any status is an answer; follow `retry-after` on 429.
-- Refused: the held-back paths in [Other tokens and account data](#other-tokens-and-account-data), and changing `/users/@me`.
+- Refused: the held-back paths in [Other tokens and account data](#other-tokens-and-account-data), changing `/users/@me`, and a `GET` with a body.
+- Redirects aren't followed: a 3xx answer comes back as it is.
 - At most 50 calls in 10 seconds across all plugins, 15 seconds each, answers up to 16 MB.
 - Fails with `Discord's session isn't known yet` until Phoenix has made its first API request, and `cancelled by a plugin` when an `http.request` filter drops it.
 - It goes out through Cinder's HTTP client (std.http), not Phoenix's. Discord sees the same token and headers, but not Phoenix's connection or TLS fingerprint.
@@ -225,6 +226,8 @@ A request to Discord's HTTP API as the signed-in user, with Phoenix's session:
 ```
 
 `kind` is `user` (`id` optional, the account's user without it), `guild`, `channel`, `role`, `member` or `relationship`. `role` and `member` need `guild_id`. `value` is the object as Discord last sent it, or `null`.
+
+The account's own user holds what others see of it: `id`, `username`, `global_name`, `discriminator`, `avatar`, `avatar_decoration_data`, `banner`, `banner_color`, `accent_color`, `bio`, `bot`, `public_flags`, `primary_guild` and `clan`. Its email, phone and sign-in details are left out, in `state.ready` and `state.user` too.
 
 ### `state.list`
 

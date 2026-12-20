@@ -66,6 +66,9 @@ pub const MAX_CALLS: usize = 16
 /// at once.
 const AT_ONCE: [str; 14] = ["storage.get", "storage.set", "storage.delete", "storage.keys", "files.read", "files.write", "files.list", "files.delete", "settings.get", "settings.set", "settings.schema", "log.write", "host.start", "host.cancel"]
 const LOG_LIMIT: u64 = 1024 * 1024
+/// The most bytes of one log line's text.
+const LOG_TEXT: usize = 4096
+const LOG_LEVELS: [str; 4] = ["debug", "info", "warn", "error"]
 const NO_TIMER: u64 = 0xFFFFFFFFFFFFFFFF
 /// `handle`'s status for a job that expired before the plugin got it.
 const SKIPPED: i32 = -1
@@ -992,7 +995,7 @@ fn import_call(c: mut Plugin, op: i32, a: List<i64>, m: Memory) -> i64 {
             2 => "warn",
             _ => "error",
         }
-        write_log(c.log, level, first[..first.len().min(4096)].copy())
+        write_log(c.log, level, cut(first, LOG_TEXT))
         return 0
     }
     if op == OP_SUBSCRIBE {
@@ -1094,6 +1097,30 @@ fn log_line(path: String, text: String) {
     if let err(_) = fs.append_text(path, "{text.replace("\n", " ")}\n") {
         return
     }
+}
+
+/// The first `most` bytes of `text`, or fewer, so the cut is where a rune
+/// starts. A plugin chooses the text, and a part that splits a rune panics.
+pub fn cut(text: String, most: usize) -> String {
+    if text.len() <= most {
+        return text.copy()
+    }
+    var end = most
+    while end > 0 and (text.byte_at(end) & 0xC0) == 0x80 {
+        end -= 1
+    }
+    return text[..end].copy()
+}
+
+/// A plugin's `level` as one of the four the log has. Anything else is
+/// "info", so a level can't hold a line break or pass for another line.
+pub fn log_level(level: String) -> String {
+    for known in LOG_LEVELS {
+        if level == known {
+            return String(known)
+        }
+    }
+    return String("info")
 }
 
 fn write_log(path: String, level: String, text: String) {
@@ -1209,7 +1236,7 @@ fn capability(c: mut Plugin, name: String, args: String) -> Reply {
     if name == "log.write" {
         let text = (parsed.get("text") ?? Json.Null).as_str() else return Reply.Failed("log.write needs text")
         let level = (parsed.get("level") ?? Json.Str("info")).as_str() ?? "info"
-        write_log(c.log, level[..level.len().min(8)].copy(), text[..text.len().min(4096)].copy())
+        write_log(c.log, log_level(level), cut(text, LOG_TEXT))
         return Reply.Done(empty())
     }
     if name == "network.fetch" {
@@ -1539,14 +1566,24 @@ pub fn url_host(url: String) -> String? {
     } else {
         return none
     }
+    // Byte offsets: `/`, `?` and `#` are one byte each, so the cut is where
+    // a rune starts whatever the plugin put before it.
     var end = rest.len()
-    for (i, r) in rest.runes().enumerate() {
-        if r == '/' or r == '?' or r == '#' {
+    for i in 0usize..rest.len() {
+        let b = rest.byte_at(i)
+        if b == 47 or b == 63 or b == 35 {
             end = i
             break
         }
     }
     let authority = rest[..end].copy()
+    for i in 0usize..authority.len() {
+        let b = authority.byte_at(i)
+        // No spaces, controls, backslashes or anything outside ASCII in a host.
+        if b <= 32 or b >= 127 or b == 92 {
+            return none
+        }
+    }
     if authority.contains("@") or authority.contains("[") or authority.is_empty() {
         return none
     }
@@ -1831,6 +1868,22 @@ fn paths_and_urls() {
     assert(url_host("http://localhost:8080/x") == some(String("localhost")))
     assert(url_host("https://user@evil.com/") == none and url_host("ftp://x.com") == none)
     assert(url_host("https://example.com:99999/") == none and url_host("https:///x") == none)
+    // Text outside ASCII before the path is refused, not cut inside a rune.
+    assert(url_host("https://é.example.com/x") == none and url_host("https://ééé/") == none)
+    assert(url_host("https://evil.example\\.discord.com/x") == none and url_host("https://a b.com/") == none)
+}
+
+@test
+fn log_text_is_cut_where_a_rune_starts() {
+    var text = String()
+    for _ in 0..4095 {
+        text.push('a')
+    }
+    text.push('é')
+    text.push_str("tail")
+    assert(cut(text, 4096).len() == 4095)
+    assert(cut("short", 4096) == "short" and cut("éé", 3) == "é" and cut("éé", 1) == "")
+    assert(log_level("warn") == "warn" and log_level("info\nforged") == "info" and log_level("aaaaaaaé") == "info")
 }
 
 @test

@@ -1,7 +1,7 @@
 module native.inject
 
 import manifest.{native_plugins}
-import native.config.{config_dir, plugin_on, set_plugin}
+import native.config.{config_dir, dev_mode, plugin_on, set_plugin}
 import native.discord.{ButtonSpec, Element, Gpui, Menu, PAYLOAD_WORDS, Text, pair_thunk, shared_string, static_text}
 import native.plan.{PLAN_VERSION}
 import native.assets.{button_lottie, cinder_icon, prepare_assets}
@@ -1439,7 +1439,7 @@ fn start() -> i32 {
             }
             // The plugin host goes last, so every area's points and
             // capabilities exist before a plugin's init subscribes.
-            let hosted = host.start(host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{cache_dir()}/plugins", persist: true, only: [], dev: true })
+            let hosted = host.start(host.Options { wasmtime: variable("CINDER_WASMTIME") ?? "", logs: "{cache_dir()}/plugins", persist: true, only: [], dev: dev_mode() })
             log_line(log.copy(), "{hosted.started.len()} WebAssembly plugins starting")
             for (name, why) in hosted.problems {
                 log_line(log.copy(), "plugin {name} didn't start: {why}")

@@ -21,7 +21,7 @@ import native.discord.{call2, call3}
 import native.dispatch.{CALL, MainJob, MainPoster, main_poster}
 import native.hook.{CTX_RAX, CTX_RDX, ctx_get, ctx_set, peek, poke, read_mem, write_bytes}
 import native.keys.{Combo, parse_combo}
-import native.nav.{location_json, route_url}
+import native.nav.{link_ok, location_json, route_url}
 import std.env.{os, variable}
 import std.fs.{append_text}
 import std.json.{Json, parse}
@@ -73,6 +73,9 @@ const MINIMIZE: i64 = 0x10
 const ZOOM: i64 = 0x18
 const TOGGLE_FULLSCREEN: i64 = 0x20
 const IS_FULLSCREEN: i64 = 0x28
+
+/// The most shortcuts one plugin has bound at a time.
+const BINDS_MAX: usize = 64
 
 struct Bind {
     plugin: String
@@ -453,7 +456,11 @@ unsafe fn on_link(ctx: *u64) -> i32 {
         }
         let j = json_of(answer)
         let t = (j.get("url") ?? Json.Null).as_str() else return 0
-        if t == url or t.len() > 2000 {
+        if t == url {
+            return 0
+        }
+        if not link_ok(t.copy()) {
+            note(log, "a plugin's replacement for a link wasn't a web or Discord link, so the link opens as it was")
             return 0
         }
         let bytes = t.to_bytes()
@@ -1237,13 +1244,26 @@ fn keys_bind(c: Call) -> Reply {
         ok(k) => k,
         err(e) => return Reply.Failed(e),
     }
+    // A key that types, bound, shows the plugin what's typed and keeps it
+    // from Discord: that's keys.read's, not a shortcut.
+    if combo.types() and not bus.holds(c.plugin.copy(), "keys.read") {
+        return Reply.Failed("keys.bind needs Ctrl, Alt or Super held, or a function key; \"{combo.text()}\" alone needs the permission keys.read")
+    }
     let text = combo.json()
     var s = take() else return Reply.Failed("the app area isn't running")
     var kept: List<Bind> = []
+    var own_binds: usize = 0
     for b in s.value.binds {
         if not (b.plugin == c.plugin and b.id == id) {
+            if b.plugin == c.plugin {
+                own_binds += 1
+            }
             kept.push(b.copy())
         }
+    }
+    if own_binds >= BINDS_MAX {
+        give(s)
+        return Reply.Failed("keys.bind keeps at most {BINDS_MAX} shortcuts for a plugin")
     }
     kept.push(Bind { plugin: c.plugin.copy(), id: id.copy(), combo: combo })
     s.value.binds = kept

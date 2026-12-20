@@ -94,7 +94,7 @@ test-plugins: $(PLUGIN_TEST)/cinder build/relative_time.wasm build/menu_cases.wa
 
 # Plugin store: the client in cinder-core and the registry server.
 .PHONY: test-registry
-STORE := store.calx registry/protocol.calx readme.calx
+STORE := store.calx registry/protocol.calx readme.calx release.calx
 $(CORE)/cinder $(PLUGIN_TEST)/cinder: $(STORE)
 
 build/cinder-registry: registry/server.calx registry/protocol.calx registry/page.calx native/share_link.calx native/tile_art.calx manifest.calx readme.calx | build
@@ -124,7 +124,7 @@ test-share: build/libcinder_host.a
 
 # Needs bwrap and prlimit. CINDER_TEST_GITHUB=1 adds one import from codeload.github.com.
 test-registry: build/cinder-registry $(PLUGIN_TEST)/cinder
-	calx fmt --check store.calx registry examples/plugins tests/registry.calx tests/store_native
+	calx fmt --check store.calx release.calx registry examples/plugins tests/registry.calx tests/store_native
 	calx test registry/protocol.calx
 	calx test tests/registry.calx
 
@@ -142,7 +142,7 @@ og: | build
 # One-file release: the stripped program with its payload appended (tools/pack.calx).
 .PHONY: dist test-install
 CINDER_VERSION ?= dev
-CLI := cli.calx gui.calx migration.calx platform.calx platform/paths.calx platform/linux.calx platform/windows.calx platform/win32.calx platform/macos.calx native/macho_patch.calx setup.calx
+CLI := cli.calx gui.calx migration.calx release.calx platform.calx platform/paths.calx platform/linux.calx platform/windows.calx platform/win32.calx platform/macos.calx native/macho_patch.calx setup.calx
 DIST := build/dist
 DIST_NAME ?= cinder-linux-x86_64
 PAYLOAD := libcinder.so sdk.calx build/runner build/libwasmtime.so build/cinder_accent.wasm examples/cinder_accent.toml cinder.svg LICENSE Wasmtime-LICENSE
@@ -183,6 +183,7 @@ test: test-install
 test-install: $(INSTALL_TEST)/v1/$(DIST_NAME) $(INSTALL_TEST)/v2/$(DIST_NAME) $(INSTALL_TEST)/pgrep
 	calx fmt --check $(CLI) window.calx window platform native/win tests/win tools/pack.calx tools/build_dist.calx tools/subset_font.calx tools/logo_mask.calx tests/install.calx
 	calx test migration.calx
+	calx test release.calx
 	calx test setup.calx
 	calx test platform/linux.calx
 	calx test platform/win32.calx
@@ -409,7 +410,7 @@ atlas: build/phx
 
 # Dev mode and the inspector (docs/plugins/devtools.md).
 build/native/libcinder_native.a: native/inspect.calx native/inspect_dev.calx native/inspect_files.calx
-build/cinder-dev: tools/dev.calx native/inspect_files.calx | build
+build/cinder-dev: tools/dev.calx native/config.calx native/inspect_files.calx | build
 	calx build --release -o $@ $<
 
 .PHONY: test-devtools

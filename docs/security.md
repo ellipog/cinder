@@ -13,7 +13,7 @@ How Cinder's plugin store makes sure that a plugin from it is what its admin rev
    - a changed repository or folder;
    - a source that isn't public;
    - a name, title or author that passes for Cinder.
-4. **Approval checks GitHub.** On the admin's own machine, `cinder admin approve` fetches the folder from GitHub at the commit again. It refuses unless that folder packs to the exact source (SHA-256) the server built. A server that showed one source and built another is caught before anything is signed.
+4. **Approval checks GitHub.** On the admin's own machine, `cinder admin approve` fetches the folder from GitHub at the commit again. It refuses unless that folder packs to the exact source (SHA-256) the server built. It then reads the name, version, permissions, trust, manifest and README from that source, and refuses if the server listed anything else, or a native plugin under a key that isn't the admin's. A server that showed one source and built another, or one manifest and listed another, is caught before anything is signed.
 5. **Signed index.** The admin key signs the index on the admin's machine. The key never goes on the server. For each plugin, the index records:
    - the repository, commit and folder;
    - the SHA-256 of the source and of each build;
@@ -78,9 +78,21 @@ The store also refuses a name that reads the same as one another author key alre
 - **Author keys** sign submissions and imports. The first key to submit a name owns it.
 - **An older plugin.** `cinder admin origin NAME OWNER/REPO@COMMIT --path FOLDER` records where a plugin approved before this rule came from. It does so only after checking that GitHub's copy is the very source the index names.
 
+- **The release key** signs Cinder's own releases. It's apart from the admin key, mode 0600 on the admin's machine. `cinder admin release-key` makes it. Its public key is compiled into Cinder (`KEYS` in release.calx) and written in site/install.sh. A new key goes into `KEYS` beside the old one a release before it starts signing.
+
+## Cinder's own releases
+
+1. **Built.** A `v*` tag builds each system's file and `SHA256SUMS` on GitHub, published as a pre-release. Installs and updates download the latest release, which a pre-release isn't.
+2. **Signed.** On the admin's machine, `cinder admin sign-release VERSION` downloads that tag's `SHA256SUMS`, prints it, and writes `SHA256SUMS.sig`: the version and the release key's signature of the version and the SHA-256 of `SHA256SUMS`. It prints the two `gh` commands that upload the signature and mark the release latest.
+3. **Checked.** `cinder update` downloads `SHA256SUMS` and `SHA256SUMS.sig` and installs only when a key in `KEYS` signed them, the signed version isn't older than the running Cinder, and the download has the listed hash. The check for updates in Discord offers nothing otherwise. So a file swapped after signing, a release made by someone without the key, and an old release put back are all refused.
+4. **First install.** site/install.sh makes the same signature check with `openssl` when OpenSSL 3 is there, and says so when it isn't.
+
 ## Limits
 
 - Review is done by a person. A reviewed plugin can still have bugs.
+- The release key signs what GitHub's build produced. It doesn't show that the build matches the source.
+- site/install.ps1, and site/install.sh without OpenSSL 3, check a first install against `SHA256SUMS` only. Updates after it are checked by Cinder itself.
+- A build with no release key (`KEYS` empty, as in a fork) checks `SHA256SUMS` only.
 - A native plugin runs with Discord's full access. Only the admin publishes one, and it asks before it turns on.
 - The server builds the module the admin approves. The admin checks the source against GitHub, but doesn't rebuild the module on their own machine.
 - Taking a plugin out of the store doesn't remove it from computers that have it. They show it as Not reviewed.

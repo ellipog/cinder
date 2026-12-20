@@ -61,6 +61,9 @@ fn answer(point: String, json: String) -> bus.Answer {
         if url.contains("drop") {
             return bus.Answer { status: DROP, json: String() }
         }
+        if url.contains("local") {
+            return bus.Answer { status: REPLACE, json: String(#"{"url":"file:///etc/passwd"}"#) }
+        }
         return bus.Answer { status: REPLACE, json: String(#"{"url":"https://discord.com/changed"}"#) }
     }
     if point == "keys.down" and (j.get("key") ?? Json.Null).as_str() == some(String("f14")) {
@@ -180,6 +183,13 @@ fn hooks_and_capabilities() ! String {
     link[RAX] = 9
     assert(run("app_link", mut link) == 1)
     assert(link[RAX] == 0)
+    // A replacement that isn't a web or Discord link is left out: the link
+    // opens as it was.
+    let kept = "https://example.com/local".to_bytes()
+    link[0] = addr_of_bytes(kept)
+    link[1] = u64(kept.len())
+    assert(run("app_link", mut link) == 0)
+    assert(String.from_utf8(read_mem(link[0], usize.wrap(link[1]))) == some(String("https://example.com/local")))
 
     // Keys: a bound shortcut goes to its plugin alone and not to Discord;
     // F14 the filter drops; F15 goes on.
@@ -208,6 +218,24 @@ fn hooks_and_capabilities() ! String {
     key_event(f13, mut event)
     assert(run("app_input", mut input) == 0)
     assert(reply_text(bus.invoke(slot, "keys.bind", #"{"id":"x","keys":"Ctrl+Nope"}"#)).starts_with("failed "))
+    // Plug holds keys.read, so it may bind a key that types. A plugin with
+    // keys.app alone binds shortcuts only, and 64 of them at most.
+    assert(reply_text(bus.invoke(slot, "keys.bind", #"{"id":"typed","keys":"a"}"#)).starts_with("done "))
+    assert(reply_text(bus.invoke(slot, "keys.unbind", #"{"id":"typed"}"#)) == "done \{\}")
+    let quiet = Receiver<bus.Job>()
+    let shortcuts = bus.attach("Shortcuts", ["keys.app"], [], quiet.sender())
+    assert(shortcuts >= 0)
+    for typed in ["a", "Shift+A", "Enter", "Backspace", "Space"] {
+        assert(reply_text(bus.invoke(shortcuts, "keys.bind", "\{\"id\":\"t\",\"keys\":{Json.Str(String(typed))}\}")).starts_with("failed keys.bind needs Ctrl, Alt or Super held"))
+    }
+    for i in 0..64 {
+        assert(reply_text(bus.invoke(shortcuts, "keys.bind", "\{\"id\":\"s{i}\",\"keys\":\"Ctrl+Alt+F{i % 12 + 1}\"\}")).starts_with("done "))
+    }
+    assert(reply_text(bus.invoke(shortcuts, "keys.bind", #"{"id":"one-more","keys":"Ctrl+K"}"#)) == "failed keys.bind keeps at most 64 shortcuts for a plugin")
+    // Binding an id again replaces it, at the limit too.
+    assert(reply_text(bus.invoke(shortcuts, "keys.bind", #"{"id":"s3","keys":"Ctrl+K"}"#)).starts_with("done "))
+    assert(reply_text(bus.invoke(shortcuts, "keys.unbind", "\{\}")) == "done \{\}")
+    bus.detach(shortcuts)
 
     // Permissions: Plug has neither of these.
     assert(reply_text(bus.invoke(slot, "keys.run", #"{"keys":"Ctrl+K"}"#)) == "failed keys.run needs the permission keys.run")

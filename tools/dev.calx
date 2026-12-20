@@ -10,6 +10,7 @@ module tools.dev
 // plugin, and writes what the plugin logs and every job the bus gives it
 // back there, which this shows as it comes.
 
+import native.config.{dev_mode, set_dev_mode}
 import native.inspect_files.{built_name, dev_root}
 import std.env.{args}
 import std.fs.{Kind, absolute, copy, is_file, make_dir_all, metadata, read_part, read_text, rename, walk, write_text}
@@ -20,7 +21,7 @@ import std.thread.{sleep}
 import std.time.{Timestamp}
 import std.toml
 
-const USAGE: str = "usage: cinder-dev FOLDER [--entry FILE] [--root DIR] [--once]\n       cinder-dev --stop NAME"
+const USAGE: str = "usage: cinder-dev FOLDER [--entry FILE] [--root DIR] [--once]\n       cinder-dev --stop NAME\n       cinder-dev --off"
 /// How often it looks for changed files and new log and trace lines.
 const POLL_MS: u64 = 200
 /// The most characters of a payload a trace line shows.
@@ -51,9 +52,20 @@ fn main() ! String {
         try stop(argv[1].copy())
         return
     }
+    if argv.len() == 1 and argv[0] == "--off" {
+        try set_dev_mode(false)
+        println("dev mode is off; Cinder stops looking for dev builds when Discord next starts")
+        return
+    }
     let opts = try options(argv)
     let plugin = try read_plugin(opts.folder.copy())
     let root = dev_root() else fail "can't find Cinder's cache folder: set CINDER_CACHE"
+    // Cinder runs dev builds only with dev mode on, and reads that when
+    // Discord starts.
+    if not dev_mode() {
+        try set_dev_mode(true)
+        println("turned dev mode on; restart Discord so Cinder runs dev builds (cinder-dev --off turns it off)")
+    }
     let stage = "{root}/{plugin.name}"
     try mkdir(stage.copy())
     try touch("{stage}/alive")

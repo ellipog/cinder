@@ -19,7 +19,7 @@ element.<id>/<place>
 ```
 
 - `<name>` is a view's type name, either its last part (`GoLivePicker`) or its full Rust path (`discord_desktop_voice::voice::go_live::GoLivePicker`). Generic arguments are left out of the short name.
-- `<id>` is an element's id exactly as Discord sets it. Ids may hold `.`, `:` and `/`: the place is whatever follows the last `/`.
+- `<id>` is an element's id exactly as Discord sets it. Ids may hold `.`, `:` and `/`: the place is whatever follows the last `/`. Ids that start with `cinder-` are Cinder's own controls and aren't points.
 - Each subscription is one change. A plugin that hides one thing and adds to another lists two points.
 
 | Place | On a view | On an element | The plugin answers |

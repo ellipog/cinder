@@ -10,7 +10,7 @@ Press Escape to keep a private draft. Open the picture menu to resume, or choose
 
 Saving sends the picture to the chat as a spoiler attachment. People with DM Wallpapers see it behind their messages. Anyone else in the chat can still open the attachment.
 
-Anyone with the plugin can change it. To hide it only for yourself, turn off **Show wallpapers**.
+You and your friends can change it. When someone in the chat who isn't your friend sets one, nothing is downloaded: their message shows **Use wallpaper**, and the picture loads only if you click it. To hide wallpapers only for yourself, turn off **Show wallpapers**.
 
 ## Image limits
 

@@ -48,6 +48,19 @@ pub fn switch_value(table: String, key: String) -> bool? {
     return v.as_bool()
 }
 
+/// Whether dev mode is on: `enabled = true` under `[dev]` in native.toml,
+/// which cinder-dev sets. Off, as it is until then, Cinder starts nothing
+/// from `<cache>/dev/`, where a build runs with no install prompt.
+pub fn dev_mode() -> bool {
+    return switch_value("dev", "enabled") ?? false
+}
+
+/// Turns dev mode on or off in native.toml. Cinder reads it when Discord
+/// starts.
+pub fn set_dev_mode(on: bool) ! String {
+    try set_switch("dev", "enabled", on)
+}
+
 /// Whether plugin `name` is on. Plugins stay off until they are turned on.
 pub fn plugin_on(name: String) -> bool {
     return switch_value("plugins", name) ?? false
