@@ -1,7 +1,7 @@
 name = "screen_share"
 title = "Screen Share Picker"
 version = "1.0.0"
-description = "Pick a window or screen to share inside Discord on Hyprland, and follow the window when it's resized or moved."
+description = "Share windows and screens from Discord's own picker on Hyprland."
 authors = ["Cinder"]
 abi = 3
 trust = "native"
