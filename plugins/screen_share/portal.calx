@@ -1,0 +1,736 @@
+module plugins.screen_share.portal
+
+// The media engine opens a capture by asking the desktop's portal for a
+// screen cast over the session bus, and the portal then shows its own picker.
+// This stands between the engine and the bus. It passes every message on as
+// it is, except when a source was picked in Discord: then it answers the
+// engine's screen cast calls itself, with a PipeWire stream of that source
+// (capture.c).
+
+import native.media_dbus.{ERROR, METHOD_CALL, METHOD_RETURN, SIGNAL, Value, dict_get, option, put, split_types, take, value_text}
+import plugins.screen_share.capture.{MONITOR, Share, Source, accept, close, connect, listen, pipewire, receive, send, share, take_pick, wait}
+import plugins.screen_share.hyprland.{monitors}
+import sdk_native.{Api}
+import std.env.{variable}
+import std.fs
+import std.thread.{Task}
+import std.time.{Instant}
+
+const BUS: str = "org.freedesktop.DBus"
+const DESKTOP: str = "org.freedesktop.portal.Desktop"
+const DESKTOP_PATH: str = "/org/freedesktop/portal/desktop"
+const SCREEN_CAST: str = "org.freedesktop.portal.ScreenCast"
+const SESSION: str = "org.freedesktop.portal.Session"
+const REQUEST: str = "org.freedesktop.portal.Request"
+
+/// Where this side's serials start, far above any the engine counts to.
+const OWN_SERIALS: u32 = 0xF0000000
+
+/// The most frames a second a share sends. Discord asks for no more.
+const FPS: i32 = 60
+
+/// The cursor modes and source types the portal defines.
+const CURSOR_HIDDEN: u32 = 1
+const TYPE_MONITOR: u32 = 1
+const TYPE_WINDOW: u32 = 2
+
+/// How a request ended, as the portal says it.
+const DONE: u32 = 0
+const FAILED: u32 = 2
+
+/// Writes to Cinder's log, or to the terminal in a test, where there is no
+/// API table.
+fn say(table: u64, line: String) {
+    if table == 0 {
+        println(line)
+        return
+    }
+    Api { table: table }.log(line)
+}
+
+//--- messages --------------------------------------------------------------
+
+/// A message's header.
+struct Head {
+    kind: u8
+    serial: u32
+    reply_serial: u32
+    path: String
+    iface: String
+    member: String
+    sender: String
+    destination: String
+    signature: String
+    /// How many descriptors come with it.
+    fds: usize
+    /// Where its body starts.
+    body: usize
+}
+
+fn word(b: List<u8>, at: usize, big: bool) -> usize {
+    var n: usize = 0
+    for k in 0usize..4 {
+        n = (n << 8) | usize(b[if big { at + k } else { at + 3 - k }])
+    }
+    return n
+}
+
+/// The length of the message at the start of `b`, once enough of it is there
+/// to tell.
+fn length(b: List<u8>) -> usize? {
+    if b.len() < 16 {
+        return none
+    }
+    let big = b[0] == 0x42
+    let fields = (word(b, 12, big) + 7) & ~7
+    return some(16 + fields + word(b, 4, big))
+}
+
+fn count_of(v: Value) -> u32 {
+    return match v {
+        Value.U32(n) => n,
+        _ => 0,
+    }
+}
+
+fn head(b: List<u8>) -> Head ! String {
+    if b.len() < 16 or b[0] != 0x6c {
+        fail "not a little-endian message"
+    }
+    var h = Head { kind: b[1], serial: u32.wrap(word(b, 8, false)), reply_serial: 0, path: String(""), iface: String(""), member: String(""), sender: String(""), destination: String(""), signature: String(""), fds: 0, body: 0 }
+    var at: usize = 12
+    if let Value.Array(_, fields) = try take(b, mut at, String("a(yv)")) {
+        for f in fields {
+            let Value.Struct(field) = f else continue
+            let Value.Byte(code) = field[0] else continue
+            let Value.Variant(_, inner) = field[1] else continue
+            let v = inner[0].copy()
+            match code {
+                1 => h.path = value_text(v),
+                2 => h.iface = value_text(v),
+                3 => h.member = value_text(v),
+                5 => h.reply_serial = count_of(v),
+                6 => h.destination = value_text(v),
+                7 => h.sender = value_text(v),
+                8 => h.signature = value_text(v),
+                9 => h.fds = usize(count_of(v)),
+                _ => {},
+            }
+        }
+    }
+    h.body = (at + 7) & ~7
+    return h
+}
+
+fn body(b: List<u8>, h: Head) -> List<Value> ! String {
+    var out: List<Value> = []
+    var at = h.body
+    for t in split_types(h.signature) {
+        out.push(try take(b, mut at, t))
+    }
+    return out
+}
+
+/// A message whose body has the signature `sig`. A descriptor in it is a U32
+/// that `sig` calls `h`.
+fn message(kind: u8, serial: u32, fields: List<(u8, Value)>, sig: String, values: List<Value>) -> List<u8> {
+    var b: List<u8> = []
+    for v in values {
+        put(mut b, v)
+    }
+    var entries: List<Value> = []
+    for f in fields {
+        entries.push(option_field(f.0, f.1.copy()))
+    }
+    if not sig.is_empty() {
+        entries.push(option_field(8, Value.Sig(sig.copy())))
+    }
+    var out: List<u8> = [0x6c, kind, 0, 1]
+    put(mut out, Value.U32(u32.wrap(b.len())))
+    put(mut out, Value.U32(serial))
+    put(mut out, Value.Array(String("(yv)"), entries))
+    while out.len() % 8 != 0 {
+        out.push(0)
+    }
+    out.extend(b)
+    return out
+}
+
+fn option_field(code: u8, v: own Value) -> Value {
+    let sig = match v {
+        Value.Path(_) => "o",
+        Value.Sig(_) => "g",
+        Value.U32(_) => "u",
+        _ => "s",
+    }
+    return Value.Struct([Value.Byte(code), Value.Variant(String(sig), [v])])
+}
+
+fn options(entries: own List<Value>) -> Value {
+    return Value.Array(String("\{sv\}"), entries)
+}
+
+fn text(s: String) -> Value {
+    return Value.Str(s.copy())
+}
+
+fn pair(a: i32, b: i32) -> Value {
+    return Value.Struct([Value.I32(a), Value.I32(b)])
+}
+
+// --- the relay -------------------------------------------------------------
+
+/// A screen cast session this answers for.
+struct Cast {
+    path: String
+    source: Source
+    cursor: bool
+    share: Share?
+}
+
+/// One connection of the engine's, and the one to the real bus behind it.
+struct Relay {
+    client: i32
+    bus: i32
+    from_client: List<u8>
+    client_fds: List<i32>
+    from_bus: List<u8>
+    bus_fds: List<i32>
+    /// Whether the text before the first message has ended.
+    client_talks: bool
+    bus_talks: bool
+    /// The engine's name on the bus, such as `:1.42`, and the portal's.
+    name: String
+    portal: String
+    serial: u32
+    /// The call of this side's that waits for its answer, or 0.
+    waiting: u32
+    answer: String
+    casts: List<Cast>
+    dma: bool
+    table: u64
+}
+
+impl Task for Relay {
+    fn run(own self) {
+        var r = self
+        r.go()
+        for c in r.casts {
+            if let s = c.share {
+                s.stop()
+            }
+        }
+        for f in r.client_fds {
+            close(f)
+        }
+        for f in r.bus_fds {
+            close(f)
+        }
+        close(r.client)
+        close(r.bus)
+    }
+}
+
+impl Relay {
+    fn go(mut self) {
+        loop {
+            var fds: List<i32> = [self.client, self.bus]
+            var paths: List<String> = []
+            for c in self.casts {
+                if let s = c.share {
+                    fds.push(s.ended())
+                    paths.push(c.path.copy())
+                }
+            }
+            let ready = wait(fds, -1)
+            var asked = false
+            for (i, p) in paths.enumerate() {
+                if ready[i + 2] {
+                    if not self.source_gone(p) {
+                        return
+                    }
+                    asked = true
+                }
+            }
+            if asked {
+                // That read from the bus, so what was ready may not be now.
+                continue
+            }
+            if ready[1] and not self.read_bus() {
+                // The engine may have said something last and hung up.
+                while wait([self.client], 0)[0] and self.read_client() {}
+                return
+            }
+            if ready[0] and not self.read_client() {
+                return
+            }
+        }
+    }
+
+    /// Takes what the bus sent and passes it on. False when either side has
+    /// gone.
+    fn read_bus(mut self) -> bool {
+        if not receive(self.bus, mut self.from_bus, mut self.bus_fds) {
+            return false
+        }
+        if not self.bus_talks {
+            // Lines of text come first, none of which starts as a message does.
+            var end: usize = 0
+            while end < self.from_bus.len() and self.from_bus[end] != 0x6c and self.from_bus[end] != 0x42 {
+                var k = end
+                while k < self.from_bus.len() and self.from_bus[k] != 10 {
+                    k += 1
+                }
+                if k == self.from_bus.len() {
+                    break
+                }
+                end = k + 1
+            }
+            if end > 0 {
+                let lines = self.from_bus[..end].copy()
+                self.from_bus = self.from_bus[end..].copy()
+                if not send(self.client, lines, []) {
+                    return false
+                }
+            }
+            if self.from_bus.is_empty() or (self.from_bus[0] != 0x6c and self.from_bus[0] != 0x42) {
+                return true
+            }
+            self.bus_talks = true
+        }
+        loop {
+            let n = length(self.from_bus) else return true
+            if self.from_bus.len() < n {
+                return true
+            }
+            let raw = self.from_bus[..n].copy()
+            self.from_bus = self.from_bus[n..].copy()
+            if not self.bus_message(raw) {
+                return false
+            }
+        }
+    }
+
+    fn bus_message(mut self, raw: List<u8>) -> bool {
+        var fds: List<i32> = []
+        if let ok(h) = head(raw) {
+            fds = taken(mut self.bus_fds, h.fds)
+            if self.waiting != 0 and h.reply_serial == self.waiting {
+                self.waiting = 0
+                if h.kind == METHOD_RETURN and h.signature == "s" {
+                    if let ok(values) = body(raw, h) {
+                        self.answer = value_text(values[0].copy())
+                    }
+                }
+                drop_all(fds)
+                return true
+            }
+            if self.name.is_empty() and not h.destination.is_empty() {
+                self.name = h.destination.copy()
+            }
+        } else {
+            // A message in the other byte order. What came belongs to it.
+            fds = self.bus_fds.copy()
+            self.bus_fds = []
+        }
+        let sent = send(self.client, raw, fds)
+        drop_all(fds)
+        return sent
+    }
+
+    /// Takes what the engine sent, and answers it or passes it on.
+    fn read_client(mut self) -> bool {
+        if not receive(self.client, mut self.from_client, mut self.client_fds) {
+            return false
+        }
+        if not self.client_talks {
+            // Whole lines of text, up to the one that says BEGIN.
+            let begun = after_begin(self.from_client)
+            self.client_talks = begun != none
+            let end = begun ?? lines_end(self.from_client)
+            let lines = self.from_client[..end].copy()
+            self.from_client = self.from_client[end..].copy()
+            if not send(self.bus, lines, []) {
+                return false
+            }
+            if not self.client_talks {
+                return true
+            }
+        }
+        loop {
+            let n = length(self.from_client) else return true
+            if self.from_client.len() < n {
+                return true
+            }
+            let raw = self.from_client[..n].copy()
+            self.from_client = self.from_client[n..].copy()
+            if not self.client_message(raw) {
+                return false
+            }
+        }
+    }
+
+    fn client_message(mut self, raw: List<u8>) -> bool {
+        var fds: List<i32> = []
+        if let ok(h) = head(raw) {
+            fds = taken(mut self.client_fds, h.fds)
+            if h.kind == METHOD_CALL and (h.iface == SCREEN_CAST or h.iface == SESSION) {
+                if let ok(values) = body(raw, h) {
+                    if let done = self.called(h, values) {
+                        drop_all(fds)
+                        return done
+                    }
+                }
+            }
+        } else {
+            fds = self.client_fds.copy()
+            self.client_fds = []
+        }
+        let sent = send(self.bus, raw, fds)
+        drop_all(fds)
+        return sent
+    }
+
+    /// Answers a call that is about a picked source. None when it isn't, so
+    /// the portal gets it.
+    fn called(mut self, h: Head, values: List<Value>) -> bool? {
+        if h.iface == SCREEN_CAST and h.member == "CreateSession" and values.len() == 1 {
+            let source = take_pick() else return none
+            let request = self.handle("request", values[0].copy(), "handle_token")
+            let path = self.handle("session", values[0].copy(), "session_handle_token")
+            if not self.find_portal() {
+                return none
+            }
+            self.casts.push(Cast { path: path.copy(), source: source, cursor: true, share: none })
+            return some(self.reply(h, "o", [Value.Path(request.copy())], -1) and self.respond(request, DONE, [option("session_handle", text(path))]))
+        }
+        let at = self.casts.position(|c| c.path == if h.iface == SCREEN_CAST and not values.is_empty() { value_text(values[0].copy()) } else { h.path.copy() }) else return none
+        if h.iface == SESSION and h.member == "Close" {
+            let gone = self.casts.remove(at)
+            if let s = gone.share {
+                s.stop()
+            }
+            return some(self.reply(h, "", [], -1))
+        }
+        if h.member == "SelectSources" and values.len() == 2 {
+            if let Value.U32(mode) = dict_get(values[1].copy(), "cursor_mode") ?? Value.U32(0) {
+                self.casts[at].cursor = mode != CURSOR_HIDDEN
+            }
+            let request = self.handle("request", values[1].copy(), "handle_token")
+            return some(self.reply(h, "o", [Value.Path(request.copy())], -1) and self.respond(request, DONE, []))
+        }
+        if h.member == "Start" and values.len() == 3 {
+            let request = self.handle("request", values[2].copy(), "handle_token")
+            if not self.reply(h, "o", [Value.Path(request.copy())], -1) {
+                return some(false)
+            }
+            return some(match self.begin(at) {
+                ok(stream) => self.respond(request, DONE, [option("streams", Value.Array(String("(ua\{sv\})"), [stream]))]),
+                err(e) => {
+                    say(self.table, "can't share: {e}")
+                    self.respond(request, FAILED, [])
+                },
+            })
+        }
+        if h.member == "OpenPipeWireRemote" {
+            let remote = pipewire() else return some(self.refuse(h, "Can't reach PipeWire"))
+            let sent = self.reply(h, "h", [Value.U32(0)], remote)
+            close(remote)
+            return some(sent)
+        }
+        return none
+    }
+
+    /// Starts the share of cast `at`, and gives its stream as Start's answer
+    /// describes it.
+    fn begin(mut self, at: usize) -> Value ! String {
+        let source = self.casts[at].source
+        var props: List<Value> = []
+        var monitor = String("")
+        var address = source.id
+        if source.kind == MONITOR {
+            address = 0
+            for m in try monitors() {
+                if m.id == source.id {
+                    monitor = m.name.copy()
+                    props.push(option("position", pair(m.x, m.y)))
+                }
+            }
+            if monitor.is_empty() {
+                fail "that screen is off"
+            }
+        }
+        let s = try share(address, monitor, FPS, self.casts[at].cursor, self.dma)
+        let (w, h) = s.size()
+        props.push(option("size", pair(i32.wrap(w), i32.wrap(h))))
+        props.push(option("source_type", Value.U32(if source.kind == MONITOR { TYPE_MONITOR } else { TYPE_WINDOW })))
+        let node = s.node()
+        self.casts[at].share = some(s)
+        return Value.Struct([Value.U32(node), options(props)])
+    }
+
+    /// Tells the engine that the window or screen of the session at `path`
+    /// has gone. False when it can't be told, and then hanging up does it.
+    fn source_gone(mut self, path: String) -> bool {
+        if let at = self.casts.position(|c| c.path == path) {
+            let gone = self.casts.remove(at)
+            if let s = gone.share {
+                s.stop()
+            }
+        }
+        // The portal may have restarted, under another name, since the share
+        // began.
+        return self.find_portal() and self.signal(path, SESSION, "Closed", "a\{sv\}", [options([])])
+    }
+
+    /// The path the portal gives a request or session, from the token the
+    /// engine put in `opts`.
+    fn handle(self, kind: str, opts: Value, key: String) -> String {
+        let token = value_text(dict_get(opts, key) ?? Value.Str(String("cinder")))
+        let who = self.name.trim_prefix(":").replace(".", "_")
+        return "{DESKTOP_PATH}/{kind}/{who}/{token}"
+    }
+
+    /// Learns the portal's own name on the bus, starting it if it isn't
+    /// running: the engine takes signals from nobody else.
+    fn find_portal(mut self) -> bool {
+        _ = self.ask("StartServiceByName", "su", [Value.Str(String(DESKTOP)), Value.U32(0)])
+        self.portal = self.ask("GetNameOwner", "s", [Value.Str(String(DESKTOP))])
+        return not self.portal.is_empty()
+    }
+
+    /// Calls the bus itself, passing on whatever else comes meanwhile. The
+    /// answer is empty when it isn't text or doesn't come within 5 seconds.
+    fn ask(mut self, member: str, sig: String, values: List<Value>) -> String {
+        self.serial += 1
+        let serial = self.serial
+        let fields: List<(u8, Value)> = [
+            (1u8, Value.Path(String("/org/freedesktop/DBus"))),
+            (2u8, Value.Str(String(BUS))),
+            (3u8, Value.Str(String(member))),
+            (6u8, Value.Str(String(BUS))),
+        ]
+        self.answer = String("")
+        self.waiting = serial
+        if not send(self.bus, message(METHOD_CALL, serial, fields, sig, values), []) {
+            return String("")
+        }
+        let start = unsafe { Instant.now() }
+        while self.waiting == serial {
+            let spent = unsafe { Instant.now() }.nanos_since(start) / 1000000
+            if spent >= 5000 {
+                break
+            }
+            if wait([self.bus], i32.wrap(5000 - spent))[0] and not self.read_bus() {
+                break
+            }
+        }
+        return self.answer.copy()
+    }
+
+    fn next_serial(mut self) -> u32 {
+        self.serial += 1
+        return self.serial
+    }
+
+    /// Answers the call `h` as the portal, with the descriptor `fd` unless
+    /// it's -1.
+    fn reply(mut self, h: Head, sig: String, values: List<Value>, fd: i32) -> bool {
+        var fields: List<(u8, Value)> = [
+            (5u8, Value.U32(h.serial)),
+            (6u8, text(self.name)),
+            (7u8, text(self.portal)),
+        ]
+        var fds: List<i32> = []
+        if fd >= 0 {
+            fields.push((9u8, Value.U32(1)))
+            fds.push(fd)
+        }
+        let raw = message(METHOD_RETURN, self.next_serial(), fields, sig, values)
+        return send(self.client, raw, fds)
+    }
+
+    fn refuse(mut self, h: Head, why: String) -> bool {
+        let fields: List<(u8, Value)> = [
+            (4u8, Value.Str(String("org.freedesktop.portal.Error.Failed"))),
+            (5u8, Value.U32(h.serial)),
+            (6u8, text(self.name)),
+            (7u8, text(self.portal)),
+        ]
+        let raw = message(ERROR, self.next_serial(), fields, "s", [text(why)])
+        return send(self.client, raw, [])
+    }
+
+    /// Ends the request at `path` as the portal does.
+    fn respond(mut self, path: String, code: u32, results: own List<Value>) -> bool {
+        return self.signal(path, REQUEST, "Response", "ua\{sv\}", [Value.U32(code), options(results)])
+    }
+
+    fn signal(mut self, path: String, iface: str, member: str, sig: String, values: List<Value>) -> bool {
+        let fields: List<(u8, Value)> = [
+            (1u8, Value.Path(path.copy())),
+            (2u8, Value.Str(String(iface))),
+            (3u8, Value.Str(String(member))),
+            (6u8, text(self.name)),
+            (7u8, text(self.portal)),
+        ]
+        let raw = message(SIGNAL, self.next_serial(), fields, sig, values)
+        return send(self.client, raw, [])
+    }
+}
+
+/// Where the messages start in what a client says first, once it has said
+/// BEGIN.
+fn after_begin(b: List<u8>) -> usize? {
+    let begin: List<u8> = [0x42, 0x45, 0x47, 0x49, 0x4e, 13, 10]
+    var at: usize = 0
+    while at + begin.len() <= b.len() {
+        if b[at..at + begin.len()] == begin {
+            return some(at + begin.len())
+        }
+        at += 1
+    }
+    return none
+}
+
+/// Where the last whole line in `b` ends.
+fn lines_end(b: List<u8>) -> usize {
+    var end = b.len()
+    while end > 0 and b[end - 1] != 10 {
+        end -= 1
+    }
+    return end
+}
+
+/// The first `n` of the descriptors that came.
+fn taken(fds: mut List<i32>, n: usize) -> List<i32> {
+    let k = if n < fds.len() { n } else { fds.len() }
+    let out = fds[..k].copy()
+    fds = fds[k..].copy()
+    return out
+}
+
+fn drop_all(fds: List<i32>) {
+    for f in fds {
+        close(f)
+    }
+}
+
+// --- the socket ------------------------------------------------------------
+
+/// The session bus's socket and whether it's an abstract name. None when the
+/// bus isn't on a Unix socket.
+pub fn bus_socket(address: String) -> (String, bool)? {
+    if address.is_empty() {
+        let runtime = variable("XDG_RUNTIME_DIR") ?? String("")
+        return if runtime.is_empty() { none } else { some(("{runtime}/bus", false)) }
+    }
+    for a in address.split(";") {
+        if not a.starts_with("unix:") {
+            continue
+        }
+        for part in a[5..].split(",") {
+            if part.starts_with("path=") {
+                return some((part[5..].copy(), false))
+            }
+            if part.starts_with("abstract=") {
+                return some((part[9..].copy(), true))
+            }
+        }
+    }
+    return none
+}
+
+/// Takes the engine's connections, each on a thread of its own.
+struct Door {
+    fd: i32
+    path: String
+    is_abstract: bool
+    dma: bool
+    table: u64
+}
+
+impl Task for Door {
+    fn run(own self) {
+        while let client = accept(self.fd) {
+            let bus = connect(self.path, self.is_abstract) else {
+                close(client)
+                continue
+            }
+            _ = unsafe { Thread.spawn(Relay { client: client, bus: bus, from_client: [], client_fds: [], from_bus: [], bus_fds: [], client_talks: false, bus_talks: false, name: String(""), portal: String(""), serial: OWN_SERIALS, waiting: 0, answer: String(""), casts: [], dma: self.dma, table: self.table }) }
+        }
+        // Left open, it would take connections that nobody answers.
+        close(self.fd)
+        say(self.table, "the stand-in for the session bus has stopped")
+    }
+}
+
+/// Opens this process's stand-in for the session bus and gives its address.
+pub fn open(pid: u32, dma: bool, table: u64) -> String ! String {
+    let real = bus_socket(variable("DBUS_SESSION_BUS_ADDRESS") ?? String("")) else fail "the session bus isn't on a Unix socket"
+    let runtime = variable("XDG_RUNTIME_DIR") ?? String("")
+    if runtime.is_empty() {
+        fail "XDG_RUNTIME_DIR isn't set"
+    }
+    let dir = "{runtime}/cinder-share"
+    if let err(e) = fs.make_dir_all(dir) {
+        fail "{dir}: {e}"
+    }
+    sweep(dir, pid, table)
+    let path = "{dir}/{pid}.sock"
+    let fd = listen(path) else fail "can't listen at {path}"
+    _ = unsafe { Thread.spawn(Door { fd: fd, path: real.0, is_abstract: real.1, dma: dma, table: table }) }
+    return "unix:path={path}"
+}
+
+/// Removes the sockets of processes that have ended, and one that an earlier
+/// process with the same number as this one left.
+fn sweep(dir: String, own_pid: u32, table: u64) {
+    if let ok(names) = fs.list(dir) {
+        for name in names {
+            let pid = u32.parse(name.trim_suffix(".sock").copy()) else continue
+            if name == "{pid}.sock" and (pid == own_pid or not fs.exists("/proc/{pid}")) {
+                if let err(e) = fs.remove_file("{dir}/{name}") {
+                    say(table, "{name}: {e}")
+                }
+            }
+        }
+    }
+}
+
+@test
+fn reads_what_it_writes() ! String {
+    let fields: List<(u8, Value)> = [
+        (1u8, Value.Path(String(DESKTOP_PATH))),
+        (2u8, Value.Str(String(SCREEN_CAST))),
+        (3u8, Value.Str(String("CreateSession"))),
+        (6u8, Value.Str(String(DESKTOP))),
+        (9u8, Value.U32(2)),
+    ]
+    let opts = options([option("handle_token", Value.Str(String("t1"))), option("types", Value.U32(3))])
+    var raw = message(METHOD_CALL, 9, fields, "a\{sv\}h", [opts, Value.U32(0)])
+    let whole = raw.len()
+    raw.extend([0x6c, 1])
+    assert(length(raw) == some(whole))
+    assert(length(raw[..15].copy()) == none)
+    let h = try head(raw)
+    assert(h.kind == METHOD_CALL and h.serial == 9 and h.fds == 2)
+    assert(h.member == "CreateSession" and h.iface == SCREEN_CAST and h.destination == DESKTOP and h.path == DESKTOP_PATH)
+    let values = try body(raw, h)
+    assert(values.len() == 2)
+    assert(value_text(dict_get(values[0].copy(), "handle_token") ?? Value.Bool(false)) == "t1")
+}
+
+@test
+fn finds_the_bus() {
+    assert(bus_socket("unix:path=/run/user/1000/bus") == some((String("/run/user/1000/bus"), false)))
+    assert(bus_socket("unix:abstract=/tmp/dbus-x,guid=12") == some((String("/tmp/dbus-x"), true)))
+    assert(bus_socket("tcp:host=localhost,port=1;unix:guid=1,path=/b") == some((String("/b"), false)))
+    assert(bus_socket("tcp:host=localhost,port=1") == none)
+}
+
+@test
+fn finds_where_messages_start() {
+    assert(after_begin("\0AUTH EXTERNAL 31\r\nBEGIN\r\nl".to_bytes()) == some(26))
+    assert(after_begin("AUTH EXTERNAL\r\nBEG".to_bytes()) == none)
+}

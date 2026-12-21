@@ -1,0 +1,250 @@
+module plugins.screen_share.apps
+
+// The name and icon of the app a window belongs to, from its desktop entry.
+
+import native.hook.{peek, poke, read_mem}
+import plugins.screen_share.capture.{Picture}
+import std.env.{variable}
+import std.fs.{exists, list, read, read_text}
+import std.image.{Image, Kind}
+
+@link("screen_share")
+extern "C" {
+    fn cinder_share_svg(path: u64, size: u32) -> u64
+    fn cinder_share_apps_lock()
+    fn cinder_share_apps_unlock()
+    fn free(p: u64)
+}
+
+extern "C" fn cinder_native_ptr(addr: u64) -> *u8
+
+/// Discord shows an icon beside a source's name, no larger than this on a
+/// screen scaled to 200%.
+const ICON: u32 = 64
+
+/// The sizes an app may install its icon in, the best to scale down first.
+const SIZES: [str; 11] = ["64x64", "96x96", "128x128", "256x256", "192x192", "72x72", "48x48", "512x512", "1024x1024", "40x40", "32x32"]
+
+/// An icon larger than this isn't read.
+const MAX_ICON_PIXELS: u64 = 4194304
+
+pub struct App {
+    pub name: String
+    pub icon: Picture?
+}
+
+/// What a desktop entry says that matters here.
+struct Entry {
+    name: String
+    icon: String
+    class: String
+}
+
+/// The apps found so far, by window class.
+struct Found {
+    apps: List<(String, App)>
+}
+
+// --- desktop entries -------------------------------------------------------
+
+/// Where apps install desktop entries and icons, the user's own first.
+fn data_dirs() -> List<String> {
+    let home = variable("HOME") ?? String("")
+    let own_dir = variable("XDG_DATA_HOME") ?? String("")
+    let rest = variable("XDG_DATA_DIRS") ?? String("")
+    var out: List<String> = [if own_dir.is_empty() { "{home}/.local/share" } else { own_dir }]
+    let shared = if rest.is_empty() { String("/usr/local/share:/usr/share") } else { rest }
+    for d in shared.split(":") {
+        if d.starts_with("/") and not out.contains(d) {
+            out.push(d.copy())
+        }
+    }
+    return out
+}
+
+fn read_entry(text: String) -> Entry {
+    var e = Entry { name: String(""), icon: String(""), class: String("") }
+    var inside = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            inside = line == "[Desktop Entry]"
+            continue
+        }
+        if not inside {
+            continue
+        }
+        let eq = line.find("=") else continue
+        let key = line[..eq].trim()
+        let value = line[eq + 1..].trim()
+        if key == "Name" {
+            e.name = value
+        } else if key == "Icon" {
+            e.icon = value
+        } else if key == "StartupWMClass" {
+            e.class = value
+        }
+    }
+    return e
+}
+
+fn entry_at(path: String) -> Entry? {
+    if let ok(t) = read_text(path) {
+        if let text = t {
+            return some(read_entry(text))
+        }
+    }
+    return none
+}
+
+/// The entry for windows of `class`: the one named after it, or the one that
+/// says its windows have that class.
+fn entry_for(class: String, dirs: List<String>) -> Entry? {
+    if class.is_empty() or class.contains("/") {
+        return none
+    }
+    let low = class.to_lower_root()
+    for d in dirs {
+        for name in [class.copy(), low.copy()] {
+            if let e = entry_at("{d}/applications/{name}.desktop") {
+                return some(e)
+            }
+        }
+    }
+    for d in dirs {
+        let names = match list("{d}/applications") {
+            ok(all) => all,
+            err(_) => continue,
+        }
+        for n in names {
+            if not n.ends_with(".desktop") {
+                continue
+            }
+            if let e = entry_at("{d}/applications/{n}") {
+                if e.class.to_lower_root() == low {
+                    return some(e)
+                }
+            }
+        }
+    }
+    return none
+}
+
+// --- icons -----------------------------------------------------------------
+
+/// The file of an entry's icon, which is a path or a name.
+fn icon_file(icon: String, dirs: List<String>) -> String? {
+    if icon.is_empty() {
+        return none
+    }
+    if icon.starts_with("/") {
+        return if exists(icon.copy()) { some(icon.copy()) } else { none }
+    }
+    if icon.contains("/") {
+        return none
+    }
+    for d in dirs {
+        for size in SIZES {
+            let p = "{d}/icons/hicolor/{size}/apps/{icon}.png"
+            if exists(p.copy()) {
+                return some(p.copy())
+            }
+        }
+        for p in ["{d}/icons/hicolor/scalable/apps/{icon}.svg", "{d}/pixmaps/{icon}.png", "{d}/pixmaps/{icon}.svg", "{d}/pixmaps/{icon}"] {
+            if exists(p.copy()) {
+                return some(p.copy())
+            }
+        }
+    }
+    return none
+}
+
+fn read_icon(path: String) -> Picture? {
+    if path.to_lower_root().ends_with(".svg") {
+        var c = path.to_bytes()
+        c.push(0)
+        let p = unsafe { cinder_share_svg(u64(c.as_ptr().addr()), ICON) }
+        if p == 0 {
+            return none
+        }
+        let rgba = read_mem(p, usize(ICON) * usize(ICON) * 4)
+        unsafe { free(p) }
+        return some(Picture { w: ICON, h: ICON, rgba: rgba })
+    }
+    let bytes = match read(path) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    let image = match Image.decode(bytes, MAX_ICON_PIXELS) {
+        ok(i) => i.to(Kind.Rgba).thumbnail(usize(ICON), usize(ICON)),
+        err(_) => return none,
+    }
+    return some(Picture { w: u32.wrap(image.width()), h: u32.wrap(image.height()), rgba: image.pixels.copy() })
+}
+
+fn look_up(class: String) -> App {
+    let dirs = data_dirs()
+    var app = App { name: class.copy(), icon: none }
+    var icon = class.copy()
+    if let e = entry_for(class, dirs) {
+        if not e.name.is_empty() {
+            app.name = e.name.copy()
+        }
+        if not e.icon.is_empty() {
+            icon = e.icon.copy()
+        }
+    }
+    if let path = icon_file(icon, dirs) {
+        app.icon = read_icon(path)
+    }
+    return app
+}
+
+// --- what was found --------------------------------------------------------
+
+/// The apps kept at the address in `slot`, which `put_back` has to get back
+/// before another thread can have them.
+fn take_found(slot: u64) -> Box<Found> {
+    unsafe {
+        cinder_share_apps_lock()
+        let at = peek(slot)
+        return if at == 0 { Box(Found { apps: [] }) } else { cinder_native_ptr(at).cast<Found>().to_box() }
+    }
+}
+
+fn put_back(slot: u64, all: own Box<Found>) {
+    unsafe {
+        poke(slot, u64(all.into_ptr().addr()))
+        cinder_share_apps_unlock()
+    }
+}
+
+/// The app whose windows have `class`. Found once and then kept through the
+/// word at `slot`, which starts as 0.
+pub fn app_of(class: String, slot: u64) -> App {
+    let before = take_found(slot)
+    var known: App? = none
+    for a in before.value.apps {
+        if a.0 == class {
+            known = some(a.1.copy())
+        }
+    }
+    put_back(slot, before)
+    if let a = known {
+        return a
+    }
+    // Found without the lock, since it reads files. Two threads may both do it.
+    let app = look_up(class.copy())
+    var after = take_found(slot)
+    after.value.apps.push((class.copy(), app.copy()))
+    put_back(slot, after)
+    return app
+}
+
+@test
+fn reads_entries() {
+    let e = read_entry("# x\n[Desktop Entry]\nName=Files\nName[nb]=Filer\nIcon = org.gnome.Nautilus\nStartupWMClass=nautilus\n\n[Desktop Action new]\nName=New Window\nIcon=other\n")
+    assert(e.name == "Files" and e.icon == "org.gnome.Nautilus" and e.class == "nautilus")
+    let none_of_it = read_entry("Name=before any section\n[Other]\nName=x\n")
+    assert(none_of_it.name.is_empty() and none_of_it.icon.is_empty())
+}

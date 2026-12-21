@@ -1,0 +1,351 @@
+module plugins.screen_share.plugin
+
+// Discord's own screen share picker on Hyprland, with the windows and
+// screens in it, instead of the desktop portal's. The source picked there is
+// captured by this plugin (capture.c), which follows a window through every
+// change of size, place, workspace and monitor.
+//
+// Phoenix asks its media engine whether only the system's picker works, what
+// sources there are and what they look like. The hooks here answer those
+// from Hyprland. When a source is picked, the engine still opens it through
+// the desktop portal; portal.calx answers that. DEVELOPMENT.md has the whole
+// path.
+
+import native.hook.{os_pid, os_set_env}
+import plugins.screen_share.answers.{Heap, Item}
+import plugins.screen_share.apps.{app_of}
+import plugins.screen_share.capture.{MONITOR, Picture, Source, Subject, WINDOW, forget_pick, pick, pictures, supported, text_at}
+import plugins.screen_share.hyprland.{monitors, windows}
+import plugins.screen_share.portal.{open}
+import sdk_native.{Api, Call, GO_ON, Hooks, Locator, SKIP, callback, patch_code, read_u64, rust_str, watcher, write_u64}
+import std.env.{variable}
+
+const CORE: str = "libdiscord_media_core.so"
+
+/// The variable the engine reads the session bus's address from, and the one
+/// it reads once `redirect` has changed the name in its memory. They have to
+/// be the same length.
+const BUS_VARIABLE: str = "DBUS_SESSION_BUS_ADDRESS"
+const OWN_VARIABLE: str = "CINDER_SHARE_BUS_ADDRESS"
+
+/// What the engine's opener says about a source it can't open.
+const OPENER_TEXT: str = "Linux captures through the portal picker (prepicked) or gamescope"
+
+/// How far before that text its format string may start.
+const OPENER_BACK: u64 = 8
+
+/// How long a round of pictures for the picker may take.
+const PICTURES_MS: i32 = 1500
+
+// What the hooks share, in plain memory that is never freed: the API table,
+// Phoenix's allocator, whether the engine opens this plugin's sources yet,
+// the source it opens when the portal is to choose, and the apps found so
+// far (apps.calx).
+const S_TABLE: u64 = 0
+const S_ALLOC: u64 = 8
+const S_READY: u64 = 16
+const S_PORTAL_KIND: u64 = 24
+const S_PORTAL_ID: u64 = 32
+const S_APPS: u64 = 40
+const S_BYTES: u64 = 48
+
+/// How the engine tells its sources apart.
+const KIND_SCREEN: u64 = 0
+const KIND_WINDOW: u64 = 2
+const KIND_PREPICKED: u64 = 3
+
+extern "C" {
+    fn calloc(n: u64, size: u64) -> u64
+}
+
+fn api_of(state: u64) -> Api {
+    return Api { table: read_u64(state + S_TABLE) }
+}
+
+fn heap(state: u64) -> Heap {
+    return Heap { api: api_of(state), alloc: read_u64(state + S_ALLOC) }
+}
+
+/// Whether a picked source can be opened. Until then Discord goes on as if
+/// the plugin weren't there.
+fn ready(state: u64) -> bool {
+    return read_u64(state + S_READY) == 1
+}
+
+// --- the picker ------------------------------------------------------------
+
+/// After `capture_picker_only`: Discord's own picker works too.
+@export_c("screen_share_picker_only", on_panic: 0)
+fn picker_only(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    if ready(c.user()) {
+        c.set_ret(c.ret() & ~0xFF)
+    }
+    return GO_ON
+}
+
+/// Every window but Discord's own, then every screen.
+fn sources(api: Api, state: u64) -> List<Item> {
+    var out: List<Item> = []
+    let discord = os_pid()
+    match windows() {
+        ok(all) => {
+            for w in all {
+                if w.pid != discord {
+                    let app = app_of(w.class.copy(), state + S_APPS)
+                    out.push(Item { id: "window:{w.address}", name: w.title.copy(), app: app.name.copy(), pid: w.pid, icon: app.icon.copy(), window: true })
+                }
+            }
+        },
+        err(e) => api.log("can't list the windows: {e}"),
+    }
+    match monitors() {
+        ok(all) => {
+            for (i, m) in all.enumerate() {
+                out.push(Item { id: "screen:{m.id}", name: "Screen {i + 1}", app: m.description.copy(), pid: 0, icon: none, window: false })
+            }
+        },
+        err(e) => api.log("can't list the screens: {e}"),
+    }
+    return out
+}
+
+/// Before `capture_source_list(out, engine, ...)`, which it answers.
+@export_c("screen_share_list", on_panic: 0)
+fn list(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    if not ready(c.user()) {
+        return GO_ON
+    }
+    let h = heap(c.user())
+    h.items(c.arg(0), sources(h.api, c.user()))
+    c.set_ret(c.arg(0))
+    return SKIP
+}
+
+/// The source an id names, when it's one of this plugin's.
+fn source_of(id: String) -> Source? {
+    if id.starts_with("window:") {
+        let n = u64.parse(id[7..].copy()) else return none
+        return some(Source { kind: WINDOW, id: n })
+    }
+    if id.starts_with("screen:") {
+        let n = u64.parse(id[7..].copy()) else return none
+        return some(Source { kind: MONITOR, id: n })
+    }
+    return none
+}
+
+/// A picture of each source, or none for one that has gone.
+fn pictures_of(api: Api, ids: List<String>, w: u32, h: u32) -> List<Picture?> {
+    let screens = match monitors() {
+        ok(all) => all,
+        err(_) => [],
+    }
+    var subjects: List<Subject> = []
+    var blank: List<Picture?> = []
+    for id in ids {
+        var s = Subject { address: 0, monitor: String("") }
+        if let source = source_of(id.copy()) {
+            if source.kind == WINDOW {
+                s.address = source.id
+            } else {
+                for m in screens {
+                    if m.id == source.id {
+                        s.monitor = m.name.copy()
+                    }
+                }
+            }
+        }
+        subjects.push(s)
+        blank.push(none)
+    }
+    return match pictures(subjects, w, h, PICTURES_MS) {
+        ok(all) => all,
+        err(e) => {
+            api.log("can't take pictures: {e}")
+            blank
+        },
+    }
+}
+
+/// Before `capture_previews(out, engine, ids, count, width, height)`, which
+/// it answers.
+@export_c("screen_share_previews", on_panic: 0)
+fn previews(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    if not ready(c.user()) {
+        return GO_ON
+    }
+    var ids: List<String> = []
+    for i in 0..c.arg(3) {
+        let s = c.arg(2) + i * 24
+        ids.push(rust_str(read_u64(s + 8), read_u64(s + 16)))
+    }
+    let h = heap(c.user())
+    h.images(c.arg(0), pictures_of(h.api, ids, u32.wrap(c.arg(4)), u32.wrap(c.arg(5))))
+    c.set_ret(c.arg(0))
+    return SKIP
+}
+
+/// Before `capture_preview(out, engine, id, id's length, width, height, ...)`,
+/// which it answers for this plugin's sources.
+@export_c("screen_share_preview", on_panic: 0)
+fn preview(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    let id = rust_str(c.arg(2), c.arg(3))
+    if not ready(c.user()) or source_of(id.copy()) == none {
+        return GO_ON
+    }
+    let h = heap(c.user())
+    for one in pictures_of(h.api, [id], u32.wrap(c.arg(4)), u32.wrap(c.arg(5))) {
+        h.image(c.arg(0), one)
+    }
+    c.set_ret(c.arg(0))
+    return SKIP
+}
+
+// --- the engine ------------------------------------------------------------
+
+/// Before the engine's opener, whose third argument points at the source's
+/// kind and number: has it ask the portal instead, which finds the pick.
+@export_c("screen_share_open", on_panic: 0)
+fn opening(ctx: u64, entry: u64, phase: u64) -> i32 {
+    _ = phase
+    let c = Call.of(ctx, entry)
+    let kind = read_u64(c.arg(2))
+    if kind != KIND_SCREEN and kind != KIND_WINDOW {
+        // The portal's own picker is to choose, not a pick left over here.
+        forget_pick()
+        return GO_ON
+    }
+    pick(Source { kind: if kind == KIND_WINDOW { WINDOW } else { MONITOR }, id: read_u64(c.arg(2) + 8) })
+    c.set_arg(2, c.user() + S_PORTAL_KIND)
+    return GO_ON
+}
+
+/// Has the engine loaded at `base` read this plugin's variable for the
+/// session bus's address.
+fn redirect(base: u64) -> bool {
+    let at = text_at(base, BUS_VARIABLE) else return false
+    return patch_code(at, OWN_VARIABLE.to_bytes())
+}
+
+/// The engine's function that opens a picked source.
+fn find_opener(loc: mut Locator) -> u64 ! String {
+    if let at = loc.cached("opener") {
+        return at
+    }
+    var found: List<u64> = []
+    for s in try loc.strings(OPENER_TEXT) {
+        // It's a piece of a format string, and the code loads the address of
+        // the whole, a few bytes before.
+        for back in 0..OPENER_BACK {
+            for r in try loc.refs(s - back) {
+                if let f = try loc.function(r) {
+                    if not found.contains(f.0) {
+                        found.push(f.0)
+                    }
+                }
+            }
+        }
+    }
+    loc.close()
+    if found.len() != 1 {
+        fail "{found.len()} functions could be the one that opens a source"
+    }
+    try loc.keep("opener", found[0])
+    return found[0]
+}
+
+/// Finds and hooks the opener, on the thread that loads the engine. `hook`
+/// opens libc with Cinder's lock held, and a thread that loads a library
+/// waits for Cinder's lock with the loader's lock held, so hooking from a
+/// thread of its own could stop Discord for good.
+fn hook_opener(api: Api, state: u64, base: u64, path: String) ! String {
+    var loc = Locator.at(api, "media_core", path, base)
+    let at = try find_opener(mut loc)
+    var h = Hooks.new()
+    h.before = callback(opening)
+    h.user = state
+    _ = try api.hook(at, h)
+    write_u64(state + S_READY, 1)
+}
+
+/// Called when the engine loads, with the loader's lock held.
+@export_c("screen_share_loaded", on_panic: 0)
+fn engine_loaded(data: u64, base: u64, path_ptr: u64, path_len: u64) -> i32 {
+    let api = api_of(data)
+    // Before anything in the engine can have asked for the bus.
+    if not redirect(base) {
+        api.log("Discord's picker stays off: this engine has another way to the session bus")
+        return 0
+    }
+    if let err(e) = hook_opener(api, data, base, rust_str(path_ptr, path_len)) {
+        api.log("Discord's picker stays off: {e}")
+    }
+    return 0
+}
+
+// --- start -----------------------------------------------------------------
+
+/// Puts one callback before the engine call `name`.
+fn before(api: Api, name: String, f: u64, state: u64) ! String {
+    let at = api.plan_address("video", "engine_{name}") else fail "{name} isn't in this build's plan"
+    var h = Hooks.new()
+    h.before = f
+    h.user = state
+    _ = try api.hook(at, h)
+}
+
+fn begin(api: Api) ! String {
+    if (variable("HYPRLAND_INSTANCE_SIGNATURE") ?? "").is_empty() {
+        fail "this only works on Hyprland"
+    }
+    try supported()
+    let alloc = api.plan_address("video", "voice_alloc") else fail "Discord's allocator isn't in this build's plan"
+    let only = api.plan_address("video", "engine_capture_picker_only") else fail "capture_picker_only isn't in this build's plan"
+    let bus = try open(os_pid(), true, api.table)
+    os_set_env(OWN_VARIABLE, bus)
+    let state = unsafe { calloc(1, S_BYTES) }
+    write_u64(state + S_TABLE, api.table)
+    write_u64(state + S_ALLOC, alloc)
+    write_u64(state + S_PORTAL_KIND, KIND_PREPICKED)
+    write_u64(state + S_PORTAL_ID, 0)
+
+    try before(api, "capture_source_list", callback(list), state)
+    try before(api, "capture_previews", callback(previews), state)
+    try before(api, "capture_preview", callback(preview), state)
+    var h = Hooks.new()
+    h.after = callback(picker_only)
+    h.user = state
+    _ = try api.hook(only, h)
+    if not api.on_module(CORE, watcher(engine_loaded), state) {
+        fail "can't watch for {CORE}"
+    }
+}
+
+@export_c("cinder_native_v1", on_panic: -1)
+fn start(table: u64) -> i32 {
+    let api = match Api.from(table) {
+        ok(a) => a,
+        err(_) => return -1,
+    }
+    if let err(e) = begin(api) {
+        api.log("not started: {e}")
+    }
+    return 0
+}
+
+/// The plugin was turned off, and its hooks are out. Its thread goes on
+/// passing the engine's messages to the session bus, which the engine still
+/// reaches through it, and a running share goes on until it ends.
+@export_c("cinder_native_stop", on_panic: 0)
+fn stop() -> i32 {
+    forget_pick()
+    return 0
+}

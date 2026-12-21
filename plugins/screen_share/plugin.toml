@@ -1,0 +1,12 @@
+name = "screen_share"
+title = "Screen Share Picker"
+version = "1.0.0"
+description = "Pick a window or screen to share inside Discord on Hyprland, and follow the window when it's resized or moved."
+authors = ["Cinder"]
+abi = 3
+trust = "native"
+
+[build]
+c = ["wl.c", "capture.c", "shots.c", "sockets.c", "find.c", "svg.c", "protocol/wayland.c", "protocol/ext-image-copy-capture-v1.c", "protocol/ext-image-capture-source-v1.c", "protocol/ext-foreign-toplevel-list-v1.c", "protocol/hyprland-toplevel-mapping-v1.c", "protocol/linux-dmabuf-v1.c"]
+link = "screen_share"
+pkg_config = ["wayland-client", "libpipewire-0.3"]

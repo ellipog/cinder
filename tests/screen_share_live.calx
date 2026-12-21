@@ -1,0 +1,191 @@
+module tests.screen_share_live
+
+// Shares one window or screen of the running Hyprland through the plugin's
+// stand-in for the session bus, asking as the media engine does, and prints
+// the PipeWire node to look at:
+//
+//     screen_share_live window ADDRESS SECONDS
+//     screen_share_live screen NUMBER SECONDS
+//     screen_share_live portal 0 SECONDS     (nothing picked: the real portal answers)
+
+import native.media_dbus.{METHOD_CALL, Message, SIGNAL, Value, decode, dict_get, encode, option, value_text}
+import plugins.screen_share.capture.{MONITOR, Source, WINDOW, close, connect, pick, receive, send, wait}
+import plugins.screen_share.portal.{open}
+import std.env.{args}
+import native.hook.{os_pid}
+import std.io
+import std.process
+import std.time.{Instant}
+
+struct Client {
+    fd: i32
+    serial: u32
+    inbox: List<u8>
+    fds: List<i32>
+}
+
+fn length(b: List<u8>) -> usize? {
+    if b.len() < 16 {
+        return none
+    }
+    let body = usize(b[4]) | (usize(b[5]) << 8) | (usize(b[6]) << 16)
+    let fields = usize(b[12]) | (usize(b[13]) << 8) | (usize(b[14]) << 16)
+    return some(16 + ((fields + 7) & ~7) + body)
+}
+
+impl Client {
+    fn next(mut self, ms: u64) -> Message ! String {
+        let start = unsafe { Instant.now() }
+        loop {
+            if let n = length(self.inbox) {
+                if self.inbox.len() >= n {
+                    let raw = self.inbox[..n].copy()
+                    self.inbox = self.inbox[n..].copy()
+                    return try decode(raw)
+                }
+            }
+            let spent = unsafe { Instant.now() }.nanos_since(start) / 1000000
+            if spent >= ms {
+                fail "nothing came in {ms} ms"
+            }
+            if wait([self.fd], i32.wrap(ms - spent))[0] and not receive(self.fd, mut self.inbox, mut self.fds) {
+                fail "the connection ended"
+            }
+        }
+    }
+
+    fn call(mut self, destination: str, path: String, iface: str, member: str, values: List<Value>) -> Message ! String {
+        self.serial += 1
+        let fields: List<(u8, Value)> = [
+            (1u8, Value.Path(path.copy())),
+            (2u8, Value.Str(String(iface))),
+            (3u8, Value.Str(String(member))),
+            (6u8, Value.Str(String(destination))),
+        ]
+        if not send(self.fd, encode(METHOD_CALL, self.serial, fields, values), []) {
+            fail "can't send {member}"
+        }
+        loop {
+            let m = try self.next(10000)
+            if m.reply_serial == self.serial {
+                if not m.error_name.is_empty() {
+                    fail "{member}: {m.error_name} {if m.body.is_empty() { String("") } else { value_text(m.body[0].copy()) }}"
+                }
+                return m
+            }
+        }
+    }
+
+    /// Makes a portal request and gives its results.
+    fn request(mut self, member: str, values: List<Value>) -> Value ! String {
+        let m = try self.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.ScreenCast", member, values)
+        let path = value_text(m.body[0].copy())
+        loop {
+            let s = try self.next(10000)
+            if s.kind == SIGNAL and s.member == "Response" and s.path == path {
+                if let Value.U32(code) = s.body[0] {
+                    if code != 0 {
+                        fail "{member} answered {code}"
+                    }
+                }
+                return s.body[1].copy()
+            }
+        }
+    }
+}
+
+fn dict(entries: own List<Value>) -> Value {
+    return Value.Array(String("\{sv\}"), entries)
+}
+
+fn token(t: str) -> Value {
+    return option("handle_token", Value.Str(String(t)))
+}
+
+fn go() ! String {
+    let a = args()
+    if a.len() != 3 {
+        fail "usage: screen_share_live window|screen|portal ID SECONDS"
+    }
+    let id = u64.parse(a[1]) ?? 0
+    let seconds = i32.parse(a[2]) ?? 5
+    let address = try open(os_pid(), true, 0)
+    let fd = connect(address[10..].copy(), false) else fail "can't connect"
+    var c = Client { fd: fd, serial: 0, inbox: [], fds: [] }
+    // Everything at once, as the engine's library sends it.
+    _ = send(fd, "\0AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n".to_bytes(), [])
+    var lines = 0
+    while lines < 3 {
+        if not receive(fd, mut c.inbox, mut c.fds) {
+            fail "the bus hung up"
+        }
+        while let at = c.inbox.position(|b| b == 10) {
+            lines += 1
+            c.inbox = c.inbox[at + 1..].copy()
+        }
+    }
+    let hello = try c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", [])
+    println("name {value_text(hello.body[0].copy())}")
+    let version = try c.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.DBus.Properties", "Get", [Value.Str(String("org.freedesktop.portal.ScreenCast")), Value.Str(String("version"))])
+    println("the portal answers: {version.signature}")
+    if a[0] != "portal" {
+        pick(Source { kind: if a[0] == "window" { WINDOW } else { MONITOR }, id: id })
+    }
+    let made = try c.request("CreateSession", [dict([token("t1"), option("session_handle_token", Value.Str(String("s1")))])])
+    let session = value_text(dict_get(made, "session_handle") ?? Value.Bool(false))
+    println("session {session}")
+    _ = try c.request("SelectSources", [Value.Path(session.copy()), dict([token("t2"), option("types", Value.U32(3)), option("cursor_mode", Value.U32(2))])])
+    let started = try c.request("Start", [Value.Path(session.copy()), Value.Str(String("")), dict([token("t3")])])
+    let streams = dict_get(started, "streams") else fail "no streams"
+    if let Value.Array(_, items) = streams {
+        if let Value.Struct(parts) = items[0] {
+            if let Value.U32(node) = parts[0] {
+                println("node {node}")
+            }
+            if let Value.Struct(size) = dict_get(parts[1].copy(), "size") ?? Value.Bool(false) {
+                if let Value.I32(w) = size[0] {
+                    if let Value.I32(h) = size[1] {
+                        println("size {w}x{h}")
+                    }
+                }
+            }
+        }
+    }
+    let remote = try c.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote", [Value.Path(session.copy()), dict([])])
+    println("remote {remote.signature}, {c.fds.len()} descriptors")
+    io.flush()
+    let start = unsafe { Instant.now() }
+    loop {
+        let spent = i32.wrap(unsafe { Instant.now() }.nanos_since(start) / 1000000)
+        if spent >= seconds * 1000 {
+            break
+        }
+        match c.next(u64.wrap(seconds * 1000 - spent)) {
+            ok(m) => {
+                if m.member == "Closed" and m.path == session {
+                    // The engine's library hears the portal's owner only.
+                    let owner = try c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", [Value.Str(String("org.freedesktop.portal.Desktop"))])
+                    if value_text(owner.body[0].copy()) != m.sender {
+                        fail "Closed came from {m.sender}, which isn't the portal"
+                    }
+                    println("closed after {spent} ms")
+                    return
+                }
+            },
+            err(_) => break,
+        }
+    }
+    _ = try c.call("org.freedesktop.portal.Desktop", session, "org.freedesktop.portal.Session", "Close", [])
+    println("ended")
+    for f in c.fds {
+        close(f)
+    }
+    close(fd)
+}
+
+fn main() {
+    if let err(e) = go() {
+        println("failed: {e}")
+        process.exit(1)
+    }
+}

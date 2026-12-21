@@ -41,9 +41,9 @@ pub const GITHUB: str = "https://github.com/"
 pub const OFFICIAL_REPOSITORY: str = "https://github.com/ellipog/cinder"
 /// The plugins in Cinder's repository, under plugins/ and examples/plugins/.
 /// Only the admin key publishes these names, or names that read the same.
-pub const OFFICIAL_NAMES: [str; 15] = [
+pub const OFFICIAL_NAMES: [str; 16] = [
     "dm_wallpaper", "engine_probe", "hide_blocked", "host_demo", "keep_calls", "media_codecs", "message_logger", "relative_time",
-    "save_image", "theme", "translate", "translator", "ui_mounts", "video_codec_fix", "voice_messages",
+    "save_image", "screen_share", "theme", "translate", "translator", "ui_mounts", "video_codec_fix", "voice_messages",
 ]
 /// The largest GitHub archive once inflated.
 pub const GITHUB_INFLATED: usize = 32 * 1048576
