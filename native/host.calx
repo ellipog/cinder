@@ -56,6 +56,7 @@ pub const STATE_SLOTS: usize = 64
 pub const MAX_TIMERS: usize = 64
 /// The most text a plugin passes in one import, 4 MiB.
 pub const TEXT_LIMIT: i64 = 4194304
+const TOO_LONG: str = "a plugin passes at most 4 MiB of text at once; keep a big file in the files folder and pass its name"
 pub const STORAGE_LIMIT: usize = 8 * 1024 * 1024
 pub const FILE_LIMIT: usize = 16 * 1024 * 1024
 pub const FETCH_LIMIT: usize = 8 * 1024 * 1024
@@ -697,6 +698,9 @@ fn serve(jobs: mut Receiver<Job>, traced: Sender<Job>?, instance: u64, ctx: u64,
                 return
             } else if status == host_wasm.OK {
                 strikes = 0
+            } else if status != SKIPPED {
+                // Nothing else tells that a handler ended early.
+                write_log(who.log, "error", "a handler failed: {failure(status, ctx)}")
             }
         }
     }
@@ -982,7 +986,12 @@ fn import_call(c: mut Plugin, op: i32, a: List<i64>, m: Memory) -> i64 {
         }
         return 0
     }
-    // The rest take text.
+    // The rest take text. Too much of it isn't a broken rule: the plugin
+    // hears why and goes on, and a payload it answered with stays as it was.
+    if a[1] > TEXT_LIMIT or a[3] > TEXT_LIMIT {
+        let code = failed(mut c, String(TOO_LONG))
+        return if op == OP_REPLY or op == OP_LOG { 0 } else if op == OP_STORAGE_GET { -1 } else if op == OP_CALL { -code } else { code }
+    }
     let first = read_text(m, a[0], a[1]) else return deny(mut c, "an import got text outside its memory or not UTF-8")
     if op == OP_REPLY {
         c.answer = some(first)

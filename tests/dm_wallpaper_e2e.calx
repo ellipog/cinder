@@ -17,11 +17,13 @@ import std.fs
 import std.image.{Color, Image, Kind as PixelKind}
 import std.json.{Json, parse}
 import std.thread
+import std.time.{Instant}
 import native.bus
 import native.bus.{Call, Reply}
 import native.config.{config_dir}
 import native.host
 import native.media.{thumbnail}
+import native.media_image.{content_name, image_info}
 import native.net
 import native.net_state
 import native.net_state.{FEED_GATEWAY, Feed}
@@ -171,18 +173,70 @@ fn fake_api(c: Call) -> Reply {
     return Reply.Done(answer)
 }
 
+/// Whether the fakes answer as Cinder 0.3.0 does: it gives and takes a
+/// file's bytes, and says nothing about a picture it downloaded.
+fn old_cinder() -> bool {
+    return fs.exists(at("old_cinder"))
+}
+
+fn be_old_cinder(old: bool) ! String {
+    if old {
+        if let err(e) = fs.write_text(at("old_cinder"), "") {
+            fail "{e}"
+        }
+    } else if old_cinder() {
+        if let err(e) = fs.remove_file(at("old_cinder")) {
+            fail "{e}"
+        }
+    }
+}
+
+/// What Cinder says the picture in `bytes` is.
+fn described(bytes: List<u8>) -> Json {
+    return if let i = image_info(bytes) { i.json() } else { Json.Null }
+}
+
 /// `files.open`: the next of `picks`, as if the user picked that file, or
-/// nothing picked.
+/// nothing picked. It's copied into the plugin's folder and described, or
+/// given with its bytes as `picks` has it.
 fn fake_open(c: Call) -> Reply {
     add_line("opened", c.json.copy())
     let next = take_answer("picks", String("open")) else return Reply.Done(#"{"paths":[]}"#)
     if next.starts_with("fail:") {
         return Reply.Failed(next[5..].copy())
     }
-    return Reply.Done(next)
+    if old_cinder() {
+        return Reply.Done(next)
+    }
+    let pick = (json_of(next).get("files") ?? Json.Null).at(0) ?? Json.Null
+    let bytes = bin.from_base64(text_of(pick, "data")) ?? List<u8>()
+    let ext = if let i = image_info(bytes) { i.ext() } else { String("txt") }
+    let file = "{text_of(json_of(c.json.copy()), "into")}/{content_name(bytes)}.{ext}"
+    if let err(why) = keep(file.copy(), bytes) {
+        return Reply.Failed(why)
+    }
+    return Reply.Done(#"{"paths":["/home/u/x"],"files":[{"path":"/home/u/x","name":"#{text_of(pick, "name")}","size":#{bytes.len()},"file":"#{file}","image":#{described(bytes)}}]}"#)
 }
 
+/// Writes `file` in the plugin's folder, as Cinder does for it.
+fn keep(file: String, bytes: List<u8>) ! String {
+    let target = plugin_file(file)
+    if let slash = target.find_last("/") {
+        if let err(e) = fs.make_dir_all(target[..slash].copy()) {
+            fail "can't make the file's folder: {e}"
+        }
+    }
+    if let err(e) = fs.write(target, bytes) {
+        fail "can't write the file: {e}"
+    }
+}
+
+/// `files.upload`: the next of `uploads`. Cinder 0.3.0 needs a file's data.
 fn fake_upload(c: Call) -> Reply {
+    let sent = (json_of(c.json.copy()).get("files") ?? Json.Null).at(0) ?? Json.Null
+    if old_cinder() and text_of(sent, "data").is_empty() {
+        return Reply.Failed("upload failed: a file has no data")
+    }
     add_line("uploaded", c.json.copy())
     let next = take_answer("uploads", String("upload")) else return Reply.Failed("upload failed: Discord answered 500 to the upload request")
     if next.starts_with("fail:") {
@@ -214,16 +268,11 @@ fn fake_fetch(c: Call) -> Reply {
     if said.starts_with("status:") {
         return Reply.Done(#"{"status":#{said[7..]},"content_type":"text/plain","size":0}"#)
     }
-    let target = "{config_dir()}/data/{PLUGIN}/files/{text_of(j, "file")}"
-    if let slash = target.find_last("/") {
-        if let err(e) = fs.make_dir_all(target[..slash].copy()) {
-            return Reply.Failed("can't make the file's folder: {e}")
-        }
+    if let err(why) = keep(text_of(j, "file"), bytes) {
+        return Reply.Failed(why)
     }
-    if let err(e) = fs.write(target, bytes.copy()) {
-        return Reply.Failed("can't write the file: {e}")
-    }
-    return Reply.Done(#"{"status":200,"content_type":"image/png","size":#{bytes.len()}}"#)
+    let image = if old_cinder() { String() } else { #","image":#{described(bytes)}"# }
+    return Reply.Done(#"{"status":200,"content_type":"image/png","size":#{bytes.len()}#{image}}"#)
 }
 
 /// `ui.update`: the tree read as Cinder reads it, kept as
@@ -296,7 +345,7 @@ fn shown(channel: str) -> String {
 
 /// Waits up to 5 s for `channel` to show a file whose name ends with
 /// `ending`, or nothing for "".
-fn shows(channel: str, ending: str) -> bool {
+fn shows(channel: str, ending: String) -> bool {
     for _ in 0..500 {
         let now = shown(channel)
         if (ending.is_empty() and now.is_empty()) or (not ending.is_empty() and now.ends_with(ending)) {
@@ -362,7 +411,7 @@ fn context(channel: str) -> String {
     return #"{"instance":"#{channel}","channel_id":"#{channel}"}"#
 }
 
-fn body_context(id: str, channel: str) -> String {
+fn body_context(id: String, channel: str) -> String {
     return #"{"instance":"#{id}","message_id":"#{id}","channel_id":"#{channel}"}"#
 }
 
@@ -519,7 +568,7 @@ fn dispatch(t: str, d: String) -> String {
     return #"{"t":"#{t}","s":5,"op":0,"d":#{d}}"#
 }
 
-fn message(id: String, channel: str, author: str, content: str) -> String {
+fn message(id: String, channel: str, author: str, content: String) -> String {
     return #"{"id":"#{id}","channel_id":"#{channel}","author":{"id":"#{author}","username":"u#{author}"},"content":"#{content}","type":0,"flags":0,"attachments":[],"embeds":[],"timestamp":"2026-12-17T10:00:00+00:00"}"#
 }
 
@@ -529,20 +578,20 @@ fn wall_name(look: str, ext: str) -> String {
 }
 
 /// Where marker `id`'s picture is, with `ex` for how Discord signs it.
-fn link(id: str, channel: str, look: str, ext: str, ex: str) -> String {
+fn link(id: String, channel: str, look: str, ext: str, ex: str) -> String {
     return "{CDN}/{channel}/8{id}/SPOILER_{wall_name(look, ext)}?ex={ex}&is=1&hm=2"
 }
 
-fn marker_with(id: str, channel: str, author: str, content: str, look: str, ext: str, ex: str) -> String {
+fn marker_with(id: String, channel: str, author: str, content: str, look: str, ext: str, ex: str) -> String {
     return #"{"id":"#{id}","channel_id":"#{channel}","author":{"id":"#{author}","username":"u#{author}"},"content":"#{content}","type":0,"flags":4100,"attachments":[{"id":"8#{id}","filename":"SPOILER_#{wall_name(look, ext)}","size":100,"url":"#{link(id, channel, look, ext, ex)}"}],"embeds":[],"timestamp":"2026-12-17T10:00:00+00:00"}"#
 }
 
-fn set_marker(id: str, channel: str, author: str, look: str, ext: str, ex: str) -> String {
+fn set_marker(id: String, channel: str, author: str, look: str, ext: str, ex: str) -> String {
     return marker_with(id, channel, author, SET_TEXT, look, ext, ex)
 }
 
 /// A set marker as the plugin sent them before.
-fn old_marker(id: str, channel: str, author: str, ext: str, ex: str) -> String {
+fn old_marker(id: String, channel: str, author: str, ext: str, ex: str) -> String {
     return marker_with(id, channel, author, OLD_SET_TEXT, "", ext, ex)
 }
 
@@ -678,15 +727,10 @@ fn wanted(point: str, ms: u64) -> bool {
 
 // ---------------------------------------------------------------------------
 
-@test
-fn shares_wallpapers() ! String {
-    if variable("CINDER_CONFIG") == none {
-        fail "run it with make test-dm_wallpaper, which sets CINDER_CONFIG"
-    }
-    try install()
-    // What the network area and Cinder's UI offer inside Discord, with
-    // fakes for what would reach Discord, the CDN, the file picker and the
-    // window.
+/// Offers what the network area and Cinder's UI do inside Discord, with
+/// fakes for what would reach Discord, the CDN, the file picker and the
+/// window.
+fn offer_all() {
     unsafe { cinder_net_reset() }
     for p in net.points() {
         assert(bus.offer(p.0, p.1))
@@ -701,6 +745,15 @@ fn shares_wallpapers() ! String {
     assert(bus.provide("media.thumbnail", "media.fetch", thumbnail))
     assert(bus.provide("ui.update", "ui.mount", fake_update))
     assert(bus.provide("ui.toast", "ui.toast", fake_toast))
+}
+
+@test
+fn shares_wallpapers() ! String {
+    if variable("CINDER_CONFIG") == none {
+        fail "run it with make test-dm_wallpaper, which sets CINDER_CONFIG"
+    }
+    try install()
+    offer_all()
 
     var h = host.start(options())
     if h.started != [String(PLUGIN)] {
@@ -769,7 +822,7 @@ fn shares_wallpapers() ! String {
     let mine = stored_field("edit:500", "file")
     assert(mine.starts_with("walls/") and mine.ends_with(".gif") and stored_field("edit:500", "look") == PLAIN)
     let opened = json_of(lines_of("opened")[0].copy())
-    assert((opened.get("read") ?? Json.Null).as_bool() == some(true) and (opened.get("max_bytes") ?? Json.Null).as_i64() == some(10485760))
+    assert(text_of(opened, "into") == "walls" and (opened.get("read") ?? Json.Null).as_bool() == some(true) and (opened.get("max_bytes") ?? Json.Null).as_i64() == some(3140000))
     assert(match fs.read(plugin_file(mine.copy())) {
         ok(b) => b == cat,
         err(_) => false,
@@ -843,7 +896,7 @@ fn shares_wallpapers() ! String {
     assert(text_of(up, "channel_id") == DM and text_of(up, "content") == SET_TEXT and (up.get("flags") ?? Json.Null).as_i64() == some(4100))
     let sent = (up.get("files") ?? Json.Null).at(0) ?? Json.Null
     assert(text_of(sent, "filename") == "cinder-wallpaper.20-50-150-70.gif" and text_of(sent, "content_type") == "image/gif" and (sent.get("spoiler") ?? Json.Null).as_bool() == some(true))
-    assert(text_of(sent, "data") == bin.base64(cat.copy()))
+    assert(text_of(sent, "file") == mine and sent.get("data") == none)
     assert(stored_field("wall:500", "marker") == "1100" and stored_field("wall:500", "shown_look") == "20-50-150-70")
     assert(no_file("walls/81000.png"))
     assert(panel(DM) == "-" and lines_of("updates").any(|l| l == "ui.chat_panel 500 null"))
@@ -945,7 +998,7 @@ fn shares_wallpapers() ! String {
 
     // Files that can't be set fail with one short line, and send nothing.
     // A picture that can, whose upload fails, keeps the editor open.
-    line_up("picks", String("open"), String("fail:the files are over 10485760 bytes; raise max_bytes or read fewer"))
+    line_up("picks", String("open"), String("fail:film.gif is over 16 MiB"))
     line_up("picks", String("open"), picked("notes.txt", String("hello there").to_bytes()))
     let whole = png(10, 10)
     line_up("picks", String("open"), picked("cut.png", whole[..20]))
@@ -965,7 +1018,7 @@ fn shares_wallpapers() ! String {
     let toasts = lines_of("toasts")
     assert(toasts[0] == "error Wallpaper not set: the file is over 10 MB")
     assert(toasts[1] == "error Wallpaper not set: it isn't a PNG, JPEG, GIF or WebP image")
-    assert(toasts[2] == "error Wallpaper not set: the file is damaged")
+    assert(toasts[2] == "error Wallpaper not set: it isn't a PNG, JPEG, GIF or WebP image")
     assert(toasts[3] == "error Wallpaper not set: the picture is too large")
     assert(toasts[4] == "error Wallpaper not saved: Discord answered 413 to the upload request")
     assert(lines_of("uploaded").len() == 2 and shown(DM) == "")
@@ -1027,13 +1080,30 @@ fn shares_wallpapers() ! String {
     try put_cdn(slow, gif(64, 64, 1))
     assert(background_is(DM, String("image files:walls/81800.gif")))
     assert(no_file("walls/81700.png"))
-    assert(lines_of("fetched").len() == 8)
+    // The next picture loads unseen over the one that's up, which stays
+    // until then, so the chat is never bare.
+    try put_cdn(link("1810", DM, "50-50-100-80", "png", "j"), png(400, 400))
+    assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("1810", DM, FRIEND, "50-50-100-80", "png", "j")))))
+    assert(updated(#"ui.chat_background 500 [{"type":"image","src":"files:walls/81800.gif","fit":"cover","aspect":1.0,"opacity":0.4},{"type":"image","src":"files:walls/81810.png","fit":"cover","aspect":1.0,"opacity":0}]"#))
+    assert(has_file("walls/81800.gif"))
+    assert(updated(#"ui.chat_background 500 [{"type":"image","src":"files:walls/81810.png","fit":"cover","aspect":1.0,"opacity":0.8}]"#))
+    assert(no_file("walls/81800.gif") and stored("swap:500").is_empty())
+    // Another that comes while one loads: only the last is put up.
+    try put_cdn(link("1820", DM, PLAIN, "gif", "j"), gif(64, 64, 1))
+    try put_cdn(link("1830", DM, PLAIN, "gif", "j"), gif(64, 64, 2))
+    _ = send(dispatch("MESSAGE_CREATE", set_marker("1820", DM, FRIEND, PLAIN, "gif", "j")))
+    assert(shows(DM, "walls/81820.gif"))
+    _ = send(dispatch("MESSAGE_CREATE", set_marker("1830", DM, FRIEND, PLAIN, "gif", "j")))
+    assert(updated(#"ui.chat_background 500 [{"type":"image","src":"files:walls/81830.gif","fit":"cover","aspect":1.0,"opacity":0.4}]"#))
+    assert(not lines_of("updates").any(|l| l.starts_with(#"ui.chat_background 500 [{"type":"image","src":"files:walls/81820.gif""#)))
+    assert(no_file("walls/81810.png") and no_file("walls/81820.gif"))
+    assert(lines_of("fetched").len() == 11)
 
     // A corrupt replacement must not erase the last validated local file.
     try put_cdn(link("1900", DM, PLAIN, "png", "k"), String("<html>not a picture</html>").to_bytes())
     assert(status_dispatch(send(dispatch("MESSAGE_CREATE", set_marker("1900", DM, FRIEND, PLAIN, "png", "k")))))
-    assert(stored_is("tries:500", "3") and shows(DM, "walls/81800.gif"))
-    assert(no_file("walls/81900.png") and has_file("walls/81800.gif"))
+    assert(stored_is("tries:500", "3") and shows(DM, "walls/81830.gif"))
+    assert(no_file("walls/81900.png") and has_file("walls/81830.gif"))
     assert(lines_of("toasts").len() == 5)
 
     // The marker deleted: gone. The delete itself reaches Discord.
@@ -1086,6 +1156,34 @@ fn shares_wallpapers() ! String {
     assert(respond("GET", "{API}/channels/500/messages?limit=50", 200, ordinary.copy()) == ordinary)
     _ = respond("GET", history, 200, "[{clear_marker("1901", DM, FRIEND)}]")
     assert(shown(DM) == "walls/82100.png" and lines_of("fetched").len() == fetches)
+
+    // Discord ready: a wallpaper goes to Cinder before its DM is opened, so
+    // it's there on the first frame. A file nothing names is gone.
+    host.stop(h)
+    try keep("walls/left-over.png", png(10, 10))
+    let sent_before = lines_of("updates").len()
+    h = host.start(options())
+    assert(wanted(BACKGROUND, 10000))
+    assert(no_file("walls/left-over.png") and has_file("walls/82100.png"))
+    // A composer drawn before the channels are known gets its button after.
+    net_state.cache_reset()
+    assert(labels(COMPOSER, context(DM)) == "-")
+    assert(send(String(READY)) == READY)
+    let first = #"ui.chat_background 500 [{"type":"image","src":"files:walls/82100.png","fit":"cover","aspect":1.0,"opacity":0.4}]"#
+    for _ in 0..500 {
+        if lines_of("updates")[sent_before..].any(|l| l == first) {
+            break
+        }
+        sleep_ms(10)
+    }
+    let at_ready = lines_of("updates")[sent_before..].map(|l| l.copy())
+    assert(at_ready.any(|l| l == first) and at_ready.any(|l| l == "ui.composer_button * null"))
+    assert(labels(COMPOSER, context(DM)) == "Chat wallpaper" and background(DM) == "image files:walls/82100.png")
+    // Ready again after a lost connection: nothing that's drawn is touched.
+    let drawn = lines_of("updates").len()
+    assert(send(String(READY)) == READY)
+    assert(send(String(READY)) == READY and labels(COMPOSER, context(DM)) == "Chat wallpaper")
+    assert(lines_of("updates").len() == drawn)
 
     // A change missed while offline must win even when an old search
     // was marked checked and the newest page contains no wallpaper.
@@ -1155,6 +1253,158 @@ fn shares_wallpapers() ! String {
     edit("edit.cancel", DM)
     assert(background_tree(DM).contains(#""mode":"separate""#))
 
+    host.stop(h)
+    bus.reset()
+    net_state.cache_reset()
+    unsafe { cinder_net_reset() }
+}
+
+// ---------------------------------------------------------------------------
+// How long the plugin keeps the chat waiting. While it's busy for 50 ms or
+// more, Cinder skips it: messages reach Discord unfiltered.
+
+/// The longest time in ms, over `ms`, that the plugin didn't draw message
+/// `id`'s status line when it was asked every 2 ms.
+fn longest_wait(id: String, channel: str, ms: u64) -> u64 {
+    let start = unsafe { Instant.now() }
+    var answered = start
+    var worst: u64 = 0
+    loop {
+        let got = bus.contributions(BODY, body_context(id, channel))
+        let now = unsafe { Instant.now() }
+        if not got.is_empty() {
+            worst = worst.max(now.nanos_since(answered) / 1000000)
+            answered = now
+        }
+        if now.nanos_since(start) > ms * 1000000 {
+            return worst.max(now.nanos_since(answered) / 1000000)
+        }
+        sleep_ms(2)
+    }
+}
+
+/// `head` filled to `size` bytes, as a real picture's data would.
+fn filled(head: own List<u8>, size: usize) -> List<u8> {
+    var out = head
+    var x: u32 = 2463534242
+    while out.len() < size {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        out.push(u8.wrap(x))
+    }
+    return out
+}
+
+/// Notes the shortest of `tries`, in ms, in `times`, and fails when it's
+/// over `most`. Other programs only make a try longer.
+fn in_time(what: String, tries: List<u64>, most: u64) {
+    var best = tries[0]
+    for t in tries {
+        best = best.min(t)
+    }
+    add_line("times", "{what}: {best} ms, of {tries}")
+    if best > most {
+        panic("{what} took {best} ms, the most is {most}")
+    }
+}
+
+/// Receives, picks and saves pictures of `size` bytes in the DM, with the
+/// markers from `id` on. Fails when the plugin is away for over `most` ms.
+fn big_pictures(id: i64, size: usize, most: u64) ! String {
+    var received = List<u64>()
+    var opened = List<u64>()
+    var saved = List<u64>()
+    for i in 0i64..4 {
+        let first = id + i * 2
+        try put_cdn(link("{first}", DM, PLAIN, "png", "p"), filled(png(3840, 2160), size))
+        _ = send(dispatch("MESSAGE_CREATE", set_marker("{first}", DM, FRIEND, PLAIN, "png", "p")))
+        received.push(longest_wait("{first}", DM, 700))
+        assert(shows(DM, "walls/8{first}.png"))
+
+        line_up("picks", "open", picked("big.png", filled(png(3840, u64.wrap(id + i)), size)))
+        choose("set", DM)
+        opened.push(longest_wait("{first}", DM, 700))
+        assert(editing(DM))
+        let file = stored_field("edit:500", "file")
+        line_up("uploads", "upload", #"{"message_id":"#{first + 1}","channel_id":"500","attachments":[{"id":"8#{first + 1}"}]}"#)
+        edit("edit.save", DM)
+        saved.push(longest_wait("{first}", DM, 700))
+        assert(shows_file(DM, file))
+    }
+    assert(lines_of("toasts").is_empty())
+    let what = "{if old_cinder() { "old Cinder" } else { "new Cinder" }}, {size / 1000000} MB"
+    in_time("{what} received", received, most)
+    in_time("{what} picked", opened, most)
+    in_time("{what} saved", saved, most)
+}
+
+@test
+fn large_pictures_do_not_hold_up_the_chat() ! String {
+    try install()
+    offer_all()
+    let h = host.start(options())
+    assert(wanted(BACKGROUND, 10000))
+    assert(send(String(READY)) == READY)
+    // Cinder keeps a picture's bytes out of the plugin.
+    try big_pictures(7000, 10000000, 25)
+
+    // Cinder 0.3.0 passes them through it, up to what one call holds.
+    try be_old_cinder(true)
+    try big_pictures(7010, 3000000, 400)
+    // One downloaded can be bigger. Saving it again says why it can't be.
+    try put_cdn(link("7020", DM, PLAIN, "png", "p"), filled(png(1920, 1080), 9000000))
+    _ = send(dispatch("MESSAGE_CREATE", set_marker("7020", DM, FRIEND, PLAIN, "png", "p")))
+    in_time("old Cinder, 9 MB received", [longest_wait("7020", DM, 2000)], 400)
+    assert(shows(DM, "walls/87020.png"))
+    choose("adjust", DM)
+    assert(editing(DM))
+    edit("edit.save", DM)
+    assert(lines_are("toasts", 1))
+    assert(last("toasts") == "error Wallpaper not saved: the file is over 3 MB, the most this version of Cinder takes")
+    assert(panel(DM).contains("Save to chat") and stored("uploading:500").is_empty())
+    host.stop(h)
+    bus.reset()
+    net_state.cache_reset()
+    unsafe { cinder_net_reset() }
+}
+
+/// A page of 50 messages, about `size` bytes, with `marker` among them.
+fn long_page(marker: String, first: i64, size: usize) -> String {
+    let filler = "Some ordinary words in a long message, with a \\\"quote\\\" and a line\\nbreak. ".repeat(size / 50 / 76)
+    var page = List<String>()
+    for i in 0i64..50 {
+        page.push(if i == 20 { marker.copy() } else { message("{first - i}", DM, FRIEND, filler.copy()) })
+    }
+    return "[{page.join(",")}]"
+}
+
+@test
+fn long_pages_are_read_in_time() ! String {
+    try install()
+    offer_all()
+    let h = host.start(options())
+    assert(wanted(RESPONSE, 10000))
+    assert(send(String(READY)) == READY)
+    for kb in [50usize, 100, 200, 400, 800] {
+        let id = "{8000 + kb}"
+        try put_cdn(link(id, DM, PLAIN, "png", "p"), png(640, 480))
+        let page = long_page(set_marker(id, DM, FRIEND, PLAIN, "png", "p"), 7900, kb * 1000)
+        var took = List<u64>()
+        var read = 0
+        for _ in 0..8 {
+            let began = unsafe { Instant.now() }
+            let kept = messages_in(respond("GET", "{API}/channels/500/messages?limit=50", 200, page.copy()))
+            took.push(unsafe { Instant.now() }.nanos_since(began) / 1000000)
+            if kept.len() == 50 and status_line(kept[20]) {
+                read += 1
+            }
+            // A plugin that missed its deadline sits out for a while.
+            sleep_ms(50)
+        }
+        in_time("a page of {page.len()} bytes", took, 50)
+        assert(read > 0 and shows(DM, "walls/8{id}.png"))
+    }
     host.stop(h)
     bus.reset()
     net_state.cache_reset()

@@ -767,7 +767,8 @@ int32_t cinder_wasm_call(uint64_t instance, const uint8_t *name, size_t len, con
     engine_leave(in->engine);
     if (error) {
         W(wasmtime_error_delete)(error);
-        return 3;
+        /* Wasmtime gives a trap an import made as an error, not a trap. */
+        return in->refused ? 11 : 3;
     }
     if (trap) return trap_kind(in, trap);
     if (nret) {

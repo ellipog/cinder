@@ -1,6 +1,6 @@
 name = "dm_wallpaper"
 title = "DM Wallpapers"
-version = "1.0.3"
+version = "1.0.4"
 authors = ["Cinder"]
 description = "Share a photo or GIF as the background of a DM or group chat."
 abi = 3

@@ -14,4 +14,4 @@ You and your friends can change it. When someone in the chat who isn't your frie
 
 ## Image limits
 
-Choose a PNG, JPEG, GIF or WebP up to 10 MB and 8,192 pixels per side. Cinder keeps a local copy so the wallpaper still loads after the original message scrolls out of view.
+Choose a PNG, JPEG, GIF or WebP up to 10 MB and 8,192 pixels per side. In Cinder 0.3.0 and older, a picture you choose can be up to 3 MB. Cinder keeps a local copy so the wallpaper still loads after the original message scrolls out of view.

@@ -13,6 +13,7 @@ import native.hook.{os_pid}
 import native.config.{config_dir}
 import native.media_clip.{clip_image, clip_text, clip_types, set_clip_image, set_clip_text}
 import native.media_dialog.{Filter, downloads_dir, free_path, open_dialog, safe_name, save_dialog}
+import native.media_image.{content_name, image_info}
 import std.bytes.{base64, from_base64}
 import std.env.{variable}
 import std.fs.{copy, exists, make_dir_all, metadata, read, remove_file, write}
@@ -29,6 +30,8 @@ import std.url.{Url}
 const MAX_INLINE: u64 = 100 * 1024 * 1024
 /// What they give when the call doesn't say.
 const DEFAULT_INLINE: u64 = 25 * 1024 * 1024
+/// The biggest file a plugin's files folder takes, as `files.write` has it.
+const MAX_KEPT: usize = 16 * 1024 * 1024
 /// Discord takes at most 10 files a message.
 const MAX_FILES: usize = 10
 const FETCH_MS: u32 = 60000
@@ -190,14 +193,19 @@ fn forget(path: String, existed: bool) {
 // --- files.open -----------------------------------------------------------------
 
 fn open_files(c: Call) -> Reply {
-    return match open(c.json) {
+    return match open(c.json, c.plugin) {
         ok(out) => Reply.Done(out),
         err(e) => Reply.Failed(e),
     }
 }
 
-fn open(json: String) -> String ! String {
+fn open(json: String, plugin: String) -> String ! String {
     let a = try object(json)
+    let into = text_of(a, "into") ?? String()
+    if not into.is_empty() {
+        // Refused before the person is asked for anything.
+        _ = try plugin_file(plugin, into)
+    }
     let title = text_of(a, "title") ?? String("Open")
     let folders = flag(a, "folders")
     var filters = List<Filter>()
@@ -217,7 +225,13 @@ fn open(json: String) -> String ! String {
         shown.push(Json.Str(p.copy()))
     }
     o.insert("paths", Json.Array(shown))
-    if flag(a, "read") and not folders {
+    if not into.is_empty() and not folders {
+        var kept: List<Json> = []
+        for p in paths {
+            kept.push(try keep_picked(p, plugin, into))
+        }
+        o.insert("files", Json.Array(kept))
+    } else if flag(a, "read") and not folders {
         let limit = inline_limit(a)
         var total: u64 = 0
         var files: List<Json> = []
@@ -240,6 +254,59 @@ fn open(json: String) -> String ! String {
         o.insert("files", Json.Array(files))
     }
     return "{Json.Object(o)}"
+}
+
+/// Copies the picked file `path` into the plugin's folder `into`, named for
+/// its bytes, and says what it is. The bytes never cross the sandbox.
+fn keep_picked(path: String, plugin: String, into: String) -> Json ! String {
+    let name = url_name(path.replace("\\", "/"))
+    // Its size first, so a film isn't read to be refused.
+    let size = match metadata(path) {
+        ok(m) => m.size,
+        err(e) => fail "can't read {path}: {e}",
+    }
+    if size == 0 or size > u64(MAX_KEPT) {
+        fail "{name} is {if size == 0 { "empty" } else { "over 16 MiB" }}"
+    }
+    let bytes = match bounded_read(path, MAX_KEPT) {
+        ok(b) => b,
+        err(e) => fail "can't read {path}: {e}",
+    }
+    let info = image_info(bytes)
+    let ext = if let i = info { i.ext() } else { plain_ext(name) }
+    let file = "{into}/{content_name(bytes)}{if ext.is_empty() { String() } else { ".{ext}" }}"
+    let target = try plugin_file(plugin, file)
+    if not exists(target) {
+        try write_kept(target, bytes)
+    }
+    var f = LinkedMap<String, Json>()
+    f.insert("path", Json.Str(path.copy()))
+    f.insert("name", Json.Str(name))
+    f.insert("size", Json.Int(i64.wrap(u64(bytes.len()))))
+    f.insert("file", Json.Str(file))
+    f.insert("image", if let i = info { i.json() } else { Json.Null })
+    return Json.Object(f)
+}
+
+/// The extension of file `name` when it's a few letters and digits, else
+/// nothing.
+fn plain_ext(name: String) -> String {
+    let dot = name.find_last(".") else return String()
+    let ext = name[dot + 1..].to_lower_root()
+    let plain = ext.len() <= 8 and ext.to_bytes().all(|b| (b >= 0x61 and b <= 0x7a) or (b >= 0x30 and b <= 0x39))
+    return if plain { ext } else { String() }
+}
+
+/// Writes `bytes` to `target`, a path in a plugin's files folder.
+fn write_kept(target: String, bytes: List<u8>) ! String {
+    if let at = target.find_last("/") {
+        if let err(e) = make_dir_all(target[..at]) {
+            fail "can't make the file's folder: {e}"
+        }
+    }
+    if let err(e) = write(target, bytes) {
+        fail "can't write the file: {e}"
+    }
 }
 
 // --- clipboard ----------------------------------------------------------------
@@ -486,14 +553,8 @@ fn fetch(json: String, plugin: String) -> String ! String {
     } else if resp.status == 200 {
         // Into the plugin's own files folder, so the bytes never cross the
         // sandbox: only a 200's body, so a failed download leaves no file.
-        if let at = target.find_last("/") {
-            if let err(e) = make_dir_all(target[..at]) {
-                fail "can't make the file's folder: {e}"
-            }
-        }
-        if let err(e) = write(target, resp.body) {
-            fail "can't write the file: {e}"
-        }
+        try write_kept(target, resp.body)
+        o.insert("image", if let i = image_info(resp.body) { i.json() } else { Json.Null })
     }
     return "{Json.Object(o)}"
 }
@@ -645,11 +706,20 @@ fn one_file(f: Json, plugin: String) -> Upload ! String {
     if let d = text_of(f, "data") {
         let decoded = from_base64(d) else fail "a file's data isn't base64"
         data = decoded
+    } else if let own_file = text_of(f, "file") {
+        let kept = try plugin_file(plugin, own_file)
+        data = match bounded_read(kept, MAX_KEPT) {
+            ok(b) => b,
+            err(_) => fail "no file {own_file}, or it's empty or over 16 MiB",
+        }
+        if name.is_empty() {
+            name = url_name(own_file)
+        }
     } else if let p = text_of(f, "path") {
         // A path could name any file, so only Cinder's own code uploads
-        // by path; plugins pass the bytes they got from files.open.
+        // by path; plugins name one in their own folder.
         if not plugin.is_empty() {
-            fail "plugins give a file's bytes as data, not a path"
+            fail "plugins give a file's bytes as data or its name in their files folder as file, not a path"
         }
         data = match read(p) {
             ok(b) => b,
@@ -946,7 +1016,11 @@ fn reads_upload_files() {
     }
     match one_file(parse_ok(#"{"path":"/etc/hostname"}"#), "Voice") {
         ok(_) => panic("a plugin uploaded by path"),
-        err(e) => assert(e == "plugins give a file's bytes as data, not a path"),
+        err(e) => assert(e.ends_with("not a path")),
+    }
+    match one_file(parse_ok(#"{"file":"../secret.png"}"#), "Voice") {
+        ok(_) => panic("a plugin uploaded from outside its folder"),
+        err(e) => assert(e.starts_with("file must be a path")),
     }
     match upload_files(Call { plugin: String("Voice"), name: String("files.upload"), json: String(#"{"files":[]}"#) }) {
         Done(_) => panic("no channel"),

@@ -33,6 +33,8 @@ Discord carries the wallpaper. No other server is involved, and nothing is sent 
 - People with the plugin see these messages as status lines: the plugin takes the link and the picture out before Discord shows them. Cinder users without the plugin see the line with an install card for it, and everyone else sees the line, the link and the spoilered picture.
 - The crop is a point and a zoom, not pixels, so the same part of the picture stays in view in any window shape and on any device.
 - Each DM opens with its saved picture, even if the original message is outside the loaded history. On first open after a restart, the plugin checks for changes made while Discord was closed.
+- When a wallpaper changes, the old one stays up while Discord decodes the new one, so the chat is never bare. Once Discord is ready, every DM's wallpaper goes to Cinder, so it's drawn with the DM's first frame.
+- Cinder copies, checks and uploads the pictures. Their bytes don't pass through the plugin, which would hold up the chat. Cinder 0.3.0 and older can't do that, so there a picture you pick is at most 3 MB.
 - If the local picture is missing, the plugin tries to download it again. An invalid or unavailable replacement leaves the last working picture in place. Removing the wallpaper or deleting its current message clears it.
 
 ## Permissions
@@ -60,6 +62,6 @@ cinder --enable dm_wallpaper
 
 `cinder --enable` lists the plugin's permissions and asks before turning it on.
 
-`make test-dm_wallpaper` runs the unit tests, then the plugin in the plugin host against a fake Discord (tests/dm_wallpaper_e2e.calx). Nothing reaches Discord.
+`make test-dm_wallpaper` runs the unit tests, then the plugin in the plugin host against a fake Discord (tests/dm_wallpaper_e2e.calx). Nothing reaches Discord. It also measures how long a 10 MB picture and a long page of messages keep the plugin busy, and fails when that's too long.
 
 How it draws in the chat: [ui.md](https://github.com/ellipog/cinder/blob/main/docs/plugins/ui.md#mount-points) (`ui.chat_background`, `ui.chat_panel` and `ui.message_body`).
