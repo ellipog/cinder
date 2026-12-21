@@ -1,0 +1,269 @@
+module plugins.screen_share.capture
+
+// The C part, wrapped: sockets that carry descriptors (sockets.c), shares
+// (capture.c) and still pictures (shots.c).
+
+import native.hook.{read_mem}
+
+@link("screen_share")
+extern "C" {
+    fn cinder_share_listen(path: u64) -> i32
+    fn cinder_share_accept(fd: i32) -> i32
+    fn cinder_share_connect(path: u64, abstract_name: i32) -> i32
+    fn cinder_share_recv(fd: i32, buf: u64, n: usize, fds: u64, max: i32, got: u64) -> i64
+    fn cinder_share_send(fd: i32, buf: u64, n: usize, fds: u64, count: i32) -> i32
+    fn cinder_share_poll(fds: u64, ready: u64, n: i32, ms: i32) -> i32
+    fn cinder_share_close(fd: i32)
+    fn cinder_share_pipewire() -> i32
+    fn cinder_share_find(base: u64, text: u64, n: usize) -> u64
+    fn cinder_share_pick(kind: i32, id: u64)
+    fn cinder_share_picked(id: u64) -> i32
+    fn cinder_share_start(address: u64, monitor: u64, fps: i32, cursor: i32, dma: i32, why: u64, len: usize) -> u64
+    fn cinder_share_supported(why: u64, len: usize) -> i32
+    fn cinder_share_node(s: u64) -> u32
+    fn cinder_share_size(s: u64, w: u64, h: u64)
+    fn cinder_share_ended_fd(s: u64) -> i32
+    fn cinder_share_stop(s: u64)
+    fn cinder_share_shots(shots: u64, n: usize, max_w: u32, max_h: u32, timeout_ms: i32, why: u64, len: usize) -> i32
+    fn free(p: u64)
+}
+
+pub const MONITOR: i32 = 0
+pub const WINDOW: i32 = 1
+
+/// `s` with the zero C wants after it.
+fn c_text(s: String) -> List<u8> {
+    var b = s.to_bytes()
+    b.push(0)
+    return b
+}
+
+/// The text C left in `b`, up to its zero.
+fn text_in(b: List<u8>) -> String {
+    var n: usize = 0
+    while n < b.len() and b[n] != 0 {
+        n += 1
+    }
+    return String.from_utf8(b[..n]) ?? String("")
+}
+
+// --- sockets ---------------------------------------------------------------
+
+/// A socket at `path` that only this process may connect to.
+pub fn listen(path: String) -> i32? {
+    let p = c_text(path)
+    let fd = unsafe { cinder_share_listen(u64(p.as_ptr().addr())) }
+    return if fd < 0 { none } else { some(fd) }
+}
+
+/// Waits for the next connection. None when the socket is gone.
+pub fn accept(fd: i32) -> i32? {
+    let c = unsafe { cinder_share_accept(fd) }
+    return if c < 0 { none } else { some(c) }
+}
+
+pub fn connect(path: String, abstract_name: bool) -> i32? {
+    let p = c_text(path)
+    let fd = unsafe { cinder_share_connect(u64(p.as_ptr().addr()), if abstract_name { 1 } else { 0 }) }
+    return if fd < 0 { none } else { some(fd) }
+}
+
+/// Appends what is waiting on `fd` to `bytes`, and the descriptors that came
+/// with it to `fds`. False when the connection has ended.
+pub fn receive(fd: i32, bytes: mut List<u8>, fds: mut List<i32>) -> bool {
+    var chunk: List<u8> = [0u8; 65536]
+    var got: List<i32> = [0i32; 253]
+    var count: List<i32> = [0]
+    let n = unsafe { cinder_share_recv(fd, u64(chunk.as_mut_ptr().addr()), chunk.len(), u64(got.as_mut_ptr().addr()), 253, u64(count.as_mut_ptr().addr())) }
+    if n <= 0 {
+        return false
+    }
+    bytes.extend(chunk[..usize.wrap(n)])
+    for i in 0..usize.wrap(count[0]) {
+        fds.push(got[i])
+    }
+    return true
+}
+
+/// Sends all of `bytes`, with `fds` beside the first. False when it can't.
+pub fn send(fd: i32, bytes: List<u8>, fds: List<i32>) -> bool {
+    if bytes.is_empty() {
+        return true
+    }
+    return unsafe { cinder_share_send(fd, u64(bytes.as_ptr().addr()), bytes.len(), u64(fds.as_ptr().addr()), i32.wrap(fds.len())) } == 0
+}
+
+/// Waits up to `ms`, -1 for ever, until one of `fds` can be read or has
+/// closed, and says which.
+pub fn wait(fds: List<i32>, ms: i32) -> List<bool> {
+    var ready: List<i32> = []
+    for _ in fds {
+        ready.push(0)
+    }
+    _ = unsafe { cinder_share_poll(u64(fds.as_ptr().addr()), u64(ready.as_mut_ptr().addr()), i32.wrap(fds.len()), ms) }
+    var out: List<bool> = []
+    for r in ready {
+        out.push(r != 0)
+    }
+    return out
+}
+
+pub fn close(fd: i32) {
+    unsafe { cinder_share_close(fd) }
+}
+
+/// A connection to the user's PipeWire.
+pub fn pipewire() -> i32? {
+    let fd = unsafe { cinder_share_pipewire() }
+    return if fd < 0 { none } else { some(fd) }
+}
+
+/// Where the library loaded at `base` keeps `text` in its constants.
+pub fn text_at(base: u64, text: String) -> u64? {
+    let at = unsafe { cinder_share_find(base, u64(text.as_ptr().addr()), text.len()) }
+    return if at == 0 { none } else { some(at) }
+}
+
+// --- the pick --------------------------------------------------------------
+
+/// A source as its id names it: a monitor's number or a window's address.
+pub struct Source {
+    pub kind: i32
+    pub id: u64
+}
+
+/// Leaves the source the engine is about to open for the portal's side.
+pub fn pick(s: Source) {
+    unsafe { cinder_share_pick(s.kind, s.id) }
+}
+
+/// Takes a pick back that nothing took.
+pub fn forget_pick() {
+    unsafe { cinder_share_pick(-1, 0) }
+}
+
+/// Takes the pick, if there is a fresh one.
+pub fn take_pick() -> Source? {
+    var id: List<u64> = [0]
+    let kind = unsafe { cinder_share_picked(u64(id.as_mut_ptr().addr())) }
+    return if kind < 0 { none } else { some(Source { kind: kind, id: id[0] }) }
+}
+
+// --- shares ----------------------------------------------------------------
+
+/// Fails with the reason when nothing can be captured here.
+pub fn supported() ! String {
+    var why: List<u8> = [0u8; 256]
+    if unsafe { cinder_share_supported(u64(why.as_mut_ptr().addr()), why.len()) } == 0 {
+        fail text_in(why)
+    }
+}
+
+/// A running share. `stop` ends it, and nothing may use it after that.
+pub struct Share {
+    at: u64
+}
+
+/// Shares the window at `address`, or the monitor called `monitor` when
+/// there is a name.
+pub fn share(address: u64, monitor: String, fps: i32, cursor: bool, dma: bool) -> Share ! String {
+    var why: List<u8> = [0u8; 256]
+    let name = c_text(monitor)
+    let named: u64 = if monitor.is_empty() { 0 } else { unsafe { u64(name.as_ptr().addr()) } }
+    let s = unsafe { cinder_share_start(address, named, fps, if cursor { 1 } else { 0 }, if dma { 1 } else { 0 }, u64(why.as_mut_ptr().addr()), why.len()) }
+    if s == 0 {
+        fail text_in(why)
+    }
+    return Share { at: s }
+}
+
+impl Share {
+    /// The PipeWire node its frames come from.
+    pub fn node(self) -> u32 {
+        return unsafe { cinder_share_node(self.at) }
+    }
+
+    pub fn size(self) -> (u32, u32) {
+        var w: List<u32> = [0, 0]
+        let p = unsafe { u64(w.as_mut_ptr().addr()) }
+        unsafe { cinder_share_size(self.at, p, p + 4) }
+        return (w[0], w[1])
+    }
+
+    /// Readable once the window or monitor has gone.
+    pub fn ended(self) -> i32 {
+        return unsafe { cinder_share_ended_fd(self.at) }
+    }
+
+    pub fn stop(self) {
+        unsafe { cinder_share_stop(self.at) }
+    }
+}
+
+// --- still pictures --------------------------------------------------------
+
+/// A picture, `w` * `h` * 4 bytes of R, G, B and A.
+pub struct Picture {
+    pub w: u32
+    pub h: u32
+    pub rgba: List<u8>
+}
+
+/// One source to take a picture of: a window's address, or a monitor's name.
+pub struct Subject {
+    pub address: u64
+    pub monitor: String
+}
+
+/// The bytes of a `struct cinder_shot`.
+const SHOT_WORDS: usize = 4
+
+/// Takes a picture of each subject, scaled down to fit `max_w` by `max_h`.
+/// None for the ones that are gone or didn't answer within `ms`.
+pub fn pictures(of: List<Subject>, max_w: u32, max_h: u32, ms: i32) -> List<Picture?> ! String {
+    var names: List<List<u8>> = []
+    for s in of {
+        names.push(c_text(s.monitor))
+    }
+    var shots: List<u64> = []
+    for (i, s) in of.enumerate() {
+        shots.push(s.address)
+        shots.push(if s.monitor.is_empty() { 0 } else { unsafe { u64(names[i].as_ptr().addr()) } })
+        shots.push(0)
+        shots.push(0)
+    }
+    var why: List<u8> = [0u8; 256]
+    let got = unsafe { cinder_share_shots(u64(shots.as_mut_ptr().addr()), of.len(), max_w, max_h, ms, u64(why.as_mut_ptr().addr()), why.len()) }
+    if got < 0 {
+        fail text_in(why)
+    }
+    var out: List<Picture?> = []
+    for i in 0..of.len() {
+        let size = shots[i * SHOT_WORDS + 2]
+        let at = shots[i * SHOT_WORDS + 3]
+        if at == 0 {
+            out.push(none)
+            continue
+        }
+        let w = u32.wrap(size)
+        let h = u32.wrap(size >> 32)
+        out.push(some(Picture { w: w, h: h, rgba: read_mem(at, usize(w) * usize(h) * 4) }))
+        unsafe { free(at) }
+    }
+    return out
+}
+
+@test
+fn every_open_gets_the_last_pick() {
+    assert(take_pick() == none)
+    pick(Source { kind: WINDOW, id: 7 })
+    pick(Source { kind: MONITOR, id: 2 })
+    for _ in 0..2 {
+        let s = take_pick() ?? panic("no pick")
+        assert(s.kind == MONITOR and s.id == 2)
+    }
+    assert(take_pick() == none)
+    pick(Source { kind: WINDOW, id: 7 })
+    forget_pick()
+    assert(take_pick() == none)
+}

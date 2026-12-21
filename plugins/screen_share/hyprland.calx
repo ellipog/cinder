@@ -1,0 +1,152 @@
+module plugins.screen_share.hyprland
+
+// Hyprland's windows and monitors, asked for over its command socket.
+
+import plugins.screen_share.capture.{close, connect, receive, send, wait}
+import std.env.{variable}
+import std.json.{Json, parse}
+import std.text.utf8.{decode_lossy_unicode}
+
+/// How long Hyprland may go quiet before its answer counts as lost.
+const ANSWER_MS: i32 = 1000
+
+pub struct Window {
+    pub address: u64
+    pub title: String
+    pub class: String
+    pub pid: u32
+    /// 0 for the focused window, 1 for the one focused before it, and so on.
+    pub recent: i64
+}
+
+pub struct Monitor {
+    pub id: u64
+    pub name: String
+    pub description: String
+    pub w: u32
+    pub h: u32
+    pub x: i32
+    pub y: i32
+}
+
+/// What Hyprland answers to `command`, such as `j/clients`.
+fn ask(command: String) -> Json ! String {
+    let instance = variable("HYPRLAND_INSTANCE_SIGNATURE") ?? String("")
+    let runtime = variable("XDG_RUNTIME_DIR") ?? String("")
+    if instance.is_empty() or runtime.is_empty() {
+        fail "Hyprland isn't running"
+    }
+    let fd = connect("{runtime}/hypr/{instance}/.socket.sock", false) else fail "Hyprland doesn't answer"
+    var bytes: List<u8> = []
+    var fds: List<i32> = []
+    if send(fd, command.to_bytes(), []) {
+        while wait([fd], ANSWER_MS)[0] and receive(fd, mut bytes, mut fds) {}
+    }
+    close(fd)
+    for f in fds {
+        close(f)
+    }
+    // A title can hold bytes that aren't UTF-8.
+    return try read_json(decode_lossy_unicode(bytes, 0, bytes.len()))
+}
+
+fn read_json(answer: String) -> Json ! String {
+    return match parse(answer) {
+        ok(j) => j,
+        err(e) => fail "Hyprland's answer isn't JSON: {e}",
+    }
+}
+
+fn text(j: Json, key: String) -> String {
+    let v = j.get(key) ?? Json.Null
+    return v.as_str() ?? String("")
+}
+
+fn number(j: Json, key: String) -> i64 {
+    let v = j.get(key) ?? Json.Null
+    if let n = v.as_i64() {
+        return n
+    }
+    return i64.saturate(v.as_f64() ?? 0.0)
+}
+
+fn truth(j: Json, key: String) -> bool {
+    let v = j.get(key) ?? Json.Null
+    return v.as_bool() ?? false
+}
+
+fn hex(s: String) -> u64? {
+    if not s.starts_with("0x") {
+        return none
+    }
+    return u64.parse_radix(s[2..].copy(), 16)
+}
+
+/// The windows on every workspace, the last used first.
+pub fn windows() -> List<Window> ! String {
+    return read_windows(try ask("j/clients"))
+}
+
+fn read_windows(j: Json) -> List<Window> {
+    var out: List<Window> = []
+    if let Json.Array(items) = j {
+        for c in items {
+            let address = hex(text(c, "address")) else continue
+            if not truth(c, "mapped") {
+                continue
+            }
+            var title = text(c, "title")
+            let class = text(c, "class")
+            if title.trim().is_empty() {
+                title = class.copy()
+            }
+            if title.trim().is_empty() {
+                continue
+            }
+            let recent = number(c, "focusHistoryID")
+            out.push(Window { address: address, title: title, class: class, pid: u32.wrap(number(c, "pid")), recent: if recent < 0 { i64.MAX } else { recent } })
+        }
+    }
+    out.sort_by_key(|w| w.recent)
+    return out
+}
+
+/// The monitors that are on, from left to right.
+pub fn monitors() -> List<Monitor> ! String {
+    return read_monitors(try ask("j/monitors"))
+}
+
+fn read_monitors(j: Json) -> List<Monitor> {
+    var out: List<Monitor> = []
+    if let Json.Array(items) = j {
+        for m in items {
+            let name = text(m, "name")
+            if name.is_empty() or number(m, "id") < 0 {
+                continue
+            }
+            out.push(Monitor {
+                id: u64.wrap(number(m, "id")),
+                name: name,
+                description: text(m, "description"),
+                w: u32.wrap(number(m, "width")),
+                h: u32.wrap(number(m, "height")),
+                x: i32.wrap(number(m, "x")),
+                y: i32.wrap(number(m, "y")),
+            })
+        }
+    }
+    out.sort_by_key(|m| (m.x, m.y))
+    return out
+}
+
+@test
+fn reads_hyprlands_lists() ! String {
+    let clients = try read_json(#"[{"address": "0x55ab2813a690", "mapped": true, "title": "Files", "class": "org.gnome.Nautilus", "pid": 41, "focusHistoryID": 2}, {"address": "0x10", "mapped": true, "title": " ", "class": "game", "pid": 7, "focusHistoryID": 0}, {"address": "0x20", "mapped": false, "title": "gone", "class": "x", "pid": 8, "focusHistoryID": 1}, {"address": "nope", "mapped": true, "title": "odd", "class": "x", "pid": 9, "focusHistoryID": 3}, {"address": "0x30", "mapped": true, "title": "", "class": "", "pid": 9, "focusHistoryID": 4}]"#)
+    let w = read_windows(clients)
+    assert(w.len() == 2)
+    assert(w[0].title == "game" and w[0].address == 0x10 and w[0].pid == 7)
+    assert(w[1].title == "Files" and w[1].address == 0x55ab2813a690)
+    let screens = try read_json(#"[{"id": 1, "name": "DP-2", "description": "Dell", "width": 2560, "height": 1440, "x": 5120, "y": 0}, {"id": 0, "name": "DP-1", "description": "Samsung", "width": 5120, "height": 1440, "x": 0, "y": 0}]"#)
+    let m = read_monitors(screens)
+    assert(m.len() == 2 and m[0].name == "DP-1" and m[0].w == 5120 and m[1].x == 5120)
+}

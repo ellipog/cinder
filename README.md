@@ -140,8 +140,9 @@ Each plugin's README appears in its About tab. Build instructions and implementa
 | [Hide Blocked Users](plugins/hide_blocked) | WebAssembly | Hide blocked users' messages without leaving a placeholder |
 | [DM Wallpapers](plugins/dm_wallpaper) | WebAssembly | Share a photo or GIF as the background of a DM or group chat |
 | [Translator](plugins/translator) | WebAssembly | Translate messages in place or translate your replies before sending |
+| [Screen Share Picker](plugins/screen_share) | Native | Share windows and screens from Discord's own picker on Hyprland |
 
-`make build/message_logger.wasm`, `build/keep_calls.wasm`, `build/plugins/media_codecs.so`, `build/hide_blocked.wasm`, `build/dm_wallpaper.wasm` and `build/translator.wasm` build them. `make test-message-logger`, `test-keep-calls`, `test-media-codecs`, `test-hide-blocked`, `test-dm_wallpaper` and `test-translator` test them outside Discord.
+`make build/message_logger.wasm`, `build/keep_calls.wasm`, `build/plugins/media_codecs.so`, `build/hide_blocked.wasm`, `build/dm_wallpaper.wasm`, `build/translator.wasm` and `build/plugins/screen_share.so` build them. `make test-message-logger`, `test-keep-calls`, `test-media-codecs`, `test-hide-blocked`, `test-dm_wallpaper`, `test-translator` and `test-screen-share` test them outside Discord.
 
 ### Examples
 

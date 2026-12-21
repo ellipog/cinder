@@ -1,0 +1,118 @@
+module plugins.screen_share.answers
+
+// The media engine's answers as Phoenix keeps them, built in memory from
+// Phoenix's own allocator, since Phoenix frees them. The layouts are what its
+// compiler made of the Rust types.
+//
+// A String or a Vec is its capacity, its buffer and its length. A picture is
+// a counted buffer (two counts, then R, G, B and A for each pixel) or null,
+// its bytes, and its width and height as two u32s. A source, at:
+//
+//     0x00  its id
+//     0x18  its name
+//     0x30  the app's name
+//     0x48  whether there is a process, then its number, as two u32s
+//     0x50  its picture, which Phoenix asks for later
+//     0x68  the app's icon
+//     0x80  1 for a window, 0 for a screen
+
+import plugins.screen_share.capture.{Picture}
+import sdk_native.{Api, write_at, write_u64}
+
+/// A source in the picker.
+pub struct Item {
+    pub id: String
+    pub name: String
+    /// The program it belongs to. Empty for a screen.
+    pub app: String
+    /// The process whose sound goes with it, or 0.
+    pub pid: u32
+    pub icon: Picture?
+    pub window: bool
+}
+
+/// The sizes of a source and of a picture, which may be missing.
+const ITEM: u64 = 0x88
+const IMAGE: u64 = 24
+
+/// Phoenix's allocator.
+pub struct Heap {
+    pub api: Api
+    pub alloc: u64
+}
+
+impl Heap {
+    fn take(self, size: u64) -> u64 {
+        let p = self.api.call(self.alloc, [size, 8])
+        if p == 0 {
+            panic("screen_share: out of memory")
+        }
+        return p
+    }
+
+    /// Writes a String or a Vec of `n` things of `size` bytes, whose buffer
+    /// it gives.
+    fn vec(self, at: u64, n: u64, size: u64) -> u64 {
+        let p: u64 = if n == 0 { 8 } else { self.take(n * size) }
+        write_u64(at, n)
+        write_u64(at + 8, p)
+        write_u64(at + 16, n)
+        return p
+    }
+
+    fn string(self, at: u64, text: String) {
+        let b = text.to_bytes()
+        let n = u64(b.len())
+        // A String's buffer has an alignment of 1, which the allocator is
+        // told again when Phoenix frees it.
+        let p: u64 = if n == 0 { 1 } else { self.api.call(self.alloc, [n, 1]) }
+        if p == 0 {
+            panic("screen_share: out of memory")
+        }
+        if n > 0 {
+            write_at(p, b)
+        }
+        write_u64(at, n)
+        write_u64(at + 8, p)
+        write_u64(at + 16, n)
+    }
+
+    /// Writes a picture: a counted buffer of R, G, B and A, then its size.
+    pub fn image(self, at: u64, picture: Picture?) {
+        let p = picture else {
+            write_u64(at, 0)
+            write_u64(at + 8, 0)
+            write_u64(at + 16, 0)
+            return
+        }
+        let n = u64(p.rgba.len())
+        let inner = self.take((16 + n + 7) & ~7)
+        write_u64(inner, 1)
+        write_u64(inner + 8, 1)
+        write_at(inner + 16, p.rgba)
+        write_u64(at, inner)
+        write_u64(at + 8, n)
+        write_u64(at + 16, u64(p.w) | (u64(p.h) << 32))
+    }
+
+    pub fn images(self, at: u64, pictures: List<Picture?>) {
+        let p = self.vec(at, u64(pictures.len()), IMAGE)
+        for (i, one) in pictures.enumerate() {
+            self.image(p + u64(i) * IMAGE, one.copy())
+        }
+    }
+
+    pub fn items(self, at: u64, all: List<Item>) {
+        let p = self.vec(at, u64(all.len()), ITEM)
+        for (i, one) in all.enumerate() {
+            let s = p + u64(i) * ITEM
+            self.string(s, one.id)
+            self.string(s + 0x18, one.name)
+            self.string(s + 0x30, one.app)
+            write_u64(s + 0x48, if one.pid == 0 { 0 } else { 1 | (u64(one.pid) << 32) })
+            self.image(s + 0x50, none)
+            self.image(s + 0x68, one.icon.copy())
+            write_u64(s + 0x80, if one.window { 1 } else { 0 })
+        }
+    }
+}

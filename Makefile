@@ -482,6 +482,41 @@ test-media-codecs: build/libcinder_host.a build/libcinder_native_rt.a build/medi
 	$(CODECS_ENV) CINDER_CONFIG="$(CODECS_TEST)/h265" calx test -L build tests/media_codecs_h265.calx
 	$(CODECS_ENV) CINDER_CONFIG="$(CODECS_TEST)/late" calx test -L build tests/media_codecs_late.calx
 
+# screen_share's C, which captures with Hyprland and sends with PipeWire. It
+# needs the headers of wayland-client and libpipewire-0.3, and opens both
+# libraries at run time. SHARE_SAN adds sanitizer flags.
+SHARE_DIR = plugins/screen_share
+SHARE_OBJ = $(patsubst $(SHARE_DIR)/%.c,build/screen_share/%.o,$(wildcard $(SHARE_DIR)/*.c $(SHARE_DIR)/protocol/*.c))
+SHARE_CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -fPIC $(shell pkg-config --cflags wayland-client libpipewire-0.3) $(SHARE_SAN)
+build/screen_share/%.o: $(SHARE_DIR)/%.c $(wildcard $(SHARE_DIR)/*.h $(SHARE_DIR)/protocol/*.h) | build
+	mkdir -p $(dir $@)
+	$(CC) $(SHARE_CFLAGS) -c $< -o $@
+build/libscreen_share.a: $(SHARE_OBJ)
+	rm -f -- "$(CURDIR)/$@"
+	$(AR) rcs $@ $^
+build/plugins/screen_share.so: $(wildcard $(SHARE_DIR)/*.calx) sdk_native.calx $(NATIVE_PLUGINS) build/libscreen_share.a | build
+	mkdir -p build/plugins
+	calx build --cdylib --release -L build -o $@ $(SHARE_DIR)/plugin.calx
+
+# Shares a window or screen of the running Hyprland through the plugin's
+# stand-in for the session bus, without Discord:
+#     build/screen_share_live window ADDRESS SECONDS
+build/screen_share_live: tests/screen_share_live.calx $(wildcard $(SHARE_DIR)/*.calx) sdk_native.calx $(NATIVE_PLUGINS) build/libscreen_share.a build/libcinder_native_rt.a | build
+	calx build -L build -l cinder_native_rt -o $@ $<
+
+# The unit tests, then the plugin built from what its [build] table names,
+# with the store's flags (native_script in registry/protocol.calx).
+SHARE_STORE = $(CURDIR)/build/screen_share_store
+.PHONY: test-screen-share
+test-screen-share: build/libscreen_share.a build/libcinder_native_rt.a build/screen_share_live
+	calx fmt --check $(SHARE_DIR) tests/screen_share_live.calx
+	for m in apps capture hyprland portal; do calx test -L build -l cinder_native_rt $(SHARE_DIR)/$$m.calx || exit 1; done
+	rm -rf -- "$(SHARE_STORE)"
+	mkdir -p "$(SHARE_STORE)"
+	set -eu; i=0; for c in $$(sed -n 's/^c = \[\(.*\)\]$$/\1/p' $(SHARE_DIR)/plugin.toml | tr -d '",'); do clang -std=c11 -O2 -fPIC -Wall -Werror $$(pkg-config --cflags wayland-client libpipewire-0.3) -c "$(SHARE_DIR)/$$c" -o "$(SHARE_STORE)/$$i.o"; i=$$((i + 1)); done
+	$(AR) rcs "$(SHARE_STORE)/libscreen_share.a" "$(SHARE_STORE)"/*.o
+	calx build --cdylib --release --cpu x86-64 -L "$(SHARE_STORE)" -o "$(SHARE_STORE)/plugin.so" $(SHARE_DIR)/plugin.calx
+
 # Start-up: hooks come out again when the hook arena can't be made
 # executable (native/hook.calx), and libcinder's panic hook
 # (native/panic_rt.c) on a real panic in a Calx library.
