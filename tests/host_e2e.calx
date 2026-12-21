@@ -155,6 +155,15 @@ fn plugin_in_the_host() ! String {
     assert(bus.filter("test.text", #"{"text":"world"}"#) == some(String(#"{"text":"hello world!"}"#)))
     assert(logged("info started"))
 
+    // More text than one call takes: the call says so, and the plugin runs on.
+    let long = #"{"name":"network.fetch","args":"#{"x".repeat(4194304)}"}"#
+    match bus.call("host_demo.start", long) {
+        ok(_) => panic("took over 4 MiB"),
+        err(why) => assert(why.starts_with("a plugin passes at most 4 MiB of text at once"), why),
+    }
+    assert(running() and logged("warn a plugin passes at most 4 MiB"))
+    assert(bus.filter("test.text", #"{"text":"world"}"#) == some(String(#"{"text":"hello world!"}"#)))
+
     // A filter that never ends is cut off and its payload passed on. After
     // three in a row the plugin is skipped for a second, without waiting on
     // it, then two seconds after the next one, and the fifth turns it off.

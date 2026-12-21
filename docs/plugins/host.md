@@ -438,7 +438,7 @@ For a plugin of your own, [devtools.md](devtools.md)'s dev mode runs it in Disco
 | --- | --- |
 | Module | 16 MiB |
 | Memory | `memory` in the manifest, 64 MiB by default, at most 512 |
-| Text in one import | 4 MiB |
+| Text in one import | 4 MiB. More fails the call with a reason, and an answer over it is ignored. Keep bigger files in the files folder and pass their names |
 | Storage | 8 MiB |
 | One file | 16 MiB |
 | A `network.fetch` answer | 8 MiB |

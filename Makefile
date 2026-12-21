@@ -11,7 +11,7 @@ app: build/runner build/cinder_accent.wasm
 # cinder-core, the program inside every release (see dist).
 CORE := build/standalone
 
-NATIVE :=manifest.calx readme.calx native/arm64.calx native/assets.calx native/assets_locate.calx native/assets/cinder-icon.svg native/assets/cinder-icon.json native/assets/translate-icon.json native/assets/wallpaper-icon.json native/composer.calx native/composer_locate.calx native/config.calx native/discord.calx native/dispatch.calx native/dispatch_locate.calx native/elf.calx native/layout.calx native/macho.calx native/pe.calx native/hook.calx native/inject.calx native/locate.calx native/media.calx native/media_clip.calx native/media_dbus.calx native/media_dialog.calx native/media_locate.calx native/media_target.calx native/menu_locate.calx native/plan.calx native/settings.calx native/settings_art.calx native/settings_kit.calx native/settings_locate.calx native/settings_model.calx native/settings_pages.calx native/setting_values.calx native/sidebar.calx native/tile_art.calx native/store_page.calx native/theme.calx native/theme_file.calx native/theme_locate.calx native/video.calx native/video_locate.calx native/video_codecs.calx native/video_send.calx native/video_send_locate.calx native/ui_locate.calx native/ui_mount.calx native/ui_render.calx native/ui_settings.calx native/ui_state.calx native/ui_tree.calx native/ui_views.calx native/views.calx native/views_locate.calx native/views_spec.calx native/x86.calx
+NATIVE :=manifest.calx readme.calx native/arm64.calx native/assets.calx native/assets_locate.calx native/assets/cinder-icon.svg native/assets/cinder-icon.json native/assets/translate-icon.json native/assets/wallpaper-icon.json native/composer.calx native/composer_locate.calx native/config.calx native/discord.calx native/dispatch.calx native/dispatch_locate.calx native/elf.calx native/layout.calx native/macho.calx native/pe.calx native/hook.calx native/inject.calx native/locate.calx native/media.calx native/media_clip.calx native/media_dbus.calx native/media_dialog.calx native/media_image.calx native/media_locate.calx native/media_target.calx native/menu_locate.calx native/plan.calx native/settings.calx native/settings_art.calx native/settings_kit.calx native/settings_locate.calx native/settings_model.calx native/settings_pages.calx native/setting_values.calx native/sidebar.calx native/tile_art.calx native/store_page.calx native/theme.calx native/theme_file.calx native/theme_locate.calx native/video.calx native/video_locate.calx native/video_codecs.calx native/video_send.calx native/video_send_locate.calx native/ui_locate.calx native/ui_mount.calx native/ui_render.calx native/ui_settings.calx native/ui_state.calx native/ui_tree.calx native/ui_views.calx native/views.calx native/views_locate.calx native/views_spec.calx native/x86.calx
 
 NATIVE += $(wildcard native/assets/*.png) native/assets/translate-on.json
 build/native/libcinder_native.a: $(NATIVE)
@@ -312,11 +312,12 @@ build/save_image.wasm: examples/plugins/save_image/plugin.calx sdk.calx | build
 
 .PHONY: test-media
 test-media: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/save_image.wasm
-	calx fmt --check native/media.calx native/media_clip.calx native/media_dbus.calx native/media_dialog.calx native/media_locate.calx native/media_target.calx examples/plugins/save_image tests/media_e2e.calx
+	calx fmt --check native/media.calx native/media_clip.calx native/media_dbus.calx native/media_dialog.calx native/media_image.calx native/media_locate.calx native/media_target.calx examples/plugins/save_image tests/media_e2e.calx
 	CINDER_DISCORD_API=http://127.0.0.1/api/v9 calx test -L build native/media.calx
 	calx test native/media_clip.calx
 	calx test native/media_dbus.calx
 	calx test native/media_dialog.calx
+	calx test native/media_image.calx
 	calx test native/media_target.calx
 	rm -rf -- "$(CURDIR)/build/media-test"
 	mkdir -p "$(CURDIR)/build/media-test/config" "$(CURDIR)/build/media-test/downloads"
@@ -645,7 +646,8 @@ test-hide-blocked: build/libcinder_host.a build/libcinder_wasm.a build/libcinder
 # DM Wallpapers (plugins/dm_wallpaper): its unit tests, then the
 # plugin in the host with the state cache, fed gateway messages, HTTP
 # requests and answers, and clicks, with fakes for uploads, downloads and
-# the file picker.
+# the file picker. Then how long big pictures and long pages keep it busy,
+# with the host built as it is for people. Each test has its own folder.
 build/dm_wallpaper.wasm: plugins/dm_wallpaper/plugin.calx sdk.calx | build
 	calx build --target wasm32 -o $@ $<
 
@@ -654,9 +656,12 @@ test: test-dm_wallpaper
 test-dm_wallpaper: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_net.a build/dm_wallpaper.wasm
 	calx fmt --check plugins/dm_wallpaper tests/dm_wallpaper_e2e.calx
 	calx test plugins/dm_wallpaper/plugin.calx
-	rm -rf -- "$(CURDIR)/build/dm-wallpaper-test"
-	mkdir -p "$(CURDIR)/build/dm-wallpaper-test"
-	CINDER_CONFIG="$(CURDIR)/build/dm-wallpaper-test" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/dm_wallpaper_e2e.calx
+	set -e; for t in shares_wallpapers large_pictures long_pages; do \
+	  rm -rf -- "$(CURDIR)/build/dm-wallpaper-test"; \
+	  mkdir -p "$(CURDIR)/build/dm-wallpaper-test"; \
+	  CINDER_CONFIG="$(CURDIR)/build/dm-wallpaper-test" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test --release -L build tests/dm_wallpaper_e2e.calx $$t; \
+	  if [ -f "$(CURDIR)/build/dm-wallpaper-test/times" ]; then cat "$(CURDIR)/build/dm-wallpaper-test/times"; fi; \
+	done
 
 # Saved messages (docs/plugins/network.md): `saved.hide_authors` and the
 # sweep of Phoenix's store at start, on stores laid out as Phoenix's.

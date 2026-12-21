@@ -1,0 +1,248 @@
+module native.media_image
+
+// What a picture is, read from its headers without decoding a pixel, so a
+// plugin can check one it keeps in its files folder without taking the
+// bytes into its sandbox (docs/plugins/media.md).
+
+import std.bytes.{hex, u16_be, u16_le, u32_be, u32_le}
+import std.hash.{sha256}
+import std.json.{Json}
+
+/// A picture's type, size and frames.
+pub struct Info {
+    /// "png", "jpeg", "gif" or "webp".
+    pub kind: String
+    pub width: u64
+    pub height: u64
+    /// 1 for a still.
+    pub frames: u64
+}
+
+impl Info {
+    pub fn json(self) -> Json {
+        var o = LinkedMap<String, Json>()
+        o.insert("type", Json.Str(self.kind.copy()))
+        o.insert("width", Json.Int(i64.wrap(self.width)))
+        o.insert("height", Json.Int(i64.wrap(self.height)))
+        o.insert("frames", Json.Int(i64.wrap(self.frames)))
+        return Json.Object(o)
+    }
+
+    /// The extension a file of this type has.
+    pub fn ext(self) -> String {
+        return if self.kind == "jpeg" { String("jpg") } else { self.kind.copy() }
+    }
+}
+
+/// What the picture in `b` is, or none when it isn't one or its headers
+/// are damaged.
+pub fn image_info(b: List<u8>) -> Info? {
+    if b.len() >= 8 and b[0] == 0x89 and has(b, 1, "PNG\r\n") and b[6] == 0x1a and b[7] == 0x0a {
+        if b.len() < 24 or not has(b, 12, "IHDR") {
+            return none
+        }
+        return sized("png", u64(u32_be(b, 16)), u64(u32_be(b, 20)), 1)
+    }
+    if has(b, 0, "GIF87a") or has(b, 0, "GIF89a") {
+        let frames = gif_frames(b) else return none
+        return sized("gif", u64(u16_le(b, 6)), u64(u16_le(b, 8)), frames)
+    }
+    if b.len() >= 3 and b[0] == 0xff and b[1] == 0xd8 and b[2] == 0xff {
+        let (w, h) = jpeg_size(b) else return none
+        return sized("jpeg", w, h, 1)
+    }
+    if has(b, 0, "RIFF") and has(b, 8, "WEBP") {
+        return webp_info(b)
+    }
+    return none
+}
+
+/// A file name for `b` from its bytes, so a file has one name however often
+/// it's kept, and a new one never takes an old one's.
+pub fn content_name(b: List<u8>) -> String {
+    return hex(sha256(b)[..16])
+}
+
+fn sized(kind: str, width: u64, height: u64, frames: u64) -> Info? {
+    if width == 0 or height == 0 {
+        return none
+    }
+    return some(Info { kind: String(kind), width: width, height: height, frames: frames })
+}
+
+/// Whether `b` has the ASCII `word` at `at`.
+fn has(b: List<u8>, at: usize, word: str) -> bool {
+    let want = String(word).to_bytes()
+    if at + want.len() > b.len() {
+        return false
+    }
+    for (i, c) in want.enumerate() {
+        if b[at + i] != c {
+            return false
+        }
+    }
+    return true
+}
+
+/// The bytes of a GIF colour table that the packed fields `flags` announce.
+fn table_size(flags: u8) -> usize {
+    return if (flags & 0x80) == 0 { 0 } else { 3 * (2 << usize(flags & 7)) }
+}
+
+/// Where the GIF sub-blocks from `at` end: just after the empty one.
+fn blocks_end(b: List<u8>, at: usize) -> usize? {
+    var i = at
+    while i < b.len() {
+        let n = usize(b[i])
+        if n == 0 {
+            return some(i + 1)
+        }
+        i += n + 1
+    }
+    return none
+}
+
+/// How many whole frames the GIF in `b` has, or none for none.
+fn gif_frames(b: List<u8>) -> u64? {
+    if b.len() < 13 {
+        return none
+    }
+    var at = 13 + table_size(b[10])
+    var frames: u64 = 0
+    while at < b.len() {
+        if b[at] == 0x21 {
+            let end = blocks_end(b, at + 2) else break
+            at = end
+        } else if b[at] == 0x2c and at + 10 <= b.len() {
+            let end = blocks_end(b, at + 11 + table_size(b[at + 9])) else break
+            frames += 1
+            at = end
+        } else {
+            break
+        }
+    }
+    return if frames == 0 { none } else { some(frames) }
+}
+
+/// A JPEG's width and height, from its first frame header.
+fn jpeg_size(b: List<u8>) -> (u64, u64)? {
+    var at: usize = 2
+    while at + 4 <= b.len() {
+        if b[at] != 0xff {
+            return none
+        }
+        let m = b[at + 1]
+        if m == 0xff {
+            at += 1
+            continue
+        }
+        if m == 0x01 or (m >= 0xd0 and m <= 0xd8) {
+            at += 2
+            continue
+        }
+        let len = usize(u16_be(b, at + 2))
+        if m == 0xd9 or m == 0xda or len < 2 {
+            return none
+        }
+        if m >= 0xc0 and m <= 0xcf and m != 0xc4 and m != 0xc8 and m != 0xcc {
+            if at + 9 > b.len() {
+                return none
+            }
+            return some((u64(u16_be(b, at + 7)), u64(u16_be(b, at + 5))))
+        }
+        at += 2 + len
+    }
+    return none
+}
+
+fn le24(b: List<u8>, at: usize) -> u64 {
+    return u64(u16_le(b, at)) | (u64(b[at + 2]) << 16)
+}
+
+fn webp_info(b: List<u8>) -> Info? {
+    if b.len() < 30 {
+        return none
+    }
+    if has(b, 12, "VP8 ") {
+        if b[23] != 0x9d or b[24] != 0x01 or b[25] != 0x2a {
+            return none
+        }
+        return sized("webp", u64(u16_le(b, 26) & 0x3fff), u64(u16_le(b, 28) & 0x3fff), 1)
+    }
+    if has(b, 12, "VP8L") {
+        if b[20] != 0x2f {
+            return none
+        }
+        let bits = u64(u32_le(b, 21))
+        return sized("webp", (bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1, 1)
+    }
+    if not has(b, 12, "VP8X") {
+        return none
+    }
+    let w = le24(b, 24) + 1
+    let h = le24(b, 27) + 1
+    if (b[20] & 0x02) == 0 {
+        return sized("webp", w, h, 1)
+    }
+    // Animated: count the frame chunks.
+    var frames: u64 = 0
+    var at: usize = 12
+    while at + 8 <= b.len() {
+        let size = usize(u32_le(b, at + 4))
+        if size > b.len() {
+            break
+        }
+        if has(b, at, "ANMF") {
+            frames += 1
+        }
+        at += 8 + size + (size & 1)
+    }
+    return if frames == 0 { none } else { sized("webp", w, h, frames) }
+}
+
+// ---------------------------------------------------------------------------
+
+fn shown(b: List<u8>) -> String {
+    return match image_info(b) {
+        some(i) => "{i.kind} {i.ext()} {i.width}x{i.height} {i.frames}",
+        none => String("none"),
+    }
+}
+
+fn file(head: str, rest: List<u8>) -> List<u8> {
+    var out = String(head).to_bytes()
+    out.extend(rest)
+    return out
+}
+
+@test
+fn reads_headers() {
+    var png: List<u8> = [0x89u8].to_list()
+    png.extend(file("PNG\r\n", [0x1au8, 0x0a, 0, 0, 0, 13].to_list()))
+    png.extend(file("IHDR", [0u8, 0, 7, 128, 0, 0, 4, 56, 8, 6].to_list()))
+    assert(shown(png) == "png png 1920x1080 1")
+    assert(shown(png[..20]) == "none")
+
+    let frame: List<u8> = [0x21u8, 0xf9, 4, 0, 10, 0, 0, 0, 0x2c, 0, 0, 0, 0, 64, 1, 240, 0, 0, 2, 2, 0x4c, 1, 0].to_list()
+    var gif = file("GIF89a", [64u8, 1, 240, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255].to_list())
+    gif.extend(frame)
+    gif.extend(frame)
+    gif.push(0x3b)
+    assert(shown(gif) == "gif gif 320x240 2")
+    // A frame that's cut off doesn't count, and without one it isn't a GIF.
+    assert(shown(gif[..gif.len() - 3]) == "gif gif 320x240 1")
+    assert(shown(gif[..20]) == "none")
+
+    let jpeg: List<u8> = [0xffu8, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff, 0xc0, 0, 17, 8, 1, 224, 2, 128, 3, 1, 0x22].to_list()
+    assert(shown(jpeg) == "jpeg jpg 640x480 1")
+    assert(shown(jpeg[..12]) == "none")
+
+    var webp = file("RIFF", [0u8; 4].to_list())
+    webp.extend(file("WEBPVP8X", [10u8, 0, 0, 0, 2, 0, 0, 0, 143, 1, 0, 43, 1, 0].to_list()))
+    webp.extend(file("ANMF", [2u8, 0, 0, 0, 0, 0].to_list()))
+    webp.extend(file("ANMF", [2u8, 0, 0, 0, 0, 0].to_list()))
+    assert(shown(webp) == "webp webp 400x300 2")
+
+    assert(shown(String("hello there, not an image").to_bytes()) == "none" and shown([]) == "none")
+    assert(content_name(png).len() == 32 and content_name(png) == content_name(png) and content_name(png) != content_name(gif))
+}

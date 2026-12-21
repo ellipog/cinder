@@ -34,10 +34,17 @@ module plugins.dm_wallpaper.plugin
 // - Pictures are checked before they're sent and before they're drawn:
 //   PNG, JPEG, GIF or WebP, at most 10 MB, at most 8192 pixels a side, and
 //   at most 64 million pixels over all of a GIF's frames.
+// - The plugin has one thread, and while it's busy Cinder skips it: messages
+//   come unfiltered and mounts are left as they were. So a picture's bytes
+//   stay in the files folder. Cinder copies, checks and uploads them there,
+//   and only Cinder 0.3.0 and older pass them through the plugin.
+// - Discord decodes a picture the first time it's drawn, and shows nothing
+//   until it's done. So the wallpaper that's up stays up while the next one
+//   loads behind it, unseen (`redraw`).
 
 import std.bytes as bin
 import std.json.{Json}
-import sdk.{COMPOSER_CONTENT, Finished, KEEP, Node, UiEvent, add_button, after, back_button, button, call_json, chat_status, column, composer_flyout, contribute, crop_preview, event, file_list, file_read_bytes, file_write_bytes, icon, icon_button, image, info, nodes, object, parse, replace, row, segmented, set_state, setting, slider, spacer, start_call, state, storage_delete, storage_get, storage_keys, storage_set, subscribe, swatches, text, text_button, text_of, toast, toggle_row, ui_event, update_tree, warn}
+import sdk.{COMPOSER_CONTENT, Finished, KEEP, Node, UiEvent, add_button, after, back_button, button, call as call_raw, call_json, chat_status, column, composer_flyout, contribute, crop_preview, event, file_list, file_read_bytes, file_write_bytes, icon, icon_button, image, info, nodes, object, parse, replace, row, segmented, set_state, setting, slider, spacer, start_call, state, storage_delete, storage_get, storage_keys, storage_set, subscribe, swatches, text, text_button, text_of, toast, toggle_row, ui_event, update_tree, warn}
 
 const CREATE: str = "gateway.receive.MESSAGE_CREATE"
 const UPDATE: str = "gateway.receive.MESSAGE_UPDATE"
@@ -76,6 +83,9 @@ const FRIEND: i64 = 1
 
 /// The biggest file: Discord's upload limit without Nitro.
 pub const MAX_BYTES: u64 = 10485760
+/// The biggest file Cinder 0.3.0 and older take from a plugin: base64 in one
+/// call, which holds 4 MiB of text.
+const OLD_MAX_BYTES: i64 = 3140000
 /// The longest side, and the most pixels over all frames: 256 MiB once
 /// GPUI has decoded them.
 pub const MAX_SIDE: u64 = 8192
@@ -87,6 +97,8 @@ const SEARCH_TRIES: i64 = 3
 const FETCH_TRIES: i64 = 3
 /// How many marker messages are kept for their status lines.
 const SEEN_MAX: usize = 64
+/// How many DMs' wallpapers go to Cinder in one go once Discord is ready.
+const PRIME_STEP: i64 = 4
 
 const RECENTS: usize = 5
 const TILE_GAP: i64 = 10
@@ -102,13 +114,18 @@ const THUMB_HEIGHT: i64 = 16
 pub const NOT_IMAGE: str = "it isn't a PNG, JPEG, GIF or WebP image"
 pub const DAMAGED: str = "the file is damaged"
 pub const TOO_BIG: str = "the file is over 10 MB"
+const OLD_TOO_BIG: str = "the file is over 3 MB, the most this version of Cinder takes"
 pub const TOO_LARGE: str = "the picture is too large"
 
 // State slots. Calx has no globals, so numbers kept between handler calls
 // live in the host's slots, which start at 0.
 /// The "Show wallpapers" setting, read at start and when it changes.
 const ENABLED: i32 = 0
-const BEFORE_READY: i32 = 1
+/// Whether a composer was drawn before Discord had told its channels, so it
+/// got no button.
+const NO_BUTTON: i32 = 1
+/// Whether Cinder has been given the wallpapers of DMs not opened yet.
+const PRIMED: i32 = 2
 
 // ---------------------------------------------------------------------------
 // Looks.
@@ -367,37 +384,97 @@ pub struct Picture {
     pub frames: u64
 }
 
+/// A file's bytes, read out of the base64 they came in. Its headers and
+/// block lengths are a few of them, and decoding them all would hold up the
+/// chat. Only for Cinder 0.3.0 and older: later ones check pictures.
+pub struct Data {
+    src: String
+    from: usize
+    pub size: usize
+}
+
+impl Data {
+    /// Byte `i`. Four letters hold three bytes, six bits a letter.
+    fn at(self, i: usize) -> u8 {
+        let k = self.from + i / 3 * 4 + i % 3
+        let a = six_bits(self.src.byte_at(k))
+        let b = six_bits(self.src.byte_at(k + 1))
+        return u8.wrap(match i % 3 {
+            0 => (a << 2) | (b >> 4),
+            1 => (a << 4) | (b >> 2),
+            _ => (a << 6) | b,
+        })
+    }
+
+    fn base64(self) -> String {
+        return self.src[self.from..self.from + (self.size + 2) / 3 * 4].copy()
+    }
+}
+
+fn six_bits(c: u8) -> u32 {
+    if c >= 0x61 {
+        return u32(c) - 71
+    }
+    if c >= 0x41 {
+        return u32(c) - 65
+    }
+    if c >= 0x30 {
+        return u32(c) + 4
+    }
+    return if c == 0x2b { 62 } else { 63 }
+}
+
+/// The file whose base64 is `key` in the JSON `src`, as Cinder's calls give
+/// it, or none when it has none.
+pub fn data_in(src: own String, key: str) -> Data? {
+    let head = "\"{key}\":\""
+    let start = src.find(head.copy()) else return none
+    let from = start + head.len()
+    var to = src.len()
+    let tail = src[from..].find("\"") else return none
+    to = from + tail
+    let n = to - from
+    if n % 4 != 0 {
+        return none
+    }
+    var size = n / 4 * 3
+    if n > 0 and src.byte_at(to - 1) == 0x3d {
+        size -= if src.byte_at(to - 2) == 0x3d { 2 } else { 1 }
+    }
+    return some(Data { src: src, from: from, size: size })
+}
+
 /// Whether `b` has the ASCII `text` at `at`.
-fn has(b: List<u8>, at: usize, word: str) -> bool {
+fn has(b: Data, at: usize, word: str) -> bool {
     let want = String(word).to_bytes()
-    if at + want.len() > b.len() {
+    if at + want.len() > b.size {
         return false
     }
     for (i, c) in want.enumerate() {
-        if b[at + i] != c {
+        if b.at(at + i) != c {
             return false
         }
     }
     return true
 }
 
-fn be16(b: List<u8>, at: usize) -> u64 {
-    return (u64(b[at]) << 8) | u64(b[at + 1])
+fn be16(b: Data, at: usize) -> u64 {
+    return (u64(b.at(at)) << 8) | u64(b.at(at + 1))
 }
 
-fn be32(b: List<u8>, at: usize) -> u64 {
+fn be32(b: Data, at: usize) -> u64 {
     return (be16(b, at) << 16) | be16(b, at + 2)
 }
 
-fn le16(b: List<u8>, at: usize) -> u64 {
-    return u64(b[at]) | (u64(b[at + 1]) << 8)
+fn le16(b: Data, at: usize) -> u64 {
+    return u64(b.at(at)) | (u64(b.at(at + 1)) << 8)
 }
 
-fn le24(b: List<u8>, at: usize) -> u64 {
-    return le16(b, at) | (u64(b[at + 2]) << 16)
+fn le24(b: Data, at: usize) -> u64 {
+    return le16(b, at) | (u64(b.at(at + 2)) << 16)
 }
 
-fn le32(b: List<u8>, at: usize) -> u64 {
+fn le32(b: Data, at: usize) -> u64 {
     return le16(b, at) | (le16(b, at + 2) << 16)
 }
 
@@ -410,10 +487,10 @@ fn table_size(flags: u8) -> usize {
 }
 
 /// Where the GIF sub-blocks from `at` end: just after the empty one.
-fn blocks_end(b: List<u8>, at: usize) -> usize? {
+fn blocks_end(b: Data, at: usize) -> usize? {
     var i = at
-    while i < b.len() {
-        let n = usize(b[i])
+    while i < b.size {
+        let n = usize(b.at(i))
         if n == 0 {
             return some(i + 1)
         }
@@ -423,22 +500,22 @@ fn blocks_end(b: List<u8>, at: usize) -> usize? {
 }
 
 /// How many whole frames the GIF in `b` has, or none for none.
-pub fn gif_frames(b: List<u8>) -> u64? {
-    if b.len() < 13 {
+pub fn gif_frames(b: Data) -> u64? {
+    if b.size < 13 {
         return none
     }
-    var at = 13 + table_size(b[10])
+    var at = 13 + table_size(b.at(10))
     var frames: u64 = 0
-    while at < b.len() {
-        let kind = b[at]
+    while at < b.size {
+        let kind = b.at(at)
         if kind == 0x21 {
             let end = blocks_end(b, at + 2) else break
             at = end
         } else if kind == 0x2c {
-            if at + 10 > b.len() {
+            if at + 10 > b.size {
                 break
             }
-            let end = blocks_end(b, at + 11 + table_size(b[at + 9])) else break
+            let end = blocks_end(b, at + 11 + table_size(b.at(at + 9))) else break
             frames += 1
             at = end
         } else {
@@ -449,13 +526,13 @@ pub fn gif_frames(b: List<u8>) -> u64? {
 }
 
 /// A JPEG's width and height, from its first frame header.
-pub fn jpeg_size(b: List<u8>) -> (u64, u64)? {
+pub fn jpeg_size(b: Data) -> (u64, u64)? {
     var at: usize = 2
-    while at + 4 <= b.len() {
-        if b[at] != 0xff {
+    while at + 4 <= b.size {
+        if b.at(at) != 0xff {
             return none
         }
-        let m = b[at + 1]
+        let m = b.at(at + 1)
         if m == 0xff {
             at += 1
             continue
@@ -472,7 +549,7 @@ pub fn jpeg_size(b: List<u8>) -> (u64, u64)? {
             return none
         }
         if m >= 0xc0 and m <= 0xcf and m != 0xc4 and m != 0xc8 and m != 0xcc {
-            if at + 9 > b.len() {
+            if at + 9 > b.size {
                 return none
             }
             return some((be16(b, at + 7), be16(b, at + 5)))
@@ -483,18 +560,18 @@ pub fn jpeg_size(b: List<u8>) -> (u64, u64)? {
 }
 
 /// A WebP's width, height and frames.
-pub fn webp_size(b: List<u8>) -> (u64, u64, u64)? {
-    if b.len() < 30 {
+pub fn webp_size(b: Data) -> (u64, u64, u64)? {
+    if b.size < 30 {
         return none
     }
     if has(b, 12, "VP8 ") {
-        if b[23] != 0x9d or b[24] != 0x01 or b[25] != 0x2a {
+        if b.at(23) != 0x9d or b.at(24) != 0x01 or b.at(25) != 0x2a {
             return none
         }
         return some((le16(b, 26) & 0x3fff, le16(b, 28) & 0x3fff, 1))
     }
     if has(b, 12, "VP8L") {
-        if b[20] != 0x2f {
+        if b.at(20) != 0x2f {
             return none
         }
         let bits = le32(b, 21)
@@ -505,15 +582,15 @@ pub fn webp_size(b: List<u8>) -> (u64, u64, u64)? {
     }
     let w = le24(b, 24) + 1
     let h = le24(b, 27) + 1
-    if (b[20] & 0x02) == 0 {
+    if (b.at(20) & 0x02) == 0 {
         return some((w, h, 1))
     }
     // Animated: count the frame chunks.
     var frames: u64 = 0
     var at: usize = 12
-    while at + 8 <= b.len() {
+    while at + 8 <= b.size {
         let size = le32(b, at + 4)
-        if size > u64(b.len()) {
+        if size > u64(b.size) {
             break
         }
         if has(b, at, "ANMF") {
@@ -525,9 +602,9 @@ pub fn webp_size(b: List<u8>) -> (u64, u64, u64)? {
     return if frames == 0 { none } else { some((w, h, frames)) }
 }
 
-fn picture_of(b: List<u8>) -> Picture ! String {
-    if b.len() >= 8 and b[0] == 0x89 and has(b, 1, "PNG") and b[4] == 0x0d and b[5] == 0x0a and b[6] == 0x1a and b[7] == 0x0a {
-        if b.len() < 24 or not has(b, 12, "IHDR") {
+fn picture_of(b: Data) -> Picture ! String {
+    if b.size >= 8 and b.at(0) == 0x89 and has(b, 1, "PNG") and b.at(4) == 0x0d and b.at(5) == 0x0a and b.at(6) == 0x1a and b.at(7) == 0x0a {
+        if b.size < 24 or not has(b, 12, "IHDR") {
             fail String(DAMAGED)
         }
         return Picture { ext: String("png"), width: be32(b, 16), height: be32(b, 20), frames: 1 }
@@ -536,7 +613,7 @@ fn picture_of(b: List<u8>) -> Picture ! String {
         let frames = gif_frames(b) else fail String(DAMAGED)
         return Picture { ext: String("gif"), width: le16(b, 6), height: le16(b, 8), frames: frames }
     }
-    if b.len() >= 3 and b[0] == 0xff and b[1] == 0xd8 and b[2] == 0xff {
+    if b.size >= 3 and b.at(0) == 0xff and b.at(1) == 0xd8 and b.at(2) == 0xff {
         let (w, h) = jpeg_size(b) else fail String(DAMAGED)
         return Picture { ext: String("jpg"), width: w, height: h, frames: 1 }
     }
@@ -548,18 +625,23 @@ fn picture_of(b: List<u8>) -> Picture ! String {
 }
 
 /// The picture in `b`, or why it can't be a wallpaper, in a few words.
-pub fn check_image(b: List<u8>) -> Picture ! String {
-    if u64(b.len()) > MAX_BYTES {
+pub fn check_image(b: Data) -> Picture ! String {
+    if u64(b.size) > MAX_BYTES {
         fail String(TOO_BIG)
     }
     let p = try picture_of(b)
+    try fits(p)
+    return p
+}
+
+/// Fails when `p` has no size, or more pixels than Discord should decode.
+fn fits(p: Picture) ! String {
     if p.width == 0 or p.height == 0 {
         fail String(DAMAGED)
     }
-    if p.width > MAX_SIDE or p.height > MAX_SIDE or p.width * p.height * p.frames > MAX_PIXELS {
+    if p.width > MAX_SIDE or p.height > MAX_SIDE or p.width * p.height > MAX_PIXELS / p.frames.max(1) {
         fail String(TOO_LARGE)
     }
-    return p
 }
 
 pub fn content_type(ext: String) -> String {
@@ -569,12 +651,27 @@ pub fn content_type(ext: String) -> String {
     return "image/{ext}"
 }
 
+/// The picture Cinder's answer `image` describes, or why it can't be a
+/// wallpaper. `size` is its file's.
+pub fn check_info(image_info: Json, size: i64) -> Picture ! String {
+    if size > i64.wrap(MAX_BYTES) {
+        fail String(TOO_BIG)
+    }
+    let kind = text_of(image_info, "type")
+    if kind.is_empty() {
+        fail String(NOT_IMAGE)
+    }
+    let p = Picture { ext: if kind == "jpeg" { String("jpg") } else { kind }, width: u64.wrap(int_of(image_info, "width")), height: u64.wrap(int_of(image_info, "height")), frames: u64.wrap(int_of(image_info, "frames")) }
+    try fits(p)
+    return p
+}
+
 /// A name for the picture in `b`, from its bytes. GPUI keeps what it loaded
 /// from a path, so a new picture never takes an old one's name.
-pub fn content_name(b: List<u8>) -> String {
+pub fn content_name(b: Data) -> String {
     var h: u64 = 0xcbf29ce484222325
-    for c in b {
-        h = (h ^ u64(c)) * 0x100000001b3
+    for i in b.from..b.from + (b.size + 2) / 3 * 4 {
+        h = (h ^ u64(b.src.byte_at(i))) * 0x100000001b3
     }
     var out = List<u8>()
     for i in 0u64..8 {
@@ -664,17 +761,27 @@ fn drop_file(path: String) {
         return
     }
     if let err(why) = call_json("files.delete", object([("path", Json.Str(path.copy()))])) {
-        warn("couldn't delete {path}: {why}")
+        if not why.starts_with("no file") {
+            warn("couldn't delete {path}: {why}")
+        }
     }
 }
 
-/// Whether a DM's record or edit names picture `path`. The same picture
-/// can be set in more than one DM.
+/// Whether a DM's record or edit names picture `path`, or it's still up
+/// while the next one loads. The same picture can be set in more than one
+/// DM.
 fn in_use(path: String) -> bool {
     if recent().any(|e| e.file == path) {
         return true
     }
+    let drawn = "\"files:{path}\""
     for k in storage_keys() {
+        if k.starts_with("up:") {
+            if (storage_get(k.copy()) ?? String()).contains(drawn.copy()) {
+                return true
+            }
+            continue
+        }
         let wall = k.starts_with("wall:")
         if not wall and not k.starts_with("edit:") {
             continue
@@ -874,19 +981,25 @@ pub fn wall_nodes(file: String, l: Look, w: i64, h: i64) -> List<Node> {
     return [n].to_list()
 }
 
-/// The tree behind `channel`'s messages, or null for nothing: the edit
+/// What goes behind `channel`'s messages, or none for nothing: the edit
 /// while the editor is open, and else the wallpaper.
-fn wall_tree(channel: String) -> Json {
+fn wall_of(channel: String) -> Edit? {
     if storage_get("panel:{channel}") != some(String("hidden")) {
         if let e = edit_of(channel.copy()) {
-            return nodes(wall_nodes(e.file, e.look, e.w, e.h))
+            return some(e)
         }
     }
-    let r = record_of(channel) else return Json.Null
+    let r = record_of(channel) else return none
     if state(ENABLED) != 1 or r.shown.is_empty() {
-        return Json.Null
+        return none
     }
-    return nodes(wall_nodes(r.shown, r.shown_look, r.w, r.h))
+    return some(Edit { file: r.shown.copy(), w: r.w, h: r.h, look: r.shown_look, picked: false, saving: false })
+}
+
+/// `wall_of` as a tree, null for nothing.
+fn wall_tree(channel: String) -> Json {
+    let e = wall_of(channel) else return Json.Null
+    return nodes(wall_nodes(e.file, e.look, e.w, e.h))
 }
 
 fn tile(e: Edit, active: bool) -> Node {
@@ -1076,9 +1189,135 @@ fn update_at(point: str, instance: String, tree: own Json) {
     }
 }
 
-/// Draws `channel`'s wallpaper as it is now.
+/// Draws `channel`'s wallpaper as it is now. Discord draws nothing for a
+/// picture it hasn't decoded, so when the new one has pictures the old one
+/// doesn't, the old one stays up while they load over it, unseen.
 fn redraw(channel: String) {
-    update_at(BACKGROUND, channel.copy(), wall_tree(channel))
+    let tree = wall_tree(channel.copy())
+    if let up = storage_get("up:{channel}") {
+        let now = parse(up)
+        if let wall = wall_of(channel.copy()) {
+            if new_pictures(now, tree) {
+                let id = after(load_ms(wall))
+                if id >= 0 {
+                    note("timer:{id}", "{object([("swap", Json.Str(channel.copy()))])}")
+                    note("swap:{channel}", "{id}")
+                    update_at(BACKGROUND, channel, behind(now, tree))
+                    return
+                }
+            }
+        }
+    }
+    put_up(channel, tree)
+}
+
+/// Draws `tree` as `channel`'s wallpaper now.
+fn put_up(channel: String, tree: Json) {
+    if storage_get("swap:{channel}") != none {
+        _ = storage_delete("swap:{channel}")
+    }
+    update_at(BACKGROUND, channel.copy(), tree.copy())
+    now_up(channel, tree)
+}
+
+/// Keeps what's up in `channel` as `up:<channel>`, and deletes the pictures
+/// that came down and nothing names.
+fn now_up(channel: String, tree: Json) {
+    let key = "up:{channel}"
+    let before = storage_get(key.copy())
+    if tree.is_null() {
+        if before != none {
+            _ = storage_delete(key)
+        }
+    } else if before != some("{tree}") {
+        note(key, "{tree}")
+    }
+    let old = before else return
+    let kept = files_in(tree)
+    for src in files_in(parse(old)) {
+        if src.starts_with("walls/") and not kept.contains(src.copy()) {
+            drop_unused(src)
+        }
+    }
+}
+
+/// The files the wallpaper `tree` draws.
+fn files_in(tree: Json) -> List<String> {
+    var out = List<String>()
+    if let Json.Array(list) = tree {
+        for n in list {
+            for key in ["src", "backdrop"] {
+                let src = text_of(n, key)
+                if src.starts_with("files:") {
+                    out.push(src[6..].copy())
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn new_pictures(up: Json, tree: Json) -> bool {
+    let there = files_in(up)
+    return files_in(tree).any(|p| not there.contains(p.copy()))
+}
+
+/// The wallpaper `up`, with `tree` over it, unseen, for Discord to load.
+pub fn behind(up: Json, tree: Json) -> Json {
+    var out = List<Json>()
+    if let Json.Array(list) = up {
+        out = list.copy()
+    }
+    if let Json.Array(list) = tree {
+        for n in list {
+            var unseen = LinkedMap<String, Json>()
+            if let Json.Object(members) = n {
+                for (k, v) in members {
+                    // The messages keep the style of the wallpaper that's up.
+                    if k != "message_style" and k != "opacity" {
+                        unseen.insert(k.copy(), v.copy())
+                    }
+                }
+            }
+            unseen.insert(String("opacity"), Json.Int(0))
+            out.push(Json.Object(unseen))
+        }
+    }
+    return Json.Array(out)
+}
+
+/// How long Discord gets to decode a picture, with room to spare: about
+/// 30 ms for a million pixels, and longer for one that may move.
+pub fn load_ms(e: Edit) -> i64 {
+    let moves = e.file.ends_with(".gif") or e.file.ends_with(".webp")
+    return 250 + e.w * e.h / 1000000 * 30 + if moves { 500 } else { 0 }
+}
+
+/// Gives Cinder the wallpapers of DMs not opened yet, a few at a time from
+/// the `from`th, so each is there the first time its DM is drawn.
+fn prime(from: i64) {
+    var n: i64 = 0
+    for k in storage_keys() {
+        if not k.starts_with("wall:") {
+            continue
+        }
+        if n >= from and n < from + PRIME_STEP {
+            let channel = k[5..].copy()
+            if storage_get("up:{channel}") == none {
+                let tree = wall_tree(channel.copy())
+                if not tree.is_null() {
+                    update_at(BACKGROUND, channel, tree)
+                }
+            }
+        }
+        n += 1
+    }
+    if n > from + PRIME_STEP {
+        let id = after(5)
+        if id >= 0 {
+            note("timer:{id}", "{object([("prime", Json.Int(from + PRIME_STEP))])}")
+        }
+    }
 }
 
 /// Draws `channel`'s editor and wallpaper as they are now.
@@ -1112,6 +1351,9 @@ fn note_seen(m: Marker) {
     let key = "seen:{m.id}"
     let value = "{object([("c", Json.Str(m.channel.copy())), ("n", Json.Str(m.name.copy())), ("s", Json.Bool(m.set))])}"
     if storage_get(key.copy()) == some(value.copy()) {
+        // Known from before Discord started: its line is there the first
+        // time the message is drawn.
+        redraw_status(m.id.copy())
         return
     }
     note(key, value)
@@ -1280,7 +1522,7 @@ fn forget_calls() {
         if k.starts_with("panel:") and storage_get(k.copy()) != some(String("hidden")) {
             _ = storage_delete(k.copy())
         }
-        if k.starts_with("call:") or k.starts_with("uploading:") or k.starts_with("timer:") or k.starts_with("fetching:") or k.starts_with("tries:") or k.starts_with("checked:") or k == "dms" or k.starts_with("page:") {
+        if k.starts_with("up:") or k.starts_with("swap:") or k.starts_with("early:") or k.starts_with("call:") or k.starts_with("uploading:") or k.starts_with("timer:") or k.starts_with("fetching:") or k.starts_with("tries:") or k.starts_with("checked:") or k == "dms" or k.starts_with("page:") {
             _ = storage_delete(k)
         }
     }
@@ -1306,6 +1548,9 @@ pub fn short(why: String) -> String {
         line = line[prefix.len()..].copy()
     }
     if line.contains("are over") {
+        return String(OLD_TOO_BIG)
+    }
+    if line.ends_with("is over 16 MiB") {
         return String(TOO_BIG)
     }
     return line
@@ -1336,8 +1581,33 @@ fn pick(channel: String) {
         patterns.push(str_of(p))
     }
     let filters = Json.Array([object([("name", str_of("Images")), ("patterns", Json.Array(patterns))])].to_list())
-    let args = object([("title", str_of("Wallpaper")), ("filters", filters), ("read", Json.Bool(true)), ("max_bytes", Json.Int(i64.wrap(MAX_BYTES)))])
+    // Cinder copies the picture into the files folder. Cinder 0.3.0 doesn't
+    // know `into`, and gives its bytes.
+    let args = object([("title", str_of("Wallpaper")), ("filters", filters), ("into", str_of("walls")), ("read", Json.Bool(true)), ("max_bytes", Json.Int(OLD_MAX_BYTES))])
     _ = launch("files.open", args, object([("op", str_of("pick")), ("channel", Json.Str(channel.copy()))]))
+}
+
+/// Where the picked file is in the files folder and what picture it is, or
+/// why it can't be a wallpaper.
+fn take_picked(picked: Json) -> (String, Picture) ! String {
+    let copied = text_of(picked, "file")
+    if not copied.is_empty() {
+        match check_info(picked.get("image") ?? Json.Null, int_of(picked, "size")) {
+            ok(p) => return (copied, p),
+            err(why) => {
+                drop_unused(copied)
+                fail why
+            },
+        }
+    }
+    // Cinder 0.3.0 and older give its bytes.
+    let b = data_in(#"{"data":"#{text_of(picked, "data")}"}"#, "data") else fail String(DAMAGED)
+    let p = try check_image(b)
+    let file = "walls/{content_name(b)}.{p.ext}"
+    if let err(why) = call_raw(String("files.write"), #"{"path":"#{file}","base64":true,"data":"#{b.base64()}"}"#) {
+        fail short(why)
+    }
+    return (file, p)
 }
 
 /// A picked picture: checked, kept in the files folder, and opened in the
@@ -1351,22 +1621,12 @@ fn on_picked(channel: String, f: Finished) {
     if files.is_empty() or saving(channel.copy()) {
         return
     }
-    let data = text_of(files[0], "data")
-    let bytes = bin.from_base64(data.copy()) else {
-        say("Wallpaper not set: {DAMAGED}")
-        return
-    }
-    let p = match check_image(bytes) {
-        ok(p) => p,
+    let (file, p) = match take_picked(files[0]) {
+        ok(got) => got,
         err(why) => {
             say("Wallpaper not set: {why}")
             return
         },
-    }
-    let file = "walls/{content_name(bytes)}.{p.ext}"
-    if let err(why) = call_json("files.write", object([("path", Json.Str(file.copy())), ("data", Json.Str(data)), ("base64", Json.Bool(true))])) {
-        say("Wallpaper not set: {short(why)}")
-        return
     }
     let before = edit_of(channel.copy())
     var look = chat_look(channel, before)
@@ -1441,7 +1701,12 @@ fn change(channel: String, what: String, value: Json, dragging: bool) {
         keep_edit(channel.copy(), e)
     }
     update_at(PANEL, channel.copy(), if what == "strength" { styles_node(e).json() } else { editor_node(e).json() })
-    update_at(BACKGROUND, channel, nodes(wall_nodes(e.file, e.look, e.w, e.h)))
+    if not dragging {
+        redraw(channel)
+    } else if storage_get("swap:{channel}") == none {
+        // While its picture still loads, the edit is drawn once it has.
+        update_at(BACKGROUND, channel, nodes(wall_nodes(e.file, e.look, e.w, e.h)))
+    }
 }
 
 fn cancel(channel: String) {
@@ -1466,21 +1731,10 @@ fn save(channel: String) {
         return
     }
     var e = got
-    let ext = ext_of(e.file.copy())
-    let data = match call_json("files.read", object([("path", Json.Str(e.file.copy())), ("base64", Json.Bool(true))])) {
-        ok(j) => text_of(j, "data"),
-        err(why) => {
-            say("Wallpaper not saved: {short(why)}")
-            return
-        },
-    }
     note("uploading:{channel}", e.file.copy())
-    let upload = object([("data", Json.Str(data)), ("filename", Json.Str("{FILE_NAME}.{look_text(e.look)}.{ext}")), ("content_type", Json.Str(content_type(ext))), ("spoiler", Json.Bool(true))])
-    let args = object([("channel_id", Json.Str(channel.copy())), ("files", Json.Array([upload].to_list())), ("content", str_of(SET_TEXT)), ("flags", Json.Int(SILENT | NO_EMBEDS))])
-    let what = object([("op", str_of("upload")), ("channel", Json.Str(channel.copy())), ("file", Json.Str(e.file.copy())), ("look", Json.Str(look_text(e.look))), ("w", Json.Int(e.w)), ("h", Json.Int(e.h))])
-    if not launch("files.upload", args, what) {
+    if let err(why) = upload(channel.copy(), e, none) {
         _ = storage_delete("uploading:{channel}")
-        say(String("Wallpaper not saved: the upload didn't start"))
+        say("Wallpaper not saved: {why}")
         return
     }
     e.saving = true
@@ -1488,18 +1742,58 @@ fn save(channel: String) {
     show_panel(channel, "")
 }
 
+/// Starts sending edit `e` to `channel`: Cinder takes the picture from the
+/// files folder, or from `data` when it's 0.3.0 or older.
+fn upload(channel: String, e: Edit, data: Data?) ! String {
+    let ext = ext_of(e.file.copy())
+    let head = #""filename":"#{FILE_NAME}.#{look_text(e.look)}.#{ext}","content_type":"#{content_type(ext)}","spoiler":true"#
+    let source = if let b = data { #""data":"#{b.base64()}""# } else { #""file":"#{e.file}""# }
+    let args = #"{"channel_id":"#{channel}","content":#{str_of(SET_TEXT)},"flags":#{SILENT | NO_EMBEDS},"files":[{#{head},#{source}}]}"#
+    // Written out, not built as a tree, which would copy the bytes a few
+    // times over.
+    let started = parse(try call_raw(String("host.start"), #"{"name":"files.upload","args":#{args}}"#))
+    let id = (started.get("id") ?? Json.Null).as_i64() else fail String("the upload didn't start")
+    let what = object([("op", str_of("upload")), ("channel", Json.Str(channel.copy())), ("file", Json.Str(e.file.copy())), ("look", Json.Str(look_text(e.look))), ("w", Json.Int(e.w)), ("h", Json.Int(e.h)), ("bytes", Json.Bool(data != none))])
+    note("call:{id}", "{what}")
+}
+
+/// Sends the edit again with its bytes, for Cinder 0.3.0 and older, which
+/// said it has no data.
+fn upload_bytes(channel: String) ! String {
+    let e = edit_of(channel.copy()) else fail String("the edit is gone")
+    let b = try file_data(e.file.copy())
+    if i64.wrap(b.size) > OLD_MAX_BYTES {
+        fail String(OLD_TOO_BIG)
+    }
+    try upload(channel, e, some(b))
+}
+
+/// The bytes of `path` in the files folder, not decoded.
+fn file_data(path: String) -> Data ! String {
+    let got = try call_raw(String("files.read"), #"{"path":"#{path}","base64":true}"#)
+    let b = data_in(got, "data") else fail String(DAMAGED)
+    return b
+}
+
 fn on_uploaded(call: Json, f: Finished) {
     let channel = text_of(call, "channel")
     let file = text_of(call, "file")
+    var failed = f.error.copy()
+    if failed.contains("a file has no data") and (call.get("bytes") ?? Json.Null).as_bool() != some(true) {
+        match upload_bytes(channel.copy()) {
+            ok => return,
+            err(why) => failed = why,
+        }
+    }
     _ = storage_delete("uploading:{channel}")
-    if not f.error.is_empty() {
+    if not failed.is_empty() {
         if let got = edit_of(channel.copy()) {
             var e = got
             e.saving = false
             keep_edit(channel.copy(), e)
         }
         redraw_edit(channel)
-        say("Wallpaper not saved: {short(f.error.copy())}")
+        say("Wallpaper not saved: {short(failed)}")
         return
     }
     let id = text_of(f.value, "message_id")
@@ -1712,6 +2006,16 @@ fn give_up(channel: String, r: Record, why: String) {
     redraw(channel)
 }
 
+/// The picture downloaded to `file`: what Cinder says it is, or for 0.3.0
+/// and older, what its bytes say.
+fn downloaded(answer: Json, file: String) -> Picture ! String {
+    if let said = answer.get("image") {
+        return try check_info(said, int_of(answer, "size"))
+    }
+    let b = try file_data(file)
+    return try check_image(b)
+}
+
 fn on_fetched(call: Json, f: Finished) {
     let channel = text_of(call, "channel")
     let marker = text_of(call, "marker")
@@ -1743,15 +2047,7 @@ fn on_fetched(call: Json, f: Finished) {
         warn("the wallpaper of {channel} wasn't downloaded: Discord answered {status}")
         return
     }
-    let got = match call_json("files.read", object([("path", Json.Str(file.copy())), ("base64", Json.Bool(true))])) {
-        ok(j) => j,
-        err(why) => {
-            give_up(channel, r, why)
-            return
-        },
-    }
-    let bytes = bin.from_base64(text_of(got, "data")) ?? List<u8>()
-    let p = match check_image(bytes) {
+    let p = match downloaded(f.value, file) {
         ok(p) => p,
         err(why) => {
             give_up(channel, r, why)
@@ -1823,7 +2119,10 @@ fn catch_up(channel: String) {
         return
     }
     let kind = channel_type(channel) else {
-        set_state(BEFORE_READY, 1)
+        // Discord hasn't told its channels yet: checked once it has.
+        if storage_get("early:{channel}") == none {
+            note("early:{channel}", "1")
+        }
         return
     }
     if not dm_type(kind) {
@@ -1897,7 +2196,17 @@ fn on_timer(id: i64) {
     let src = storage_get("timer:{id}") else return
     _ = storage_delete("timer:{id}")
     let j = parse(src)
-    search(text_of(j, "channel"), (j.get("tries") ?? Json.Null).as_i64() ?? 0)
+    let loaded = text_of(j, "swap")
+    if not loaded.is_empty() {
+        // Not when another picture came after: that one has its own timer.
+        if storage_get("swap:{loaded}") == some("{id}") {
+            put_up(loaded.copy(), wall_tree(loaded))
+        }
+    } else if j.get("prime") != none {
+        prime(int_of(j, "prime"))
+    } else {
+        search(text_of(j, "channel"), int_of(j, "tries"))
+    }
 }
 
 fn on_finished(f: Finished) {
@@ -2060,33 +2369,99 @@ fn follow(markers: List<Marker>) {
     }
 }
 
+/// Where each element of the JSON array `src` starts and ends, or nothing
+/// when it isn't a whole one.
+pub fn elements(src: String) -> List<(usize, usize)> {
+    var out = List<(usize, usize)>()
+    let n = src.len()
+    var at: usize = 0
+    while at < n and src.byte_at(at) <= 0x20 {
+        at += 1
+    }
+    if at >= n or src.byte_at(at) != 0x5b {
+        return []
+    }
+    at += 1
+    var depth = 0
+    var from = n
+    while at < n {
+        let c = src.byte_at(at)
+        if c > 0x20 and from == n and c != 0x5d and c != 0x2c {
+            from = at
+        }
+        if c == 0x22 {
+            at += 1
+            while at < n and src.byte_at(at) != 0x22 {
+                at += if src.byte_at(at) == 0x5c { 2 } else { 1 }
+            }
+        } else if c == 0x7b or c == 0x5b {
+            depth += 1
+        } else if depth > 0 {
+            if c == 0x7d or c == 0x5d {
+                depth -= 1
+            }
+        } else if c == 0x2c or c == 0x5d {
+            if from < n {
+                out.push((from, at))
+            }
+            from = n
+            if c == 0x5d {
+                return out
+            }
+        }
+        at += 1
+    }
+    return []
+}
+
+/// Page `body` with its markers made status lines, and those markers, which
+/// `dm` says are in DMs. Only messages that may be markers are parsed: a
+/// long page takes long enough to miss Cinder's deadline.
+pub fn sift_page(body: String, dm: Fn(String) -> bool) -> (String, List<Marker>) {
+    var out = String()
+    var kept: usize = 0
+    var markers = List<Marker>()
+    for (from, to) in elements(body) {
+        let one = body[from..to]
+        if not one.contains(MARK) {
+            continue
+        }
+        let m = parse(one.copy())
+        let found = marker_of(m) else continue
+        if not dm(found.channel.copy()) {
+            continue
+        }
+        if found.set {
+            out.push_str(body[kept..from])
+            out.push_str("{status_message(m)}")
+            kept = to
+        }
+        markers.push(found)
+    }
+    out.push_str(body[kept..])
+    return (out, markers)
+}
+
 /// Body `body` of an answer on `route` with its markers made status lines,
 /// or none when it has none.
-fn answer_body(route: Route, body: Json) -> String? {
+fn answer_body(route: Route, body: String) -> String? {
     match route {
         Route.History(channel) => {
-            let Json.Array(items) = body else return none
             if not is_dm(channel.copy()) {
                 return none
             }
-            let s = sift(items, [channel.copy()].to_list())
-            if s.markers.is_empty() {
-                return none
-            }
-            follow(s.markers)
-            return some("{Json.Array(s.items)}")
+            let (page, markers) = sift_page(body, |c| c == channel)
+            follow(markers)
+            return if markers.is_empty() { none } else { some(page) }
         },
         Route.Messages => {
-            let Json.Array(items) = body else return none
-            let s = sift(items, marker_dms(items))
-            if s.markers.is_empty() {
-                return none
-            }
-            follow(s.markers)
-            return some("{Json.Array(s.items)}")
+            let (page, markers) = sift_page(body, |c| is_dm(c))
+            follow(markers)
+            return if markers.is_empty() { none } else { some(page) }
         },
         Route.Search => {
-            let Json.Array(hits) = body.get("messages") ?? Json.Null else return none
+            let found_in = parse(body.copy())
+            let Json.Array(hits) = found_in.get("messages") ?? Json.Null else return none
             var out = List<Json>()
             var found = false
             for hit in hits {
@@ -2103,7 +2478,7 @@ fn answer_body(route: Route, body: Json) -> String? {
                 }
                 out.push(Json.Array(s.items))
             }
-            return if found { some("{with_member(body, "messages", Json.Array(out))}") } else { none }
+            return if found { some("{with_member(found_in, "messages", Json.Array(out))}") } else { none }
         },
     }
 }
@@ -2130,7 +2505,7 @@ fn on_response(source: String) -> i32 {
     if (payload.get("status") ?? Json.Null).as_i64() != some(200) {
         return KEEP
     }
-    let body = answer_body(route, parse(text_of(payload, "body"))) else return KEEP
+    let body = answer_body(route, text_of(payload, "body")) else return KEEP
     return replace("{with_member(payload, "body", Json.Str(body))}")
 }
 
@@ -2208,8 +2583,9 @@ fn on_background(d: Json) -> i32 {
             prepare_blur(channel, r.shown, r.shown_look, r.w, r.h)
         }
     }
-    let Json.Array(list) = wall_tree(channel) else return KEEP
-    return replace("{Json.Array(list)}")
+    let tree = wall_tree(channel.copy())
+    now_up(channel, tree)
+    return if tree.is_null() { KEEP } else { replace("{tree}") }
 }
 
 fn on_panel(d: Json) -> i32 {
@@ -2228,7 +2604,14 @@ fn on_body(d: Json) -> i32 {
 
 fn on_composer(d: Json) -> i32 {
     let channel = text_of(d, "channel_id")
-    if not is_id(channel.copy()) or not is_dm(channel) {
+    if not is_id(channel.copy()) {
+        return KEEP
+    }
+    let kind = channel_type(channel) else {
+        set_state(NO_BUTTON, 1)
+        return KEEP
+    }
+    if not dm_type(kind) {
         return KEEP
     }
     return contribute(icon_button(String("Wallpaper"), String("Chat wallpaper"), String("menu")))
@@ -2256,7 +2639,20 @@ fn restore_files() {
         ok(files) => files,
         err(_) => List<String>(),
     }
-    for key in storage_keys() {
+    let keys = storage_keys()
+    var named = storage_get("recent") ?? String()
+    for key in keys {
+        if key.starts_with("wall:") or key.starts_with("edit:") {
+            named.push_str(storage_get(key.copy()) ?? String())
+        }
+    }
+    for name in names {
+        if not named.contains("walls/{name}") {
+            // Discord closed before it was deleted.
+            drop_file("walls/{name}")
+        }
+    }
+    for key in keys {
         if key.starts_with("blur:") {
             let file = key[5..].copy()
             if not blurred.contains("{content_key(file)}.png") {
@@ -2301,19 +2697,41 @@ fn on_event(point_len: i32, json_len: i32) -> i32 {
     } else if let id = e.timer() {
         on_timer(id)
     } else if e.name == READY {
-        learn()
-        if state(BEFORE_READY) == 1 {
-            set_state(BEFORE_READY, 0)
-            update_at(BACKGROUND, "*", Json.Null)
-        }
-        // The first composer can render before READY fills private_channels.
-        update_at(COMPOSER, "*", Json.Null)
+        on_ready()
     } else if e.name == "settings.changed" {
+        let before = state(ENABLED)
         read_settings()
-        // Every DM's tree is asked for again.
-        update_at(BACKGROUND, String("*"), Json.Null)
+        if state(ENABLED) != before {
+            // Takes every wallpaper away, and asks for each tree again.
+            for k in storage_keys() {
+                if k.starts_with("up:") or k.starts_with("swap:") {
+                    _ = storage_delete(k)
+                }
+            }
+            update_at(BACKGROUND, String("*"), Json.Null)
+        }
     }
     return 0
+}
+
+/// Discord has told its channels. It does so again each time it reconnects,
+/// so what's drawn already is left alone.
+fn on_ready() {
+    learn()
+    if state(NO_BUTTON) == 1 {
+        set_state(NO_BUTTON, 0)
+        update_at(COMPOSER, "*", Json.Null)
+    }
+    for k in storage_keys() {
+        if k.starts_with("early:") {
+            _ = storage_delete(k.copy())
+            catch_up(k[6..].copy())
+        }
+    }
+    if state(PRIMED) == 0 {
+        set_state(PRIMED, 1)
+        prime(0)
+    }
 }
 
 @export_c("cinder_filter")
@@ -2630,8 +3048,13 @@ fn webp(w: u64, h: u64, frames: u64) -> List<u8> {
     return b
 }
 
+/// `b` as Cinder 0.3.0 gives a file's bytes.
+fn as_data(b: List<u8>) -> Data {
+    return data_in(#"{"data":"#{bin.base64(b)}"}"#, "data")!
+}
+
 fn checked(b: List<u8>) -> String {
-    return match check_image(b) {
+    return match check_image(as_data(b)) {
         ok(p) => "{p.ext} {p.width}x{p.height} {p.frames}",
         err(why) => why,
     }
@@ -2661,13 +3084,22 @@ fn checks_pictures() {
     assert(checked(cut_gif[..cut_gif.len() - 3]) == DAMAGED)
     assert(checked([0xffu8, 0xd8, 0xff, 0xda, 0, 2].to_list()) == DAMAGED)
     assert(checked(webp(10, 10, 0)[..20]) == DAMAGED)
+    // What Cinder says about a picture is checked the same way.
+    let said = |kind: str, w: i64, h: i64, frames: i64, size: i64| match check_info(json(#"{"type":"#{kind}","width":#{w},"height":#{h},"frames":#{frames}}"#), size) {
+        ok(p) => "{p.ext} {p.width}x{p.height} {p.frames}",
+        err(why) => why,
+    }
+    assert(said("jpeg", 640, 480, 1, 100) == "jpg 640x480 1" and said("gif", 1920, 1080, 30, 100) == "gif 1920x1080 30")
+    assert(said("gif", 1920, 1080, 40, 100) == TOO_LARGE and said("png", 20000, 100, 1, 100) == TOO_LARGE)
+    assert(said("png", 10, 10, 1, 10485761) == TOO_BIG and said("", 0, 0, 0, 100) == NOT_IMAGE)
     // Names from the bytes.
-    assert(content_name(png(1, 1)) == content_name(png(1, 1)) and content_name(png(1, 1)) != content_name(png(1, 2)))
-    assert(content_name(png(1, 1)).len() == 16)
+    assert(content_name(as_data(png(1, 1))) == content_name(as_data(png(1, 1))) and content_name(as_data(png(1, 1))) != content_name(as_data(png(1, 2))))
+    assert(content_name(as_data(png(1, 1))).len() == 16)
     assert(content_type(String("jpg")) == "image/jpeg" and content_type(String("gif")) == "image/gif")
     assert(ext_of(String("walls/ab.webp")) == "webp")
     assert(short(String("upload failed: Discord answered 413 to the upload request\nmore")) == "Discord answered 413 to the upload request")
-    assert(short(String("the files are over 10485760 bytes; raise max_bytes or read fewer")) == TOO_BIG)
+    assert(short(String("the files are over 3140000 bytes; raise max_bytes or read fewer")) == OLD_TOO_BIG)
+    assert(short(String("cat.png is over 16 MiB")) == TOO_BIG)
 }
 
 @test
@@ -2742,6 +3174,61 @@ fn sifts_pages() {
     // Outside a DM nothing changes.
     let other = sift(page, List<String>())
     assert(other.markers.is_empty() and text_of(other.items[3], "content") == SET_TEXT)
+}
+
+@test
+fn sifts_the_text_of_pages() {
+    // Brackets, quotes and commas in messages don't end them.
+    let tricky = #"{"id":"1","channel_id":"500","content":"a ] , [ } \" \\","n":[1,[2]],"type":0}"#
+    let page = "[ {tricky} ,{set_marker("1007", "500", "20", "cinder-wallpaper.png")}, {clear_marker("1004", "500")},{msg(1003, "500")}]"
+    let Json.Array(parts) = parse(page.copy()) else panic("no page")
+    assert(elements(page).map(|e| parse(page[e.0..e.1].copy())) == parts)
+    assert(elements(String("[]")).is_empty() and elements(String(" [1, \"]\" ]")) == [(2, 3), (5, 9)])
+    for cut in ["", "\{\"a\":[1]\}", "[1, 2", "[\"a", "[\"\\"] {
+        assert(elements(String(cut)).is_empty())
+    }
+    // The same as over the parsed page, and the rest keeps its bytes.
+    let (text_out, markers) = sift_page(page, |c| c == "500")
+    let whole = sift(parts, [String("500")].to_list())
+    assert(markers.len() == 2 and described(newest(markers)) == described(newest(whole.markers)))
+    assert(parse(text_out.copy()) == Json.Array(whole.items))
+    assert(text_out.starts_with("[ {tricky} ,") and text_out.ends_with("{msg(1003, "500")}]"))
+    let (same, others) = sift_page(page, |c| c == "600")
+    assert(others.is_empty() and same == page)
+}
+
+@test
+fn reads_base64_in_place() {
+    for n in [0usize, 1, 2, 3, 4, 5, 256] {
+        var b = List<u8>()
+        for i in 0..n {
+            b.push(u8.wrap(i * 7 + 250))
+        }
+        let d = as_data(b)
+        assert(d.size == n and d.base64() == bin.base64(b))
+        for i in 0..n {
+            assert(d.at(i) == b[i])
+        }
+    }
+    assert(data_in(#"{"data":"abc"}"#, "data") == none and data_in(#"{"data":"abcd"#, "data") == none and data_in("\{\}", "data") == none)
+}
+
+@test
+fn loads_a_new_picture_behind_the_old() {
+    let old = nodes(wall_nodes(String("walls/1.png"), default_look(), 1600, 900))
+    var styled = default_look()
+    styled.style = 2
+    let next = nodes(wall_nodes(String("walls/2.png"), styled, 1600, 900))
+    assert(new_pictures(old, next) and not new_pictures(old, old) and not new_pictures(old, Json.Null))
+    // The old one keeps its place, opacity and style; the new one has none.
+    let Json.Array(both) = behind(old, next) else panic("no layers")
+    assert(both.len() == 2 and Json.Array([both[0].copy()].to_list()) == old)
+    assert("{both[1]}" == #"{"type":"image","src":"files:walls/2.png","fit":"cover","aspect":1.7777777777777777,"opacity":0}"#)
+    let small = Edit { file: "walls/a.png", w: 640, h: 480, look: default_look(), picked: false, saving: false }
+    var large = small.copy()
+    large.w = 8192
+    large.h = 8192
+    assert(load_ms(small) == 250 and load_ms(large) == 2260)
 }
 
 fn route_name(method: str, url: String) -> String {

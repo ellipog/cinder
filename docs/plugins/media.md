@@ -128,6 +128,21 @@ Asks for files and gives their paths. With `read`, it gives their bytes too.
 - `folders: true` picks folders instead. Folders aren't read.
 - `max_bytes` caps all files together: 25 MiB unless given, at most 100 MiB.
 
+With `into`, a folder in the plugin's own files folder such as `pictures`, each picked file is copied there instead of coming back as `data`, so a big file never crosses into the plugin's memory. `into` wins over `read` and `max_bytes`.
+
+```json
+{ "title": "Pick images", "into": "pictures" }
+```
+
+```json
+{ "paths": ["/home/me/a.png"], "files": [{ "path": "/home/me/a.png", "name": "a.png", "size": 1268, "file": "pictures/5f2b....png", "image": { "type": "png", "width": 256, "height": 256, "frames": 1 } }] }
+```
+
+- `file` is named for the file's bytes, so picking the same file again gives the same name. Pass it to `files.upload`, or draw it as `files:pictures/5f2b....png`.
+- `image` is what the file's headers say: `type` is `png`, `jpeg`, `gif` or `webp`, and `frames` is over 1 when it moves. It's `null` for anything else.
+- A file is at most 16 MiB. One that's empty or bigger fails the call.
+- Cinder 0.3.0 and older don't know `into`: they give what `read` asks for, and no `file`.
+
 ### `files.upload`
 
 Uploads files to a channel and sends them as one message, through Phoenix's own upload path: Discord gives a slot on its file store for each file, the bytes go there, then the message names them. Voice messages and spoilers work.
@@ -153,7 +168,8 @@ Uploads files to a channel and sends them as one message, through Phoenix's own 
 { "message_id": "1100000000000000004", "channel_id": "1100000000000000001", "attachments": [{ "id": "...", "url": "https://cdn.discordapp.com/...", "filename": "voice-message.ogg" }] }
 ```
 
-- 1 to 10 files. Each has `data` (base64). `path` works only when Cinder itself calls, never for plugins.
+- 1 to 10 files. Each has `data` (base64), or `file`, a path in the plugin's own files folder such as `pictures/a.png`, at most 16 MiB. A plugin passes at most 4 MiB of text at once, so `data` holds about 3 MB; use `file` for more. Cinder 0.3.0 and older know only `data`, and answer `upload failed: a file has no data` without sending anything.
+- `path` works only when Cinder itself calls, never for plugins.
 - `spoiler: true` adds the `SPOILER_` prefix Discord uses.
 - `duration_secs` and `waveform` go to Discord as given. A voice message is one Ogg Opus file, `flags: 8192` and empty `content`.
 - `flags` is the message's flags, sent only when not 0. `reply_to` makes it a reply in the same channel.
@@ -212,8 +228,10 @@ With `file`, a path in the plugin's own files folder such as `media/42.png`, a 2
 ```
 
 ```json
-{ "status": 200, "content_type": "image/jpeg", "size": 1090363 }
+{ "status": 200, "content_type": "image/jpeg", "size": 1090363, "image": { "type": "jpeg", "width": 2160, "height": 2880, "frames": 1 } }
 ```
+
+`image` is what the file's headers say, as for [`files.open`](#filesopen) with `into`, or `null` when it isn't a picture. Check it before drawing a picture someone sent. Cinder 0.3.0 and older leave it out.
 
 ## Points
 
