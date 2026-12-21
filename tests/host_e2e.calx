@@ -164,9 +164,31 @@ fn plugin_in_the_host() ! String {
     assert(running() and logged("warn a plugin passes at most 4 MiB"))
     assert(bus.filter("test.text", #"{"text":"world"}"#) == some(String(#"{"text":"hello world!"}"#)))
 
-    // A filter that never ends is cut off and its payload passed on. After
-    // three in a row the plugin is skipped for a second, without waiting on
-    // it, then two seconds after the next one, and the fifth turns it off.
+    // Timers that are always due don't hold up a filter: it waits for one at
+    // most.
+    bus.emit("test.timers", "\{\}")
+    sleep_ms(5)
+    for _ in 0..10 {
+        assert(bus.filter("test.text", #"{"text":"world"}"#) == some(String(#"{"text":"hello world!"}"#)))
+    }
+
+    // A filter that never ends is stopped and its payload passed on. The
+    // plugin starts again, with what it had stored.
+    assert(bus.filter("test.slow", "1") == some(String("1")))
+    var again = false
+    for _ in 0..500 {
+        if logged("info started again") {
+            again = true
+            break
+        }
+        sleep_ms(10)
+    }
+    assert(again and logged("warn a handler took too long and was stopped (1 of 5 times in 5 minutes)"))
+    assert(running() and bus.filter("test.text", #"{"text":"world"}"#) == some(String(#"{"text":"hello world!"}"#)))
+    assert(stores("changed", "loud=false"))
+
+    // After three misses in a row it's skipped for a second, without waiting
+    // on it. The fifth time it's stopped turns it off.
     let began = unsafe { Instant.now() }
     var tries = 0
     var quick = 0
@@ -184,9 +206,8 @@ fn plugin_in_the_host() ! String {
         sleep_ms(20)
     }
     assert(stopped(5000) and benched and quick > 10, "{tries} tries, {quick} quick")
-    assert(ms_since(began) >= 3000, "turned off after {ms_since(began)} ms")
+    assert(ms_since(began) >= 1000, "turned off after {ms_since(began)} ms")
     assert(logged("warn skipped at every point for 1 s: it took over its 50 ms at test.slow"))
-    assert(logged("warn skipped at every point for 2 s"))
     assert(logged("turned off: it kept taking too long"))
     let native_log = variable("CINDER_LOG") ?? "{config_dir()}/native.log"
     let noted = match fs.read_text(native_log.copy()) {

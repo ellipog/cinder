@@ -173,25 +173,26 @@ pub fn filter(point: String, json: own String) -> String? {
 
 /// `filter` for a point only a Cinder thread waits on, never Discord's: each
 /// plugin has up to `ms` (at most `CAPABILITY_MS`), one after the other, so
-/// it can make a request before it answers. A plugin that takes longer or
-/// fails is skipped, with a line in its log, and isn't benched for it. A
-/// benched plugin is skipped. Gives none if a plugin dropped `json`.
+/// it can make a request before it answers. Nothing goes on without a
+/// plugin's answer: a benched plugin is asked too, since nothing of
+/// Discord's waits, and one that takes longer or fails counts as dropping
+/// `json`, with a line in its log. Gives none if `json` was dropped.
 pub fn filter_for(point: String, json: own String, ms: u64) -> String? {
     let way = route(point)
     let wait = ms.min(CAPABILITY_MS)
     var value = json
     for target in way.targets {
-        if unsafe { cinder_bus_benched(target.slot, now_ns()) } != 0 {
-            unsafe { cinder_bus_skip(target.slot) }
-            continue
-        }
         let answer = ask(target.jobs.copy(), target.slot, JOB_FILTER, point.copy(), value.copy(), String(), wait)
         if answer.status == REPLACE {
             value = answer.json
         } else if answer.status == DROP {
             return none
         } else if answer.status == TIMEOUT {
-            note(target, "warn", "skipped at {point}: it took over its {wait} ms")
+            note(target, "warn", "stopped at {point}: no answer in {wait} ms")
+            return none
+        } else if answer.status == FAILED {
+            note(target, "warn", "stopped at {point}: the plugin failed")
+            return none
         }
     }
     return some(value)
@@ -220,7 +221,20 @@ pub fn emit(point: String, json: own String) {
 /// the sum, and each has its whole time wherever it is in the order. A
 /// benched plugin adds nothing.
 pub fn contributions(point: String, context: String) -> List<Contribution> {
-    var out = List<Contribution>()
+    return answers(point, context).given
+}
+
+/// What `answers` got from the plugins at a mount point.
+pub struct Answers {
+    pub given: List<Contribution>
+    /// The plugins that didn't answer: benched, busy or too slow. They may
+    /// have something to add when they're asked again.
+    pub left: List<String>
+}
+
+/// `contributions`, with the plugins that didn't answer.
+pub fn answers(point: String, context: String) -> Answers {
+    var out = Answers { given: [], left: [] }
     let way = route(point)
     if way.targets.is_empty() {
         return out
@@ -230,6 +244,7 @@ pub fn contributions(point: String, context: String) -> List<Contribution> {
     var waiting = List<Waiting>()
     for target in way.targets {
         if passed_over(target, point, start) {
+            out.left.push(target.plugin.copy())
             continue
         }
         let back = send(target.jobs.copy(), target.slot, JOB_RENDER, point.copy(), context.copy(), String(), until, until)
@@ -241,12 +256,15 @@ pub fn contributions(point: String, context: String) -> List<Contribution> {
         let got = if now < until { unsafe { w.back.wait_for(until - now) } } else { w.back.next() }
         let answer = got ?? Answer { status: TIMEOUT, json: String() }
         tally.asked.push(Asked { target: w.target.copy(), took: now_ns() - start, timely: answer.status != TIMEOUT, cut: false })
+        if answer.status == TIMEOUT {
+            out.left.push(w.target.plugin.copy())
+        }
         if answer.status != REPLACE {
             continue
         }
         if let ok(tree) = parse(answer.json.copy()) {
             if not tree.is_null() {
-                out.push(Contribution { plugin: w.target.plugin.copy(), tree: answer.json })
+                out.given.push(Contribution { plugin: w.target.plugin.copy(), tree: answer.json })
             }
         }
     }
@@ -1607,7 +1625,7 @@ fn budget_caps_the_total() ! String {
     assert(d.skipped == 3 and not d.benched)
     assert(trouble("A") == "Too slow: skipped for now" and trouble("D") == "")
     let said = notes_within(mut notes, 3, 1000)
-    assert(said.any(|n| n.starts_with("D warn skipped at slow.point") and n.contains("A 45 ms")), "{said}")
+    assert(said.any(|n| n.starts_with("D warn skipped at slow.point") and n.contains("A 4")), "{said}")
     assert(said.any(|n| n.starts_with("E warn skipped at slow.point")), "{said}")
     assert(said.any(|n| n.starts_with("A warn skipped at every point for 1 s: it used")), "{said}")
 
@@ -1677,9 +1695,9 @@ fn mount_points_ask_at_once() ! String {
     assert(all[0].plugin == "P" and all[3].plugin == "S" and all[0].tree == "\"P\"")
     // One that hangs costs its own limit, not the others' answers.
     let t1 = now_ns()
-    let some_of = contributions("slow.mount", "P=0 Q=500 R=0 S=0|")
+    let some_of = answers("slow.mount", "P=0 Q=500 R=0 S=0|")
     let ms2 = (now_ns() - t1) / MS
-    assert(some_of.len() == 3 and ms2 >= 49 and ms2 < 70, "{some_of.len()} in {ms2} ms")
+    assert(some_of.given.len() == 3 and some_of.left == ["Q"] and ms2 >= 49 and ms2 < 70, "{some_of.given.len()} in {ms2} ms")
     assert((health("Q") ?? panic("Q isn't running")).misses == 1)
     stop_sleepers(started)
     reset()

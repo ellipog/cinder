@@ -6,11 +6,11 @@ module examples.plugins.host_demo.plugin
 // `calx build --target wasm32 -o host_demo.wasm examples/plugins/host_demo/plugin.calx`.
 
 import std.json.{Json}
-import sdk.{DROP, KEEP, Event, after, call, call_json, cancel_call, contribute_all, done, event, info, menu_item, now_ms, object, parse, provide, refuse, render, replace, request, setting, storage_set, subscribe, text, text_of, ui_event, warn}
+import sdk.{DROP, KEEP, Event, after, call, call_json, cancel_call, contribute_all, done, event, info, menu_item, monotonic_ns, now_ms, object, parse, provide, refuse, render, replace, request, set_state, setting, state, storage_set, subscribe, text, text_of, ui_event, warn}
 
 @export_c("cinder_init")
 fn init() -> i32 {
-    for point in ["test.text", "test.drop", "test.ping", "test.slow", "test.crash", "test.menu", "menu.image"] {
+    for point in ["test.text", "test.drop", "test.ping", "test.slow", "test.crash", "test.menu", "test.timers", "menu.image"] {
         // A point nobody offers (menu.image outside Discord) is skipped.
         if let err(why) = subscribe(point) {
             warn("not subscribed to {point}: {why}")
@@ -94,11 +94,32 @@ fn keep(key: String, value: String) {
     }
 }
 
+/// The state slot with how many more timers test.timers starts.
+const BUSY: i32 = 0
+
+/// Works for 10 ms and starts the next timer, until BUSY runs out.
+fn busy_timer() {
+    let left = state(BUSY)
+    if left == 0 {
+        return
+    }
+    let until = monotonic_ns() + 10000000
+    while monotonic_ns() < until {}
+    set_state(BUSY, left - 1)
+    _ = after(1)
+}
+
 @export_c("cinder_event")
 fn on_event(point_len: i32, json_len: i32) -> i32 {
     let e = event(point_len, json_len)
     if let id = e.timer() {
         keep("ticked", "{id}")
+        busy_timer()
+    } else if e.name == "test.timers" {
+        // Two timers, each due again before the other is done.
+        set_state(BUSY, 40)
+        _ = after(1)
+        _ = after(1)
     } else if e.name == "test.ping" {
         keep("pinged", e.json)
     } else if e.name == "settings.changed" {

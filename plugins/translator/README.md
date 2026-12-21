@@ -5,7 +5,7 @@ Right-click a message and choose **Translate to English**, or the language you s
 ## Send a translated reply
 
 1. Click the translation icon beside the message box and choose **Send in**.
-2. Turn on **Translate on send**. A blue icon means your next message will be translated.
+2. Turn on **Translate on send**. A blue icon means your next message will be translated. Messages with files are sent as written.
 3. In a server, choose **This channel** or **Entire server**. Each DM remembers its own choice.
 
 If translation fails, Discord marks the message as failed instead of sending the original.

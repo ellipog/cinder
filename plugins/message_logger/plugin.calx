@@ -31,7 +31,7 @@ module plugins.message_logger.plugin
 import std.bytes.{base64}
 import std.json.{Json, json}
 import std.memory.{Global}
-import sdk.{DROP, Event, Finished, KEEP, Node, UiEvent, after, answer_ui, button, call_json, column, contribute, contribute_all, event, file_delete, file_list, file_read, file_write, heading, image, info, menu_item, message_content, now_ms, object, parse, render, replace, row, select, set_setting, settings, spacer, start_call, storage_delete, storage_get, storage_set, subscribe, text, text_input, text_of, toast, ui_event, unsubscribe, warn}
+import sdk.{DROP, Event, Finished, KEEP, Node, UiEvent, after, answer_ui, button, call_json, cancel, column, contribute, contribute_all, event, file_delete, file_list, file_read, file_write, heading, image, info, menu_item, message_content, monotonic_ns, now_ms, object, parse, render, replace, row, select, set_setting, settings, spacer, start_call, storage_delete, storage_get, storage_set, subscribe, text, text_input, text_of, toast, ui_event, unsubscribe, warn}
 
 const DELETE: str = "gateway.receive.MESSAGE_DELETE"
 const BULK: str = "gateway.receive.MESSAGE_DELETE_BULK"
@@ -50,16 +50,25 @@ const SETTINGS_PAGE: str = "ui.settings"
 const VERSIONS_MAX: usize = 50
 /// A segment past this many bytes takes no more records.
 const SEG_MAX: usize = 65536
-/// How long after a change the log is written, and the UI's work done.
-const FLUSH_MS: i64 = 500
+/// How long after a change the log is written, and the UI's work done. What
+/// isn't written yet when Discord closes is gone, so it isn't long.
+const FLUSH_MS: i64 = 100
 const SOON_MS: i64 = 5
+/// How long until the log is written again when it couldn't be.
+const RETRY_MS: i64 = 5000
 /// Work per job, so filters never wait long behind one.
 const TRIM_BATCH: usize = 5000
-const FLUSH_BATCH: usize = 16
+const FLUSH_BATCH: usize = 3
 const SWEEP_BATCH: usize = 300
 const LOAD_BATCH: usize = 100
 const GONE_BATCH: usize = 100
 const MARK_BATCH: usize = 200
+const EXPORT_BATCH: usize = 1000
+/// Records whose attachments go in one job, and records looked at for it.
+const MEDIA_BATCH: usize = 500
+const MEDIA_SCAN: usize = 50000
+/// Deleted messages looked at for one page of a channel's history.
+const HISTORY_SCAN: usize = 5000
 /// New messages kept in memory, for deletes the state cache can't answer.
 const RECENT_MAX: usize = 20000
 const RECENT_BYTES: usize = 25165824
@@ -767,10 +776,21 @@ struct Part {
     data: String
 }
 
+/// An export under way: what's still to be looked at, and the file it's on.
+struct Export {
+    view: View
+    query: String
+    cutoff: i64
+    /// The sequence number it goes on from.
+    next: u64
+    part: String
+    /// How many files are full.
+    files: usize
+}
+
 struct Store {
     o: Options
     me: String
-    roles: Map<String, List<String>>
     log: Log
     restore_noted: bool = false
     recent: Recent
@@ -793,13 +813,23 @@ struct Store {
     sent: Deque<String>
     queue: Deque<Want>
     calls: Map<i64, Pending>
-    /// An export's files still to save, and how many it has.
+    /// The export being put together, its timer, its files still to save, and
+    /// how many it has.
+    export: Export? = none
+    step: i64 = 0
     parts: Deque<Part>
     exported: usize
+    /// No record before this sequence number has a saved attachment.
+    media_from: u64 = 0
+    /// Whether some of the log couldn't be read, so what its records name
+    /// isn't known.
+    unread: bool = false
     /// Files to delete.
     gone: Deque<String>
     soon: i64
     flush: i64
+    /// When the log is due to be written, on the monotonic clock.
+    flush_at: i64 = 0
     sweep: i64
     hourly: i64
     /// Segments not read yet, oldest first, and the timer reading them.
@@ -816,7 +846,6 @@ fn new_store(o: own Options, generation: i64) -> Store {
     return Store {
         o: o,
         me: String(),
-        roles: Map(),
         log: new_log(generation),
         recent: Recent { messages: Map(), order: Deque(), bytes: 0 },
         view: new_view(),
@@ -855,8 +884,24 @@ fn soon(s: mut Store) {
 
 fn flush_soon(s: mut Store) {
     if s.flush == 0 {
-        s.flush = after(FLUSH_MS)
+        flush_in(mut s, FLUSH_MS)
     }
+}
+
+/// Has the log written in `ms`, whatever was planned.
+fn flush_in(s: mut Store, ms: i64) {
+    if s.flush != 0 {
+        _ = cancel(s.flush)
+    }
+    s.flush = after(ms)
+    s.flush_at = monotonic_ns() + ms * 1000000
+}
+
+fn soon_in(s: mut Store, ms: i64) {
+    if s.soon != 0 {
+        _ = cancel(s.soon)
+    }
+    s.soon = after(ms)
 }
 
 fn sweep_soon(s: mut Store) {
@@ -892,16 +937,12 @@ fn my_id(s: mut Store) -> String {
     return s.me.copy()
 }
 
-/// The account's roles in `guild`, asked once.
+/// The account's roles in `guild`. They change, so they aren't kept: only a
+/// message that mentions a role asks.
 fn my_roles(s: mut Store, guild: String) -> List<String> {
-    if let r = s.roles.find(guild) {
-        return r.copy()
-    }
     let me = my_id(mut s)
     let m = value_of(ask("state.get", object([("kind", Json.Str("member")), ("guild_id", Json.Str(guild.copy())), ("id", Json.Str(me))])))
-    let roles = texts(m.get("roles") ?? Json.Null)
-    s.roles.insert(guild.copy(), roles.copy())
-    return roles
+    return texts(m.get("roles") ?? Json.Null)
 }
 
 /// Whether message `m` mentions you or one of your roles. Mentions of
@@ -1032,11 +1073,31 @@ fn skip_author(s: Store, rec: Record) -> bool {
 // Starting: the log is read in the background, newest first, and kept in
 // memory.
 
+/// A store that starts reading the log from its files.
+fn opened() -> Store {
+    var s = new_store(options(), 0)
+    load(mut s)
+    // An earlier clear's files, and the hourly check of how old the oldest
+    // record is.
+    sweep_soon(mut s)
+    s.hourly = after(HOUR_MS)
+    return s
+}
+
+/// The store, out of its `Global` for one call. There's none when Cinder
+/// stopped an earlier call part way: what that call held is gone, so the
+/// log is read again.
+fn take_store() -> Store {
+    let s = unsafe { Global<Store>.take() } else {
+        warn("a call was stopped part way, so the log is read again")
+        return opened()
+    }
+    return s
+}
+
 @export_c("cinder_init")
 fn init() -> i32 {
-    let o = options()
-    var s = new_store(o, 0)
-    load(mut s)
+    var s = opened()
     follow(s.o)
     for point in [BODY, ACCESSORY, MESSAGE_MENU, CHANNEL_MENU, SERVER_MENU, USER_MENU, SETTINGS_PAGE] {
         if let err(why) = subscribe(String(point)) {
@@ -1044,13 +1105,6 @@ fn init() -> i32 {
         }
     }
     _ = my_id(mut s)
-    // Records past a limit that was lowered, an earlier clear's files, and
-    // the hourly check of how old the oldest record is.
-    if trim(mut s) {
-        flush_soon(mut s)
-    }
-    sweep_soon(mut s)
-    s.hourly = after(HOUR_MS)
     unsafe { Global.put(s) }
     return 0
 }
@@ -1083,8 +1137,12 @@ fn media_path(generation: i64, file: String) -> String {
 /// never wait long and a start is quick however big the log is. New records
 /// go in a new segment after them meanwhile.
 fn load(s: mut Store) {
-    let generation = i64.parse(storage_get("gen") ?? String()) ?? 0
+    var folders = listed("log")
+    folders.extend(listed("media"))
+    let generation = generation_of(storage_get("gen"), folders)
     s.log = new_log(generation)
+    // Its job applies the limits once there's nothing left to read.
+    s.load = after(0)
     if migrate(mut s) {
         return
     }
@@ -1103,14 +1161,37 @@ fn load(s: mut Store) {
     s.log.head = numbers[numbers.len() - 1] + 1
     let segments = numbers.len()
     s.loading = numbers
-    s.load = after(0)
     // Room for about as many records as the newest segment has in each, so
-    // the reading doesn't stop to grow them.
+    // the reading doesn't stop to grow them. Each start leaves a segment
+    // that isn't full, so no more than the size limit has room for.
     if load_some(mut s) {
         let each = s.lines.len() + s.log.count
-        s.log.ids.reserve(each * segments)
-        s.log.slots.reserve(each * segments)
+        let room = each * segments.min(s.o.limit / SEG_MAX + 1)
+        s.log.ids.reserve(room)
+        s.log.slots.reserve(room)
     }
+}
+
+/// The log's generation: the one storage names, or the newest folder there
+/// is when storage doesn't say, as after its file was damaged.
+fn generation_of(saved: own String?, folders: List<String>) -> i64 {
+    var newest: i64 = 0
+    for f in folders {
+        if let n = i64.parse(f) {
+            newest = newest.max(n)
+        }
+    }
+    return i64.parse(saved ?? String()) ?? newest
+}
+
+/// The log is read whole: now the limits apply, and it's known which saved
+/// attachments its records name.
+fn loaded(s: mut Store) {
+    if trim(mut s) {
+        flush_soon(mut s)
+    }
+    drop_orphans(mut s)
+    soon(mut s)
 }
 
 /// Reads up to LOAD_BATCH lines of the newest segment not read yet, from
@@ -1122,6 +1203,7 @@ fn load_some(s: mut Store) -> bool {
             ok(t) => s.lines = t.lines(),
             err(why) => {
                 warn("segment {n} couldn't be read: {why}")
+                s.unread = true
                 return not s.loading.is_empty()
             },
         }
@@ -1140,6 +1222,7 @@ fn load_some(s: mut Store) -> bool {
             ok(r) => r,
             err(_) => {
                 s.dropped = true
+                s.unread = true
                 continue
             },
         }
@@ -1321,8 +1404,10 @@ fn drop_media(s: mut Store, rec: Record) {
 /// edits and its text: an edit logged since is newer than what the delete
 /// saw.
 fn logged_delete(s: mut Store, rec: own Record, guild: String) {
+    // One whose mention was edited out has had its toast.
+    let was_ghost = rec.ghost
     let r = named(mut s, with_delete(rec, now_ms(), guild))
-    if r.ghost and s.o.ghosts {
+    if r.ghost and not was_ghost and s.o.ghosts {
         s.toasts.push("Ghost ping from {author_name(r)} in {place_text(r)}")
     }
     if s.o.media {
@@ -1481,16 +1566,22 @@ fn restore_page(s: mut Store, data: Json) -> i32 {
         _ = my_id(mut s)
     }
     var rows = List<String>()
-    while rows.len() < 100 {
+    var left = HISTORY_SCAN
+    while rows.len() < 100 and left > 0 {
+        left -= 1
         let key = s.log.deleted.lower((cid, high)) else break
         if key.0 != cid or key.1 <= low {
             break
         }
         high = key.1
-        let rec = s.log.get("{high}") else continue
-        let author = rec.author else continue
-        if rec.channel_id == channel and not skip_author(s, rec) {
-            rows.push(#"{"id":"#{high}","channel_id":"#{cid}","author":#{author.to_json_text()}}"#)
+        let seq = s.log.ids.get("{high}") else continue
+        if let slot = s.log.slots[s.log.at(seq)] {
+            if slot.rec.channel_id != channel or skip_author(s, slot.rec) {
+                continue
+            }
+            if let author = slot.rec.author {
+                rows.push(#"{"id":"#{high}","channel_id":"#{cid}","author":#{author.to_json_text()}}"#)
+            }
         }
     }
     if rows.is_empty() {
@@ -1503,7 +1594,34 @@ fn restore_page(s: mut Store, data: Json) -> i32 {
     return replace("[{rows.join(",")}]")
 }
 
-// New messages and edits: the state cache's events.
+// New messages, edits and deletes the filter missed: the state cache's
+// events.
+
+/// Message `id` as the log or the recent messages have it.
+fn held(s: Store, id: String) -> Record? {
+    if let r = s.log.get(id) {
+        return some(r)
+    }
+    if let r = s.recent.messages.find(id) {
+        return some(r.copy())
+    }
+    return none
+}
+
+/// Logs a delete that went on to Discord while the plugin was busy. The
+/// cache tells of every delete, so most are logged already.
+fn missed_delete(s: mut Store, data: Json) {
+    let id = text_of(data, "id")
+    if not s.o.deleted or not snowflake(id) or s.hidden.contains(id) {
+        return
+    }
+    let rec = held(s, id) ?? message_record(mut s, data.get("before") ?? Json.Null) else return
+    let guild = rec.guild_id.copy() ?? String()
+    if rec.deleted_at != 0 or ignored_place(mut s, rec.channel_id, guild) or ignored_author(mut s, rec) {
+        return
+    }
+    logged_delete(mut s, rec, guild)
+}
 
 fn on_change(s: mut Store, data: Json) {
     let op = text_of(data, "op")
@@ -1518,16 +1636,20 @@ fn on_change(s: mut Store, data: Json) {
         }
         return
     }
-    if op != "update" {
+    if op == "delete" {
+        missed_delete(mut s, data)
         return
     }
-    let before = data.get("before") ?? Json.Null
-    if before.is_null() or after_edit.is_null() {
+    // Without the message before it, an update can be only the fields that
+    // changed.
+    if op != "update" or after_edit.get("content") == none or after_edit.get("author") == none {
         return
     }
-    let old = message_record(mut s, before) else return
     let new = message_record(mut s, after_edit) else return
+    // The cache lets go of messages sooner than the plugin does.
+    let was = message_record(mut s, data.get("before") ?? Json.Null) ?? held(s, new.id)
     s.recent.add(new.copy())
+    let old = was else return
     if not s.o.edits or not changed(old, new) {
         return
     }
@@ -1547,7 +1669,7 @@ fn on_change(s: mut Store, data: Json) {
 @export_c("cinder_event")
 fn on_event(point_len: i32, json_len: i32) -> i32 {
     let e = event(point_len, json_len)
-    var s = unsafe { Global<Store>.take() } else return 0
+    var s = take_store()
     handle_event(mut s, e)
     unsafe { Global.put(s) }
     return 0
@@ -1558,9 +1680,20 @@ fn handle_event(s: mut Store, e: Event) {
         if id == s.soon {
             s.soon = 0
             do_soon(mut s)
+            // Cinder up to 0.3.0 runs the timers that are due before a filter
+            // that waits, so the two jobs take turns with a gap between them.
+            if s.flush != 0 and s.flush_at <= monotonic_ns() + SOON_MS * 1000000 {
+                flush_in(mut s, SOON_MS)
+                if s.soon != 0 {
+                    soon_in(mut s, SOON_MS * 2)
+                }
+            }
         } else if id == s.flush {
             s.flush = 0
             do_flush(mut s)
+            if s.soon != 0 {
+                soon_in(mut s, SOON_MS)
+            }
         } else if id == s.sweep {
             s.sweep = 0
             if sweep(s.log.gen) {
@@ -1572,12 +1705,11 @@ fn handle_event(s: mut Store, e: Event) {
                 // At once: the host runs the jobs waiting before a timer.
                 s.load = after(0)
             } else {
-                // Read whole: now the limits apply.
-                if trim(mut s) {
-                    flush_soon(mut s)
-                }
-                soon(mut s)
+                loaded(mut s)
             }
+        } else if id == s.step {
+            s.step = 0
+            export_some(mut s)
         } else if id == s.hourly {
             // How old the oldest record is, which goes on.
             s.hourly = after(HOUR_MS)
@@ -1652,10 +1784,10 @@ fn do_soon(s: mut Store) {
     }
 }
 
-/// Writes the segments that changed, FLUSH_BATCH at a time, and takes off
-/// what's past the limits meanwhile.
+/// Writes the segments that changed, FLUSH_BATCH at a time. The newest goes
+/// first: a record that changed moved there, and the segment it left has its
+/// only copy on disk until then.
 fn do_flush(s: mut Store) {
-    _ = trim(mut s)
     var dirty = List<i64>()
     var waiting = false
     for (n, g) in s.log.segs {
@@ -1666,13 +1798,12 @@ fn do_flush(s: mut Store) {
         }
     }
     dirty.sort()
+    dirty.reverse()
     var budget = FLUSH_BATCH
     for n in dirty {
         if budget == 0 {
             // More to write: soon, but after what's waiting.
-            if s.flush == 0 {
-                s.flush = after(SOON_MS * 10)
-            }
+            flush_in(mut s, SOON_MS * 2)
             return
         }
         budget -= 1
@@ -1691,7 +1822,8 @@ fn do_flush(s: mut Store) {
         }
         if let err(why) = file_write(seg_path(s.log.gen, n), s.log.seg_text(n)) {
             warn("the log couldn't be saved: {why}")
-            continue
+            flush_in(mut s, RETRY_MS)
+            return
         }
         if let g = mut s.log.segs.find(n) {
             g.dirty = false
@@ -1707,14 +1839,13 @@ fn do_flush(s: mut Store) {
     }
 }
 
-/// Deletes up to SWEEP_BATCH files and folders of other generations, in
+/// Deletes up to SWEEP_BATCH files and folders of earlier generations, in
 /// `log` and `media`. Gives whether any are left.
 fn sweep(current: i64) -> bool {
-    let keep = "{current}"
     var budget = SWEEP_BATCH
     for top in ["log", "media"] {
         for g in listed(String(top)) {
-            if g != keep and not clear_dir("{top}/{g}", mut budget) {
+            if (i64.parse(g) ?? current) < current and not clear_dir("{top}/{g}", mut budget) {
                 return true
             }
         }
@@ -1808,6 +1939,9 @@ fn fetched_file(s: mut Store, w: own Want, f: Finished) {
             }
         }
         if kept {
+            if let seq = s.log.ids.get(w.message) {
+                s.media_from = s.media_from.min(seq)
+            }
             // The message shows the picture now.
             if not s.marks.contains(w.message) {
                 s.marks.push(w.message.copy())
@@ -1835,10 +1969,10 @@ fn trim_media(s: mut Store) {
     if s.log.media <= s.o.media_limit or not s.loading.is_empty() {
         return
     }
-    var i = 0usize
-    var budget = TRIM_BATCH
-    var any = false
-    while s.log.media > s.o.media_limit and i < s.log.slots.len() and budget > 0 {
+    var i = if s.media_from > s.log.base { s.log.at(s.media_from) } else { 0 }
+    var budget = MEDIA_BATCH
+    var scan = MEDIA_SCAN
+    while s.log.media > s.o.media_limit and i < s.log.slots.len() and budget > 0 and scan > 0 {
         var id = String()
         if let slot = s.log.slots[i] {
             if saved_bytes(slot.rec) > 0 {
@@ -1857,16 +1991,57 @@ fn trim_media(s: mut Store) {
                         f.saved = 0
                     }
                 }
-                any = s.log.change(r) or any
+                _ = s.log.change(r)
+                budget -= 1
             }
         }
         i += 1
-        budget -= 1
+        scan -= 1
     }
-    if any {
-        // The files go in the next job, and what's still over then.
+    s.media_from = s.log.base + u64(i)
+    if budget < MEDIA_BATCH {
         flush_soon(mut s)
+    }
+    if budget < MEDIA_BATCH or scan == 0 {
+        // The files go in the next job, and what's still over then.
         soon(mut s)
+    }
+}
+
+/// Has the saved attachments no record names deleted: Discord closed before
+/// the record was written, or after its files should have gone.
+fn drop_orphans(s: mut Store) {
+    let files = listed("media/{s.log.gen}")
+    if files.is_empty() or s.unread {
+        return
+    }
+    var named_files = Set<String>()
+    for i in 0..s.log.slots.len() {
+        if let slot = s.log.slots[i] {
+            for f in slot.rec.attachments {
+                if f.saved > 0 {
+                    named_files.insert(f.id.copy())
+                }
+            }
+            for v in slot.rec.edits {
+                for f in v.attachments {
+                    if f.saved > 0 {
+                        named_files.insert(f.id.copy())
+                    }
+                }
+            }
+        }
+    }
+    // Being downloaded for a record logged since the start.
+    for (_, p) in s.calls {
+        if let w = p.want {
+            named_files.insert(w.file.copy())
+        }
+    }
+    for f in files {
+        if not named_files.contains(f) {
+            s.gone.push_last(media_path(s.log.gen, f))
+        }
     }
 }
 
@@ -1889,17 +2064,18 @@ fn finished(s: mut Store, f: Finished) {
         warn("{p.name}: {f.error}")
         note("{p.name} couldn't be saved")
         if p.kind == "export" {
-            s.parts.clear()
+            stop_export(mut s)
         }
         return
     }
     if p.kind == "export" {
         start_exports(mut s)
+        if exporting(s) {
+            return
+        }
         if s.exported > 1 {
             // One toast for the lot, when the last is saved.
-            if s.parts.is_empty() and running(s, "export") == 0 {
-                note("Saved the log in Downloads as {s.exported} files")
-            }
+            note("Saved the log in Downloads as {s.exported} files")
             return
         }
     }
@@ -2270,7 +2446,7 @@ fn log_check(ignored: List<String>, id: String, handler: str) -> i32 {
 @export_c("cinder_filter")
 fn on_filter(point_len: i32, json_len: i32) -> i32 {
     let e = event(point_len, json_len)
-    var s = unsafe { Global<Store>.take() } else return KEEP
+    var s = take_store()
     let got = filter(mut s, e)
     unsafe { Global.put(s) }
     return got
@@ -2639,6 +2815,9 @@ fn clear(s: mut Store) {
     s.loading.clear()
     s.lines.clear()
     s.queue.clear()
+    stop_export(mut s)
+    s.media_from = 0
+    s.unread = false
     s.shown.clear()
     s.folded.clear()
     s.revealed.clear()
@@ -2690,46 +2869,66 @@ fn save(s: mut Store, which: String) {
     }
 }
 
-/// Saves what the view shows, oldest first, as JSON lines in Downloads,
-/// in files of up to EXPORT_PART bytes.
-fn export(s: mut Store) -> usize {
-    let now = now_ms()
+/// Whether an export is being put together or saved.
+fn exporting(s: Store) -> bool {
+    return s.export != none or not s.parts.is_empty() or running(s, "export") > 0
+}
+
+/// Starts saving what the view shows, oldest first, as JSON lines in
+/// Downloads, in files of up to EXPORT_PART bytes. It's put together
+/// EXPORT_BATCH records a job, so deletes don't wait for it.
+fn start_export(s: mut Store) {
     let period = period_ms(s.view.since)
-    let cutoff = if period > 0 { now - period } else { 0 }
-    let query = s.view.query.trim().to_lower_root()
-    let first = s.parts.len()
-    var part = String()
-    var total: usize = 0
-    var k = 0usize
-    for i in 0..s.log.slots.len() {
+    s.export = some(Export { view: s.view.copy(), query: s.view.query.trim().to_lower_root(), cutoff: if period > 0 { now_ms() - period } else { 0 }, next: s.log.base, part: String(), files: 0 })
+    s.exported = 0
+    s.step = after(0)
+}
+
+fn stop_export(s: mut Store) {
+    s.export = none
+    s.parts.clear()
+    s.exported = 0
+}
+
+fn export_some(s: mut Store) {
+    var e = s.export.take() else return
+    // The oldest can have gone since the last job.
+    var i = if e.next > s.log.base { s.log.at(e.next) } else { 0 }
+    var budget = EXPORT_BATCH
+    while budget > 0 and i < s.log.slots.len() {
         var line = String()
         if let slot = s.log.slots[i] {
-            if matches(s.view, slot, query, cutoff) {
+            if matches(e.view, slot, e.query, e.cutoff) {
                 line = slot.rec.to_json_text()
             }
         }
+        i += 1
+        budget -= 1
         if line.is_empty() {
             continue
         }
-        if not part.is_empty() and part.len() + line.len() + 1 > EXPORT_PART {
-            k += 1
-            s.parts.push_last(Part { name: "message-log-{k}.jsonl", data: part })
-            part = String()
+        if not e.part.is_empty() and e.part.len() + line.len() + 1 > EXPORT_PART {
+            e.files += 1
+            s.parts.push_last(Part { name: "message-log-{e.files}.jsonl", data: e.part })
+            e.part = String()
+            // Saving it is enough for one job.
+            budget = 0
         }
-        part.push_str(line)
-        part.push_str("\n")
-        total += 1
+        e.part.push_str(line)
+        e.part.push_str("\n")
     }
-    if not part.is_empty() {
-        k += 1
-        s.parts.push_last(Part { name: "message-log-{k}.jsonl", data: part })
+    if i < s.log.slots.len() {
+        e.next = s.log.base + u64(i)
+        s.export = some(e)
+        s.step = after(0)
+    } else {
+        if not e.part.is_empty() {
+            e.files += 1
+            s.parts.push_last(Part { name: if e.files == 1 { "message-log.jsonl" } else { "message-log-{e.files}.jsonl" }, data: e.part })
+        }
+        s.exported = e.files
     }
-    if k == 1 {
-        s.parts[first].name = String("message-log.jsonl")
-    }
-    s.exported = k
     start_exports(mut s)
-    return total
 }
 
 /// Saves the export's files, two at a time.
@@ -2740,7 +2939,7 @@ fn start_exports(s: mut Store) {
             ok(call) => s.calls.insert(call, Pending { kind: "export", want: none, name: p.name }),
             err(why) => {
                 note("The log couldn't be exported: {why}")
-                s.parts.clear()
+                stop_export(mut s)
                 return
             },
         }
@@ -2750,7 +2949,7 @@ fn start_exports(s: mut Store) {
 @export_c("cinder_ui")
 fn on_ui(handler_len: i32, json_len: i32) -> i32 {
     let e = ui_event(handler_len, json_len)
-    var s = unsafe { Global<Store>.take() } else return 0
+    var s = take_store()
     let got = on_click(mut s, e)
     unsafe { Global.put(s) }
     return got
@@ -2861,12 +3060,13 @@ fn on_page(s: mut Store, e: UiEvent) -> i32 {
         forget(mut s, arg)
         toast_line = String("Removed from the log")
     } else if verb == "export" {
-        if not s.parts.is_empty() or running(s, "export") > 0 {
+        if exporting(s) {
             toast_line = String("An export is still being saved")
         } else if not s.loading.is_empty() {
             toast_line = String("The log is still loading")
         } else {
-            let n = export(mut s)
+            let (_, n) = shown_records(s, 0, 0)
+            start_export(mut s)
             toast_line = "Exporting {plural(n, "message", "messages")}"
         }
     } else if verb == "clear" {

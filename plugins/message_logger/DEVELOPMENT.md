@@ -48,7 +48,7 @@ When Discord loads a page of chat history, the logger restores up to 100 saved d
 
 ## Storage
 
-The log is in the plugin's data folder: `log/<n>/*.jsonl`, segments of JSON lines of about 64 KiB, and `media/<n>/` for attachments. Only segments that changed are written again. Nothing is uploaded.
+The log is in the plugin's data folder: `log/<n>/*.jsonl`, segments of JSON lines of about 64 KiB, and `media/<n>/` for attachments. Only segments that changed are written again, a tenth of a second after a change and the newest first. A start deletes attachments that no record names. Nothing is uploaded.
 
 The log is held in memory, which takes about 4.5 times its size on disk: about 150 MiB for a full 32 MiB log. At start it is read in the background, newest first, so Discord isn't held up by a big log. With 100,000 messages the plugin starts in about 200 ms and has read the whole log after about 3.5 s. Logs from version 1 are moved to this format on the first start.
 

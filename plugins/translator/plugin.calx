@@ -21,6 +21,7 @@ module plugins.translator.plugin
 //   then. It subscribes only while something is sent translated.
 
 import std.json.{Json, json}
+import std.memory.{Global}
 import sdk.{DROP, Finished, KEEP, Node, PickerOption, UiEvent, answer_ui, call_json, choice_row, column, composer_flyout, contribute, divider, event, flyout_header, grouped_picker, icon, icon_button, inline_accessory, menu_item, monotonic_ns, object, parse, replace, row, segmented, set_setting, set_state, settings, spacer, start_call, state, storage_delete, storage_get, storage_keys, storage_set, subscribe, text, text_of, toast, toggle_row, ui_event, unsubscribe, update_tree, warn}
 
 const OUTGOING: str = "messages.outgoing"
@@ -59,10 +60,10 @@ const OPEN: str = "⟦"
 const CLOSE: str = "⟧"
 const MARK_LEN: usize = 3
 
-// Storage keys. `tr:<message id>` holds a message shown translated,
-// `job:<call id>` a request that runs, SHOWN the ids of the messages shown
-// translated, oldest first, and `send:g<server id>` or `send:c<channel id>`
-// what a place sends in: a code, or OFF.
+// Storage keys. `job:<call id>` holds a request that runs, and
+// `send:g<server id>` or `send:c<channel id>` what a place sends in: a code,
+// or OFF. Up to 1.1.7, `tr:<message id>` held a message shown translated and
+// SHOWN their ids.
 const SHOWN: str = "shown"
 const OFF: str = "off"
 
@@ -175,6 +176,68 @@ fn markup(inner: String) -> bool {
     return false
 }
 
+fn is_alnum(b: u8) -> bool {
+    return is_name_byte(b) and b != 95 and b != 43 and b != 45
+}
+
+/// How many bytes of the word that starts at byte `i` are a link, or 0:
+/// `scheme://` and more, `www.` and more, or a domain with a path, such as
+/// discord.gg/abc. A domain alone is text.
+fn link_at(t: String, i: usize) -> usize {
+    let n = t.len()
+    if i > 0 and (is_name_byte(t.byte_at(i - 1)) or t.byte_at(i - 1) == 46) {
+        return 0
+    }
+    var j = i
+    var label: usize = 0
+    var dots = 0
+    // Whether the last label has a letter: 24.12/25 is no domain.
+    var named = false
+    while j < n and (is_alnum(t.byte_at(j)) or t.byte_at(j) == 45 or t.byte_at(j) == 46) {
+        if t.byte_at(j) == 46 {
+            if label == 0 {
+                return 0
+            }
+            dots += 1
+            label = 0
+            named = false
+        } else {
+            label += 1
+            named = named or t.byte_at(j) > 57
+        }
+        j += 1
+    }
+    let host = t[i..j].copy()
+    let scheme = t[j..].starts_with("://")
+    let path = dots > 0 and label >= 2 and named and t[j..].starts_with("/")
+    let www = dots > 1 and host.len() > 4 and host[..4].to_lower_root() == "www."
+    if not (scheme or path or www) {
+        return 0
+    }
+    let least = if scheme { j + 3 } else if www { i + 4 } else { j + 1 }
+    var opened = 0
+    var closed = 0
+    while j < n and t.byte_at(j) > 32 {
+        if t.byte_at(j) == 40 {
+            opened += 1
+        } else if t.byte_at(j) == 41 {
+            closed += 1
+        }
+        j += 1
+    }
+    // A bracket opened in the link is closed in it too.
+    while j > i and is_trailing(t.byte_at(j - 1)) {
+        if t.byte_at(j - 1) == 41 {
+            if closed <= opened {
+                break
+            }
+            closed -= 1
+        }
+        j -= 1
+    }
+    return if j > least { j - i } else { 0 }
+}
+
 /// How many bytes from byte `i` of `t` (an ASCII byte) are kept as they
 /// are, or 0.
 fn kept_at(t: String, i: usize) -> usize {
@@ -194,24 +257,19 @@ fn kept_at(t: String, i: usize) -> usize {
         return 0
     }
     if b == 60 {
-        let close = t[i + 1..].find(">") else return 0
-        if close > 120 or not markup(t[i + 1..i + 1 + close].copy()) {
+        // Markup is at most 120 bytes, so a long text of "<" isn't searched
+        // to its end for each.
+        var close: usize = 0
+        while close <= 120 and i + 1 + close < n and t.byte_at(i + 1 + close) != 62 {
+            close += 1
+        }
+        if close > 120 or i + 1 + close >= n or not markup(t[i + 1..i + 1 + close].copy()) {
             return 0
         }
         return close + 2
     }
-    if b == 104 {
-        if not (t[i..].starts_with("https://") or t[i..].starts_with("http://")) {
-            return 0
-        }
-        var j = i
-        while j < n and t.byte_at(j) > 32 {
-            j += 1
-        }
-        while j > i and is_trailing(t.byte_at(j - 1)) {
-            j -= 1
-        }
-        return j - i
+    if is_alnum(b) {
+        return link_at(t, i)
     }
     if b == 58 {
         // An emoji's name, such as :smile:.
@@ -419,6 +477,17 @@ fn strings(texts: List<String>) -> Json {
     return Json.Array(texts.map(|t| Json.Str(t.copy())))
 }
 
+/// Whether `url` is a server on this computer, which needs no https.
+fn on_this_computer(url: String) -> bool {
+    for host in ["http://localhost", "http://127.0.0.1"] {
+        if url.starts_with(host) {
+            let rest = url[host.len()..].copy()
+            return rest.is_empty() or rest.starts_with(":") or rest.starts_with("/")
+        }
+    }
+    return false
+}
+
 /// network.fetch's arguments for translating `texts` into `to`.
 fn request_of(s: Service, texts: List<String>, to: String, timeout_ms: i64) -> Json ! String {
     var headers = List<(String, Json)>()
@@ -436,7 +505,7 @@ fn request_of(s: Service, texts: List<String>, to: String, timeout_ms: i64) -> J
         body = "{object([("text", strings(texts)), ("target_lang", Json.Str(deepl_code(to))), ("preserve_formatting", Json.Bool(true))])}"
     } else if s.kind == LIBRE {
         let base = s.libre_url.trim().trim_suffix("/").copy()
-        if not (base.starts_with("https://") or base.starts_with("http://")) {
+        if not (base.starts_with("https://") or on_this_computer(base)) {
             fail "the LibreTranslate server must start with https://"
         }
         url = "{base}/translate"
@@ -490,14 +559,13 @@ fn translated_of(kind: String, status: i64, body: String, n: usize) -> Translate
     let unreadable = "{service_name(kind)} gave an answer Translator can't read"
     let j = parse(body)
     var texts = List<String>()
-    var from = String()
+    // The language of each text.
+    var found = List<String>()
     if kind == DEEPL {
         let Json.Array(items) = j.get("translations") ?? Json.Null else fail unreadable
         for it in items {
             texts.push(text_of(it, "text"))
-            if from.is_empty() {
-                from = text_of(it, "detected_source_language")
-            }
+            found.push(text_of(it, "detected_source_language"))
         }
     } else if kind == LIBRE {
         let given = j.get("translatedText") ?? Json.Null
@@ -510,13 +578,11 @@ fn translated_of(kind: String, status: i64, body: String, n: usize) -> Translate
         } else {
             fail unreadable
         }
-        let found = j.get("detectedLanguage") ?? Json.Null
-        if let Json.Array(items) = found {
-            if not items.is_empty() {
-                from = text_of(items[0], "language")
-            }
+        let given_from = j.get("detectedLanguage") ?? Json.Null
+        if let Json.Array(items) = given_from {
+            found.extend(items.map(|it| text_of(it, "language")))
         } else {
-            from = text_of(found, "language")
+            found.push(text_of(given_from, "language"))
         }
     } else {
         // [["text", "en"], ...]: a pair for each text.
@@ -527,9 +593,7 @@ fn translated_of(kind: String, status: i64, body: String, n: usize) -> Translate
                     fail unreadable
                 }
                 texts.push(pair[0].as_str() ?? String())
-                if from.is_empty() and pair.len() > 1 {
-                    from = pair[1].as_str() ?? String()
-                }
+                found.push(if pair.len() > 1 { pair[1].as_str() ?? String() } else { String() })
             } else if let s = it.as_str() {
                 texts.push(s)
             } else {
@@ -540,7 +604,19 @@ fn translated_of(kind: String, status: i64, body: String, n: usize) -> Translate
     if texts.len() != n {
         fail unreadable
     }
-    return Translated { texts: texts, from: from }
+    if texts.any(|t| t.trim().is_empty()) {
+        fail "{service_name(kind)} gave an empty translation"
+    }
+    return Translated { texts: texts, from: one_language(found) }
+}
+
+/// The language all of `found` are, or "" when they differ or one isn't
+/// known: a message in two languages isn't in the first piece's.
+fn one_language(found: List<String>) -> String {
+    if found.is_empty() or found.any(|c| c.is_empty() or ours(c) != ours(found[0])) {
+        return String()
+    }
+    return found[0].copy()
 }
 
 /// The translated message from what the service gave for
@@ -896,13 +972,24 @@ fn message_item(label: String, handler: str) -> Node {
 // ---------------------------------------------------------------------------
 // Messages shown translated.
 
-@json
 struct Shown {
     /// What the message said when it was translated.
     original: String = ""
     /// The plugin's code, or empty when the service didn't say.
     from: String = ""
     to: String = ""
+}
+
+/// The messages shown translated, by id, and their ids, oldest first. In
+/// memory only: Discord shows the originals again once it's restarted.
+struct AllShown {
+    by_id: Map<String, Shown>
+    order: List<String>
+}
+
+fn take_shown() -> AllShown {
+    let all = unsafe { Global<AllShown>.take() } else return AllShown { by_id: Map(), order: [] }
+    return all
 }
 
 fn accessory(s: Shown, display: String) -> Node {
@@ -928,55 +1015,51 @@ fn show(channel: String, id: String, content: String) ! String {
 }
 
 fn shown_of(id: String) -> Shown? {
-    let saved = storage_get("tr:{id}") else return none
-    return match Shown.from_json(parse(saved)) {
-        ok(s) => some(s),
-        err(_) => none,
-    }
-}
-
-fn shown_ids() -> List<String> {
-    var out = List<String>()
-    for id in (storage_get(String(SHOWN)) ?? String()).split(" ") {
-        if not id.is_empty() {
-            out.push(id.copy())
-        }
-    }
-    return out
+    let all = take_shown()
+    let found = if let s = all.by_id.find(id) { some(s.copy()) } else { none }
+    unsafe { Global.put(all) }
+    return found
 }
 
 /// Keeps `s` for message `id`, and lets the oldest go past SHOWN_MAX.
 fn keep_shown(id: String, s: Shown) {
-    if let err(why) = storage_set("tr:{id}", s.to_json_text()) {
-        warn(why)
-        return
+    var all = take_shown()
+    all.order.retain(|x| x != id)
+    all.order.push(id.copy())
+    all.by_id.insert(id.copy(), s.copy())
+    var gone = String()
+    if all.order.len() > SHOWN_MAX {
+        gone = all.order.remove(0)
+        _ = all.by_id.remove(gone)
     }
-    var ids = shown_ids()
-    ids.retain(|x| x != id)
-    ids.push(id.copy())
-    var first: usize = 0
-    if ids.len() > SHOWN_MAX {
-        first = ids.len() - SHOWN_MAX
-        for i in 0..first {
-            _ = storage_delete("tr:{ids[i]}")
-            refresh_message(ids[i], none)
-        }
-    }
-    var left = List<String>()
-    for i in first..ids.len() {
-        left.push(ids[i].copy())
-    }
-    if let err(why) = storage_set(String(SHOWN), left.join(" ")) {
-        warn(why)
+    unsafe { Global.put(all) }
+    if not gone.is_empty() {
+        refresh_message(gone, none)
     }
 }
 
 fn forget(id: String) {
-    _ = storage_delete("tr:{id}")
-    var ids = shown_ids()
-    ids.retain(|x| x != id)
-    if let err(why) = storage_set(String(SHOWN), ids.join(" ")) {
-        warn(why)
+    var all = take_shown()
+    all.order.retain(|x| x != id)
+    _ = all.by_id.remove(id)
+    unsafe { Global.put(all) }
+}
+
+/// Discord loaded a page of messages, so those shown translated in it show
+/// their own text again: their marks go.
+fn on_history(page: Json) {
+    let Json.Array(ids) = page.get("ids") ?? Json.Null else return
+    let latest = (page.get("latest") ?? Json.Null).as_bool() ?? false
+    if ids.len() == 1 and not latest {
+        // One message Cinder looked up for a plugin: Discord loaded nothing.
+        return
+    }
+    for one in ids {
+        let id = one.as_str() ?? String()
+        if shown_of(id) != none {
+            forget(id)
+            refresh_message(id, none)
+        }
     }
 }
 
@@ -1201,7 +1284,7 @@ fn init() -> i32 {
             _ = storage_delete(key)
         }
     }
-    for point in [MESSAGE_MENU, COMPOSER, PANEL, ACCESSORY, "state.message"] {
+    for point in [MESSAGE_MENU, COMPOSER, PANEL, ACCESSORY, "state.message", "state.history"] {
         if let err(why) = subscribe(String(point)) {
             warn("not subscribed to {point}: {why}")
         }
@@ -1229,6 +1312,8 @@ fn on_event(point_len: i32, json_len: i32) -> i32 {
                 }
             }
         }
+    } else if e.name == "state.history" {
+        on_history(e.data())
     } else if e.name == "settings.changed" {
         let key = text_of(e.data(), "key")
         if key == "send_all" or key == "send_language" {
@@ -1435,6 +1520,10 @@ fn discord_markup_stays() {
     assert(kept_texts("a < b > c, 1 <3, at 10:30 and an open ``` block") == [])
     assert(kept_texts("use ``a`b`` here, not ` this") == ["``a`b``"])
     assert(kept_texts("ok :+1: <https://example.com>") == [":+1:", "<https://example.com>"])
+    // Links of every kind, without the punctuation after them.
+    assert(kept_texts("(see discord.gg/abcdef), HTTPS://EXAMPLE.COM/Secret! steam://run/1 or www.example.com.") == ["discord.gg/abcdef", "HTTPS://EXAMPLE.COM/Secret", "steam://run/1", "www.example.com"])
+    assert(kept_texts("https://en.wikipedia.org/wiki/Fox_(animal) (https://example.com/a)") == ["https://en.wikipedia.org/wiki/Fox_(animal)", "https://example.com/a"])
+    assert(kept_texts("and/or, 1/2, etc./more, 24.12/25, http:// and://, example.com, v1.2.3, www. a.b") == [])
     // Nothing left with letters: nothing to translate.
     assert(not translatable(pieces_of("<@20> https://example.com :wave: 👍")))
     assert(translatable(pieces_of("<@20> hei")) and translatable(pieces_of("日本語")))
@@ -1481,10 +1570,14 @@ fn requests_for_each_service() ! String {
     let l = try request_of(libre, ["hi"], "zh-TW", 100)
     assert(text_of(l, "url") == "http://127.0.0.1:5000/translate")
     assert(text_of(l, "body") == #"{"q":["hi"],"source":"auto","target":"zh-Hant","format":"text","api_key":"k"}"#)
-    let bad = Service { kind: String(LIBRE), deepl_key: String(), libre_url: String("ftp://x"), libre_key: String() }
-    if let ok(_) = request_of(bad, ["hi"], "en", 100) {
-        panic("only http and https")
+    // Only https, but for a server on this computer.
+    for url in ["ftp://x", "http://libretranslate.com", "http://localhost.example.com", "http://127.0.0.1.example.com:5000", "http://localhost@example.com"] {
+        let bad = Service { kind: String(LIBRE), deepl_key: String(), libre_url: String(url), libre_key: String("k") }
+        if let ok(_) = request_of(bad, ["hi"], "en", 100) {
+            panic("{url} took the text")
+        }
     }
+    assert(on_this_computer("http://localhost") and on_this_computer("http://localhost:5000/x") and not on_this_computer("https://localhost"))
 }
 
 @test
@@ -1497,9 +1590,16 @@ fn answers_for_each_service() ! String {
     assert(l.texts == ["a", "b"] and l.from == "de")
     let one = try translated_of(String(LIBRE), 200, #"{"translatedText":"a","detectedLanguage":{"confidence":90,"language":"fr"}}"#, 1)
     assert(one.texts == ["a"] and one.from == "fr")
+    // Pieces in two languages, or one that isn't known, aren't in the
+    // first's. Two codes for one language are.
+    let mixed = try translated_of(String(GOOGLE), 200, #"[["hi","en"],["bye","no"]]"#, 2)
+    let same = try translated_of(String(DEEPL), 200, #"{"translations":[{"detected_source_language":"NB","text":"a"},{"detected_source_language":"NO","text":"b"}]}"#, 2)
+    let unsure = try translated_of(String(GOOGLE), 200, #"[["hi","en"],["bye"]]"#, 2)
+    assert(mixed.from == "" and same.from == "NB" and unsure.from == "")
     // A count that doesn't match, and refusals, are errors.
     for (kind, status, body, want) in [
         (GOOGLE, i64(200), #"[["a","en"]]"#, "Google Translate gave an answer Translator can't read"),
+        (GOOGLE, 200, #"[["a","en"],[" ","en"]]"#, "Google Translate gave an empty translation"),
         (DEEPL, 403, "", "DeepL refused the key"),
         (DEEPL, 456, "", "DeepL's quota for this month is used up"),
         (DEEPL, 400, #"{"message":"Value for 'target_lang' not supported."}"#, "DeepL: Value for 'target_lang' not supported."),

@@ -50,7 +50,13 @@ pub const INIT_MS: u64 = 10000
 /// How long an event or timer handler may run.
 pub const EVENT_MS: u64 = 5000
 /// Timeouts in a row that turn a plugin off.
-pub const STRIKES: i32 = 5
+pub const STRIKES: usize = 5
+/// Within how long they count.
+const STRIKES_NS: u64 = 300000000000
+/// The least time a handler runs before it's stopped. Whoever asked waits
+/// no longer than the job says, but stopping a plugin part way costs it
+/// what it held, so one that's only late gets to finish.
+pub const GRACE_MS: u64 = 500
 /// `state_get` and `state_set` slots each plugin has.
 pub const STATE_SLOTS: usize = 64
 pub const MAX_TIMERS: usize = 64
@@ -513,7 +519,7 @@ fn work(w: own Worker) {
     bus.working(w.slot, false)
     if started.is_empty() {
         write_log(log, "info", "started")
-        serve(mut jobs, traced, instance, ctx, Names { plugin: m.name.copy(), slot: w.slot, log: log.copy(), notes: w.notes.copy() }, w.persist)
+        serve(mut jobs, traced, mut instance, Source { engine: w.engine, code: code, memory_mb: m.memory_mb }, ctx, Names { plugin: m.name.copy(), slot: w.slot, log: log.copy(), notes: w.notes.copy() }, w.persist)
     } else {
         turn_off(m.name, log, started, false)
     }
@@ -543,6 +549,11 @@ fn begin(m: PluginManifest, module_path: String, engine: u64, cache_dir: String,
         ok(got) => got,
         err(status) => return failure(status, ctx),
     }
+    return set_up(instance, ctx)
+}
+
+/// Runs a new instance's `cinder_init`. Gives why it can't run, or "".
+fn set_up(instance: u64, ctx: u64) -> String {
     if not host_wasm.has(instance, "cinder_init") {
         return ""
     }
@@ -554,6 +565,35 @@ fn begin(m: PluginManifest, module_path: String, engine: u64, cache_dir: String,
         return "its cinder_init gave {outcome.value}"
     }
     return ""
+}
+
+/// What a plugin's instance is made of.
+struct Source {
+    engine: u64
+    code: u64
+    memory_mb: i64
+}
+
+/// Puts a new instance in place of one that was stopped part way through a
+/// call. Its memory is as the call left it: what the handler had taken out
+/// is gone, and a list it was changing can be half changed. The new one
+/// starts as after a restart, with the plugin's storage, files and
+/// subscriptions as they are. Gives why it can't run, or "".
+fn renew(instance: mut u64, source: Source, ctx: u64) -> String {
+    host_wasm.drop_instance(instance)
+    instance = 0
+    var c = take(ctx)
+    c.value.timers = []
+    c.value.state = zeros(STATE_SLOTS)
+    for r in mut c.value.calls {
+        r.cancelled = true
+    }
+    give(c)
+    instance = match host_wasm.instantiate(source.engine, source.code, source.memory_mb, INIT_MS, ctx) {
+        ok(got) => got,
+        err(status) => return failure(status, ctx),
+    }
+    return set_up(instance, ctx)
 }
 
 /// Why a call that gave `status` failed, in a few words for the notice.
@@ -638,8 +678,9 @@ struct Names {
 /// The worker's loop: jobs from the bus and the plugin's timers, until it's
 /// stopped or turned off. A dev plugin's timers go out through `traced` and
 /// come back as jobs, so cinder-dev's trace shows them; others run here.
-fn serve(jobs: mut Receiver<Job>, traced: Sender<Job>?, instance: u64, ctx: u64, who: Names, persist: bool) {
-    var strikes: i32 = 0
+fn serve(jobs: mut Receiver<Job>, traced: Sender<Job>?, instance: mut u64, source: Source, ctx: u64, who: Names, persist: bool) {
+    // When it was stopped, within STRIKES_NS.
+    var strikes = List<u64>()
     loop {
         let wait = timer_wait(ctx)
         var got: Job? = none
@@ -650,6 +691,9 @@ fn serve(jobs: mut Receiver<Job>, traced: Sender<Job>?, instance: u64, ctx: u64,
             }
         } else if wait > 0 {
             got = unsafe { jobs.wait_for(wait) }
+        } else {
+            // A timer is due, but a filter that waits goes before it.
+            got = jobs.next()
         }
         // From here until the next wait, the plugin can't take a filter.
         bus.working(who.slot, true)
@@ -673,7 +717,10 @@ fn serve(jobs: mut Receiver<Job>, traced: Sender<Job>?, instance: u64, ctx: u64,
                 statuses.push(handle(instance, ctx, job))
             }
         }
-        for id in due_timers(ctx) {
+        // One timer, then the jobs that came meanwhile. A plugin that was just
+        // stopped starts again, without its timers.
+        let due: i64? = if statuses.contains(host_wasm.TIMED_OUT) { none } else { due_timer(ctx) }
+        if let id = due {
             let payload = "\{\"id\":{id}\}"
             if let t = traced {
                 var to = t.copy()
@@ -687,18 +734,26 @@ fn serve(jobs: mut Receiver<Job>, traced: Sender<Job>?, instance: u64, ctx: u64,
         bus.working(who.slot, false)
         for status in statuses {
             if status == host_wasm.TIMED_OUT {
-                strikes += 1
-                write_log(who.log, "warn", "a handler took too long ({strikes} in a row)")
-                if strikes >= STRIKES {
+                let now = now_ns()
+                strikes.retain(|t| now - t < STRIKES_NS)
+                strikes.push(now)
+                write_log(who.log, "warn", "a handler took too long and was stopped ({strikes.len()} of {STRIKES} times in 5 minutes)")
+                if strikes.len() >= STRIKES {
                     turn_off(who.plugin, who.log, "it kept taking too long", persist)
                     return
                 }
+                bus.working(who.slot, true)
+                let why = renew(mut instance, source, ctx)
+                bus.working(who.slot, false)
+                if not why.is_empty() {
+                    turn_off(who.plugin, who.log, why, persist)
+                    return
+                }
+                write_log(who.log, "info", "started again")
             } else if status == host_wasm.TRAPPED or status == host_wasm.REFUSED {
                 turn_off(who.plugin, who.log, failure(status, ctx), persist)
                 return
-            } else if status == host_wasm.OK {
-                strikes = 0
-            } else if status != SKIPPED {
+            } else if status != host_wasm.OK and status != SKIPPED {
                 // Nothing else tells that a handler ended early.
                 write_log(who.log, "error", "a handler failed: {failure(status, ctx)}")
             }
@@ -717,7 +772,7 @@ fn handle(instance: u64, ctx: u64, job: own Job) -> i32 {
     // A filter the bus stopped waiting for early still runs to the plugin's
     // own deadline, so a plugin isn't cut off for others' slowness.
     let until = if job.deadline > job.expires { job.deadline } else { job.expires }
-    let ms = if until != 0 { (until - now) / 1000000 + 1 } else { EVENT_MS }
+    let ms = if until != 0 { ((until - now) / 1000000 + 1).max(GRACE_MS) } else { EVENT_MS }
     var export = "cinder_event"
     var inputs: List<String> = [job.name.copy(), job.json.copy()]
     if job.kind == bus.JOB_FILTER or job.kind == bus.JOB_RENDER {
@@ -829,23 +884,27 @@ fn timer_wait(ctx: u64) -> u64 {
     return if next > now { next - now } else { 0 }
 }
 
-/// The timers that are due, rescheduling the ones that repeat.
-fn due_timers(ctx: u64) -> List<i64> {
+/// The timer that has been due longest, or none, rescheduled if it repeats.
+fn due_timer(ctx: u64) -> i64? {
     var c = take(ctx)
     let now = now_ns()
-    var fired = List<i64>()
-    var kept = List<Timer>()
-    for t in c.value.timers {
-        if t.due > now {
-            kept.push(t)
-            continue
-        }
-        fired.push(t.id)
-        if t.every > 0 {
-            kept.push(Timer { id: t.id, due: now + t.every, every: t.every })
+    var first: usize? = none
+    var due = now
+    for i in 0..c.value.timers.len() {
+        let at = c.value.timers[i].due
+        if at < due or (at == due and first == none) {
+            first = some(i)
+            due = at
         }
     }
-    c.value.timers = kept
+    var fired: i64? = none
+    if let i = first {
+        let t = c.value.timers.remove(i)
+        fired = some(t.id)
+        if t.every > 0 {
+            c.value.timers.push(Timer { id: t.id, due: now + t.every, every: t.every })
+        }
+    }
     give(c)
     return fired
 }
@@ -1477,7 +1536,13 @@ fn files_capability(c: Plugin, name: String, args: Json) -> Reply {
         if let at = path.find_last("/") {
             _ = made("{root}/{path[..at]}")
         }
-        return match fs.write(full, data) {
+        // Whole or not at all, so Discord closing part way leaves the old
+        // file. A plugin's calls that write run one at a time.
+        let next = "{c.data}/files.new"
+        if let err(e) = fs.write(next, data) {
+            return Reply.Failed("{path} couldn't be written: {e}")
+        }
+        return match fs.rename(next, full) {
             ok => Reply.Done(empty()),
             err(e) => Reply.Failed("{path} couldn't be written: {e}"),
         }
