@@ -11,7 +11,6 @@ module plugins.screen_share.plugin
 // the desktop portal; portal.calx answers that. DEVELOPMENT.md has the whole
 // path.
 
-import native.hook.{os_pid, os_set_env}
 import plugins.screen_share.answers.{Heap, Item}
 import plugins.screen_share.apps.{app_of}
 import plugins.screen_share.capture.{MONITOR, Picture, Source, Subject, WINDOW, forget_pick, pick, pictures, supported, text_at}
@@ -56,6 +55,21 @@ const KIND_PREPICKED: u64 = 3
 
 extern "C" {
     fn calloc(n: u64, size: u64) -> u64
+    fn getpid() -> i32
+    fn setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32
+}
+
+/// Discord's process, which this runs in.
+fn own_pid() -> u32 {
+    return u32.wrap(unsafe { getpid() })
+}
+
+fn set_variable(name: str, value: String) {
+    var n = name.to_bytes()
+    n.push(0)
+    var v = value.to_bytes()
+    v.push(0)
+    _ = unsafe { setenv(n.as_ptr(), v.as_ptr(), 1) }
 }
 
 fn api_of(state: u64) -> Api {
@@ -88,7 +102,7 @@ fn picker_only(ctx: u64, entry: u64, phase: u64) -> i32 {
 /// Every window but Discord's own, then every screen.
 fn sources(api: Api, state: u64) -> List<Item> {
     var out: List<Item> = []
-    let discord = os_pid()
+    let discord = own_pid()
     match windows() {
         ok(all) => {
             for w in all {
@@ -309,8 +323,8 @@ fn begin(api: Api) ! String {
     try supported()
     let alloc = api.plan_address("video", "voice_alloc") else fail "Discord's allocator isn't in this build's plan"
     let only = api.plan_address("video", "engine_capture_picker_only") else fail "capture_picker_only isn't in this build's plan"
-    let bus = try open(os_pid(), true, api.table)
-    os_set_env(OWN_VARIABLE, bus)
+    let bus = try open(own_pid(), true, api.table)
+    set_variable(OWN_VARIABLE, bus)
     let state = unsafe { calloc(1, S_BYTES) }
     write_u64(state + S_TABLE, api.table)
     write_u64(state + S_ALLOC, alloc)
