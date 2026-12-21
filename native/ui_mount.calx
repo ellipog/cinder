@@ -40,6 +40,11 @@ extern "C" {
     fn cinder_ui_relax()
 }
 
+@link("cinder_host")
+extern "C" {
+    fn cinder_host_now_ns() -> u64
+}
+
 extern "C" fn cinder_ptr(addr: u64) -> *u8
 
 /// Every point this area offers, all behind `ui.mount`.
@@ -575,15 +580,71 @@ struct Fetcher {
     log: String
 }
 
+/// A fetch some plugins didn't answer, and when to ask them again.
+struct Again {
+    job: Fetch
+    due: u64
+    tries: u32
+}
+
+/// How long until plugins that didn't answer are asked again, twice as long
+/// each time, and how often. All of them together are longer than a plugin
+/// can hold a message being sent.
+const AGAIN_NS: u64 = 100000000
+const AGAIN_TRIES: u32 = 8
+
+/// The next fetch, and how many times it was asked before: a new one, or
+/// one in `later` that's due. None once there are no more to come.
+fn next_fetch(jobs: mut Receiver<Fetch>, later: mut List<Again>) -> (Fetch, u32)? {
+    loop {
+        if later.is_empty() {
+            let job = jobs.wait() else return none
+            return some((job, 0))
+        }
+        if let job = jobs.next() {
+            return some((job, 0))
+        }
+        var first: usize = 0
+        for (i, a) in later.enumerate() {
+            if a.due < later[first].due {
+                first = i
+            }
+        }
+        let now = unsafe { cinder_host_now_ns() }
+        if later[first].due <= now {
+            let a = later.remove(first)
+            return some((a.job, a.tries))
+        }
+        if let job = unsafe { jobs.wait_for(later[first].due - now) } {
+            return some((job, 0))
+        }
+    }
+}
+
 impl Task for Fetcher {
     fn run(own self) {
-        while let job = self.jobs.wait() {
+        var later = List<Again>()
+        while let (job, tries) = next_fetch(mut self.jobs, mut later) {
+            if tries > 0 {
+                var owed = false
+                if let b = hold(true) {
+                    owed = b.value.ui.owed(job.key, job.asked)
+                    put_back(b)
+                }
+                if not owed {
+                    continue
+                }
+            }
             var items: List<Item> = []
             var notes: List<String> = []
             // The Plugins page draws a plugin's declared settings itself, so
             // its settings page holds only what the plugin adds.
             let page = job.point == "ui.settings"
-            for c in bus.contributions(job.point.copy(), with_channel(job.point.copy(), job.context.copy())) {
+            let got = bus.answers(job.point.copy(), with_channel(job.point.copy(), job.context.copy()))
+            if not got.left.is_empty() and tries < AGAIN_TRIES {
+                later.push(Again { job: job.copy(), due: unsafe { cinder_host_now_ns() } + (AGAIN_NS << tries), tries: tries + 1 })
+            }
+            for c in got.given {
                 // A plugin's settings page has only that plugin's own part.
                 if page and c.plugin != job.instance {
                     continue
@@ -607,7 +668,7 @@ impl Task for Fetcher {
                         section = old.asked == job.asked and (not items.is_empty() or not old.items.is_empty())
                     }
                 }
-                entity = m.value.ui.fetched(job.key.copy(), job.asked, items)
+                entity = m.value.ui.fetched_part(job.key.copy(), job.asked, items, got.left)
                 if section and job.point == CHAT_PANEL {
                     target = panel_target(m.value)
                 }

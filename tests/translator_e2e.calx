@@ -23,7 +23,7 @@ import native.config.{config_dir}
 import native.host
 import native.net
 import native.net_state
-import native.net_state.{FEED_GATEWAY, Feed}
+import native.net_state.{FEED_GATEWAY, FEED_HISTORY, Feed}
 import native.ui_state.{filtered}
 import native.ui_tree.{EV_CHANGE, Node, event_json, read_contribution}
 
@@ -220,6 +220,12 @@ fn feed(source: String) {
     net_state.update(Feed { kind: FEED_GATEWAY, text: source.copy(), url: String() })
 }
 
+/// A page of GENERAL's history, each message with its id and text.
+fn feed_page(messages: List<(str, str)>, query: str) {
+    let rows = messages.map(|m| #"{"id":"#{m.0}","channel_id":"100","author":{"id":"20","username":"friend"},"content":#{Json.Str(String(m.1))}}"#)
+    net_state.update(Feed { kind: FEED_HISTORY, text: "[{rows.join(",")}]", url: "https://discord.com/api/v9/channels/100/messages?{query}" })
+}
+
 fn message_context(id: String) -> String {
     return #"{"instance":"#{id}","message_id":"#{id}","channel_id":"100"}"#
 }
@@ -353,6 +359,17 @@ fn shows_of(id: String) -> List<String> {
 fn shown(id: String, want: String) -> bool {
     for _ in 0..500 {
         if shows_of(id.copy()).contains(want.copy()) {
+            return true
+        }
+        sleep_ms(10)
+    }
+    return false
+}
+
+/// Waits up to 5 s for message `id` to count as translated.
+fn translated(id: String) -> bool {
+    for _ in 0..500 {
+        if message_items(id) == ["Show original|original"] {
             return true
         }
         sleep_ms(10)
@@ -548,6 +565,14 @@ fn translates_messages_and_what_you_send() ! String {
     // Broken markers, then piece by piece.
     _ = menu_click("502", "translate")
     assert(shown("502", "en:HEI BREAK <@20> en:DER"))
+    // A message Cinder looks up for a plugin leaves the translation on
+    // screen. A page Discord loads shows the original again.
+    feed_page([("502", "hei BREAK <@20> der")], "around=502&limit=1")
+    assert(message_items("502") == ["Show original|original"])
+    feed_page([("501", "<@20> :wave:"), ("502", "hei BREAK <@20> der")], "limit=50")
+    assert(message_items("502") == ["Translate to English|translate"] and updated_with("ui.message_accessory", "502", "null"))
+    _ = menu_click("502", "translate")
+    assert(translated("502"))
     // Edited since: Discord shows the new text, so it can be translated
     // again.
     feed(edited("502", "hei igjen"))

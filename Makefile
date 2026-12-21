@@ -575,9 +575,11 @@ test: test-message-logger
 test-message-logger: build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/libcinder_net.a build/message_logger.wasm
 	calx fmt --check plugins/message_logger tests/message_logger_e2e.calx
 	calx test plugins/message_logger/plugin.calx
-	rm -rf -- "$(CURDIR)/build/message-logger-test"
-	mkdir -p "$(CURDIR)/build/message-logger-test"
-	CINDER_CONFIG="$(CURDIR)/build/message-logger-test" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/message_logger_e2e.calx
+	set -e; for t in logs_everything keeps_what_would_be_lost; do \
+	  rm -rf -- "$(CURDIR)/build/message-logger-test"; \
+	  mkdir -p "$(CURDIR)/build/message-logger-test"; \
+	  CINDER_CONFIG="$(CURDIR)/build/message-logger-test" CINDER_WASMTIME="$(CURDIR)/$(WASMTIME)/lib/libwasmtime.so" calx test -L build tests/message_logger_e2e.calx $$t; \
+	done
 
 # Translator (plugins/translator): its unit tests, then the plugin in the
 # host with the state cache, against a fake LibreTranslate on 127.0.0.1.

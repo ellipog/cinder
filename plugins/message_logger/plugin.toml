@@ -1,6 +1,6 @@
 name = "message_logger"
 title = "Message Logger"
-version = "2.0.0"
+version = "2.0.1"
 authors = ["Cinder"]
 description = "Search deleted messages, earlier edits and ghost pings on this device."
 abi = 3

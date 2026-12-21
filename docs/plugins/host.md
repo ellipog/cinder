@@ -23,7 +23,7 @@ The host is native/host.calx, the bus native/bus.calx, the permission catalog na
 1. Discord starts. Every area registers its points and capabilities, then the host starts.
 2. The host reads each manifest with `abi = 3` and `trust = "wasm"` that's switched on, compiles the module, and instantiates it with the manifest's memory limit.
 3. It calls `cinder_init`, which subscribes to points and starts timers. It has 10 seconds.
-4. The plugin's thread then waits for jobs: events, filters, mount points, UI events, capability calls and timers. They run one at a time, in order.
+4. The plugin's thread then waits for jobs: events, filters, mount points, UI events, capability calls and timers. They run one at a time, in order. A timer that's due runs after a job that waits, and one timer runs between two jobs.
 
 A plugin gets only the jobs for points it subscribed to. A point nobody subscribes to costs a hook one atomic load (`bus.wants`), and nothing is built or sent.
 
@@ -38,6 +38,8 @@ A plugin gets only the jobs for points it subscribed to. A point nobody subscrib
 | Event, timer | 5 s |
 
 The deadline counts the plugin's own code. An import call that takes 10 ms or more, such as `network.fetch`, gives its time back. A filter or mount point that runs past its deadline is skipped: its payload goes on unchanged, or it adds nothing.
+
+A handler that's only late gets to finish: it's stopped once it has run for its deadline or 500 ms (`host.GRACE_MS`), whichever is longer. Stopping it part way leaves its memory half changed, so Cinder drops the instance and starts a new one, which runs `cinder_init` again. Storage, settings, files and subscriptions stay. What the plugin kept in memory, `state`, its timers and the calls it had started are gone.
 
 While a `call` waits, the plugin's other jobs wait too, and its filters are skipped. A call that can take long, such as a request, can run apart instead: [Calls that don't wait](#calls-that-dont-wait).
 
@@ -72,7 +74,7 @@ Being skipped writes a line to the plugin's log and to Cinder's `native.log` (`~
 
 | What happened | Then |
 | --- | --- |
-| Five deadlines missed in a row, not counting jobs it was skipped for | Turned off |
+| Stopped five times in five minutes for running too long | Turned off |
 | A trap: a panic, `unreachable`, memory past the manifest's limit | Turned off at once |
 | An import broke a rule: memory out of bounds, text that isn't UTF-8 | Turned off at once |
 | `cinder_init` failed or gave non-zero | Not started |
@@ -247,7 +249,7 @@ A plugin calls these with `call`. Each reaches only the calling plugin's own thi
 | `storage.delete` | `{ "key" }` | `{}` |
 | `storage.keys` | `{}` | `["key", ...]` |
 | `files.read` | `{ "path", "base64"?: bool }` | `{ "data" }`: text, or base64 |
-| `files.write` | `{ "path", "data", "base64"?: bool }` | `{}` |
+| `files.write` | `{ "path", "data", "base64"?: bool }` | `{}`. The file is written whole or not at all |
 | `files.list` | `{ "path"?: folder }` | `["name", ...]` |
 | `files.delete` | `{ "path" }`: a file, or an empty folder | `{}` |
 | `settings.get` | `{ "key"? }` | that value, or every value by key |

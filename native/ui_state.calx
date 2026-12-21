@@ -352,12 +352,46 @@ impl Ui {
         }
     }
 
-    /// A late worker must not undo a newer context, edit or explicit clear.
-    pub fn fetched(mut self, key: String, asked: u64, items: own List<Item>) -> u64 {
-        let m = mut self.mounts.find(key) else return 0
-        if asked == 0 or m.asked != asked or m.state == NEW {
+    /// Whether the fetch of draw `asked` left plugins out at `key` and
+    /// nothing has asked them since.
+    pub fn owed(self, key: String, asked: u64) -> bool {
+        let m = self.mounts.find(key) else return false
+        return asked != 0 and m.asked == asked and m.state != NEW
+    }
+
+    /// `fetched` when the plugins `left` didn't answer. What they had there
+    /// stays, and the mount waits for the same fetch again.
+    pub fn fetched_part(mut self, key: String, asked: u64, items: own List<Item>, left: List<String>) -> u64 {
+        if left.is_empty() {
+            return self.fetched(key, asked, items)
+        }
+        if not self.owed(key, asked) {
             return 0
         }
+        var updated = List<String>()
+        var all = items
+        if let m = self.mounts.find(key) {
+            updated = m.updated.copy()
+            for it in m.items {
+                if left.contains(it.plugin) and not updated.contains(it.plugin) {
+                    all.push(it.copy())
+                }
+            }
+        }
+        let entity = self.fetched(key, asked, all)
+        if let again = mut self.mounts.find(key) {
+            again.asked = asked
+            again.updated = updated
+        }
+        return entity
+    }
+
+    /// A late worker must not undo a newer context, edit or explicit clear.
+    pub fn fetched(mut self, key: String, asked: u64, items: own List<Item>) -> u64 {
+        if not self.owed(key, asked) {
+            return 0
+        }
+        let m = mut self.mounts.find(key) else return 0
         if m.updated.is_empty() {
             return m.finish(items)
         }
@@ -631,6 +665,36 @@ fn keeps_newer_chat_edits_during_fetches() ! String {
     assert(ui.touch(point, "1", "again", 8))
     assert(ui.fetched(key, 3, [old]) == 0 and ui.mounts[key].state == ASKING)
     assert(ui.fetched(key, 4, []) == 8 and ui.mounts[key].items.is_empty())
+}
+
+@test
+fn plugins_left_out_are_asked_again() ! String {
+    var ui = new_ui("", Json.Null)
+    let point = String("ui.message_body")
+    let key = mount_key(point, "1")
+    let it = Item { plugin: "a", nodes: try read_value(point, Json.Str("a")) }
+    let slow = Item { plugin: "slow", nodes: try read_value(point, Json.Str("s")) }
+    let newer = try read_value(point, Json.Str("newer"))
+    ui.frame = 1
+    assert(ui.touch(point, "1", "c", 7))
+    // "slow" was busy: the rest shows, and it's still owed an answer.
+    assert(ui.fetched_part(key, 1, [it.copy()], ["slow"]) == 7)
+    assert(ui.owed(key, 1) and ui.mounts[key].items.len() == 1 and not ui.touch(point, "1", "c", 7))
+    // Then it answers, and nothing is owed.
+    assert(ui.fetched_part(key, 1, [it, slow.copy()], []) == 7)
+    assert(not ui.owed(key, 1) and ui.mounts[key].items.len() == 2)
+    // Asked again for a new context, what it had stays until it answers.
+    ui.frame = 2
+    assert(ui.touch(point, "1", "edited", 7))
+    assert(ui.fetched_part(key, 2, [], ["slow"]) == 7)
+    assert(ui.mounts[key].items.len() == 1 and ui.mounts[key].items[0].plugin == "slow")
+    // What it sets meanwhile wins over the answer to the older question.
+    _ = ui.update("slow", point, "1", some(newer))
+    assert(ui.fetched_part(key, 2, [slow], []) == 7)
+    assert(ui.mounts[key].items.len() == 1 and ui.mounts[key].items[0].nodes[0].text == "newer")
+    // A newer draw's question replaces it.
+    ui.frame = 3
+    assert(ui.touch(point, "1", "again", 7) and not ui.owed(key, 2))
 }
 
 @test

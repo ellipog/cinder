@@ -459,6 +459,7 @@ pub fn draw_mount_column(point: String, instance: String, context: String, entit
 - `context` is the JSON the plugins get, and `instance` is the key Cinder keeps the trees under. `entity` is the view's entity id: when an answer or an update comes, Cinder redraws that entity through `MainPoster`.
 - The point needs a `bus.offer` (with `ui.mount`) from the caller's start function.
 - While a mount is asked again (its context changed, or a settings page reopened), its last trees stay drawn until the answer comes.
+- A plugin that was too busy or too slow to answer for a mount is asked again after 0.1 s, then after twice as long each time, up to eight times. What it drew there before stays meanwhile. Menus aren't: they show what came in time.
 
 The Plugins page draws a plugin's settings page with:
 

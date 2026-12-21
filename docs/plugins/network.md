@@ -149,7 +149,8 @@ A filter for each message you send, before it goes out. Unlike the other points,
 
 - Return it with a different `content` to send that text. Only `content` changes; the rest of `message` (nonce, reply, stickers) goes as Phoenix made it.
 - Return `null` (drop it) to stop the message. Phoenix shows it as failed to send, with Discord's retry and delete.
-- An empty `content`, an answer that isn't JSON, or a plugin that takes over 10 seconds sends the message as Phoenix made it.
+- A plugin that fails or takes over 10 seconds stops the message too, so nothing goes out that a plugin was meant to change. The 10 seconds include waiting for the plugin's earlier messages. A plugin that's skipped elsewhere for being slow is still asked here.
+- An empty `content` or an answer that isn't JSON sends the message as Phoenix made it.
 - Only `POST /api/v<n>/channels/<id>/messages` to Discord with a JSON body of at most 64 KB and a non-empty `content`. Messages with files (multipart bodies) go out unchanged.
 - After a plugin changes the text, Phoenix's local copy shows the original until Discord's echo replaces it.
 

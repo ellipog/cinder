@@ -1,11 +1,11 @@
 name = "translator"
 title = "Translator"
-version = "1.1.7"
+version = "1.1.8"
 authors = ["Cinder"]
 description = "Translate messages in place or translate your replies before sending."
 abi = 3
 permissions = ["network.fetch", "messages.read", "messages.change", "messages.show", "state.read", "ui.mount", "ui.toast"]
-points = ["messages.outgoing", "menu.message", "ui.composer_button", "ui.chat_panel", "ui.message_accessory", "state.message"]
+points = ["messages.outgoing", "menu.message", "ui.composer_button", "ui.chat_panel", "ui.message_accessory", "state.message", "state.history"]
 hosts = ["translate.googleapis.com", "api-free.deepl.com", "api.deepl.com", "libretranslate.com", "localhost", "127.0.0.1"]
 
 [[settings]]

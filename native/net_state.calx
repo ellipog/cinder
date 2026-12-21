@@ -665,6 +665,15 @@ pub fn apply(c: mut Cache, payload: String) -> List<(String, String)> {
                 say(mut out, "state.channel", change(if t.ends_with("_CREATE") { "create" } else { "update" }, "channel", ch))
             }
         }
+    } else if t == "THREAD_LIST_SYNC" {
+        // The threads of a server, or of the channels just opened.
+        for ch in list_of(d, "threads") {
+            if let got = put_channel(mut c, text_of(d, "guild_id"), ch) {
+                if bus.wants("state.channel") {
+                    say(mut out, "state.channel", change("update", "channel", got))
+                }
+            }
+        }
     } else if t == "CHANNEL_DELETE" or t == "THREAD_DELETE" {
         let id = text_of(d, "id") else return out
         let before = c.channels.remove(id.copy())
@@ -1291,6 +1300,9 @@ fn ready_and_changes() {
     _ = apply(mut c, #"{"t":"GUILD_ROLE_DELETE","s":4,"op":0,"d":{"guild_id":"1","role_id":"1"}}"#)
     assert(c.channels.contains("101") and c.roles.is_empty())
     assert(text_of(parsed(copy_of(c.members, "1/10") ?? String()), "nick") == some(String("Still me")))
+    // Threads that come when a channel is opened know their server.
+    _ = apply(mut c, #"{"t":"THREAD_LIST_SYNC","s":5,"op":0,"d":{"guild_id":"1","channel_ids":["101"],"threads":[{"id":"110","parent_id":"101","name":"jokes","type":11}],"members":[]}}"#)
+    assert(text_of(parsed(copy_of(c.channels, "110") ?? String()), "guild_id") == some(String("1")))
     _ = apply(mut c, #"{"t":"GUILD_DELETE","s":5,"op":0,"d":{"id":"1"}}"#)
     assert(c.guilds.is_empty() and c.channels.len() == 1 and c.members.is_empty())
 }
