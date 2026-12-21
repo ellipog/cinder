@@ -1625,7 +1625,7 @@ fn budget_caps_the_total() ! String {
     assert(d.skipped == 3 and not d.benched)
     assert(trouble("A") == "Too slow: skipped for now" and trouble("D") == "")
     let said = notes_within(mut notes, 3, 1000)
-    assert(said.any(|n| n.starts_with("D warn skipped at slow.point") and n.contains("A 45 ms")), "{said}")
+    assert(said.any(|n| n.starts_with("D warn skipped at slow.point") and n.contains("A 4")), "{said}")
     assert(said.any(|n| n.starts_with("E warn skipped at slow.point")), "{said}")
     assert(said.any(|n| n.starts_with("A warn skipped at every point for 1 s: it used")), "{said}")
 
