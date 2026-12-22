@@ -19,7 +19,7 @@ import native.experiments.{Change, Experiment, Known, Override, Server, build, c
 import native.hook.{PROT_EXEC, PROT_READ, PROT_WRITE, Statics, os_flush_icache, os_page_size, os_pid, os_protect, peek, read_mem, write_bytes}
 import native.settings_model.{restart_tool}
 import native.video.{phoenix_data_dir}
-import std.env.{arch, variable}
+import std.env.{arch, os, variable}
 import std.fs.{append_text, exists, list, metadata, read_text}
 import std.json.{parse}
 import std.process.{Command, Stdio, attach}
@@ -37,6 +37,12 @@ extern "C" {
     fn cinder_experiments_take_client(inner: u64)
     fn cinder_experiments_client() -> u64
     fn cinder_experiments_ptr(at: u64) -> *u8
+}
+
+// The helper every code patch in libcinder goes through.
+@link("cinder_native_rt")
+extern "C" {
+    fn cinder_native_patch(addr: u64, old: u64, now: u64, n: u64, prot: i32) -> i32
 }
 
 /// A 5-byte nop on x86_64, or a 4-byte nop on ARM64, in place of the analytics call.
@@ -302,6 +308,14 @@ fn unhook_analytics(t: Toml, base: u64) ! String {
         if site + 5 + rel64 != base + target {
             fail "the override's analytics call goes somewhere else"
         }
+    }
+    if os() == "macos" {
+        // Threads may be running this page: it's swapped in one step.
+        let rc = unsafe { cinder_native_patch(site, u64(code.as_ptr().addr()), u64(nop_bytes.as_ptr().addr()), u64(nop_bytes.len()), -1) }
+        if rc != 0 {
+            fail "cannot change the analytics call"
+        }
+        return
     }
     let page_sz = os_page_size()
     let page = site & ~(page_sz - 1)

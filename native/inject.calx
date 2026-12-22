@@ -1197,6 +1197,17 @@ const CALLED: [str; 7] = ["gpui", "settings", "composer", "ui", "views", "menu",
 /// Functions in them that Cinder hooks instead, or only compares.
 const NOT_CALLED: [str; 7] = ["section", "visible", "name", "setter", "title", "div_layout", "div_prepaint"]
 
+fn rows_of(t: LinkedMap<String, Toml>, key: str) -> List<Toml> {
+    let v = t.find(String(key)) else return []
+    let Toml.Array(rows) = v.copy() else return []
+    return rows
+}
+
+fn int_of(t: LinkedMap<String, Toml>, key: str, missing: i64) -> i64 {
+    let v = t.find(String(key)) else return missing
+    return v.as_i64() ?? missing
+}
+
 /// Gives the functions of a `[views]` table that has no slots for them
 /// (`0x0`) words of Cinder's to be called through (`detour`), and puts
 /// those, and what they hold, in the table as slots and functions.
@@ -1204,7 +1215,10 @@ fn view_words(t: mut LinkedMap<String, Toml>, base: u64, arena: mut CodeArena, s
     var made = 0
     var failed = String()
     for key in ["list", "parts", "closures"] {
-        let Toml.Array(rows) = t.get(String(key)) ?? Toml.Array([]) else continue
+        let rows = rows_of(t, key)
+        if rows.is_empty() {
+            continue
+        }
         var out: List<Toml> = []
         for row in rows {
             let text = row.as_str() ?? String()
@@ -1234,9 +1248,8 @@ fn view_words(t: mut LinkedMap<String, Toml>, base: u64, arena: mut CodeArena, s
         t.insert(String(key), Toml.Array(out))
     }
     for (slot_key, fn_key) in [("layout_slot", "div_layout"), ("prepaint_slot", "div_prepaint")] {
-        let Toml.Int(f) = t.get(String(fn_key)) ?? Toml.Int(0) else continue
-        let Toml.Int(slot) = t.get(String(slot_key)) ?? Toml.Int(1) else continue
-        if f == 0 or slot != 0 {
+        let f = int_of(t, fn_key, 0)
+        if f == 0 or int_of(t, slot_key, 1) != 0 {
             continue
         }
         match detour(mut arena, mut statics, base + u64.wrap(f)) {
@@ -1249,7 +1262,7 @@ fn view_words(t: mut LinkedMap<String, Toml>, base: u64, arena: mut CodeArena, s
         }
     }
     if made > 0 or not failed.is_empty() {
-        log_line(log, "views: {made} functions called through Cinder's words{if failed.is_empty() { "" } else { ", some not: {failed}" }}")
+        log_line(log, "views: {made} functions called through Cinder's words{if failed.is_empty() { String() } else { ", some not: {failed}" }}")
     }
 }
 

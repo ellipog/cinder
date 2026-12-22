@@ -33,7 +33,7 @@ import native.theme.{begin_view_colors, end_view_colors, redraw_windows}
 import native.ui_mount.{Background, body_role, draw_mount, draw_mount_column, draw_mount_layers, forgotten_row, panel_bounds, single_role}
 import native.ui_render.{opaque_hsla, solid_surface, surface_rgba}
 import native.views_spec.{AFTER, BACK, BEFORE, HIDE, INSIDE, PROPS, REPLACE, Props, Target, element_context, names_view, read_point, read_props, view_context}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{append_text, exists, metadata, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.json.{Json, parse}
 import std.thread.{Task, sleep}
@@ -2784,7 +2784,8 @@ fn hook_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
             // or, from the Drawable the Div is in: request_layout(&mut
             // Drawable, window, cx)
             if h.value.in_drawable {
-                h.value.laying_out(ctx_get(ctx, 0) + h.value.div_inner, ctx_get(ctx, 1), ctx_get(ctx, 2))
+                let inner = ctx_get(ctx, 0) + h.value.div_inner
+                h.value.laying_out(inner, ctx_get(ctx, 1), ctx_get(ctx, 2))
             } else {
                 h.value.laying_out(ctx_get(ctx, 1), ctx_get(ctx, 4), ctx_get(ctx, 5))
             }
@@ -2982,7 +2983,8 @@ fn hook_post(id: u64, ctx: *u64, state: *u8) -> i32 {
     if id == LAYOUT_ID {
         unsafe {
             var h = state.cast<Hooks>().to_box()
-            h.value.end_row(if h.value.in_drawable { ctx_get(ctx, 0) + h.value.div_inner } else { ctx_get(ctx, 1) })
+            let div = if h.value.in_drawable { ctx_get(ctx, 0) + h.value.div_inner } else { ctx_get(ctx, 1) }
+            h.value.end_row(div)
             _ = h.into_ptr()
         }
         return 0
@@ -4596,9 +4598,10 @@ fn swaps_on_read_only_pages() {
     // protection it had.
     assert(swap_slots([slot, 0x2222, 0x3333, slot + 8, 0x4444, 0x6666, slot + 4, 0x3333, 0x1111, other, 0x5555, 0x7777]) == [1, 0, 2, 0])
     assert(peek(slot) == 0x1111 and peek(slot + 8) == 0x6666 and peek(other) == 0x7777)
-    assert(test_perms(slot) == "r--p" and test_perms(other) == "rw-p")
+    let maps = os() == "linux"
+    assert(not maps or (test_perms(slot) == "r--p" and test_perms(other) == "rw-p"))
     assert(swap_slots([slot + 8, 0x6666, 0x4444]) == [0] and peek(slot + 8) == 0x4444)
-    assert(test_perms(slot) == "r--p")
+    assert(not maps or test_perms(slot) == "r--p")
 }
 
 /// A function with eight arguments, the last two on the stack, as Phoenix
