@@ -11,7 +11,7 @@ import native.dispatch.{MainPoster, main_poster, make_dispatch}
 import native.ui_mount.{PanelDrag, composer_buttons, composer_first_buttons, dismiss_panel, make_ui, menu_built, menu_input, panel_motion, panel_press, panel_search, start_ui}
 import native.ui_views.{start_ui_views}
 import native.elf.{file_build_id}
-import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, detour, image_base, install_hook, os_current_exe, os_pid, os_uid, peek, read_mem, result_first}
+import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, detour, image_base, install_hook, os_current_exe, os_pid, os_set_env, os_uid, peek, read_mem, result_first}
 import native.settings.{EXPERIMENTS_PAGE, NOT_OURS, PLUGINS_PAGE, Row, SWITCH_WORDS, Settings}
 import native.store_page.{PluginOn, STORE_BUTTONS, make_store_page, store_click, store_draw, store_rows, store_shows, store_text, store_update}
 import native.settings_kit.{Kit}
@@ -34,7 +34,7 @@ import native.theme_file.{with_themes}
 import native.host
 import std.bytes.{hex}
 import std.env.{os, variable}
-import std.fs.{append_text, exists, make_dir_all, metadata, read_text, write_text}
+import std.fs.{append_text, exists, make_dir_all, metadata, read_text, real_path, write_text}
 import std.process.{Command}
 import std.thread.{Task, sleep}
 import std.toml.{Toml, parse}
@@ -1518,8 +1518,56 @@ fn start_hooks(log: String) -> i32 ! String {
     return installed
 }
 
+/// On macOS, Discord can be opened from the Dock or by macOS itself, not
+/// only by `cinder launch`, which names Cinder's tool in CINDER_TOOL. Then
+/// it's found from this copy of Discord: `cinder.toml` next to the bundle
+/// names the release it was made with (platform/macos.calx), and `current`
+/// is the installed one if that release is gone.
+fn find_tool() {
+    if os() != "macos" or not (variable("CINDER_TOOL") ?? String()).is_empty() {
+        return
+    }
+    let exe = match os_current_exe() {
+        ok(path) => path,
+        err(_) => return,
+    }
+    if let tool = tool_for(exe) {
+        os_set_env("CINDER_TOOL", tool)
+    }
+}
+
+/// Cinder's tool for the copy of Discord that `exe` is in:
+/// `{data}/phoenix/phoenix-VERSION/Discord.app/Contents/MacOS/Discord`.
+fn tool_for(exe: String) -> String? {
+    let parts = exe.split("/")
+    let n = parts.len()
+    if n < 7 or parts[n - 4] != "Discord.app" {
+        return none
+    }
+    let dir = parts[..n - 4].join("/")
+    var found: List<String> = []
+    if let ok(some(text)) = read_text("{dir}/cinder.toml") {
+        if let ok(stamp) = parse(text) {
+            let made_with = stamp.get("release") ?? Toml.Str(String())
+            found.push("{made_with.as_str() ?? ""}/cinder")
+        }
+    }
+    if let ok(current) = real_path("{parts[..n - 6].join("/")}/current") {
+        found.push("{current}/cinder")
+    }
+    for tool in found {
+        if tool.starts_with("/") and exists(tool.copy()) {
+            return some(tool.copy())
+        }
+    }
+    return none
+}
+
 @export_c("cinder_native_start", on_panic: -1)
 fn start() -> i32 {
+    // Before anything here starts a thread, which could read the
+    // environment as it changes.
+    find_tool()
     let log = variable("CINDER_LOG") ?? "{cache_dir()}/native.log"
     let log_c = c_text(log.copy())
     unsafe { cinder_panic_log(log_c.as_ptr()) }
