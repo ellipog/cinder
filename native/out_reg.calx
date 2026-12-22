@@ -1,0 +1,220 @@
+module native.out_reg
+
+import native.arm64
+import native.arm64.{Kind}
+
+// A function that returns more than two words gets the address to write them
+// to from its caller. On x86-64 that's its first argument, and Cinder's calls
+// and hook handlers are written that way. On ARM64 it's in x8, apart from the
+// arguments. This tells which functions take one, from their code, so the
+// hook engine (native/hook.calx) can put x8 first for Cinder.
+
+/// Where code is read from: this process, or a binary's file.
+pub interface Code {
+    /// The instruction at `addr`, or 0 where there's no code.
+    fn word(self, addr: u64) -> u32
+}
+
+/// How many instructions `takes_out` looks at before it gives up.
+const LOOK: usize = 4000
+/// How deep it follows calls that x8 is passed on to.
+const DEEP: u32 = 6
+
+const X8: u32 = 8
+
+/// What an instruction does with x8.
+enum Use {
+    Reads
+    Writes
+    Neither
+}
+
+/// What the instruction `w`, which isn't a branch, does with x8.
+fn use_of(w: u32) -> Use {
+    let d = w & 31
+    let n = (w >> 5) & 31
+    let m = (w >> 16) & 31
+    let second = (w >> 10) & 31
+    let group = (w >> 25) & 15
+    // Data processing with an immediate.
+    if group == 8 or group == 9 {
+        let op = (w >> 23) & 7
+        // adr, adrp, and movz or movn take no register. movk keeps the rest
+        // of its own.
+        let takes_n = op >= 2 and op != 5
+        let movk = op == 5 and ((w >> 29) & 3) == 3
+        if (takes_n and n == X8) or (movk and d == X8) {
+            return Use.Reads
+        }
+        return if d == X8 { Use.Writes } else { Use.Neither }
+    }
+    // Data processing with registers.
+    if (group & 7) == 5 {
+        let three = (w & 0x1F000000) == 0x1B000000
+        if n == X8 or m == X8 or (three and second == X8) {
+            return Use.Reads
+        }
+        // ccmp and ccmn have flags where the others have a destination.
+        if (w & 0x3FE00000) == 0x3A400000 {
+            return Use.Neither
+        }
+        return if d == X8 { Use.Writes } else { Use.Neither }
+    }
+    // Loads and stores.
+    if (group & 5) == 4 {
+        let kind = (w >> 27) & 7
+        let vector = (w & 0x04000000) != 0
+        if kind == 3 {
+            // From a literal.
+            return if d == X8 and not vector { Use.Writes } else { Use.Neither }
+        }
+        if n == X8 {
+            return Use.Reads
+        }
+        if vector {
+            return if kind == 7 and (w & 0x01200C00) == 0x00200800 and m == X8 { Use.Reads } else { Use.Neither }
+        }
+        if kind == 5 {
+            let load = (w & 0x00400000) != 0
+            if d == X8 or second == X8 {
+                return if load { Use.Writes } else { Use.Reads }
+            }
+            return Use.Neither
+        }
+        if kind == 1 {
+            // Exclusive, and compare and swap: a status or old value in Rs.
+            let load = (w & 0x00400000) != 0
+            if d == X8 {
+                return if load { Use.Writes } else { Use.Reads }
+            }
+            return if m == X8 { Use.Writes } else { Use.Neither }
+        }
+        let by_register = (w & 0x01200C00) == 0x00200800
+        let atomic = (w & 0x01200C00) == 0x00200000
+        if (by_register or atomic) and m == X8 {
+            return Use.Reads
+        }
+        if d == X8 {
+            return if atomic or (w & 0x00C00000) != 0 { Use.Writes } else { Use.Reads }
+        }
+        return Use.Neither
+    }
+    // Vectors: only moves to and from x8 matter.
+    if (group & 7) == 7 {
+        if (w & 0x5F27FC00) == 0x1E270000 {
+            return if n == X8 { Use.Reads } else { Use.Neither }
+        }
+        if (w & 0x5F27FC00) == 0x1E260000 or (w & 0xBFE0FC00) == 0x0E003C00 {
+            return if d == X8 { Use.Writes } else { Use.Neither }
+        }
+        if (w & 0xBFE0FC00) == 0x0E000C00 or (w & 0xFFE0FC00) == 0x4E001C00 {
+            return if n == X8 { Use.Reads } else { Use.Neither }
+        }
+    }
+    return Use.Neither
+}
+
+/// Whether the ARM64 function at `addr` takes the address of its result in
+/// x8: some way through it reads x8 before writing it, or calls or jumps to
+/// a function that does. Compiled code never reads a register it wasn't
+/// given and didn't set.
+pub fn takes_out<C: Code>(code: C, addr: u64) -> bool {
+    return follow(code, addr, DEEP)
+}
+
+fn follow<C: Code>(code: C, addr: u64, deep: u32) -> bool {
+    var todo: List<u64> = [addr]
+    var seen: List<u64> = []
+    var looked: usize = 0
+    while let start = todo.pop() {
+        if seen.contains(start) {
+            continue
+        }
+        seen.push(start)
+        var pc = start
+        loop {
+            looked += 1
+            if looked > LOOK {
+                return false
+            }
+            let w = code.word(pc)
+            if w == 0 {
+                break
+            }
+            let i = arm64.decode_word(w, pc)
+            if i.kind == Kind.Ret {
+                break
+            } else if i.kind == Kind.Bl {
+                // The call may change x8, so this way ends here.
+                if deep > 0 and follow(code, i.target, deep - 1) {
+                    return true
+                }
+                break
+            } else if i.kind == Kind.Blr {
+                break
+            } else if i.kind == Kind.Br {
+                // A jump table's arms come right after it.
+                todo.push(pc + 4)
+                break
+            } else if i.kind == Kind.B {
+                todo.push(i.target)
+                break
+            } else if i.kind == Kind.BCond {
+                todo.push(i.target)
+            } else if i.kind == Kind.Cbz or i.kind == Kind.Tbz {
+                if i.rd == 8 {
+                    return true
+                }
+                todo.push(i.target)
+            } else {
+                match use_of(w) {
+                    Use.Reads => return true,
+                    Use.Writes => break,
+                    Use.Neither => {},
+                }
+            }
+            pc += 4
+        }
+    }
+    return false
+}
+
+struct Listing {
+    words: List<u32>
+}
+
+impl Code for Listing {
+    fn word(self, addr: u64) -> u32 {
+        let i = usize.wrap(addr / 4)
+        return if i < self.words.len() { self.words[i] } else { 0 }
+    }
+}
+
+fn reads(words: List<u32>) -> bool {
+    return takes_out(Listing { words: words.copy() }, 0)
+}
+
+@test
+fn finds_the_functions_that_take_x8() {
+    let ret: u32 = 0xD65F03C0
+    // mov x20, x8
+    assert(reads([0xA9BF7BFDu32, 0xAA0803F4u32, ret]))
+    // stp q0, q1, [x8] after ldp q0, q1, [x0]
+    assert(reads([0xAD400400u32, 0xAD000500u32, ret]))
+    // mov w8, #1; strb w8, [x0, #0x277]
+    assert(not reads([0x52800028u32, 0x3909DC08u32, ret]))
+    // ldr x8, [x0]; blr x8
+    assert(not reads([0xF9400008u32, 0xD63F0100u32, 0xAA0803F4u32, ret]))
+    // and w8, w0, #0xff; cmp w8, #1
+    assert(not reads([0x12001C08u32, 0x7100051Fu32, ret]))
+    // add x8, sp, #0x20 for a call of its own, then a store through x8
+    assert(not reads([0x910083E8u32, 0xF9000100u32, ret]))
+    // Only on the way a branch goes: cbz x0, +12; mov x8, #0; ret; str x0, [x8]
+    assert(reads([0xB4000060u32, 0xD2800008u32, ret, 0xF9000100u32, ret]))
+    // Passed on: bl +8, to str x0, [x8]
+    assert(reads([0x94000002u32, ret, 0xF9000100u32, ret]))
+    // Not after another call: bl +12 (a ret), then mov x20, x8.
+    assert(not reads([0x94000003u32, 0xAA0803F4u32, ret, ret]))
+    // fmov w8, s8
+    assert(not reads([0x1E260108u32, 0xF9000100u32, ret]))
+}

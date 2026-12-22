@@ -2,6 +2,7 @@ module native.hook
 
 import native.arm64
 import native.arm64.{Kind}
+import native.out_reg.{Code, takes_out}
 import native.x86.{Branch, decode}
 import std.c.{CLibrary}
 import std.env.{arch, os}
@@ -992,6 +993,166 @@ pub fn stub_arm64(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_ar
     return out
 }
 
+/// Code in this process, for `takes_out`.
+pub struct Running {}
+
+impl Code for Running {
+    fn word(self, addr: u64) -> u32 {
+        let pair = peek(addr & ~7u64)
+        return u32.wrap(if (addr & 4) != 0 { pair >> 32 } else { pair })
+    }
+}
+
+/// `f` for Cinder to call with the address of its result as the first
+/// argument, as on x86-64: on ARM64, a function that takes it in x8 gets a
+/// few instructions in `arena` that move the arguments over. Up to eight
+/// arguments, with that one.
+pub fn result_first(arena: mut CodeArena, f: u64) -> u64 ! String {
+    if arch() != "aarch64" or f == 0 or not takes_out(Running {}, f) {
+        return f
+    }
+    var c: List<u8> = []
+    // mov x8, x0; mov x0, x1; ... mov x6, x7
+    put_u32(mut c, 0xAA0003E8u32)
+    for k in 0u32..7 {
+        put_u32(mut c, 0xAA0003E0u32 | ((k + 1) << 16) | k)
+    }
+    arm64_emit_jump(mut c, f)
+    return try arena.put(c)
+}
+
+/// The stack words the ARM64 stub always copies, past the arguments a
+/// function gets in registers.
+const COPIED: u32 = 8
+const VIEW_FRAME: u32 = 0x1A0
+/// Where the words after the sixth argument start in the frame.
+const VIEW_MORE: u32 = 0x108
+
+fn str_sp(t: u32, at: u32) -> u32 {
+    return 0xF90003E0u32 | ((at / 8) << 10) | t
+}
+
+fn ldr_sp(t: u32, at: u32) -> u32 {
+    return 0xF94003E0u32 | ((at / 8) << 10) | t
+}
+
+/// The ARM64 stub for a function whose handlers read their arguments as on
+/// x86-64: ctx[0..5] are the first six, and ctx[28] points at the rest, one
+/// word each. With `out`, the address of the result, from x8, is the first
+/// of them, and what the function returns. Handlers can change any of them.
+pub fn stub_arm64_view(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u32, out: bool) -> List<u8> {
+    var words: List<u32> = []
+    let first: List<u32> = if out { [8, 0, 1, 2, 3, 4] } else { [0, 1, 2, 3, 4, 5] }
+    let rest: List<u32> = if out { [5, 6, 7] } else { [6, 7] }
+    let more = VIEW_MORE + u32.wrap(rest.len()) * 8
+    let copied = if stack_args > 16 { 16u32 } else if stack_args > COPIED { stack_args } else { COPIED }
+    // stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp, #VIEW_FRAME
+    words.push(0xA9BF7BFDu32)
+    words.push(0x910003FDu32)
+    words.push(0xD10003FFu32 | (VIEW_FRAME << 10))
+    for (k, r) in first.enumerate() {
+        words.push(str_sp(r, u32.wrap(k) * 8))
+    }
+    for (k, r) in rest.enumerate() {
+        words.push(str_sp(r, VIEW_MORE + u32.wrap(k) * 8))
+    }
+    words.push(str_sp(6, 0xE8))
+    words.push(str_sp(7, 0xF0))
+    words.push(str_sp(8, 0xF8))
+    words.push(str_sp(30, VIEW_MORE - 8))
+    // stp q0,q1,[sp,#0x30] to q6,q7,[sp,#0x90]
+    words.push(0xAD0187E0u32)
+    words.push(0xAD028FE2u32)
+    words.push(0xAD0397E4u32)
+    words.push(0xAD049FE6u32)
+    for k in 0u32..copied {
+        // ldr x9, [x29, #(16 + k*8)]
+        words.push(0xF94003A9u32 | ((2 + k) << 10))
+        words.push(str_sp(9, more + k * 8))
+    }
+    // add x9, sp, #VIEW_MORE; str x9, [sp, #0xE0]
+    words.push(0x910003E9u32 | (VIEW_MORE << 10))
+    words.push(str_sp(9, 0xE0))
+    // pre(id, sp, state)
+    let pre_at = words.len()
+    words.push(0x58000000u32)
+    words.push(0x910003E1u32)
+    words.push(0x58000002u32)
+    words.push(0x58000010u32)
+    words.push(0xD63F0200u32)
+    let skip_at = words.len()
+    words.push(0x35000000u32)
+    words.push(ldr_sp(8, 0xF8))
+    for (k, r) in first.enumerate() {
+        words.push(ldr_sp(r, u32.wrap(k) * 8))
+    }
+    for (k, r) in rest.enumerate() {
+        words.push(ldr_sp(r, VIEW_MORE + u32.wrap(k) * 8))
+    }
+    words.push(0xAD4187E0u32)
+    words.push(0xAD428FE2u32)
+    words.push(0xAD4397E4u32)
+    words.push(0xAD449FE6u32)
+    let room = ((copied + 1) & ~1u32) * 8
+    words.push(0xD10003FFu32 | (room << 10))
+    for k in 0u32..copied {
+        // ldur x9, [x29, #(more + k*8 - VIEW_FRAME)]
+        let at = (more + k * 8).wrapping_sub(VIEW_FRAME) & 0x1FF
+        words.push(0xF84003A9u32 | (at << 12))
+        words.push(str_sp(9, k * 8))
+    }
+    let tramp_at = words.len()
+    words.push(0x58000010u32)
+    words.push(0xD63F0200u32)
+    // sub sp, x29, #VIEW_FRAME
+    words.push(0xD10003BFu32 | (VIEW_FRAME << 10))
+    // stp x0,x1,[sp,#0xB0]; stp q0,q1,[sp,#0xC0]
+    words.push(0xA90B07E0u32)
+    words.push(0xAD0607E0u32)
+    if out {
+        words.push(ldr_sp(9, 0))
+        words.push(str_sp(9, 0xB0))
+    }
+    let post_at = words.len()
+    words.push(0x58000000u32)
+    words.push(0x910003E1u32)
+    words.push(0x58000002u32)
+    words.push(0x58000010u32)
+    words.push(0xD63F0200u32)
+    words[skip_at] = 0x35000000u32 | (u32.wrap(words.len() - skip_at) << 5)
+    // ldp x0,x1,[sp,#0xB0]; ldp q0,q1,[sp,#0xC0]; mov sp, x29;
+    // ldp x29, x30, [sp], #16; ret
+    words.push(0xA94B07E0u32)
+    words.push(0xAD4607E0u32)
+    words.push(0x910003BFu32)
+    words.push(0xA8C17BFDu32)
+    words.push(0xD65F03C0u32)
+    if (words.len() & 1) != 0 {
+        words.push(0xD503201Fu32)
+    }
+    let pool = words.len()
+    for (at, which) in [(pre_at, 0usize), (pre_at + 2, 2), (pre_at + 3, 4), (tramp_at, 8), (post_at, 0), (post_at + 2, 2), (post_at + 3, 6)] {
+        words[at] = words[at] | (u32.wrap(pool + which - at) << 5)
+    }
+    var c: List<u8> = []
+    for w in words {
+        put_u32(mut c, w)
+    }
+    for v in [id, state, pre, post, tramp] {
+        put_u64(mut c, v)
+    }
+    return c
+}
+
+/// `stub` for a hook on the function at `target`, whose handlers read its
+/// arguments as on x86-64.
+pub fn stub_on(target: u64, id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u32) -> List<u8> {
+    if arch() == "aarch64" {
+        return stub_arm64_view(id, state, pre, post, tramp, stack_args, takes_out(Running {}, target))
+    }
+    return stub(id, state, pre, post, tramp, stack_args)
+}
+
 /// movdqu between xmm0..xmm7 and ctx words 6..22; `op` 0x7F stores, 0x6F loads.
 fn xmm_block(c: mut List<u8>, op: u8) {
     put_all(mut c, [0xF3, 0x0F, op, 0x44, 0x24, 0x30, 0xF3, 0x0F, op, 0x4C, 0x24, 0x40, 0xF3, 0x0F, op, 0x54, 0x24, 0x50, 0xF3, 0x0F, op, 0x5C, 0x24, 0x60, 0xF3, 0x0F, op, 0x64, 0x24, 0x70])
@@ -1032,7 +1193,7 @@ pub fn install(arena: mut CodeArena, target: u64, id: u64, state: u64, pre: u64,
         if tramp != tramp_at {
             fail "trampoline moved while building it"
         }
-        let entry = try arena.put(stub_arm64(id, state, pre, post, tramp, stack_args))
+        let entry = try arena.put(stub_on(target, id, state, pre, post, tramp, stack_args))
         var patch: List<u8> = []
         let b = arm64.encode_b(target, entry, false)
         if take == 4 and b != 0 {
@@ -1216,6 +1377,68 @@ fn moves_arm64_conditional_branches() {
         assert(test_call(page, x) == want)
         assert(test_call(page + 0x100, x) == want)
     }
+}
+
+/// Doubles the third argument and the seventh, not counting the result's address.
+@export_c("cinder_test_view_pre", on_panic: 0)
+fn test_view_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
+    unsafe {
+        if id == 9 and state.is_null() {
+            ctx_set(ctx, 3, ctx_get(ctx, 3) * 2)
+            let more = ctx_get(ctx, CTX_STACK)
+            poke(more + 8, peek(more + 8) * 2)
+        }
+    }
+    return 0
+}
+
+/// Adds 1 to the result's first word, which the function has to have given back.
+@export_c("cinder_test_view_post", on_panic: 0)
+fn test_view_post(id: u64, ctx: *u64, state: *u8) -> i32 {
+    unsafe {
+        let out = ctx_get(ctx, 0)
+        if id == 9 and state.is_null() and ctx_get(ctx, CTX_RAX) == out {
+            poke(out, peek(out) + 1)
+        }
+    }
+    return 0
+}
+
+@test
+fn arm64_hooks_put_the_result_first() {
+    if arch() != "aarch64" {
+        return
+    }
+    // stp x0, x1, [x8]; stp x2, x3, [x8, #16]; ... x6, x7, [x8, #48];
+    // mov x0, #0; ret. A nop comes first, so the hook has four to take.
+    let words: List<u32> = [0xD503201Fu32, 0xA9000500u32, 0xA9010D02u32, 0xA9021504u32, 0xA9031D06u32, 0xD2800000u32, 0xD65F03C0u32]
+    let pg = os_page_size()
+    let page = os_alloc_rw(0, usize.wrap(pg), false)
+    var code: List<u8> = []
+    for w in words {
+        put_u32(mut code, w)
+    }
+    write_bytes(page, code)
+    assert(os_protect(page, usize.wrap(pg), PROT_READ | PROT_EXEC))
+    os_flush_icache(page, usize.wrap(pg))
+    assert(takes_out(Running {}, page))
+    var arena = CodeArena.near(page, pg, 0x10000)!
+    let direct = result_first(mut arena, page)!
+    assert(direct != page)
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = test_view_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = test_view_post
+    let hooked = unsafe { install(mut arena, page, 9, 0, u64(pre_fn.addr()), u64(post_fn.addr()), 2)! }
+    assert(hooked != 0)
+    arena.seal()!
+    var out: List<u64> = [0u64; 8]
+    let to = unsafe { u64(out.as_mut_ptr().addr()) }
+    var slot: List<u64> = [direct]
+    unsafe {
+        let f = slot.as_mut_ptr().cast<extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64>().read()
+        _ = f(to, 10, 11, 12, 13, 14, 15, 16)
+    }
+    // x7 isn't one of the seven arguments passed on.
+    assert(out[..7] == [11u64, 11, 24, 13, 14, 15, 32])
 }
 
 @test
