@@ -431,6 +431,14 @@ pub fn image_base() -> u64 {
     if os() == "macos" {
         unsafe {
             let f = lib.symbol("_dyld_get_image_header").to_fn<extern "C" fn(u32) -> u64>()
+            // The program itself is MH_EXECUTE (2); a library that was
+            // inserted before it can come first.
+            for i in 0u32..64 {
+                let at = f(i)
+                if at != 0 and (peek(at + 8) >> 32) == 2 {
+                    return at
+                }
+            }
             return f(0)
         }
     }
