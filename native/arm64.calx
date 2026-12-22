@@ -270,6 +270,51 @@ pub fn vector(w: u32) -> Vector? {
     return none
 }
 
+/// A load or store of one register at an offset, or one held in a register.
+pub struct Memory {
+    pub load: bool
+    pub vector: bool
+    /// How many bytes it moves, as a power of two.
+    pub size: u32
+    pub rt: u8
+    pub rn: u8
+    /// The offset, when `by` is 0xFF.
+    pub at: u64
+    /// The register that holds the offset, shifted left by `shift`.
+    pub by: u8
+    pub shift: u32
+}
+
+/// `LDR` and `STR` of any size with an unsigned offset or a register's.
+pub fn memory(w: u32) -> Memory? {
+    let offset = (w & 0x3B000000) == 0x39000000
+    let register = (w & 0x3B200C00) == 0x38200800
+    if not offset and not register {
+        return none
+    }
+    let vector_ = (w & 0x04000000) != 0
+    let opc = (w >> 22) & 3
+    let size: u32 = if vector_ and opc >= 2 { 4 } else { w >> 30 }
+    return some(Memory {
+        load: if vector_ { (opc & 1) != 0 } else { opc != 0 },
+        vector: vector_,
+        size: size,
+        rt: u8.wrap(w & 31),
+        rn: u8.wrap((w >> 5) & 31),
+        at: if offset { u64((w >> 10) & 0xFFF) << u64(size) } else { 0 },
+        by: if offset { 0xFF } else { u8.wrap((w >> 16) & 31) },
+        shift: if (w & 0x1000) != 0 { size } else { 0 },
+    })
+}
+
+/// `ADD Xd, Xn, Xm`, as (d, n, m).
+pub fn added(w: u32) -> (u8, u8, u8)? {
+    if (w & 0xFFE0FC00) != 0x8B000000 {
+        return none
+    }
+    return some((u8.wrap(w & 31), u8.wrap((w >> 5) & 31), u8.wrap((w >> 16) & 31)))
+}
+
 /// The immediate `CMP Wn, #imm` compares with, and `Wn`.
 pub fn compared(w: u32) -> (u8, u64)? {
     if (w & 0xFFC0001F) != 0x7100001F {

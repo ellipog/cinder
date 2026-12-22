@@ -21,7 +21,7 @@ module native.message_show
 import native.discord.{Scratch}
 import native.elf.{Image}
 import native.hook.{peek, poke}
-import native.locate.{CALL, LEA_RIP, LOAD, MOV_IMM, RCX, RDI, RDX, RSI, Found, Step, hexs, next_call, steps_in, steps_wide, trace}
+import native.locate.{CALL, LEA_RIP, LOAD, MOV_IMM, RCX, RDI, RDX, RSI, Found, Step, hexs, next_call, steps_in, steps_wide, origin}
 import std.json.{Json, parse}
 import std.toml.{Toml}
 
@@ -92,12 +92,17 @@ fn arm64_site(ss: List<Step>, k: usize) -> (u64, u64)? {
     if not ss[..c1].any(|s| s.at > ss[k].at - 0x40 and s.kind == MOV_IMM and s.reg == 2 and s.disp == u64(EVENT.len())) {
         return none
     }
-    let c2 = next_call(ss, c1) else return none
-    let client = trace(ss, c1, 0)
-    if client.0 <= 18 or trace(ss, c2, 0) != client {
-        return none
+    let client = origin(ss, c1, 0)
+    // A drop or two can come between them.
+    var c2 = c1
+    for _ in 0..4 {
+        let next = next_call(ss, c2) else return none
+        c2 = next
+        if origin(ss, c2, 0) == client {
+            return some((ss[c1].target, ss[c2].target))
+        }
     }
-    return some((ss[c1].target, ss[c2].target))
+    return none
 }
 
 fn site(ss: List<Step>, k: usize) -> (u64, u64)? {

@@ -11,7 +11,7 @@ import native.dispatch.{MainPoster, main_poster, make_dispatch}
 import native.ui_mount.{PanelDrag, composer_buttons, composer_first_buttons, dismiss_panel, make_ui, menu_built, menu_input, panel_motion, panel_press, panel_search, start_ui}
 import native.ui_views.{start_ui_views}
 import native.elf.{file_build_id}
-import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, image_base, install_hook, os_current_exe, os_pid, os_uid, peek, read_mem, result_first}
+import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, detour, image_base, install_hook, os_current_exe, os_pid, os_uid, peek, read_mem, result_first}
 import native.settings.{EXPERIMENTS_PAGE, NOT_OURS, PLUGINS_PAGE, Row, SWITCH_WORDS, Settings}
 import native.store_page.{PluginOn, STORE_BUTTONS, make_store_page, store_click, store_draw, store_rows, store_shows, store_text, store_update}
 import native.settings_kit.{Kit}
@@ -1195,12 +1195,68 @@ impl Task for Settled {
 /// The plan's tables of functions Cinder calls.
 const CALLED: [str; 7] = ["gpui", "settings", "composer", "ui", "views", "menu", "messages"]
 /// Functions in them that Cinder hooks instead, or only compares.
-const NOT_CALLED: [str; 5] = ["section", "visible", "name", "setter", "title"]
+const NOT_CALLED: [str; 7] = ["section", "visible", "name", "setter", "title", "div_layout", "div_prepaint"]
+
+/// Gives the functions of a `[views]` table that has no slots for them
+/// (`0x0`) words of Cinder's to be called through (`detour`), and puts
+/// those, and what they hold, in the table as slots and functions.
+fn view_words(t: mut LinkedMap<String, Toml>, base: u64, arena: mut CodeArena, statics: mut Statics, log: String) {
+    var made = 0
+    var failed = String()
+    for key in ["list", "parts", "closures"] {
+        let Toml.Array(rows) = t.get(String(key)) ?? Toml.Array([]) else continue
+        var out: List<Toml> = []
+        for row in rows {
+            let text = row.as_str() ?? String()
+            let a = text.find(" ") else continue
+            let b = text[a + 1..].find(" ") else continue
+            let first = text[..a].copy()
+            let second = text[a + 1..a + 1 + b].copy()
+            let name = text[a + b + 2..].copy()
+            // Closures have their function first, then their slots.
+            let swapped = key == "closures"
+            let slot = if swapped { second.copy() } else { first.copy() }
+            let f = if swapped { first.copy() } else { second.copy() }
+            if slot != "0x0" {
+                out.push(row.copy())
+                continue
+            }
+            let at = u64.parse_radix(f.trim_prefix("0x").copy(), 16) else continue
+            match detour(mut arena, mut statics, base + at) {
+                ok(d) => {
+                    let word_at = "0x{d.0.wrapping_sub(base):x}"
+                    out.push(Toml.Str(if swapped { "{f} {word_at} {name}" } else { "{word_at} 0x{d.1.wrapping_sub(base):x} {name}" }))
+                    made += 1
+                },
+                err(e) => failed = e,
+            }
+        }
+        t.insert(String(key), Toml.Array(out))
+    }
+    for (slot_key, fn_key) in [("layout_slot", "div_layout"), ("prepaint_slot", "div_prepaint")] {
+        let Toml.Int(f) = t.get(String(fn_key)) ?? Toml.Int(0) else continue
+        let Toml.Int(slot) = t.get(String(slot_key)) ?? Toml.Int(1) else continue
+        if f == 0 or slot != 0 {
+            continue
+        }
+        match detour(mut arena, mut statics, base + u64.wrap(f)) {
+            ok(d) => {
+                t.insert(String(slot_key), Toml.Int(i64.wrap(d.0.wrapping_sub(base))))
+                t.insert(String(fn_key), Toml.Int(i64.wrap(d.1.wrapping_sub(base))))
+                made += 1
+            },
+            err(e) => failed = e,
+        }
+    }
+    if made > 0 or not failed.is_empty() {
+        log_line(log, "views: {made} functions called through Cinder's words{if failed.is_empty() { "" } else { ", some not: {failed}" }}")
+    }
+}
 
 /// `plan` with the functions Cinder calls ready to call as on x86-64, with
 /// the address of a result first (`result_first`). They're in `arena`, and
 /// addresses in a plan are from `base`.
-fn callable(plan: Toml, base: u64, arena: mut CodeArena) -> Toml ! String {
+fn callable(plan: Toml, base: u64, arena: mut CodeArena, statics: mut Statics, log: String) -> Toml ! String {
     let lo = word(plan, "code_start", 0)
     let hi = word(plan, "code_end", 0)
     if lo == 0 or hi <= lo {
@@ -1225,6 +1281,9 @@ fn callable(plan: Toml, base: u64, arena: mut CodeArena) -> Toml ! String {
                 }
             }
             table.insert(key.copy(), put)
+        }
+        if name == "views" {
+            view_words(mut table, base, mut arena, mut statics, log.copy())
         }
         out.insert(name.copy(), Toml.Table(table))
     }
@@ -1253,8 +1312,8 @@ fn start_hooks(log: String) -> i32 ! String {
     let base = runtime_base.wrapping_sub(plan_base)
     let image_size = try number(located, "image_size")
     var arena = try CodeArena.near(runtime_base, image_size, 1024 * 1024)
-    let plan = try callable(located, base, mut arena)
     var statics = try Statics.new(1024 * 1024)
+    let plan = try callable(located, base, mut arena, mut statics, log.copy())
     // Cinder's icon and the files Discord's asset loader gets from Cinder.
     let assets = prepare_assets(plan, mut statics, log.copy())
     let hooks = plan.get("hook") ?? Toml.Array([])

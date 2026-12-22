@@ -433,7 +433,47 @@ fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
                 got_mask = 0
                 imm_mask = 0
             },
+            Kind.SubImm => {
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    imm_mask = imm_mask & ~bit
+                    out.push(Step { at: pc, kind: LEA, target: 0, reg: insn.rd, base: insn.rn, disp: 0u64.wrapping_sub(insn.imm) })
+                }
+            },
             _ => {
+                // An offset too big for the instruction, put in a register.
+                if let m = arm64.memory(insn.raw) {
+                    if m.by < 31 and not m.vector and (imm_mask & (1u32 << u32(m.by))) != 0 {
+                        let at = imm_val[usize(m.by)] << u64(m.shift)
+                        let known = m.rt == 31 or (imm_mask & (1u32 << u32(m.rt))) != 0
+                        if m.size == 0 and not m.load and known {
+                            out.push(Step { at: pc, kind: STORE_IMM8, target: if m.rt == 31 { 0 } else { imm_val[usize(m.rt)] & 0xFF }, reg: m.rt, base: m.rn, disp: at })
+                        }
+                        if m.size >= 2 or (m.size == 0 and wide) {
+                            let kind = if m.size == 0 { if m.load { LOAD8 } else { STORE8 } } else if m.load { LOAD } else { STORE }
+                            out.push(Step { at: pc, kind: kind, target: 0, reg: m.rt, base: m.rn, disp: at })
+                        }
+                    }
+                    if m.load and not m.vector and m.rt < 31 {
+                        let bit = 1u32 << u32(m.rt)
+                        page_mask = page_mask & ~bit
+                        got_mask = got_mask & ~bit
+                        imm_mask = imm_mask & ~bit
+                    }
+                }
+                if let a = arm64.added(insn.raw) {
+                    if a.2 < 31 and a.0 < 31 and (imm_mask & (1u32 << u32(a.2))) != 0 {
+                        out.push(Step { at: pc, kind: LEA, target: 0, reg: a.0, base: a.1, disp: imm_val[usize(a.2)] })
+                    }
+                    if a.0 < 31 {
+                        let bit = 1u32 << u32(a.0)
+                        page_mask = page_mask & ~bit
+                        got_mask = got_mask & ~bit
+                        imm_mask = imm_mask & ~bit
+                    }
+                }
                 if wide {
                     if let v = arm64.vector(insn.raw) {
                         let kind = if v.load { LOAD16 } else { STORE16 }
@@ -497,6 +537,24 @@ pub fn trace(ss: List<Step>, k: usize, reg: u8) -> (u8, u64) {
         }
     }
     return (r, off)
+}
+
+/// `trace`, and when the register was loaded from memory, from where: the
+/// load's base, displacement, and how far past what it loaded `reg` is.
+/// Two calls given the same value have the same one.
+pub fn origin(ss: List<Step>, k: usize, reg: u8) -> (u8, u64, u64) {
+    let from = trace(ss, k, reg)
+    var j = k
+    while j > 0 {
+        j -= 1
+        if ss[j].kind == LOAD and ss[j].reg == from.0 {
+            return (ss[j].base, ss[j].disp, from.1)
+        }
+        if ss[j].kind == CALL and from.0 <= 18 {
+            break
+        }
+    }
+    return (from.0, u64.MAX, from.1)
 }
 
 /// The fields a derived `Debug` impl prints on ARM64, by name, with their
@@ -945,7 +1003,7 @@ fn locate_button_gap(image: Image, found: mut Found) -> bool {
             continue
         }
         let setter = next_call(ss, k + 1) else continue
-        if setter > k + 5 or not sets_gap(image, ss[setter].target, gap) {
+        if setter > k + (if image.arch == "arm64" { 8 } else { 5 }) or not sets_gap(image, ss[setter].target, gap) {
             continue
         }
         let spacing = ss[k + 1].target

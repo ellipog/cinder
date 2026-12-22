@@ -4,7 +4,7 @@ module native.media_locate
 // keeps the media and the link under the pointer.
 
 import native.elf.{Image}
-import native.locate.{CALL, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, Found, Step, arg_reg, function_loading, hexs, sp_reg, sret_arg_reg, steps_in, steps_wide}
+import native.locate.{CALL, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, Found, Step, arg_reg, function_loading, hexs, sp_reg, sret_arg_reg, steps_in, steps_wide, trace}
 
 /// The stack slot the message menu keeps its input pointer in.
 fn input_slot(image: Image, ss: List<Step>) -> u64? {
@@ -94,6 +94,58 @@ fn locate_menu_link(image: Image, ss: List<Step>, input: u64, media: u64) -> u64
     fail "link not found"
 }
 
+/// `(media, link)` for ARM64, which keeps the input in a register: the
+/// media is what the extension helper gets, and the link's tag is the byte
+/// read shortly before a load of the media.
+fn arm64_media(image: Image, ss: List<Step>) -> (u64, u64)? {
+    var given: List<u8> = [0]
+    for s in ss {
+        if s.kind == CALL {
+            break
+        }
+        if s.kind == MOV_REG and s.base == 0 and not given.contains(s.reg) {
+            given.push(s.reg)
+        }
+    }
+    var media: u64 = 0
+    for k in 0..ss.len() {
+        if ss[k].kind != CALL or media != 0 or not names_media(image, ss[k].target) {
+            continue
+        }
+        for reg in [1u8, 0] {
+            let held = trace(ss, k, reg)
+            var j = k
+            while j > 0 and media == 0 {
+                j -= 1
+                if ss[j].kind == LOAD and ss[j].reg == held.0 {
+                    if given.contains(ss[j].base) and ss[j].disp >= 0x10 and ss[j].disp < 0x400 and held.1 == 0 {
+                        media = ss[j].disp
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if media == 0 {
+        return none
+    }
+    for k in 0..ss.len() {
+        if ss[k].kind != LOAD8 or not given.contains(ss[k].base) or ss[k].disp < 0x18 or ss[k].disp >= media {
+            continue
+        }
+        let hi = if k + 12 < ss.len() { k + 12 } else { ss.len() }
+        for s in ss[k + 1..hi] {
+            if s.kind == CALL {
+                break
+            }
+            if s.kind == LOAD and given.contains(s.base) and s.disp == media {
+                return some((media, ss[k].disp - 0x18))
+            }
+        }
+    }
+    return some((media, 0))
+}
+
 /// Adds the `[media]` lines to `found`.
 pub fn locate_media(image: Image, found: mut Found) -> bool {
     let message = function_loading(image, "message_context_menu") else {
@@ -101,6 +153,19 @@ pub fn locate_media(image: Image, found: mut Found) -> bool {
         return false
     }
     let ss = steps_wide(image, message)
+    if image.arch == "arm64" {
+        let m = arm64_media(image, ss) else {
+            found.problems.push("media: media pointer not found")
+            return false
+        }
+        found.lines.push("menu_media = {hexs(m.0)}")
+        if m.1 != 0 {
+            found.lines.push("menu_link = {hexs(m.1)}")
+        } else {
+            found.problems.push("media: link not found")
+        }
+        return true
+    }
     let input = input_slot(image, ss) else {
         found.problems.push("media: message menu input not found")
         return false

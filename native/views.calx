@@ -23,7 +23,7 @@ module native.views
 import native.bus
 import native.bus.{Call, Reply}
 import native.discord.{Element, Scratch, call2, call4, poke_u8}
-import native.hook.{CTX_STACK, PROT_READ, Statics, ctx_get, os_protect, peek, poke, read_mem, stub, write_bytes}
+import native.hook.{CTX_STACK, PROT_READ, Statics, ctx_get, os_protect, peek, poke, read_mem, stub_on, write_bytes}
 import native.inspect
 import native.inspect.{Bounds, Recorder, recorder, recording}
 import native.inspect_files.{cache_root}
@@ -296,6 +296,9 @@ struct Hooks {
     div_vtable: u64
     row_box_vtable: u64 = 0
     div_inner: u64
+    /// Div's request_layout is part of its Drawable's in this build, so
+    /// that's what's hooked.
+    in_drawable: bool = false
     id_offset: u64
     align_items: u64
     gap: u64
@@ -794,7 +797,7 @@ impl Manager {
         var made: List<(u64, u64)> = []
         for s in missing {
             let words = if s.stack_args > MIN_STACK { s.stack_args } else { MIN_STACK }
-            let code = stub(s.id, self.hooks, self.pre, self.post, s.original, words)
+            let code = stub_on(s.original, s.id, self.hooks, self.pre, self.post, s.original, words)
             if u64(code.len()) > STUB_MAX {
                 continue
             }
@@ -2778,7 +2781,13 @@ fn hook_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
         h.value.drain()
         if id == LAYOUT_ID {
             // request_layout(out, &mut Div, global id, inspector id, window, cx)
-            h.value.laying_out(ctx_get(ctx, 1), ctx_get(ctx, 4), ctx_get(ctx, 5))
+            // or, from the Drawable the Div is in: request_layout(&mut
+            // Drawable, window, cx)
+            if h.value.in_drawable {
+                h.value.laying_out(ctx_get(ctx, 0) + h.value.div_inner, ctx_get(ctx, 1), ctx_get(ctx, 2))
+            } else {
+                h.value.laying_out(ctx_get(ctx, 1), ctx_get(ctx, 4), ctx_get(ctx, 5))
+            }
         } else if id == PREPAINT_ID {
             // prepaint(out, &mut Div, global id, inspector id, &bounds,
             // request_layout state, window, cx)
@@ -2973,7 +2982,7 @@ fn hook_post(id: u64, ctx: *u64, state: *u8) -> i32 {
     if id == LAYOUT_ID {
         unsafe {
             var h = state.cast<Hooks>().to_box()
-            h.value.end_row(ctx_get(ctx, 1))
+            h.value.end_row(if h.value.in_drawable { ctx_get(ctx, 0) + h.value.div_inner } else { ctx_get(ctx, 1) })
             _ = h.into_ptr()
         }
         return 0
@@ -3091,7 +3100,7 @@ fn read_slots(t: Toml, base: u64) -> (List<String>, List<Slot>, List<String>, Li
                     continue
                 }
                 let now = unsafe { cinder_views_load(base + rva) }
-                if now < base {
+                if now == 0 {
                     continue
                 }
                 slots.push(Slot { addr: base + rva, original: now, id: id, stack_args: 0 })
@@ -3175,6 +3184,7 @@ pub fn start_views(plan: Toml, base: u64, log: String) {
         div_vtable: abs(base, word(t, "div_vtable")),
         row_box_vtable: abs(base, word(t, "row_box_vtable")),
         div_inner: word(t, "div_inner"),
+        in_drawable: word(t, "layout_drawable") == 1,
         id_offset: word(t, "id_offset"),
         align_items: word(gpui, "style_align_items"),
         gap: word(gpui, "style_gap"),

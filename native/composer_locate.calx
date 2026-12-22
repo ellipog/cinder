@@ -1,7 +1,9 @@
 module native.composer_locate
 
+import native.arm64
+import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, MOV_IMM, Step, arg_reg, functions_at, hexs, loads_text, next_call, sp_reg, sret_arg_reg, steps_in}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, MOV_IMM, Step, arg_reg, functions_at, hexs, loads_text, next_call, sp_reg, sret_arg_reg, steps_in, steps_wide, trace}
 import native.x86.{decode}
 
 /// A function's steps, or none when `addr` isn't a function start or the
@@ -82,7 +84,48 @@ struct Cmp {
     imm: u64
 }
 
+/// `cmps` for ARM64: a field loaded into a register that the next few
+/// instructions compare with an immediate, or with 0 by `cbz` or `cbnz`.
+fn arm64_cmps(image: Image, range: Range) -> List<Cmp> {
+    var out: List<Cmp> = []
+    var from: [(u8, u64); 32] = [(0xFFu8, 0u64); 32]
+    var pc = range.start
+    while pc < range.end {
+        let w = image.u32_at(pc)
+        let insn = arm64.decode_word(w, pc)
+        if insn.kind == Kind.Ldr or insn.kind == Kind.Ldrb {
+            from[usize(insn.rd)] = (insn.rn, insn.imm)
+        } else if let m = arm64.memory(w) {
+            if m.load and not m.vector {
+                from[usize(m.rt)] = if m.by == 0xFF { (m.rn, m.at) } else { (0xFF, 0) }
+            }
+        } else if insn.kind == Kind.Cbz {
+            let f = from[usize(insn.rd)]
+            if f.0 != 0xFF {
+                out.push(Cmp { at: pc, base: f.0, disp: f.1, imm: 0 })
+            }
+        } else if (w & 0x7FC0001F) == 0x7100001F {
+            // cmp wN or xN, #imm
+            let f = from[usize((w >> 5) & 31)]
+            if f.0 != 0xFF {
+                out.push(Cmp { at: pc, base: f.0, disp: f.1, imm: u64((w >> 10) & 0xFFF) })
+            }
+        } else if insn.kind == Kind.Bl or insn.kind == Kind.Blr {
+            for r in 0usize..19 {
+                from[r] = (0xFF, 0)
+            }
+        } else if insn.kind == Kind.MovReg or insn.kind == Kind.Movz or insn.kind == Kind.AddImm {
+            from[usize(insn.rd)] = (0xFF, 0)
+        }
+        pc += 4
+    }
+    return out
+}
+
 fn cmps(image: Image, range: Range) -> List<Cmp> {
+    if image.arch == "arm64" {
+        return arm64_cmps(image, range)
+    }
     let code = image.slice_at(range.start, usize.wrap(range.end - range.start))
     var out: List<Cmp> = []
     var i: usize = 0
@@ -172,8 +215,9 @@ fn entities_in(image: Image, hs: List<Step>) -> Entities? {
     let a2 = arg_reg(image, 2)
     let a3 = arg_reg(image, 3)
     var upgrade: u64 = 0
+    let text = sret_arg_reg(image, 1)
     for k in 0..hs.len() {
-        if loads_at(image, hs, k, a2, "entity released") {
+        if loads_at(image, hs, k, text, "entity released") {
             var j = k
             while j > 0 {
                 j -= 1
@@ -232,6 +276,15 @@ fn locate_editor(image: Image, update: u64) -> Editor ! String {
                 continue
             }
             var offset: u64 = 0
+            if image.arch == "arm64" {
+                let ws = steps_wide(image, f)
+                for i in 0..ws.len() {
+                    if ws[i].at == ss[k].at {
+                        let at = trace(ws, i, a1)
+                        offset = if at.0 != 31 and at.1 >= 0x100 { at.1 } else { 0 }
+                    }
+                }
+            }
             var j = k
             while j > 0 and offset == 0 {
                 j -= 1
@@ -248,7 +301,7 @@ fn locate_editor(image: Image, update: u64) -> Editor ! String {
             // calls again.
             var got: List<u64> = []
             for s in cs {
-                if s.kind == CALL and s.disp != 0 {
+                if s.kind == CALL and (s.disp != 0 or (image.arch == "arm64" and s.target != 0)) {
                     got.push(s.target)
                 }
             }
@@ -412,7 +465,7 @@ fn locate_attach(image: Image) -> Attach ! String {
                 }
             }
             let s = site else continue
-            if ss[s].disp == 0 or (image.arch == "x86_64" and (image.u8_at(ss[s].at) != 0xFF or image.u8_at(ss[s].at + 1) != 0x15)) {
+            if (ss[s].disp == 0 and image.arch != "arm64") or (image.arch == "x86_64" and (image.u8_at(ss[s].at) != 0xFF or image.u8_at(ss[s].at + 1) != 0x15)) {
                 continue
             }
             var slot: u64? = none

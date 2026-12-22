@@ -150,6 +150,11 @@ fn follow<C: Code>(code: C, addr: u64, deep: u32) -> bool {
                     return true
                 }
                 break
+            } else if w == 0x58000050 and code.word(pc + 4) == 0xD61F0200 {
+                // ldr x16, #8; br x16: a jump to the address after it, as
+                // the hook engine writes.
+                todo.push(u64(code.word(pc + 8)) | (u64(code.word(pc + 12)) << 32))
+                break
             } else if i.kind == Kind.Blr {
                 break
             } else if i.kind == Kind.Br {

@@ -1021,6 +1021,33 @@ pub fn result_first(arena: mut CodeArena, f: u64) -> u64 ! String {
     return try arena.put(c)
 }
 
+/// Sends every call of the ARM64 function at `target` through a word of
+/// Cinder's own, which starts out holding the function: storing a stub there
+/// hooks it and storing the function back unhooks it, both safe while
+/// Phoenix runs. Gives the word and the function to store. For functions
+/// Phoenix calls directly, where other builds call through a GOT slot.
+pub fn detour(arena: mut CodeArena, statics: mut Statics, target: u64) -> (u64, u64) ! String {
+    let at = (arena.start + arena.used + 15) & ~(15)
+    let moved = try relocate_arm64(read_code(target, 16), target, at, 16)
+    let original = try arena.put(moved.0)
+    if original != at {
+        fail "a detour's code moved while building it"
+    }
+    let word = try statics.words([original])
+    var c: List<u8> = []
+    // ldr x16, #16; ldr x16, [x16]; br x16; nop; .quad word
+    put_u32(mut c, 0x58000090u32)
+    put_u32(mut c, 0xF9400210u32)
+    put_u32(mut c, 0xD61F0200u32)
+    put_u32(mut c, 0xD503201Fu32)
+    put_u64(mut c, word)
+    let through = try arena.put(c)
+    var patch: List<u8> = []
+    arm64_emit_jump(mut patch, through)
+    try write_site(mut arena, target, patch)
+    return (word, original)
+}
+
 /// The stack words the ARM64 stub always copies, past the arguments a
 /// function gets in registers.
 const COPIED: u32 = 8
@@ -1222,12 +1249,41 @@ pub fn install(arena: mut CodeArena, target: u64, id: u64, state: u64, pre: u64,
     return tramp
 }
 
+/// `install_call` for the `bl` at `site`, whose reach is too short for the
+/// arena. The call and the three instructions after it move there, where
+/// the call goes to the stub, so nothing may branch to those three.
+fn install_call_arm64(arena: mut CodeArena, site: u64, id: u64, state: u64, pre: u64, post: u64, stack_args: u32) -> u64 ! String {
+    let code = read_code(site, 16)
+    let call = arm64.decode(code, 0, site)
+    if call.kind != Kind.Bl {
+        fail "the hook site isn't a call"
+    }
+    let entry = try arena.put(stub_on(call.target, id, state, pre, post, call.target, stack_args))
+    let at = (arena.start + arena.used + 15) & ~(15)
+    var c: List<u8> = []
+    // ldr x16, #12; blr x16; b #12; .quad entry
+    put_u32(mut c, 0x58000070u32)
+    put_u32(mut c, 0xD63F0200u32)
+    put_u32(mut c, 0x14000003u32)
+    put_u64(mut c, entry)
+    let rest = try relocate_arm64(code[4..], site + 4, at + u64(c.len()), 12)
+    put_all(mut c, rest.0)
+    let moved = try arena.put(c)
+    if moved != at {
+        fail "a call hook's code moved while building it"
+    }
+    var patch: List<u8> = []
+    arm64_emit_jump(mut patch, moved)
+    try write_site(mut arena, site, patch)
+    return call.target
+}
+
 /// Hooks one `call *slot(%rip)` at `site`: points that call at a stub that
 /// calls the function the slot holds. Other callers aren't affected. Gives
 /// the called function's address.
 pub fn install_call(arena: mut CodeArena, site: u64, id: u64, state: u64, pre: u64, post: u64, stack_args: u32) -> u64 ! String {
     if arch() == "aarch64" {
-        fail "call-site hooks aren't used on ARM64"
+        return try install_call_arm64(mut arena, site, id, state, pre, post, stack_args)
     }
     let code = read_code(site, 6)
     if code[0] != 0xFF or code[1] != 0x15 {
@@ -1439,6 +1495,57 @@ fn arm64_hooks_put_the_result_first() {
     }
     // x7 isn't one of the seven arguments passed on.
     assert(out[..7] == [11u64, 11, 24, 13, 14, 15, 32])
+}
+
+@export_c("cinder_test_call_post", on_panic: 0)
+fn test_call_post(id: u64, ctx: *u64, state: *u8) -> i32 {
+    unsafe {
+        if id == 4 and state.is_null() {
+            ctx_set(ctx, CTX_RAX, ctx_get(ctx, CTX_RAX) + 100)
+        }
+    }
+    return 0
+}
+
+@test
+fn hooks_one_arm64_call_and_detours_functions() {
+    if arch() != "aarch64" {
+        return
+    }
+    // 0x00: stp x29, x30, [sp, #-16]!; bl 0x40; add x0, x0, #1; nop; nop;
+    // ldp x29, x30, [sp], #16; ret. 0x40: add x0, x0, #10; nop x3; ret.
+    let pg = os_page_size()
+    let page = os_alloc_rw(0, usize.wrap(pg), false)
+    var code: List<u8> = []
+    for w in [0xA9BF7BFDu32, arm64.encode_b(4, 0x40, true), 0x91000400u32, 0xD503201Fu32, 0xD503201Fu32, 0xA8C17BFDu32, 0xD65F03C0u32] {
+        put_u32(mut code, w)
+    }
+    while code.len() < 0x40 {
+        code.push(0)
+    }
+    for w in [0x91002800u32, 0xD503201Fu32, 0xD503201Fu32, 0xD503201Fu32, 0xD65F03C0u32] {
+        put_u32(mut code, w)
+    }
+    write_bytes(page, code)
+    assert(os_protect(page, usize.wrap(pg), PROT_READ | PROT_EXEC))
+    os_flush_icache(page, usize.wrap(pg))
+    assert(test_call(page, 1) == 12)
+    var arena = CodeArena.near(page, pg, 0x10000)!
+    var statics = Statics.new(4096)!
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = test_view_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = test_call_post
+    assert(unsafe { install_call(mut arena, page + 4, 4, 0, u64(pre_fn.addr()), u64(post_fn.addr()), 0)! } == page + 0x40)
+    let d = detour(mut arena, mut statics, page + 0x40)!
+    arena.seal()!
+    assert(peek(d.0) == d.1)
+    // The call gives 11, the hook 111, and the caller 112.
+    assert(test_call(page, 1) == 112)
+    assert(test_call(page + 0x40, 1) == 11)
+    // Another function in the word takes the calls.
+    poke(d.0, page + 0x18)
+    assert(test_call(page + 0x40, 7) == 7)
+    poke(d.0, d.1)
+    assert(test_call(page + 0x40, 1) == 11)
 }
 
 @test

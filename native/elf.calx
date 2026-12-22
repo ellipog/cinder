@@ -468,7 +468,18 @@ impl Image {
     fn only_branch(self, i: usize) -> bool {
         let at = self.starts[i]
         let size = self.ends[i] - at
-        return (self.u32_at(at) >> 26) == 0x05 and (size == 4 or (size == 8 and self.u32_at(at + 4) == 0))
+        if (self.u32_at(at) >> 26) != 0x05 or size > 0x40 {
+            return false
+        }
+        var pad = at + 4
+        while pad < at + size {
+            let w = self.u32_at(pad)
+            if w != 0 and w != 0xD503201F {
+                return false
+            }
+            pad += 4
+        }
+        return true
     }
 
     /// `targets` and every relay to one of them, as `(address, target)`
