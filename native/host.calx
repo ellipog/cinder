@@ -13,8 +13,9 @@ module native.host
 
 import std.bytes as bin
 import std.crypto.{random_bytes}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs
+import std.fs.{FsError}
 import std.http
 import std.http.{Header}
 import std.json
@@ -65,6 +66,12 @@ pub const TEXT_LIMIT: i64 = 4194304
 const TOO_LONG: str = "a plugin passes at most 4 MiB of text at once; keep a big file in the files folder and pass its name"
 pub const STORAGE_LIMIT: usize = 8 * 1024 * 1024
 pub const FILE_LIMIT: usize = 16 * 1024 * 1024
+/// How long a save tries to replace a file that's open on Windows, 100 ms,
+/// and how long it waits between tries.
+const REPLACE_NS: u64 = 100000000
+const REPLACE_AGAIN_NS: u64 = 2000000
+/// Windows' error for a file another program doesn't share.
+const SHARING_VIOLATION: i32 = 32
 pub const FETCH_LIMIT: usize = 8 * 1024 * 1024
 /// Calls a plugin may have running at once with `host.start`, cancelled
 /// ones included until they end.
@@ -1254,9 +1261,30 @@ fn save_file(path: String, text: String) -> bool {
     if let err(_) = fs.write_text("{path}.new", text) {
         return false
     }
-    return match fs.rename("{path}.new", path) {
+    return match replace("{path}.new", path) {
         ok => true,
         err(_) => false,
+    }
+}
+
+/// Moves `from` over `to`. Windows refuses while anything has `to` open, such
+/// as a virus scanner, so there it tries again for up to `REPLACE_NS`.
+fn replace(from: String, to: String) ! FsError {
+    let until = now_ns() + REPLACE_NS
+    loop {
+        let refused = match fs.rename(from, to) {
+            ok => return,
+            err(e) => e,
+        }
+        let held = match refused {
+            FsError.Denied => true,
+            FsError.Os(code) => code == SHARING_VIOLATION,
+            _ => false,
+        }
+        if os() != "windows" or not held or now_ns() >= until {
+            fail refused
+        }
+        unsafe { thread.sleep(REPLACE_AGAIN_NS) }
     }
 }
 
@@ -1542,7 +1570,7 @@ fn files_capability(c: Plugin, name: String, args: Json) -> Reply {
         if let err(e) = fs.write(next, data) {
             return Reply.Failed("{path} couldn't be written: {e}")
         }
-        return match fs.rename(next, full) {
+        return match replace(next, full) {
             ok => Reply.Done(empty()),
             err(e) => Reply.Failed("{path} couldn't be written: {e}"),
         }
@@ -2005,5 +2033,45 @@ fn reads_empty_files() ! Error {
     if let ok(_) = file_bytes("{dir}/missing", 4) {
         panic("read a missing file")
     }
+    try fs.remove_dir_all(dir)
+}
+
+/// Holds `path` open for `ms`, as a virus scanner might.
+struct Holds {
+    path: String
+    ms: u64
+}
+
+impl Task for Holds {
+    fn run(own self) {
+        let ok(held) = fs.open_read(self.path) else panic("{self.path} didn't open")
+        unsafe { thread.sleep(self.ms * 1000000) }
+        if let err(e) = held.close() {
+            panic("{e}")
+        }
+    }
+}
+
+@test
+fn saves_over_a_file_that_is_open() ! Error {
+    let dir = try fs.temp_dir()
+    let path = "{dir}/storage.json"
+    // One that's held for a moment is saved once it's let go.
+    for n in 0..5 {
+        assert(save_file(path.copy(), "before {n}"))
+        let moment = unsafe { Thread.spawn(Holds { path: path.copy(), ms: 40 }) }
+        unsafe { thread.sleep(10000000) }
+        assert(save_file(path.copy(), "whole"), "round {n}")
+        assert((try fs.read_text(path)) == some(String("whole")))
+        moment.join()
+    }
+    // One that's open for longer keeps what it had, and the save says so.
+    let holder = unsafe { Thread.spawn(Holds { path: path.copy(), ms: 400 }) }
+    unsafe { thread.sleep(50000000) }
+    let saved = save_file(path.copy(), "later")
+    assert((try fs.read_text(path)) == some(String(if saved { "later" } else { "whole" })))
+    holder.join()
+    assert(save_file(path.copy(), "after"))
+    assert((try fs.read_text(path)) == some(String("after")))
     try fs.remove_dir_all(dir)
 }
