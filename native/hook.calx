@@ -78,8 +78,28 @@ pub fn os_alloc_rw(hint: u64, size: usize, fixed_no_replace: bool) -> u64 {
     }
 }
 
+/// Mach's protection flag for a private copy of the pages.
+const VM_PROT_COPY: i32 = 0x10
+
+/// Makes pages of a signed image writable on macOS. They're mapped with no
+/// right to write, so mprotect refuses; asking for a private copy works. No
+/// page is ever writable and executable at once there, so code in them can't
+/// run until they're protected again.
+fn mac_writable(lib: CLibrary, addr: u64, size: usize) -> bool {
+    unsafe {
+        let task = lib.symbol("task_self_trap").to_fn<extern "C" fn() -> u32>()()
+        let f = lib.symbol("mach_vm_protect").to_fn<extern "C" fn(u32, u64, u64, i32, i32) -> i32>()
+        return f(task, addr, u64(size), 0, PROT_READ | PROT_WRITE | VM_PROT_COPY) == 0
+    }
+}
+
+/// Gives the pages at `addr` the protection `prot`. On macOS, pages asked to
+/// be both writable and executable are only writable.
 pub fn os_protect(addr: u64, size: usize, prot: i32) -> bool {
     let lib = open_sys_lib() else return false
+    if os() == "macos" and (prot & PROT_WRITE) != 0 {
+        return mac_writable(lib, addr, size)
+    }
     if os() == "windows" {
         let win_prot = if (prot & PROT_WRITE) != 0 and (prot & PROT_EXEC) != 0 {
             PAGE_EXECUTE_READWRITE

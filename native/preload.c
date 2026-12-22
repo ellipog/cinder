@@ -31,7 +31,9 @@ typedef struct calx_panic calx_panic;
 void calx_on_panic(void (*hook)(void *ctx, const calx_panic *panic), void *ctx);
 void cinder_panic_hook(void *ctx, const calx_panic *panic); /* native/panic_rt.c */
 
-__attribute__((constructor)) static void cinder_preload(void) {
+__attribute__((constructor)) static void cinder_preload(int argc, char **argv) {
+    /* Phoenix runs its own program again as its crash handler. */
+    if (argc > 0 && argv && argv[0] && strstr(argv[0], "Crash Handler")) return;
     char exe[4096];
     uint32_t size = sizeof exe;
     if (_NSGetExecutablePath(exe, &size) != 0) return;
