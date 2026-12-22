@@ -344,7 +344,7 @@ test: test-voice
 test-voice: build/libcinder_audio.a build/libcinder_host.a build/libcinder_wasm.a build/libcinder_native_rt.a build/voice_messages.wasm
 	calx fmt --check $(VOICE) examples/plugins/voice_messages tests/audio_hooks.calx tests/audio_tap.calx tests/voice_capture.calx tests/voice_e2e.calx
 	calx test native/voice_encode.calx
-	calx test native/voice_device.calx
+	calx test -L build native/voice_device.calx
 	calx test -L build native/voice_record.calx
 	calx test -L build native/voice.calx
 	calx test -L build native/audio.calx

@@ -17,9 +17,15 @@ import native.voice_encode.{FRAME, RATE}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.math.{sin}
-import std.memory.{fence_acquire, fence_release}
 import std.thread
 import std.time.{Instant}
+
+// Atomic, so the sound in a buffer is there before its mark is.
+@link("cinder_native_rt")
+extern "C" {
+    fn cinder_native_store(addr: u64, value: u64)
+    fn cinder_native_cas(addr: u64, old: u64, new_value: u64) -> u64
+}
 
 type PaNew = extern "C" fn(u64, u64, i32, u64, u64, u64, u64, u64, u64) -> u64
 type PaIo = extern "C" fn(u64, u64, usize, u64) -> i32
@@ -522,9 +528,7 @@ fn wave_give(w: mut Wave, pcm: List<i16>) ! String {
 fn mark_done(marks: u64, buffer: u64) {
     for k in 0u64..u64(WAVE_BUFFERS) {
         if peek(marks + k * 8) == buffer {
-            // The sound in it first.
-            unsafe { fence_release() }
-            poke(marks + (MARKS_DONE + k) * 8, 1)
+            unsafe { cinder_native_store(marks + (MARKS_DONE + k) * 8, 1) }
         }
     }
 }
@@ -632,8 +636,7 @@ fn choose_device(lib: CLibrary, handle: u64, device: String) {
 /// Waits until buffer `k` is done: recorded, or played and free.
 fn queue_wait(q: Queue, k: u64) -> bool {
     for _tries in 0..400 {
-        if peek(q.marks + (MARKS_DONE + k) * 8) == 1 {
-            unsafe { fence_acquire() }
+        if unsafe { cinder_native_cas(q.marks + (MARKS_DONE + k) * 8, 1, 1) } == 1 {
             return true
         }
         unsafe { thread.sleep(5000000) }
