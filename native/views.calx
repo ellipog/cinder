@@ -84,6 +84,8 @@ const THEME_PERMISSION: str = "theme.change"
 const CLOSURE_BASE: u64 = 100000
 const LAYOUT_ID: u64 = 200000
 const PREPAINT_ID: u64 = 200001
+/// A Drawable's request_layout with a Div's inlined into it (ARM64).
+const DRAWABLE_ID: u64 = 200002
 const PART_BASE: u64 = 300000
 
 /// A part is a function that builds one piece of a view, which Discord
@@ -216,6 +218,9 @@ struct Manager {
     closures: List<String>
     closure_slots: List<List<Slot>>
     layout: Slot?
+    /// Div's request_layout again, where a build has more than one: ARM64
+    /// ones keep identical functions apart and inline it into Drawables.
+    layout_more: List<Slot> = []
     prepaint: Slot?
     parts: List<String>
     part_slots: List<Slot>
@@ -296,9 +301,6 @@ struct Hooks {
     div_vtable: u64
     row_box_vtable: u64 = 0
     div_inner: u64
-    /// Div's request_layout is part of its Drawable's in this build, so
-    /// that's what's hooked.
-    in_drawable: bool = false
     id_offset: u64
     align_items: u64
     gap: u64
@@ -741,6 +743,9 @@ impl Manager {
             }
         }
         if elements {
+            for more in self.layout_more {
+                out.push(more)
+            }
             if let s = self.layout {
                 out.push(s)
             }
@@ -825,6 +830,11 @@ impl Manager {
                 if s.addr == addr {
                     return s.original
                 }
+            }
+        }
+        for s in self.layout_more {
+            if s.addr == addr {
+                return s.original
             }
         }
         if let s = self.layout {
@@ -2781,14 +2791,11 @@ fn hook_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
         h.value.drain()
         if id == LAYOUT_ID {
             // request_layout(out, &mut Div, global id, inspector id, window, cx)
-            // or, from the Drawable the Div is in: request_layout(&mut
-            // Drawable, window, cx)
-            if h.value.in_drawable {
-                let inner = ctx_get(ctx, 0) + h.value.div_inner
-                h.value.laying_out(inner, ctx_get(ctx, 1), ctx_get(ctx, 2))
-            } else {
-                h.value.laying_out(ctx_get(ctx, 1), ctx_get(ctx, 4), ctx_get(ctx, 5))
-            }
+            h.value.laying_out(ctx_get(ctx, 1), ctx_get(ctx, 4), ctx_get(ctx, 5))
+        } else if id == DRAWABLE_ID {
+            // request_layout(&mut Drawable, window, cx)
+            let inner = ctx_get(ctx, 0) + h.value.div_inner
+            h.value.laying_out(inner, ctx_get(ctx, 1), ctx_get(ctx, 2))
         } else if id == PREPAINT_ID {
             // prepaint(out, &mut Div, global id, inspector id, &bounds,
             // request_layout state, window, cx)
@@ -2980,10 +2987,10 @@ pub fn layers_drawn() -> u64 {
 
 @export_c("cinder_views_hook_post", on_panic: 0)
 fn hook_post(id: u64, ctx: *u64, state: *u8) -> i32 {
-    if id == LAYOUT_ID {
+    if id == LAYOUT_ID or id == DRAWABLE_ID {
         unsafe {
             var h = state.cast<Hooks>().to_box()
-            let div = if h.value.in_drawable { ctx_get(ctx, 0) + h.value.div_inner } else { ctx_get(ctx, 1) }
+            let div = if id == DRAWABLE_ID { ctx_get(ctx, 0) + h.value.div_inner } else { ctx_get(ctx, 1) }
             h.value.end_row(div)
             _ = h.into_ptr()
         }
@@ -3186,7 +3193,6 @@ pub fn start_views(plan: Toml, base: u64, log: String) {
         div_vtable: abs(base, word(t, "div_vtable")),
         row_box_vtable: abs(base, word(t, "row_box_vtable")),
         div_inner: word(t, "div_inner"),
-        in_drawable: word(t, "layout_drawable") == 1,
         id_offset: word(t, "id_offset"),
         align_items: word(gpui, "style_align_items"),
         gap: word(gpui, "style_gap"),
@@ -3235,6 +3241,15 @@ pub fn start_views(plan: Toml, base: u64, log: String) {
     let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_pre
     let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_post
     let layout = div_slot(t, base, "layout_slot", "div_layout", LAYOUT_ID, 0)
+    var layout_more: List<Slot> = []
+    if let s = div_slot(t, base, "layout_slot_twin", "div_layout_twin", LAYOUT_ID, 0) {
+        layout_more.push(s)
+    }
+    for (slot_key, fn_key) in [("layout_slot_plain", "div_layout_plain"), ("layout_slot_stateful", "div_layout_stateful")] {
+        if let s = div_slot(t, base, slot_key, fn_key, DRAWABLE_ID, 0) {
+            layout_more.push(s)
+        }
+    }
     let prepaint = div_slot(t, base, "prepaint_slot", "div_prepaint", PREPAINT_ID, 2)
     let manager = Manager {
         log: log.copy(),
@@ -3246,6 +3261,7 @@ pub fn start_views(plan: Toml, base: u64, log: String) {
         closures: found.2,
         closure_slots: found.3,
         layout: layout,
+        layout_more: layout_more,
         prepaint: prepaint,
         parts: parts.0,
         part_slots: parts.1,

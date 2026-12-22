@@ -21,7 +21,7 @@ import native.views_locate.{locate_views}
 import std.thread.{Task}
 
 /// Bumped whenever locators change what a plan holds, so cached plans are made again.
-pub const PLAN_VERSION: u32 = 39
+pub const PLAN_VERSION: u32 = 40
 
 struct PartResult {
     found: Found

@@ -804,9 +804,58 @@ fn row_box_vtable(image: Image) -> u64 {
     return compact_box_in(image, functions_at(image, "leyline/src/gpui_backend.rs"))
 }
 
-/// `locate_elements` for the vtable at `v` in an ARM64 build. Div's
-/// request_layout is inlined into its Drawable's there, so that's the one
-/// to hook, and neither goes through a slot.
+/// Div's request_layout in an ARM64 build, every copy of it: the method
+/// itself, once for Div and once for Stateful<Div>, and inlined into the
+/// Drawable of each. All four hand the layout to the same function, which
+/// nothing else calls. `lf` is Div's Drawable.
+struct Layouts {
+    methods: List<u64>
+    drawables: List<u64>
+}
+
+fn arm64_layouts(image: Image, lf: Range, id: u64, inner: u64) -> Layouts? {
+    var tried: List<u64> = []
+    for s in steps_wide(image, lf) {
+        if s.kind != CALL or s.target == 0 or tried.contains(s.target) {
+            continue
+        }
+        tried.push(s.target)
+        var out = Layouts { methods: [], drawables: [] }
+        var others = 0
+        for b in image.branches_to([s.target]) {
+            let f = image.function(b.1) else continue
+            if out.methods.contains(f.start) or out.drawables.contains(f.start) {
+                continue
+            }
+            let fs = steps_wide(image, f)
+            // A Drawable marks itself taken (strb wzr, [x0]) and reads the
+            // Div's id; the method reads the Div's prepaint listener.
+            var taken = false
+            var listener = false
+            var pc = f.start
+            while pc < f.end and pc < f.start + 0x60 {
+                let w = image.u32_at(pc)
+                taken = taken or w == 0x3900001F
+                listener = listener or w == 0xF9401000
+                pc += 4
+            }
+            if taken and fs.any(|x| x.kind == LOAD8 and x.disp == id) and fs.any(|x| x.kind == LOAD and x.disp == inner + 8) {
+                out.drawables.push(f.start)
+            } else if listener and fs.any(|x| x.kind == LEA and x.disp == 0x40) {
+                out.methods.push(f.start)
+            } else {
+                others += 1
+            }
+        }
+        if others == 0 and out.drawables.contains(lf.start) and out.drawables.len() == 2 and out.methods.len() == 2 {
+            return some(out)
+        }
+    }
+    return none
+}
+
+/// `locate_elements` for the vtable at `v` in an ARM64 build, where neither
+/// function goes through a slot.
 fn arm64_elements(image: Image, v: u64, found: mut Found) -> bool {
     var inner: u64 = 0
     for t in steps(image, image.u64_at(v + 0x18)) {
@@ -857,15 +906,29 @@ fn arm64_elements(image: Image, v: u64, found: mut Found) -> bool {
         return false
     }
     let dp = image.function(div_prepaint) else return false
-    if not hookable(image, lf) or not hookable(image, dp) {
+    let all = arm64_layouts(image, lf, id, inner) else return false
+    var every = all.methods.copy()
+    every.extend(all.drawables.copy())
+    for at in every {
+        let f = image.function(at) else return false
+        if not hookable(image, f) {
+            return false
+        }
+    }
+    if not hookable(image, dp) {
         return false
     }
+    let stateful = if all.drawables[0] == lf.start { all.drawables[1] } else { all.drawables[0] }
     found.lines.push("div_vtable = {hexs(v)}")
     found.lines.push("div_inner = {hexs(inner)}")
-    found.lines.push("div_layout = {hexs(lf.start)}")
-    found.lines.push("layout_drawable = 1")
+    found.lines.push("div_layout = {hexs(all.methods[0])}")
+    found.lines.push("div_layout_twin = {hexs(all.methods[1])}")
+    found.lines.push("div_layout_plain = {hexs(lf.start)}")
+    found.lines.push("div_layout_stateful = {hexs(stateful)}")
     found.lines.push("div_prepaint = {hexs(div_prepaint)}")
-    found.lines.push("layout_slot = 0x0")
+    for name in ["layout_slot", "layout_slot_twin", "layout_slot_plain", "layout_slot_stateful"] {
+        found.lines.push("{name} = 0x0")
+    }
     found.lines.push("prepaint_slot = 0x0")
     found.lines.push("id_offset = {hexs(id)}")
     return true

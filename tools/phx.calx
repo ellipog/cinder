@@ -32,6 +32,27 @@ impl Code for Filed {
     }
 }
 
+/// A function's code with the addresses in it left out, hashed.
+fn shape(image: Image, start: u64, end: u64) -> String {
+    var h: u64 = 0xcbf29ce484222325
+    var page: u32 = 99
+    var pc = start
+    while pc < end {
+        var w = image.u32_at(pc)
+        if (w & 0x7C000000) == 0x14000000 {
+            w = w & 0xFC000000
+        } else if (w & 0x9F000000) == 0x90000000 {
+            page = w & 31
+            w = w & 0x9F00001F
+        } else if ((w >> 5) & 31) == page and ((w & 0x7F800000) == 0x11000000 or (w & 0x3B000000) == 0x39000000) {
+            w = w & 0xFFC003FF
+        }
+        h = (h ^ u64(w)).wrapping_mul(0x100000001b3)
+        pc += 4
+    }
+    return "{end - start} {h:x}"
+}
+
 fn main() ! String {
     let argv = args()
     if argv.len() < 2 {
@@ -59,6 +80,28 @@ fn main() ! String {
             let code = Filed { image: image }
             for a in argv[2..] {
                 println("{a} {if takes_out(code, try parse_addr(a)) { "x8" } else { "-" }}")
+            }
+        },
+        // Functions with the same code as each address's, apart from the
+        // places their calls and loads go (ARM64). A hook on one misses
+        // calls to the others.
+        "twins" => {
+            var all = Map<String, List<u64>>()
+            for (k, at) in image.starts.enumerate() {
+                let end = image.ends[k]
+                if end - at >= 32 and end - at < 0x8000 {
+                    let key = shape(image, at, end)
+                    if not all.contains(key) {
+                        all.insert(key.copy(), [])
+                    }
+                    all[key].push(at)
+                }
+            }
+            for a in argv[2..] {
+                let f = image.function(try parse_addr(a)) else continue
+                let key = shape(image, f.start, f.end)
+                let same = if all.contains(key) { all[key].copy() } else { List<u64>() }
+                println("{a} {same.len()} {same.map(|x| hexu(x)).join(" ")}")
             }
         },
         "xref" => {
