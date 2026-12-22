@@ -19,8 +19,10 @@ module native.app_locate
 // - `init`: a start-up function of the workspace host (workspace/host.rs:45:11),
 //   called once with the App, which gives Cinder the App early.
 
+import native.arm64
+import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{Found, functions_at_line, hexs, location_slots_at}
+import native.locate.{CALL, Found, MOV_IMM, functions_at_line, hexs, location_slots_at, steps_in}
 
 /// `mov %rdx,%r14; mov %rsi,%r15; mov %rdi,%rbx; mov disp32(%rdi),%rdi`.
 fn title_start() -> List<u8> {
@@ -56,9 +58,65 @@ fn title_shape(code: List<u8>) -> (u64, u64, u64)? {
     return some((data, vtable, slot))
 }
 
+/// `set_window_title` on ARM64: it keeps the title's pointer and length,
+/// and calls `set_title` with them still in their registers: `ldr x0,
+/// [x0, #data]`, `ldr xV, [xW, #data+8]`, `ldr xV, [xV, #slot]`, `blr xV`.
+fn arm64_titles(image: Image) -> List<(u64, u64, u64, u64)> {
+    var out: List<(u64, u64, u64, u64)> = []
+    let text = image.section(".text") else return out
+    let code = image.slice_at(text.addr, usize.wrap(text.size))
+    var i: usize = 0
+    while i + 16 <= code.len() {
+        // ldr x0, [x0, #imm]
+        if code[i] == 0 and code[i + 3] == 0xF9 {
+            let pc = text.addr + u64(i)
+            let a = arm64.decode(code, i, pc)
+            if a.kind == Kind.Ldr and a.wide and a.rd == 0 and a.rn == 0 and a.imm >= 0x3000 {
+                let b = arm64.decode(code, i + 4, pc + 4)
+                let c = arm64.decode(code, i + 8, pc + 8)
+                let d = arm64.decode(code, i + 12, pc + 12)
+                let through_box = b.kind == Kind.Ldr and b.imm == a.imm + 8 and c.kind == Kind.Ldr and c.rn == b.rd and d.kind == Kind.Blr and d.rn == c.rd
+                if through_box and c.imm >= 0x18 and c.imm <= 0x400 {
+                    if let f = image.function(pc) {
+                        if pc - f.start <= 0x40 and keeps_text(code, usize.wrap(f.start - text.addr), i) {
+                            out.push((f.start, a.imm, b.imm, c.imm))
+                        }
+                    }
+                }
+            }
+        }
+        i += 4
+    }
+    return out
+}
+
+/// Whether the code from `from` to `to` keeps x1 and x2, a text's pointer
+/// and length, in other registers.
+fn keeps_text(code: List<u8>, from: usize, to: usize) -> bool {
+    var ptr = false
+    var len = false
+    var i = from
+    while i < to {
+        let insn = arm64.decode(code, i, 0)
+        if insn.kind == Kind.MovReg and insn.wide {
+            ptr = ptr or insn.rn == 1
+            len = len or insn.rn == 2
+        }
+        i += 4
+    }
+    return ptr and len
+}
+
 /// `Window::set_window_title` and the platform window's place in the
 /// Window: (function, box data offset, box vtable offset, set_title slot).
 fn locate_title(image: Image) -> (u64, u64, u64, u64) ! String {
+    if image.arch == "arm64" {
+        let found = arm64_titles(image)
+        if found.len() != 1 {
+            fail "set_window_title: {found.len()} candidates ({found.map(|f| hexs(f.0)).join(", ")})"
+        }
+        return found[0]
+    }
     var out: List<(u64, u64, u64, u64)> = []
     for h in image.find_bytes(".text", title_start()) {
         let f = image.function(h) else continue
@@ -119,6 +177,20 @@ fn locate_link(image: Image) -> u64 ! String {
         // `xor %ecx,%ecx` shortly before the call: the fourth argument is 0.
         let before = image.slice_at(b.1 - 8, 8)
         var zero = false
+        if image.arch == "arm64" {
+            // `mov w3, #0` after the call before.
+            let ss = steps_in(image, f)
+            for k in 0..ss.len() {
+                if ss[k].at != b.1 {
+                    continue
+                }
+                var j = k
+                while j > 0 and ss[j - 1].kind != CALL {
+                    j -= 1
+                    zero = zero or (ss[j].kind == MOV_IMM and ss[j].reg == 3 and ss[j].disp == 0)
+                }
+            }
+        }
         for i in 0usize..7 {
             if before[i] == 0x31 and before[i + 1] == 0xC9 {
                 zero = true

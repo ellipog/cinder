@@ -1193,7 +1193,7 @@ impl Task for Settled {
 }
 
 /// The plan's tables of functions Cinder calls.
-const CALLED: [str; 6] = ["gpui", "settings", "composer", "ui", "views", "menu"]
+const CALLED: [str; 7] = ["gpui", "settings", "composer", "ui", "views", "menu", "messages"]
 /// Functions in them that Cinder hooks instead, or only compares.
 const NOT_CALLED: [str; 5] = ["section", "visible", "name", "setter", "title"]
 

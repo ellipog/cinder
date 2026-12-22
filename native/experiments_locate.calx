@@ -8,7 +8,7 @@ module native.experiments_locate
 
 import native.elf.{Image, Range}
 import native.experiments.{name_hash}
-import native.locate.{CALL, LEA_RIP, Found, Step, functions_at, functions_at_line, hexs, steps_in}
+import native.locate.{CALL, LEA_RIP, STORE_IMM8, Found, Step, functions_at, functions_at_line, hexs, sp_reg, steps_in}
 
 const SOURCE: str = "developer_overrides.rs"
 /// The location the override op's handler loads, `developer_overrides.rs:148:39`.
@@ -82,13 +82,27 @@ fn handler(image: Image) -> (List<Step>, u64, usize)? {
     return handler_in(image, functions_at(image, String(SOURCE)))
 }
 
+/// Whether the branch at `at` is a direct call, not a jump.
+fn is_call(image: Image, at: u64) -> bool {
+    if image.arch == "arm64" {
+        return (image.u32_at(at) >> 26) == 0x25
+    }
+    return image.u8_at(at) == 0xe8
+}
+
 /// The op's small wrappers: functions that call the handler once with an
 /// op built on the stack. The one Phoenix's settings use stores 1 in the
 /// op's last byte (`mov byte [rsp+0x20], 1`).
 fn wrapper(image: Image, handler_at: u64) -> u64? {
     for b in image.branches_to([handler_at]) {
         let f = image.function(b.1) else continue
-        if f.end - f.start > 0x40 or b.1 < f.start {
+        if f.end - f.start > (if image.arch == "arm64" { 0x60 } else { 0x40 }) or b.1 < f.start {
+            continue
+        }
+        if image.arch == "arm64" {
+            if steps_in(image, f).any(|s| s.kind == STORE_IMM8 and s.base == sp_reg(image) and s.target == 1) {
+                return some(f.start)
+            }
             continue
         }
         let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
@@ -182,7 +196,11 @@ fn event_handler(image: Image, changed: u64) -> u64? {
     var jumps: List<u64> = []
     for b in image.branches_to([changed]) {
         let f = image.function(b.1) else continue
-        if image.u8_at(b.1) == 0xe8 {
+        if is_call(image, b.1) and image.arch == "arm64" and calls.contains(f.start) {
+            // Both can be calls there.
+            return some(f.start)
+        }
+        if is_call(image, b.1) {
             calls.push(f.start)
         } else {
             jumps.push(f.start)
@@ -205,7 +223,7 @@ fn dispatcher(image: Image, events: u64) -> u64? {
     var best: u64 = 0
     var size: u64 = 0
     for b in image.branches_to([events]) {
-        if image.u8_at(b.1) != 0xe8 {
+        if not is_call(image, b.1) {
             continue
         }
         let f = image.function(b.1) else continue
@@ -235,8 +253,8 @@ pub fn locate_experiments(image: Image, found: mut Found, hooks: mut List<String
     }
     let ss = h.0
     let call = ss[h.2]
-    // The analytics call is patched out, so it must be a 5-byte `call rel32`.
-    if image.u8_at(call.at) != 0xe8 {
+    // The analytics call is patched out, so it must be a direct call.
+    if not is_call(image, call.at) {
         found.problems.push("experiments: the override's analytics call isn't a direct call")
         return false
     }
@@ -244,9 +262,15 @@ pub fn locate_experiments(image: Image, found: mut Found, hooks: mut List<String
     // pref, then the function that re-applies experiments with the client.
     var direct: List<u64> = []
     var k = h.2 + 1
+    // The reducer's call is direct too on ARM64, and goes first.
+    var reducers = if image.arch == "arm64" { 1 } else { 0 }
     while k < ss.len() and direct.len() < 2 {
-        if ss[k].kind == CALL and image.u8_at(ss[k].at) == 0xe8 {
-            direct.push(ss[k].target)
+        if ss[k].kind == CALL and is_call(image, ss[k].at) {
+            if reducers > 0 {
+                reducers -= 1
+            } else {
+                direct.push(ss[k].target)
+            }
         }
         k += 1
     }

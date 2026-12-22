@@ -15,7 +15,7 @@ module native.audio_locate
 //   from 0xe4dc23e.
 
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, hexs, functions_at, functions_at_line, steps_in}
+import native.locate.{CALL, Found, MOV_IMM, hexs, functions_at, functions_at_line, steps_in}
 import native.video_locate.{engine_methods}
 
 /// The engine methods audio hooks, each with its hook's role.
@@ -34,6 +34,25 @@ const SLIDER_LINE: u32 = 68
 const SLIDER_COL: u32 = 21
 
 fn first_direct_call(image: Image, f: Range) -> u64 {
+    if image.arch == "arm64" {
+        // Every call is direct there. The setter's is the one with 1 and 0
+        // as its fourth and fifth arguments.
+        var one = false
+        var none_ = false
+        for s in steps_in(image, f) {
+            if s.kind == CALL {
+                if one and none_ and s.target != 0 {
+                    return s.target
+                }
+                one = false
+                none_ = false
+            } else if s.kind == MOV_IMM {
+                one = one or (s.reg == 3 and s.disp == 1)
+                none_ = none_ or (s.reg == 4 and s.disp == 0)
+            }
+        }
+        return 0
+    }
     for s in steps_in(image, f) {
         if s.kind == CALL and s.target != 0 and image.slice_at(s.at, 1) == [0xE8] {
             return s.target
@@ -47,8 +66,8 @@ fn first_direct_call(image: Image, f: Range) -> u64 {
 /// handler in `user_volume.rs` whose first direct call is unique.
 pub fn user_volume_setter(image: Image) -> u64 {
     let handlers = functions_at_line(image, String(SLIDER_FILE), SLIDER_LINE, SLIDER_COL)
-    if handlers.len() == 1 {
-        let t = first_direct_call(image, handlers[0])
+    for h in handlers {
+        let t = if handlers.len() == 1 or image.arch == "arm64" { first_direct_call(image, h) } else { 0 }
         if t != 0 {
             return t
         }
