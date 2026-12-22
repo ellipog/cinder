@@ -15,7 +15,7 @@ module native.video_send_locate
 // `__rust_alloc(size, align)` is the function that ends where it starts,
 // and both load the allocator's state.
 
-import native.elf.{Image}
+import native.elf.{Image, Range}
 import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, Step, arg_reg, functions_loading, hexs, sp_reg, sret_arg_reg, steps, steps_in}
 
 /// The driver's log text for a message it sends.
@@ -65,11 +65,12 @@ pub fn is_text_message(head: List<u8>) -> bool {
 /// would be: the size and a power-of-two alignment loaded as immediates
 /// just before it.
 pub fn dealloc_shape(ss: List<Step>, k: usize) -> bool {
-    return dealloc_shape_regs(ss, k, RSI, RDX)
+    return dealloc_shape_regs(ss, k, RSI, RDX, false)
 }
 
-fn dealloc_shape_regs(ss: List<Step>, k: usize, size_reg: u8, align_reg: u8) -> bool {
-    if ss[k].kind != CALL or ss[k].disp == 0 {
+/// `direct`: calls don't go through the GOT (ARM64).
+fn dealloc_shape_regs(ss: List<Step>, k: usize, size_reg: u8, align_reg: u8, direct: bool) -> bool {
+    if ss[k].kind != CALL or ss[k].target == 0 or (ss[k].disp == 0 and not direct) {
         return false
     }
     var size = false
@@ -91,6 +92,51 @@ fn dealloc_shape_regs(ss: List<Step>, k: usize, size_reg: u8, align_reg: u8) -> 
     return size and align
 }
 
+/// Where `driver` loads a Formatter's default flags.
+fn flag_sites(image: Image, driver: Range) -> List<u64> {
+    var out: List<u64> = []
+    if image.arch == "arm64" {
+        // mov wN, #0x20; movk wN, #0x6000, lsl #16
+        var pc = driver.start
+        while pc + 8 <= driver.end {
+            let a = image.u32_at(pc)
+            if (a & 0xFFFFFFE0) == 0x52800400 and image.u32_at(pc + 4) == (0x72AC0000 | (a & 31)) {
+                out.push(pc)
+            }
+            pc += 4
+        }
+        return out
+    }
+    let code = image.slice_at(driver.start, usize.wrap(driver.end - driver.start))
+    for at in find_all(code, formatter_flags()) {
+        out.push(driver.start + u64(at))
+    }
+    return out
+}
+
+/// `is_display` for an ARM64 function's first words: it loads the flags
+/// from the Formatter (`ldr wN, [x1, #0x10]`), then tests bit 23.
+pub fn is_display_arm64(head: List<u32>) -> bool {
+    let load = head.position(|w| (w & 0xFFFFFFE0) == 0xB9401020) else return false
+    return head[load + 1..].any(|w| (w & 0xFFF8001F) == (0x37B80000 | (head[load] & 31)))
+}
+
+/// `is_text_message` for an ARM64 function's first words: the String goes
+/// into Bytes 8 past the result (`add x8, x8, #8; bl`), then the result's
+/// first word, the Text tag, gets 0 (`str xzr, [xN]`).
+pub fn is_text_message_arm64(head: List<u32>) -> bool {
+    let at = head.position(|w| w == 0x91002108) else return false
+    return at + 2 < head.len() and (head[at + 1] & 0xFC000000) == 0x94000000 and (head[at + 2] & 0xFFFFFC1F) == 0xF900001F
+}
+
+fn head_words(image: Image, at: u64, n: u64) -> List<u32> {
+    var out: List<u32> = []
+    for k in 0u64..n {
+        out.push(image.u32_at(at + k * 4))
+    }
+    return out
+}
+
 /// The hook site from the driver's steps: the first GOT call after the
 /// Formatter flags at `flags` must be `Display`, followed within a few
 /// calls (e.g. a logging helper) by `Message::Text` with arg0 (after sret)
@@ -100,7 +146,15 @@ fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
     while k < ss.len() and (ss[k].at <= flags or ss[k].kind != CALL) {
         k += 1
     }
-    if k >= ss.len() or ss[k].disp == 0 or not is_display(image.slice_at(ss[k].target, 16)) {
+    let arm = image.arch == "arm64"
+    if k >= ss.len() or ss[k].target == 0 {
+        return none
+    }
+    if arm {
+        if not is_display_arm64(head_words(image, ss[k].target, 8)) {
+            return none
+        }
+    } else if ss[k].disp == 0 or not is_display(image.slice_at(ss[k].target, 16)) {
         return none
     }
     let str_reg = sret_arg_reg(image, 0)
@@ -120,8 +174,12 @@ fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
         }
         calls_seen += 1
         let site = ss[j].at
-        let text_ok = image.arch != "x86_64" or (image.slice_at(site, 2) == [0xFF, 0x15] and is_text_message(image.slice_at(ss[j].target, 21)))
-        if string_on_stack and ss[j].disp != 0 and text_ok {
+        let text_ok = if arm {
+            ss[j].target != 0 and is_text_message_arm64(head_words(image, ss[j].target, 9))
+        } else {
+            ss[j].disp != 0 and (image.arch != "x86_64" or (image.slice_at(site, 2) == [0xFF, 0x15] and is_text_message(image.slice_at(ss[j].target, 21))))
+        }
+        if string_on_stack and text_ok {
             return some(site)
         }
         j += 1
@@ -137,7 +195,7 @@ fn find_dealloc(image: Image, ss: List<Step>) -> u64? {
     var targets: List<u64> = []
     var counts: List<u64> = []
     for k in 0..ss.len() {
-        if not dealloc_shape_regs(ss, k, a1, a2) {
+        if not dealloc_shape_regs(ss, k, a1, a2, image.arch == "arm64") {
             continue
         }
         var known = false
@@ -203,10 +261,9 @@ pub fn locate_voice_send(image: Image, found: mut Found) -> bool {
     var sites: List<u64> = []
     var site_steps: List<Step> = []
     for driver in drivers {
-        let code = image.slice_at(driver.start, usize.wrap(driver.end - driver.start))
         let ss = steps_in(image, driver)
-        for at in find_all(code, formatter_flags()) {
-            if let site = send_site(image, ss, driver.start + u64(at)) {
+        for at in flag_sites(image, driver) {
+            if let site = send_site(image, ss, at) {
                 if not sites.contains(site) {
                     sites.push(site)
                     site_steps = ss.copy()
@@ -246,6 +303,19 @@ fn display_and_text_shapes() {
     binary[17] = 1
     assert(not is_text_message(binary))
     assert(not is_text_message(text[0..20]))
+}
+
+@test
+fn arm64_display_and_text_shapes() {
+    // Phoenix 2.0.101989 for macOS: `Display for Value`, then `Message::Text`.
+    let display: List<u32> = [0xD10143FF, 0xA9034FF4, 0xA9047BFD, 0x910103FD, 0xB9401028, 0xF90003E1, 0x37B800E8]
+    assert(is_display_arm64(display.copy()))
+    assert(not is_display_arm64(display[0..6]))
+    var text: List<u32> = [0xA9BE4FF4, 0xA9017BFD, 0x910043FD, 0xAA0803F3, 0x91002108, 0x9459DF12, 0xF900027F]
+    assert(is_text_message_arm64(text.copy()))
+    // Message::Binary stores tag 1 from a register.
+    text[6] = 0xF9000268
+    assert(not is_text_message_arm64(text))
 }
 
 @test

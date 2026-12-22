@@ -14,15 +14,19 @@ module native.video_send
 // - When the last subscriber leaves, the original 6 bytes go back. The
 //   patched call ends where the original does, so a thread still inside
 //   the stub returns to the right place either way. The stub stays.
+// - On ARM64 (macOS) one `bl` can't reach a stub from the middle of
+//   Phoenix's code, and a longer jump can't be swapped in while threads
+//   run. So the call is hooked once, at start-up, and `send_pre` does
+//   nothing until a plugin or a flag wants it.
 // - `send_pre` reads the first 8 bytes of each message. Only op 1 goes
 //   further: it is rewritten, and the String is pointed at new text from
 //   Discord's own allocator, with the old buffer freed the same way, so
 //   Discord frees the new one as it would its own.
 
 import native.bus
-import native.hook.{CodeArena, PROT_READ, copy_mem, ctx_get, image_base, os_alloc_rw, os_free, os_protect, os_set_env, os_unset_env, peek, poke, read_mem, stub}
+import native.hook.{CodeArena, PROT_READ, Statics, copy_mem, ctx_get, image_base, install_call, os_alloc_rw, os_free, os_protect, os_set_env, os_unset_env, peek, poke, read_mem, stub}
 import native.video_codecs.{TEXT_MAX, Rules, apply_codecs, apply_rules, codecs_payload, is_select_protocol, rules_from, video_names}
-import std.env.{variable}
+import std.env.{arch, os, variable}
 import std.fs.{append_text, read_text}
 import std.toml.{Toml}
 
@@ -139,6 +143,10 @@ pub fn prepare_send(plan: Toml, base: u64, log: String) {
         return
     }
     let at = base + site
+    if arch() == "aarch64" {
+        prepare_arm64(base, size, at, base + alloc, base + dealloc, log)
+        return
+    }
     let code = read_mem(at, 6)
     if code[0] != 0xFF or code[1] != 0x15 {
         note(log, "video: the voice gateway send isn't an indirect call; video.codecs is off")
@@ -178,6 +186,60 @@ pub fn prepare_send(plan: Toml, base: u64, log: String) {
     }
 }
 
+/// `prepare_send` on ARM64: the hook goes in now, for good, and `turn`
+/// only sets whether it does anything.
+fn prepare_arm64(base: u64, size: u64, site: u64, alloc: u64, dealloc: u64, log: String) {
+    let callee = match hook_arm64(base, size, site, alloc, dealloc) {
+        ok(c) => c,
+        err(why) => {
+            note(log, "video: video.codecs hook not built: {why}")
+            return
+        },
+    }
+    var h = SendHook {
+        log: log.copy(),
+        base: base,
+        image_size: size,
+        site: site,
+        callee: callee,
+        original: [],
+        patched: [],
+        alloc: alloc,
+        dealloc: dealloc,
+        on: false,
+        forced: false,
+    }
+    let rules = flag_rules()
+    if not rules.is_empty() {
+        h.forced = true
+        turn(mut h, true)
+        note(log, "video: codec flags drop [{rules.drop.join(",")}] no decode [{rules.no_decode.join(",")}]")
+    } else if trace_log() != none {
+        note(log, "video: video.codecs is ready, off until a plugin wants it")
+    }
+    unsafe {
+        let boxed = Box(h).into_ptr()
+        cinder_video_set_hook(u64(boxed.addr()))
+    }
+}
+
+/// Hooks the call at `site` with `send_pre`, and gives what it calls.
+fn hook_arm64(base: u64, size: u64, site: u64, alloc: u64, dealloc: u64) -> u64 ! String {
+    var statics = try Statics.new(4096)
+    let state = try statics.words([alloc, dealloc])
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = send_pre_arm64
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = send_post
+    var arena = try CodeArena.near(base, size, 16384)
+    let callee = try install_call(mut arena, site, 0, state, unsafe { u64(pre_fn.addr()) }, unsafe { u64(post_fn.addr()) }, 0)
+    try arena.seal()
+    return callee
+}
+
+/// Whether a plugin or a flag wants op 1.
+fn wanted() -> bool {
+    return bus.wants(POINT) or not flag_rules().is_empty()
+}
+
 /// Watches `video.codecs` (offered with video's other points), so the
 /// hook is in only while a plugin wants it.
 pub fn start_send() {
@@ -202,6 +264,11 @@ fn on_codecs(point: String, on: bool) {
 /// Puts the patch in or takes it out. Builds the stub the first time.
 fn turn(h: mut SendHook, on: bool) {
     if on == h.on or (not on and h.forced) {
+        return
+    }
+    if arch() == "aarch64" {
+        h.on = on
+        note(h.log.copy(), "video: video.codecs hook {if on { "on" } else { "off" }}")
         return
     }
     if on and h.patched.is_empty() {
@@ -283,6 +350,15 @@ fn send_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
     return 0
 }
 
+@export_c("cinder_video_send_pre_arm64", on_panic: 0)
+fn send_pre_arm64(id: u64, ctx: *u64, state: *u8) -> i32 {
+    // Other messages, nearly all of them, don't ask who's listening.
+    if is_op1(unsafe { ctx_get(ctx, 1) }) and wanted() {
+        return unsafe { send_pre(id, ctx, state) }
+    }
+    return 0
+}
+
 @export_c("cinder_video_send_post", on_panic: 0)
 fn send_post(_id: u64, _ctx: *u64, _state: *u8) -> i32 {
     return 0
@@ -305,6 +381,14 @@ fn rewrite(s: u64, alloc: u64, dealloc: u64) {
         let how = if swapped { "" } else { " (alloc failed, sent unchanged)" }
         note(t, "video.codecs op 1 before: {video_names(text)} after: {video_names(now)}{how}")
     }
+}
+
+/// Whether the String at `s` starts as op 1 does.
+fn is_op1(s: u64) -> bool {
+    if s == 0 or peek(s + 8) == 0 or peek(s + 16) < 8 {
+        return false
+    }
+    return is_select_protocol(read_mem(peek(s + 8), 8))
 }
 
 /// The text of the String at `s` ({cap, ptr, len}) when it's op 1.
@@ -395,6 +479,70 @@ extern "C" {
     fn free(p: u64)
 }
 
+@test
+fn arm64_send_goes_through_the_hook() {
+    if arch() != "aarch64" {
+        return
+    }
+    // The send's shape: the result's address in x8, a String's in x0.
+    // `Message::Text` here gives the String's length and stores the tag.
+    let op1 = #"{"op":1,"d":{"codecs":[{"name":"opus","type":"audio","priority":1000,"payload_type":120},{"name":"H265","type":"video","priority":1000,"payload_type":103,"encode":true,"decode":true},{"name":"H264","type":"video","priority":2000,"payload_type":105,"encode":true,"decode":true}]}}"#
+    var code: List<u8> = []
+    for w in [
+        // caller: stp x29, x30, [sp, #-32]!; mov x29, sp; add x8, sp, #16;
+        // bl callee; nop x3; ldr x0, [sp, #24]; ldp x29, x30, [sp], #32; ret
+        0xA9BE7BFDu32,
+        0x910003FDu32,
+        0x910043E8u32,
+        0x94000008u32,
+        0xD503201Fu32,
+        0xD503201Fu32,
+        0xD503201Fu32,
+        0xF9400FE0u32,
+        0xA8C27BFDu32,
+        0xD65F03C0u32,
+        0xD503201Fu32,
+        // callee: stp x19, x30, [sp, #-16]!; mov x19, x8; ldr x9, [x0, #16];
+        // stp xzr, x9, [x19]; ldp x19, x30, [sp], #16; ret
+        0xA9BF7BF3u32,
+        0xAA0803F3u32,
+        0xF9400809u32,
+        0xA900267Fu32,
+        0xA8C17BF3u32,
+        0xD65F03C0u32,
+    ] {
+        for k in 0u32..4 {
+            code.push(u8.wrap(w >> (k * 8)))
+        }
+    }
+    var arena = CodeArena.near(image_base(), 0x4000000, 16384)!
+    let caller = arena.put(code)!
+    arena.seal()!
+    let alloc_fn: extern "C" fn(u64) -> u64 = malloc
+    let free_fn: extern "C" fn(u64) = free
+    let callee = hook_arm64(image_base(), 0x4000000, caller + 12, unsafe { u64(alloc_fn.addr()) }, unsafe { u64(free_fn.addr()) })!
+    assert(callee == caller + 44)
+    // Nobody wants it: the message goes out as it is.
+    var first = rust_string(op1)
+    let first_at = unsafe { u64(first.as_mut_ptr().addr()) }
+    let buffer = first[1]
+    assert(run_caller(caller, first_at) == u64(op1.len()) and first[1] == buffer)
+    // With a flag, op 1 is rewritten in a new buffer.
+    os_set_env("CINDER_VIDEO_DROP_CODECS", "H265")
+    let now = apply_rules(String(op1), rules_from(String("H265"), String())) ?? String()
+    assert(run_caller(caller, first_at) == u64(now.len()) and first[1] != buffer)
+    assert(read_mem(first[1], now.len()) == now.to_bytes())
+    // Other messages pass.
+    let beat = #"{"op":3,"d":1734000000000}"#
+    var second = rust_string(beat)
+    assert(run_caller(caller, unsafe { u64(second.as_mut_ptr().addr()) }) == u64(beat.len()))
+    os_unset_env("CINDER_VIDEO_DROP_CODECS")
+    unsafe {
+        free(first[1])
+        free(second[1])
+    }
+}
+
 /// The permissions /proc/self/maps gives the page at `addr`, as "r-xp".
 fn test_perms(addr: u64) -> String {
     let maps = match read_text("/proc/self/maps") {
@@ -428,10 +576,38 @@ fn swaps_words_and_gives_protection_back() {
     assert(swap_word(page + 8, 0x2222, 0x3333) == 1)
     assert(swap_word(page + 8, 0x1111, 0x3333) == 0)
     assert(peek(page + 8) == 0x3333)
-    assert(test_perms(page) == "r--p")
+    assert(os() != "linux" or test_perms(page) == "r--p")
     _ = os_free(page, 4096)
     // Unmapped now: nothing to read the protection of.
     assert(swap_word(page + 8, 0x3333, 0x1111) == 2)
+}
+
+@test
+fn patches_code_threads_may_run() {
+    if arch() != "aarch64" {
+        return
+    }
+    // mov x0, #1; ret, made mov x0, #2, in sealed code and in a page of
+    // this program, which is signed on macOS.
+    var arena = CodeArena.near(image_base(), 0x4000000, 16384)!
+    let at = arena.put([0x20, 0x00, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6])!
+    arena.seal()!
+    assert(run_caller(at, 0) == 1)
+    var one: List<u8> = [0x20, 0x00, 0x80, 0xD2]
+    var two: List<u8> = [0x40, 0x00, 0x80, 0xD2]
+    let p1 = unsafe { u64(one.as_mut_ptr().addr()) }
+    let p2 = unsafe { u64(two.as_mut_ptr().addr()) }
+    assert(unsafe { cinder_native_patch(at, p2, p1, 4, -1) } == 1)
+    assert(unsafe { cinder_native_patch(at, p1, p2, 4, -1) } == 0)
+    assert(run_caller(at, 0) == 2)
+    let own_fn: extern "C" fn(u64, *u64, *u8) -> i32 = send_post
+    let mine = unsafe { u64(own_fn.addr()) }
+    var was = read_mem(mine, 4)
+    let w = unsafe { u64(was.as_mut_ptr().addr()) }
+    assert(unsafe { cinder_native_patch(mine, w, p2, 4, -1) } == 0)
+    assert(read_mem(mine, 4) == two)
+    assert(unsafe { cinder_native_patch(mine, p2, w, 4, -1) } == 0)
+    assert(read_mem(mine, 4) == was)
 }
 
 /// A Rust String {cap, ptr, len} for `text`, its buffer from malloc.
@@ -449,6 +625,9 @@ fn run_caller(caller: u64, s: u64) -> u64 {
 
 @test
 fn patch_routes_the_send_through_the_hook_and_back() {
+    if arch() != "x86_64" {
+        return
+    }
     // Code with the send's shape: a String's address in rsi, then a 6-byte
     // `call *slot(%rip)` to a callee, here one that gives the String's len.
     var arena = CodeArena.near(image_base(), 0x4000000, 4096)!
@@ -516,6 +695,9 @@ fn patch_routes_the_send_through_the_hook_and_back() {
 
 @test
 fn patch_handles_unaligned_call_site() {
+    if arch() != "x86_64" {
+        return
+    }
     // Call site at offset 7 mod 8 (crossing an 8-byte word boundary), as in
     // Phoenix 2.0.101989 (`0x16a4b827`).
     var arena = CodeArena.near(image_base(), 0x4000000, 4096)!

@@ -22,20 +22,21 @@ pub struct Filter {
     pub patterns: List<String>
 }
 
-/// The folder downloads go to: XDG's download folder on Linux, else
-/// `~/Downloads` (`%USERPROFILE%\Downloads` on Windows).
+/// The folder downloads go to: `XDG_DOWNLOAD_DIR` when it's set, XDG's
+/// download folder on Linux, else `~/Downloads`
+/// (`%USERPROFILE%\Downloads` on Windows).
 pub fn downloads_dir() -> String {
     if os() == "windows" {
         let profile = variable("USERPROFILE") ?? String("C:\\")
         return "{profile}\\Downloads"
     }
     let home = variable("HOME") ?? String("/tmp")
-    if os() == "linux" {
-        if let set = variable("XDG_DOWNLOAD_DIR") {
-            if not set.is_empty() {
-                return set
-            }
+    if let set = variable("XDG_DOWNLOAD_DIR") {
+        if not set.is_empty() {
+            return set
         }
+    }
+    if os() == "linux" {
         let config = variable("XDG_CONFIG_HOME") ?? "{home}/.config"
         let found: String? = match read_text("{config}/user-dirs.dirs") {
             ok(t) => t,

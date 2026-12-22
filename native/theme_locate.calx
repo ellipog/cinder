@@ -4,8 +4,10 @@ module native.theme_locate
 // colour token names, the text system's font lookups, and window refresh.
 // Each feature is found on its own; one that's missing leaves the others.
 
+import native.arm64
+import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, hexs, steps_in}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, MOV_IMM, MOV_REG, STORE, STORE_IMM8, Step, hexs, sp_reg, steps_in, steps_wide}
 import native.x86.{decode}
 
 /// The `Font` GPUI passes by reference: family (24 bytes), features,
@@ -123,6 +125,21 @@ fn theme_table(image: Image, found: mut Found) -> bool {
     var theme: Accessor? = none
     var init: u64 = 0
     var seen: List<u64> = []
+    if image.arch == "arm64" {
+        // Called straight.
+        inits.sort()
+        for b in image.branches_to(inits) {
+            let f = image.function(b.1) else continue
+            let a = arm64_accessor(image, f) else continue
+            init = b.0
+            if a.offset == 0 {
+                theme = some(a)
+            } else {
+                colors = some(a)
+            }
+        }
+        slots.clear()
+    }
     for r in image.rip_refs(slots) {
         let f = image.function(r.1) else continue
         if seen.contains(f.start) {
@@ -156,6 +173,36 @@ fn theme_table(image: Image, found: mut Found) -> bool {
     found.lines.push("theme_init = {hexs(init)}")
     found.lines.push("colors_fn = {hexs(c.start)}")
     return true
+}
+
+/// `accessor` for ARM64: it makes the state's address and reads it, makes
+/// the static's, has the theme's size as an immediate, and adds the
+/// colours' offset to what it multiplies out.
+fn arm64_accessor(image: Image, f: Range) -> Accessor? {
+    if f.end - f.start > 0x100 {
+        return none
+    }
+    var made: List<u64> = []
+    var size: u64 = 0
+    var offset: u64 = 0
+    for s in steps_in(image, f) {
+        if s.kind == LEA_RIP and not made.contains(s.target) {
+            made.push(s.target)
+        } else if s.kind == MOV_IMM and s.disp >= 0x100 and s.disp < 0x10000 {
+            size = s.disp
+        } else if s.kind == LEA and size != 0 and s.reg == 0 and s.base != sp_reg(image) and offset == 0 {
+            offset = s.disp
+        }
+    }
+    if made.len() < 2 or size == 0 {
+        return none
+    }
+    let state = made[0]
+    let themes = made[1]
+    if state <= themes or (state - themes) % size != 0 or (state - themes) / size > 16 {
+        return none
+    }
+    return some(Accessor { start: f.start, themes: themes, state: state, size: size, offset: offset })
 }
 
 /// An accessor `f` that calls the initializer in GOT `slot`: it reads the
@@ -253,7 +300,84 @@ fn token_names(image: Image, found: mut Found) -> bool {
 /// shape: it checks the invalidator's borrow and draw phase, sets the
 /// window's `refreshing` flag and tail-calls `set_dirty`. draw is the only
 /// function that clears that flag.
+/// `windows` for ARM64.
+fn arm64_windows(image: Image, found: mut Found) {
+    var refresh: u64 = 0
+    var flag: u64 = 0
+    var invalidator: u64 = 0
+    for i in 0..image.starts.len() {
+        let start = image.starts[i]
+        // ldr xN, [x0, #INV], among the first instructions of a small leaf.
+        if i >= image.ends.len() or image.ends[i] - start > 0x80 {
+            continue
+        }
+        let first = arm64.decode_word(image.u32_at(start), start)
+        let second = arm64.decode_word(image.u32_at(start + 4), start + 4)
+        let far = (first.kind == Kind.Ldr and first.rn == 0 and first.imm >= 0x3000) or (second.kind == Kind.Ldr and second.rn == 0 and second.imm >= 0x3000)
+        if not far {
+            continue
+        }
+        let ss = steps_in(image, Range { start: start, end: image.ends[i] })
+        let limit = ss.any(|s| s.kind == MOV_IMM and s.disp == 0x7FFFFFFFFFFFFFFF)
+        let borrow = ss.any(|s| s.kind == LOAD and s.disp == 0x10)
+        let tail = ss.any(|s| s.kind == JUMP and (s.target < start or s.target >= image.ends[i]))
+        if not limit or not borrow or not tail {
+            continue
+        }
+        if let set = ss.find(|s| s.kind == STORE_IMM8 and s.target == 1 and s.disp >= 0x1000) {
+            if refresh != 0 {
+                found.problems.push("theme: Window::refresh is ambiguous ({hexs(refresh)}, {hexs(start)})")
+                return
+            }
+            refresh = start
+            flag = set.disp
+            invalidator = if first.kind == Kind.Ldr and first.imm >= 0x3000 { first.imm } else { second.imm }
+        }
+    }
+    if refresh == 0 {
+        found.problems.push("theme: Window::refresh wasn't found")
+        return
+    }
+    // draw is the big function that begins by taking the views to notify out
+    // of the invalidator: it checks the borrow at +0x10 and reads the set at
+    // +0x58 and +0x60.
+    var draw: u64 = 0
+    for i in 0..image.starts.len() {
+        let start = image.starts[i]
+        if i >= image.ends.len() or image.ends[i] - start < 0x2000 {
+            continue
+        }
+        var word: u64? = none
+        for k in 0u64..24 {
+            let insn = arm64.decode_word(image.u32_at(start + k * 4), start)
+            if word == none and insn.kind == Kind.Ldr and insn.rn == 0 and insn.imm == invalidator {
+                word = some(start + k * 4)
+            }
+        }
+        let from = word else continue
+        let ss = steps_in(image, Range { start: from, end: from + 0x60 })
+        if ss.any(|s| s.kind == LOAD and s.disp == 0x10) and ss.any(|s| s.kind == LOAD and s.disp == 0x58) and ss.any(|s| s.kind == LOAD and s.disp == 0x60) {
+            if draw != 0 {
+                found.problems.push("theme: Window::draw is ambiguous ({hexs(draw)}, {hexs(start)})")
+                return
+            }
+            draw = start
+        }
+    }
+    if draw == 0 {
+        found.problems.push("theme: Window::draw wasn't found")
+        return
+    }
+    found.lines.push("window_refresh = {hexs(refresh)}")
+    found.lines.push("window_refreshing = {hexs(flag)}")
+    found.lines.push("window_draw = {hexs(draw)}")
+}
+
 fn windows(image: Image, found: mut Found) {
+    if image.arch == "arm64" {
+        arm64_windows(image, mut found)
+        return
+    }
     // mov %rdi,%rax; mov INV(%rdi),%rdi; movabs $isize::MAX,%rcx; cmp %rcx,0x10(%rdi)
     let tail: List<u8> = [0x48, 0xB9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x48, 0x39, 0x4F, 0x10]
     let head: List<u8> = [0x48, 0x89, 0xF8, 0x48, 0x8B, 0xBF]
@@ -313,6 +437,16 @@ fn windows(image: Image, found: mut Found) {
 
 /// Whether `f` calls through a vtable slot held in %rax: `call *d8(%rax)`.
 fn calls_vtable(image: Image, f: Range) -> bool {
+    if image.arch == "arm64" {
+        var pc = f.start
+        while pc < f.end {
+            if arm64.decode_word(image.u32_at(pc), pc).kind == Kind.Blr {
+                return true
+            }
+            pc += 4
+        }
+        return false
+    }
     let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
     var i: usize = 0
     while i < code.len() {
@@ -357,7 +491,40 @@ fn fonts(image: Image, found: mut Found) {
     // so it is the vtable-calling callee with the most call sites.
     var targets: List<u64> = []
     var counts: List<u32> = []
-    for s in steps_in(image, rf) {
+    if image.arch == "arm64" {
+        // The slow path is in resolve_font itself, and font_id keeps its
+        // three arguments, the result's address, itself and the font, where
+        // the lock's functions take fewer.
+        for s in steps_in(image, rf) {
+            let g = image.function(s.target) else continue
+            if s.kind != CALL or s.target == thrower or g.start != s.target {
+                continue
+            }
+            let entry = steps_wide(image, Range { start: g.start, end: if g.end - g.start > 0x60 { g.start + 0x60 } else { g.end } })
+            var kept: List<u8> = []
+            for e in entry {
+                let from = if e.kind == MOV_REG { e.base } else if e.kind == STORE { e.reg } else { 0xFF }
+                if from < 3 and not kept.contains(from) {
+                    kept.push(from)
+                }
+            }
+            if kept.len() != 3 {
+                continue
+            }
+            var seen = false
+            for (i, x) in targets.enumerate() {
+                if x == s.target {
+                    counts[i] += 1
+                    seen = true
+                }
+            }
+            if not seen {
+                targets.push(s.target)
+                counts.push(1)
+            }
+        }
+    }
+    for s in (if image.arch == "arm64" { List<Step>() } else { steps_in(image, rf) }) {
         if s.kind != CALL or s.disp != 0 or s.target == thrower {
             continue
         }

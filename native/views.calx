@@ -23,7 +23,7 @@ module native.views
 import native.bus
 import native.bus.{Call, Reply}
 import native.discord.{Element, Scratch, call2, call4, poke_u8}
-import native.hook.{CTX_STACK, PROT_READ, Statics, ctx_get, os_protect, peek, poke, read_mem, stub, write_bytes}
+import native.hook.{CTX_STACK, PROT_READ, Statics, ctx_get, os_protect, peek, poke, read_mem, stub_on, write_bytes}
 import native.inspect
 import native.inspect.{Bounds, Recorder, recorder, recording}
 import native.inspect_files.{cache_root}
@@ -33,7 +33,7 @@ import native.theme.{begin_view_colors, end_view_colors, redraw_windows}
 import native.ui_mount.{Background, body_role, draw_mount, draw_mount_column, draw_mount_layers, forgotten_row, panel_bounds, single_role}
 import native.ui_render.{opaque_hsla, solid_surface, surface_rgba}
 import native.views_spec.{AFTER, BACK, BEFORE, HIDE, INSIDE, PROPS, REPLACE, Props, Target, element_context, names_view, read_point, read_props, view_context}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{append_text, exists, metadata, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.json.{Json, parse}
 import std.thread.{Task, sleep}
@@ -84,6 +84,8 @@ const THEME_PERMISSION: str = "theme.change"
 const CLOSURE_BASE: u64 = 100000
 const LAYOUT_ID: u64 = 200000
 const PREPAINT_ID: u64 = 200001
+/// A Drawable's request_layout with a Div's inlined into it (ARM64).
+const DRAWABLE_ID: u64 = 200002
 const PART_BASE: u64 = 300000
 
 /// A part is a function that builds one piece of a view, which Discord
@@ -216,6 +218,9 @@ struct Manager {
     closures: List<String>
     closure_slots: List<List<Slot>>
     layout: Slot?
+    /// Div's request_layout again, where a build has more than one: ARM64
+    /// ones keep identical functions apart and inline it into Drawables.
+    layout_more: List<Slot> = []
     prepaint: Slot?
     parts: List<String>
     part_slots: List<Slot>
@@ -738,6 +743,9 @@ impl Manager {
             }
         }
         if elements {
+            for more in self.layout_more {
+                out.push(more)
+            }
             if let s = self.layout {
                 out.push(s)
             }
@@ -794,7 +802,7 @@ impl Manager {
         var made: List<(u64, u64)> = []
         for s in missing {
             let words = if s.stack_args > MIN_STACK { s.stack_args } else { MIN_STACK }
-            let code = stub(s.id, self.hooks, self.pre, self.post, s.original, words)
+            let code = stub_on(s.original, s.id, self.hooks, self.pre, self.post, s.original, words)
             if u64(code.len()) > STUB_MAX {
                 continue
             }
@@ -822,6 +830,11 @@ impl Manager {
                 if s.addr == addr {
                     return s.original
                 }
+            }
+        }
+        for s in self.layout_more {
+            if s.addr == addr {
+                return s.original
             }
         }
         if let s = self.layout {
@@ -2779,6 +2792,10 @@ fn hook_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
         if id == LAYOUT_ID {
             // request_layout(out, &mut Div, global id, inspector id, window, cx)
             h.value.laying_out(ctx_get(ctx, 1), ctx_get(ctx, 4), ctx_get(ctx, 5))
+        } else if id == DRAWABLE_ID {
+            // request_layout(&mut Drawable, window, cx)
+            let inner = ctx_get(ctx, 0) + h.value.div_inner
+            h.value.laying_out(inner, ctx_get(ctx, 1), ctx_get(ctx, 2))
         } else if id == PREPAINT_ID {
             // prepaint(out, &mut Div, global id, inspector id, &bounds,
             // request_layout state, window, cx)
@@ -2970,10 +2987,11 @@ pub fn layers_drawn() -> u64 {
 
 @export_c("cinder_views_hook_post", on_panic: 0)
 fn hook_post(id: u64, ctx: *u64, state: *u8) -> i32 {
-    if id == LAYOUT_ID {
+    if id == LAYOUT_ID or id == DRAWABLE_ID {
         unsafe {
             var h = state.cast<Hooks>().to_box()
-            h.value.end_row(ctx_get(ctx, 1))
+            let div = if id == DRAWABLE_ID { ctx_get(ctx, 0) + h.value.div_inner } else { ctx_get(ctx, 1) }
+            h.value.end_row(div)
             _ = h.into_ptr()
         }
         return 0
@@ -3091,7 +3109,7 @@ fn read_slots(t: Toml, base: u64) -> (List<String>, List<Slot>, List<String>, Li
                     continue
                 }
                 let now = unsafe { cinder_views_load(base + rva) }
-                if now < base {
+                if now == 0 {
                     continue
                 }
                 slots.push(Slot { addr: base + rva, original: now, id: id, stack_args: 0 })
@@ -3223,6 +3241,15 @@ pub fn start_views(plan: Toml, base: u64, log: String) {
     let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_pre
     let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = hook_post
     let layout = div_slot(t, base, "layout_slot", "div_layout", LAYOUT_ID, 0)
+    var layout_more: List<Slot> = []
+    if let s = div_slot(t, base, "layout_slot_twin", "div_layout_twin", LAYOUT_ID, 0) {
+        layout_more.push(s)
+    }
+    for (slot_key, fn_key) in [("layout_slot_plain", "div_layout_plain"), ("layout_slot_stateful", "div_layout_stateful")] {
+        if let s = div_slot(t, base, slot_key, fn_key, DRAWABLE_ID, 0) {
+            layout_more.push(s)
+        }
+    }
     let prepaint = div_slot(t, base, "prepaint_slot", "div_prepaint", PREPAINT_ID, 2)
     let manager = Manager {
         log: log.copy(),
@@ -3234,6 +3261,7 @@ pub fn start_views(plan: Toml, base: u64, log: String) {
         closures: found.2,
         closure_slots: found.3,
         layout: layout,
+        layout_more: layout_more,
         prepaint: prepaint,
         parts: parts.0,
         part_slots: parts.1,
@@ -4586,9 +4614,10 @@ fn swaps_on_read_only_pages() {
     // protection it had.
     assert(swap_slots([slot, 0x2222, 0x3333, slot + 8, 0x4444, 0x6666, slot + 4, 0x3333, 0x1111, other, 0x5555, 0x7777]) == [1, 0, 2, 0])
     assert(peek(slot) == 0x1111 and peek(slot + 8) == 0x6666 and peek(other) == 0x7777)
-    assert(test_perms(slot) == "r--p" and test_perms(other) == "rw-p")
+    let maps = os() == "linux"
+    assert(not maps or (test_perms(slot) == "r--p" and test_perms(other) == "rw-p"))
     assert(swap_slots([slot + 8, 0x6666, 0x4444]) == [0] and peek(slot + 8) == 0x4444)
-    assert(test_perms(slot) == "r--p")
+    assert(not maps or test_perms(slot) == "r--p")
 }
 
 /// A function with eight arguments, the last two on the stack, as Phoenix

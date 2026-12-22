@@ -80,6 +80,8 @@ pub interface Tools {
     fn open(self, app: String, env: List<(String, String)>) ! Error
     /// The ID and executable of each of this user's processes.
     fn processes(self) -> List<(u32, String)> ! Error
+    /// Asks the process `pid` to quit and waits for it to. Never forces it.
+    fn quit(self, pid: u32) ! Error
 }
 
 /// The system's own programs.
@@ -134,6 +136,11 @@ impl Tools for System {
         }
         return parse_ps(result.text(), uid)
     }
+
+    fn quit(self, pid: u32) ! Error {
+        let client = attach(pid) else return
+        try quit_process(client)
+    }
 }
 
 /// The ID and executable of `uid`'s processes in `ps -o pid=,uid=,comm=`
@@ -157,9 +164,41 @@ pub fn parse_ps(text: String, uid: u32) -> List<(u32, String)> {
 
 // --- finding Phoenix ----------------------------------------------------------
 
+/// Why Cinder can't use Phoenix while macOS keeps it out of Discord's folder.
+/// macOS 27 refuses it without asking the user. Short, so a notification
+/// shows all of it.
+pub const BLOCKED: str = "macOS blocks Discord's folder. Give your terminal Full Disk Access, then run `cinder launch` in it."
+
+/// Whether the system refuses to list Discord's folder `root`. macOS keeps
+/// apps' data from other apps, and decides by the app that started Cinder:
+/// the terminal, or Cinder's launcher app. Looking up a path in the folder
+/// can still work then, so this lists it.
+fn blocked(root: String) -> bool {
+    return match fs.list(root) {
+        ok(_) => false,
+        err(reason) => match reason {
+            Denied => true,
+            _ => false,
+        },
+    }
+}
+
+/// Whether macOS keeps Cinder out of Discord's folder in `home`.
+pub fn discord_blocked(home: String) -> bool {
+    return blocked(discord_root(home))
+}
+
+/// Opens the page of System Settings that gives apps Full Disk Access.
+pub fn open_access_settings() ! Error {
+    try run(Command.new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"), "Couldn't open System Settings", 10000)
+}
+
 /// The Phoenix version that starts next and its bundle, from Discord's
 /// install state in `root`.
 pub fn installed_app(root: String) -> (String, String) ! Error {
+    if blocked(root) {
+        fail BLOCKED
+    }
     let state = "{root}/install-state/phoenix.toml"
     if (try fs.kind(state)) == none {
         fail "no Phoenix install in {root}"
@@ -202,6 +241,17 @@ fn version_dir(base: String, path: String) -> String? {
 /// Whether `path` is the program of a Phoenix that Discord's updater installed in `root`.
 fn is_official(root: String, path: String) -> bool {
     return version_dir(root, path) != none
+}
+
+/// Whether `path` is the program of a Discord without Cinder: Phoenix or the
+/// older client in `root`, or the app in /Applications.
+fn is_plain(root: String, path: String) -> bool {
+    let suffix = "/Discord.app/{MAIN}"
+    if is_official(root, path) or path == "/Applications{suffix}" {
+        return true
+    }
+    let rest = path.trim_prefix("{root}/app-")
+    return rest.len() < path.len() and rest.ends_with(suffix) and rest.find("/") == some(rest.len() - suffix.len())
 }
 
 /// Whether `path` is the program of one of Cinder's copies in `folder`.
@@ -276,6 +326,11 @@ pub fn close_phoenix(home: String, client: Process) ! Error {
     if current.id() != client.id() or current.started() != client.started() {
         fail "Phoenix restarted. Try again to close the new instance."
     }
+    try quit_process(client)
+}
+
+/// Asks `client` to quit and waits for it to. Never forces it.
+fn quit_process(client: Process) ! Error {
     try client.signal(15)
     for i in 0..110 {
         if not client.running() {
@@ -284,6 +339,32 @@ pub fn close_phoenix(home: String, client: Process) ! Error {
         unsafe { sleep(if i < 10 { 10000000 } else { 100000000 }) }
     }
     fail "Phoenix is still running. Quit it from the menu bar, then retry."
+}
+
+/// Closes every Discord without Cinder, and one that opens again right after,
+/// until none has been open for half a second. Never forces one.
+fn close_plain<T: Tools>(tools: T, root: String) ! Error {
+    var closed = 0
+    var quiet = 0
+    loop {
+        let open = (try tools.processes()).filter(|p| is_plain(root, p.1))
+        if open.is_empty() {
+            if closed == 0 or quiet == 5 {
+                return
+            }
+            quiet += 1
+        } else {
+            if closed == 3 {
+                fail "Discord keeps opening again without Cinder. Quit it, then open Cinder again."
+            }
+            for (pid, _) in open {
+                try tools.quit(pid)
+            }
+            closed += 1
+            quiet = 0
+        }
+        unsafe { sleep(100000000) }
+    }
 }
 
 // --- the copy -----------------------------------------------------------------
@@ -385,7 +466,8 @@ fn prepare_locked<T: Tools>(tools: T, home: String, folder: String, release: Str
         if runs_from(running, dir) {
             return PhoenixCopy { app: app, version: version, state: Prepared.InUse, dropped: dropped }
         }
-        dropped = try make_copy(tools, folder, dir, want)
+        let from = want.source.copy()
+        dropped = try make_copy(tools, folder, dir, want, from)
         state = Prepared.Made
     }
     try prune(folder, dir, running)
@@ -394,10 +476,11 @@ fn prepare_locked<T: Tools>(tools: T, home: String, folder: String, release: Str
 
 /// Makes the copy in a staging folder next to `dir`, then puts it in place
 /// of `dir`. Gives the entitlements its signature left out.
-fn make_copy<T: Tools>(tools: T, folder: String, dir: String, want: Stamp) -> List<String> ! Error {
+/// `from` is the bundle to copy: Discord's own, or Cinder's copy of it.
+fn make_copy<T: Tools>(tools: T, folder: String, dir: String, want: Stamp, from: String) -> List<String> ! Error {
     let staging = "{folder}/.phoenix-{want.phoenix}.{Uuid.random()}"
     try fs.make_dir(staging)
-    let dropped = match build(tools, staging, want) {
+    let dropped = match build(tools, staging, want, from) {
         ok(found) => found,
         err(reason) => {
             try fs.remove_dir_all(staging)
@@ -415,9 +498,9 @@ fn make_copy<T: Tools>(tools: T, folder: String, dir: String, want: Stamp) -> Li
     return dropped
 }
 
-fn build<T: Tools>(tools: T, staging: String, want: Stamp) -> List<String> ! Error {
+fn build<T: Tools>(tools: T, staging: String, want: Stamp, from: String) -> List<String> ! Error {
     let app = "{staging}/Discord.app"
-    try tools.clone_app(want.source, app)
+    try tools.clone_app(from, app)
     let main = "{app}/{MAIN}"
     if not fs.is_file(main) {
         fail "The copy of {want.source} has no {MAIN}."
@@ -428,7 +511,10 @@ fn build<T: Tools>(tools: T, staging: String, want: Stamp) -> List<String> ! Err
     try fs.copy("{want.release}/libcinder.dylib", lib)
     try fs.set_mode(lib, 0o755)
     let found = try file_entitlements(main)
-    try add_dylib_to_file(main, DYLIB_PATH)
+    let end = try commands_size(try fs.read_part(main, 0, 32))
+    if not (try dylibs(try fs.read_part(main, 0, end))).contains(String(DYLIB_PATH)) {
+        try add_dylib_to_file(main, DYLIB_PATH)
+    }
     var plist: String? = none
     var dropped = List<String>()
     if let text = found {
@@ -478,19 +564,68 @@ fn release_dir(p: Paths) -> String ! Error {
     return try fs.real_path("{p.data}/current")
 }
 
-/// Opens Cinder's copy of Phoenix, making it first when it's missing or out
-/// of date. Refuses while Discord's own Phoenix is open, since LaunchServices
-/// would bring that one to the front instead.
-pub fn launch_with<T: Tools>(tools: T, home: String, data: String, release: String) ! Error {
-    let root = discord_root(home)
-    for (_, path) in try tools.processes() {
-        if is_official(root, path) {
-            fail "Discord is open without Cinder. Quit it, then open Cinder again."
+/// The copy to open while macOS keeps Cinder out of Discord's folder, as it
+/// does when Discord restarts itself through Cinder: the one there is, with
+/// its library brought up to `release`. Whether Phoenix has updated since
+/// can't be seen then. None when there's no copy.
+fn reuse_copy<T: Tools>(tools: T, data: String, release: String) -> String? ! Error {
+    let folder = copies(data)
+    if not fs.is_dir(folder) {
+        return none
+    }
+    let lock = try fs.try_lock("{folder}/.lock", []) else fail "Cinder is making its copy of Discord already. Try again when it's done."
+    let done = match reuse_locked(tools, folder, release) {
+        ok(found) => found,
+        err(reason) => {
+            try lock.release()
+            fail reason
+        },
+    }
+    try lock.release()
+    return done
+}
+
+fn reuse_locked<T: Tools>(tools: T, folder: String, release: String) -> String? ! Error {
+    var newest: (i64, String)? = none
+    for name in try fs.list(folder) {
+        let dir = "{folder}/{name}"
+        if not name.starts_with("phoenix-") or (try read_stamp(dir)) == none or not (try intact("{dir}/Discord.app")) {
+            continue
+        }
+        let made = (try fs.metadata("{dir}/{STAMP}")).modified.unix_ms
+        if (newest.copy() ?? (-1i64, String())).0 < made {
+            newest = some((made, dir))
         }
     }
-    let copy = try prepare_copy(tools, home, data, release)
+    let (_, dir) = newest else return none
+    let app = "{dir}/Discord.app"
+    let stamp = (try read_stamp(dir)) else return none
+    let lib = "{release}/libcinder.dylib"
+    if not fs.is_file(lib) or runs_from(try tools.processes(), dir) {
+        return some(app)
+    }
+    let want = Stamp { format: COPY_FORMAT, phoenix: stamp.phoenix.copy(), source: stamp.source.copy(), release: release.copy(), dylib: try digest(lib) }
+    if stamp != want {
+        _ = try make_copy(tools, folder, dir, want, app.copy())
+    }
+    return some(app)
+}
+
+/// Opens Cinder's copy of Phoenix, making it first when it's missing or out
+/// of date. Closes a Discord that's open without Cinder first, since
+/// LaunchServices would bring that one to the front instead. It stays open
+/// when the copy can't be made.
+pub fn launch_with<T: Tools>(tools: T, home: String, data: String, release: String) ! Error {
+    var app = String()
+    if discord_blocked(home) {
+        let held = (try reuse_copy(tools, data, release)) else fail BLOCKED
+        app = held
+    } else {
+        app = (try prepare_copy(tools, home, data, release)).app
+    }
+    try close_plain(tools, discord_root(home))
     // A copy that's open already comes to the front, and keeps its environment.
-    try tools.open(copy.app, [(String("CINDER_TOOL"), "{release}/cinder")])
+    try tools.open(app, [(String("CINDER_TOOL"), "{release}/cinder")])
 }
 
 /// Starts Cinder's copy of Phoenix with the Cinder release this program is in.
@@ -500,8 +635,12 @@ pub fn launch(home: String) ! Error {
 }
 
 /// Makes the copy for the installed release, for `cinder install`, so the
-/// first start is quick. Gives a note for the user when it didn't.
+/// first start is quick. Gives a note for the user when it didn't, except
+/// when macOS blocks Discord's folder: `Installed.blocked` says that.
 pub fn prepare(p: Paths) -> String? {
+    if discord_blocked(p.home) {
+        return none
+    }
     if not fs.is_file("{discord_root(p.home)}/install-state/phoenix.toml") {
         return some("Phoenix isn't installed yet. Cinder makes its copy of Discord when you first open it.")
     }
@@ -650,7 +789,8 @@ const TEST_ENTITLEMENTS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DO
 
 /// Stands in for the system's programs: notes each call in `log`, copies
 /// where `cp -c` clones, and signs a bundle by setting its program's code
-/// directory flags to `flags`.
+/// directory flags to `flags`. A process in `running` is there until it has
+/// been asked to quit as often as it's listed.
 struct Fake {
     log: String
     running: List<(u32, String)>
@@ -712,7 +852,20 @@ impl Tools for Fake {
     }
 
     fn processes(self) -> List<(u32, String)> ! Error {
-        return self.running.copy()
+        let lines = try log_lines(self.log)
+        var out = List<(u32, String)>()
+        for (i, (pid, path)) in self.running.enumerate() {
+            let quits = lines.filter(|line| line == "quit {pid}").len()
+            let before = self.running[..i].filter(|p| p.0 == pid).len()
+            if before == quits {
+                out.push((pid, path.copy()))
+            }
+        }
+        return out
+    }
+
+    fn quit(self, pid: u32) ! Error {
+        try note(self.log, "quit {pid}")
     }
 }
 
@@ -747,6 +900,7 @@ fn setup() -> Setup ! Error {
     try fs.make_dir_all(release)
     try fs.write_text("{release}/libcinder.dylib", "one")
     try fs.write_text("{release}/cinder", "tool")
+    try fs.write_text("{dir}/log", "")
     try install_phoenix(home, "2.0.5")
     return Setup { dir: dir.copy(), home: home, data: data, release: release, log: "{dir}/log" }
 }
@@ -899,15 +1053,88 @@ fn says_what_is_missing() ! Error {
 }
 
 @test
-fn opens_the_copy_with_cinder() ! Error {
+fn opens_its_copy_while_macos_blocks_discords_folder() ! Error {
     let s = try setup()
     let root = discord_root(s.home)
-    let official: List<(u32, String)> = [(9u32, "{root}/phoenix-2.0.5/Discord.app/{MAIN}")]
-    match launch_with(fake(s.log, official, 0), s.home, s.data, s.release) {
-        ok => fail "It opened the copy while Discord's own Phoenix was open.",
-        err(reason) => assert("{reason}" == "Discord is open without Cinder. Quit it, then open Cinder again."),
+    try launch_with(fake(s.log, [], 0), s.home, s.data, s.release)
+    let dir = "{copies(s.data)}/phoenix-2.0.5"
+    // A newer Cinder, installed while the folder is blocked.
+    let newer = "{s.dir}/newer"
+    try fs.make_dir_all(newer)
+    try fs.copy("{s.release}/libcinder.dylib", "{newer}/libcinder.dylib")
+    try fs.set_mode(root, 0o111)
+    var problem = String()
+    if let err(reason) = launch_with(fake(s.log, [], 0), s.home, s.data, newer) {
+        problem = "{reason}"
     }
-    assert(not fs.is_dir(copies(s.data)))
+    try fs.set_mode(root, 0o755)
+    assert(problem == "")
+    let stamp = (try read_stamp(dir)) else fail "no stamp"
+    assert(stamp.release == newer and stamp.phoenix == "2.0.5")
+    assert(try intact("{dir}/Discord.app"))
+    let lines = ((try fs.read_text(s.log)) ?? "").trim().lines()
+    assert(lines[lines.len() - 1] == "open {dir}/Discord.app CINDER_TOOL={newer}/cinder")
+}
+
+@test
+fn says_when_macos_blocks_discords_folder() ! Error {
+    let s = try setup()
+    let root = discord_root(s.home)
+    assert(not discord_blocked(s.home))
+    // A folder that isn't there isn't blocked.
+    assert(not blocked("{s.dir}/nothing"))
+    // Paths in it can still be looked up, as under macOS's own protection.
+    try fs.set_mode(root, 0o111)
+    let found = discord_blocked(s.home)
+    let app = match installed_app(root) {
+        ok(_) => String(),
+        err(reason) => "{reason}",
+    }
+    let plain: List<(u32, String)> = [(9u32, "{root}/phoenix-2.0.5/Discord.app/{MAIN}")]
+    var opened = String()
+    if let err(reason) = launch_with(fake(s.log, plain, 0), s.home, s.data, s.release) {
+        opened = "{reason}"
+    }
+    try fs.set_mode(root, 0o755)
+    assert(found)
+    assert(app == BLOCKED)
+    assert(opened == BLOCKED)
+    // Discord was left open.
+    assert((try log_lines(s.log)).is_empty())
+    // Once it's allowed, the next try works.
+    assert((try prepare_copy(fake(s.log, [], 0), s.home, s.data, s.release)).state == Prepared.Made)
+    try fs.remove_dir_all(s.dir)
+}
+
+@test
+fn closes_discord_without_cinder_first() ! Error {
+    let s = try setup()
+    let root = discord_root(s.home)
+    let phoenix = "{root}/phoenix-2.0.5/Discord.app/{MAIN}"
+    let older = "{root}/app-0.0.429/Discord.app/{MAIN}"
+    // Phoenix comes back once after it quits, and the older client is open too.
+    let plain: List<(u32, String)> = [(9u32, phoenix.copy()), (9u32, phoenix.copy()), (8u32, older.copy()), (6u32, String("/usr/bin/other"))]
+    try launch_with(fake(s.log, plain, 0), s.home, s.data, s.release)
+    let lines = try log_lines(s.log)
+    assert(lines[lines.len() - 4..] == [String("quit 9"), String("quit 8"), String("quit 9"), "open {copies(s.data)}/phoenix-2.0.5/Discord.app CINDER_TOOL={s.release}/cinder"])
+    // One that won't stay closed stops it.
+    try fs.write_text(s.log, "")
+    let stubborn: List<(u32, String)> = [(9u32, phoenix.copy()), (9u32, phoenix.copy()), (9u32, phoenix.copy()), (9u32, phoenix.copy())]
+    match launch_with(fake(s.log, stubborn, 0), s.home, s.data, s.release) {
+        ok => fail "It opened the copy while Discord kept opening.",
+        err(reason) => assert("{reason}".starts_with("Discord keeps opening again")),
+    }
+    assert(is_plain(root, older))
+    assert(is_plain(root, "/Applications/Discord.app/{MAIN}"))
+    assert(not is_plain(root, "{root}/app-0.0.429/x/Discord.app/{MAIN}"))
+    assert(not is_plain(root, "{root}/app-0.0.429/Discord.app/Contents/Frameworks/Discord Helper.app/Contents/MacOS/Discord Helper"))
+    assert(not is_plain(root, "{copies(s.data)}/phoenix-2.0.5/Discord.app/{MAIN}"))
+    try fs.remove_dir_all(s.dir)
+}
+
+@test
+fn opens_the_copy_with_cinder() ! Error {
+    let s = try setup()
     try launch_with(fake(s.log, [], 0), s.home, s.data, s.release)
     let lines = try log_lines(s.log)
     assert(lines[lines.len() - 1] == "open {copies(s.data)}/phoenix-2.0.5/Discord.app CINDER_TOOL={s.release}/cinder")

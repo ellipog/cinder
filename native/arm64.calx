@@ -208,6 +208,13 @@ pub fn decode_word(w: u32, pc: u64) -> Insn {
         return Insn { raw: w, kind: kind, rd: rd, rt2: rt2, rn: rn, target: 0, imm: disp, shift: 0, wide: true }
     }
 
+    // 32-bit LDP / STP
+    if top10 == 0x29400000 or top10 == 0x29000000 {
+        let disp = sx(u64((w >> 15) & 0x7F), 7) << 2
+        let kind = if (w & 0x00400000) != 0 { Kind.Ldp } else { Kind.Stp }
+        return Insn { raw: w, kind: kind, rd: rd, rt2: rt2, rn: rn, target: 0, imm: disp, shift: 0, wide: false }
+    }
+
     // MOVZ / MOVN / MOVK: sf op[30:29] 100101 hw[22:21] imm16[20:5] Rd
     if (w & 0x1F800000) == 0x12800000 {
         let opc = (w >> 29) & 3
@@ -234,6 +241,115 @@ pub fn decode_word(w: u32, pc: u64) -> Insn {
     }
 
     return Insn { raw: w, kind: Kind.Other, rd: 0, rt2: 0, rn: 0, target: 0, imm: 0, shift: 0, wide: false }
+}
+
+/// A load or store of one or two 16-byte vector registers.
+pub struct Vector {
+    pub load: bool
+    pub pair: bool
+    pub rt: u8
+    pub rn: u8
+    pub at: u64
+}
+
+/// `LDR`, `STR`, `LDUR`, `STUR`, `LDP` and `STP` of Q registers.
+pub fn vector(w: u32) -> Vector? {
+    let rt = u8.wrap(w & 31)
+    let rn = u8.wrap((w >> 5) & 31)
+    let one = w & 0xFFC00000
+    if one == 0x3DC00000 or one == 0x3D800000 {
+        return some(Vector { load: one == 0x3DC00000, pair: false, rt: rt, rn: rn, at: u64((w >> 10) & 0xFFF) * 16 })
+    }
+    let near = w & 0xFFE00C00
+    if near == 0x3CC00000 or near == 0x3C800000 {
+        return some(Vector { load: near == 0x3CC00000, pair: false, rt: rt, rn: rn, at: sx(u64((w >> 12) & 0x1FF), 9) })
+    }
+    if one == 0xAD400000 or one == 0xAD000000 {
+        return some(Vector { load: one == 0xAD400000, pair: true, rt: rt, rn: rn, at: sx(u64((w >> 15) & 0x7F), 7) << 4 })
+    }
+    return none
+}
+
+/// A load or store of one register at an offset, or one held in a register.
+pub struct Memory {
+    pub load: bool
+    pub vector: bool
+    /// How many bytes it moves, as a power of two.
+    pub size: u32
+    pub rt: u8
+    pub rn: u8
+    /// The offset, when `by` is 0xFF.
+    pub at: u64
+    /// The register that holds the offset, shifted left by `shift`.
+    pub by: u8
+    pub shift: u32
+}
+
+/// `LDR` and `STR` of any size with an unsigned offset or a register's.
+pub fn memory(w: u32) -> Memory? {
+    let offset = (w & 0x3B000000) == 0x39000000
+    let register = (w & 0x3B200C00) == 0x38200800
+    if not offset and not register {
+        return none
+    }
+    let vector_ = (w & 0x04000000) != 0
+    let opc = (w >> 22) & 3
+    let size: u32 = if vector_ and opc >= 2 { 4 } else { w >> 30 }
+    return some(Memory {
+        load: if vector_ { (opc & 1) != 0 } else { opc != 0 },
+        vector: vector_,
+        size: size,
+        rt: u8.wrap(w & 31),
+        rn: u8.wrap((w >> 5) & 31),
+        at: if offset { u64((w >> 10) & 0xFFF) << u64(size) } else { 0 },
+        by: if offset { 0xFF } else { u8.wrap((w >> 16) & 31) },
+        shift: if (w & 0x1000) != 0 { size } else { 0 },
+    })
+}
+
+/// `ADD Xd, Xn, Xm`, as (d, n, m).
+pub fn added(w: u32) -> (u8, u8, u8)? {
+    if (w & 0xFFE0FC00) != 0x8B000000 {
+        return none
+    }
+    return some((u8.wrap(w & 31), u8.wrap((w >> 5) & 31), u8.wrap((w >> 16) & 31)))
+}
+
+/// The immediate `CMP Wn, #imm` compares with, and `Wn`.
+pub fn compared(w: u32) -> (u8, u64)? {
+    if (w & 0xFFC0001F) != 0x7100001F {
+        return none
+    }
+    return some((u8.wrap((w >> 5) & 31), u64((w >> 10) & 0xFFF)))
+}
+
+/// A load or store of one register that also moves its base register.
+pub struct Moving {
+    pub load: bool
+    pub rt: u8
+    pub rn: u8
+    /// Where it reads or writes, from the base before it moves.
+    pub at: u64
+    /// How far the base moves.
+    pub by: u64
+}
+
+/// `LDR`/`STR` of a W or X register with pre- or post-indexing, or of any
+/// other one (a vector, a byte) with `rt` 0xFF.
+pub fn moving(w: u32) -> Moving? {
+    if (w & 0x3B200400) != 0x38000400 {
+        return none
+    }
+    let by = sx(u64((w >> 12) & 0x1FF), 9)
+    let pre = (w & 0x800) != 0
+    let word = (w & 0x04000000) == 0 and (w >> 31) != 0
+    return some(Moving {
+        load: (w & 0x00C00000) != 0,
+        rt: if word { u8.wrap(w & 31) } else { 0xFF },
+        rn: u8.wrap((w >> 5) & 31),
+        at: if pre { by } else { 0 },
+        by: by,
+    })
 }
 
 /// Decodes the instruction at byte offset `at` in `code`, where `at` has virtual address `pc`.

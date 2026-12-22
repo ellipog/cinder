@@ -19,7 +19,7 @@ module native.net_locate
 //   vtable it belongs to.
 
 import native.elf.{Image, Range}
-import native.locate.{CALL, JUMP, LEA_RIP, LOAD, LOAD8, MOV_IMM, Found, Step, arg_reg, function_loading, functions_at, hexs, steps_in, steps_wide}
+import native.locate.{CALL, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, Found, Step, arg_reg, function_loading, functions_at, hexs, sret_arg_reg, steps_in, steps_wide}
 
 const ZSTD_TEXT: str = "gateway: zstd-stream failed; reconnecting with zlib-stream"
 const SEAM_TEXT: str = "a host file body needs the host"
@@ -89,8 +89,58 @@ fn hook(name: String, role: String, at: u64) -> String {
     return "[[hook]]\nname = \"{name}\"\nrole = \"{role}\"\noffset = {hexs(at)}\nstack_args = 0\nprobe = 0\n"
 }
 
+/// bytes' shared vtable on ARM64: its first entry, clone, is small, adds to
+/// the count at +0x10 and loads the vtable, and its last, drop, frees 0x18
+/// bytes.
+fn arm64_shared_vtable(image: Image) -> u64 {
+    for p in image.pointers {
+        let f = image.function(p.0) else continue
+        let size = f.end - f.start
+        if f.start != p.0 or size < 0x20 or size > 0x60 or not image.is_function_start(image.u64_at(p.1 + 32)) {
+            continue
+        }
+        let ss = steps_in(image, f)
+        if not ss.any(|s| s.kind == LEA_RIP and s.target == p.1) or not ss.any(|s| s.kind == LEA and s.disp == 0x10) {
+            continue
+        }
+        if freed_with(image, image.u64_at(p.1 + 32), 3) != 0 {
+            return p.1
+        }
+    }
+    return 0
+}
+
+/// The function `at`, or one it ends in a jump to, calls with (_, 0x18, 8).
+fn freed_with(image: Image, at: u64, hops: u32) -> u64 {
+    let ss = steps(image, at)
+    for k in 0..ss.len() {
+        if (ss[k].kind == CALL or ss[k].kind == JUMP) and k >= 2 and imm(ss, k, arg_reg(image, 1)) == some(0x18u64) and imm(ss, k, arg_reg(image, 2)) == some(8u64) {
+            return ss[k].target
+        }
+    }
+    if hops > 0 {
+        for s in ss {
+            if (s.kind == JUMP or s.kind == CALL) and s.target != at and image.is_function_start(s.target) {
+                let found = freed_with(image, s.target, hops - 1)
+                if found != 0 {
+                    return found
+                }
+            }
+        }
+    }
+    return 0
+}
+
 /// `(alloc, dealloc, shared vtable)`.
 pub fn locate_memory(image: Image) -> (u64, u64, u64) ! String {
+    if image.arch == "arm64" {
+        let vt = arm64_shared_vtable(image)
+        if vt == 0 {
+            fail "bytes' shared vtable not found"
+        }
+        let free = freed_with(image, image.u64_at(vt + 32), 3)
+        return try with_alloc(image, free, vt)
+    }
     let head: List<u8> = [0x48, 0x8b, 0x06, 0xf0, 0x48, 0xff, 0x40, 0x10, 0x7e]
     let tail: List<u8> = [0x48, 0x89, 0x57, 0x08, 0x48, 0x89, 0x4f, 0x10, 0x48, 0x89, 0x47, 0x18, 0x48, 0x8d, 0x05]
     var vtable: u64 = 0
@@ -124,6 +174,10 @@ pub fn locate_memory(image: Image) -> (u64, u64, u64) ! String {
             break
         }
     }
+    return try with_alloc(image, dealloc, vtable)
+}
+
+fn with_alloc(image: Image, dealloc: u64, vtable: u64) -> (u64, u64, u64) ! String {
     if dealloc == 0 or not image.is_function_start(dealloc) {
         fail "dealloc not found"
     }
@@ -180,6 +234,20 @@ fn callees(image: Image, range: Range) -> List<u64> {
 
 pub fn gateway_receive(image: Image) -> u64 ! String {
     let frame = function_loading(image, ZSTD_TEXT) else fail "gateway frame handler not found"
+    if image.arch == "arm64" {
+        // It compares the event's name with words in the code there.
+        var takers: List<u64> = []
+        for c in callees(image, frame) {
+            // "READY_SU", as a little-endian word.
+            if c != 0 and steps(image, c).any(|s| s.kind == MOV_IMM and s.disp == 0x55535F5944414552) {
+                takers.push(c)
+            }
+        }
+        if takers.len() != 1 {
+            fail "gateway payload handler not found ({takers.len()} candidates)"
+        }
+        return takers[0]
+    }
     // The handler is long, so look its string's loads up rather than decode it.
     var loaders: List<u64> = []
     for h in image.find_bytes(".rodata", String("READY_SUPPLEMENT").to_bytes()) {
@@ -201,6 +269,24 @@ pub fn gateway_receive(image: Image) -> u64 ! String {
     return found[0]
 }
 
+/// Whether `f` reads the pointer and length of the String it was given,
+/// its second argument after its result's address, right away.
+fn reads_string(image: Image, f: Range) -> bool {
+    let ss = steps_wide(image, f)
+    let given = sret_arg_reg(image, 1)
+    var ptr = false
+    var len = false
+    for s in ss[..ss.len().min(16)] {
+        if s.kind == LOAD and s.base == given and s.disp == 8 {
+            ptr = true
+        }
+        if s.kind == LOAD and s.base == given and s.disp == 16 {
+            len = true
+        }
+    }
+    return ptr and len
+}
+
 pub fn gateway_send(image: Image) -> u64 ! String {
     var found: List<u64> = []
     for h in image.find_bytes(".rodata", String("/d/token").to_bytes()) {
@@ -209,21 +295,17 @@ pub fn gateway_send(image: Image) -> u64 ! String {
             if found.contains(f.start) {
                 continue
             }
-            // The encoder reads the String it was given (arg2) right away.
-            let ss = steps_wide(image, f)
-            let a2 = arg_reg(image, 2)
-            var ptr = false
-            var len = false
-            for s in ss[..ss.len().min(16)] {
-                if s.kind == LOAD and s.base == a2 and s.disp == 8 {
-                    ptr = true
-                }
-                if s.kind == LOAD and s.base == a2 and s.disp == 16 {
-                    len = true
-                }
-            }
-            if ptr and len {
+            if reads_string(image, f) {
                 found.push(f.start)
+                continue
+            }
+            // The part that loads the text can be a function of its own,
+            // which gets the text's pointer and length from the encoder.
+            for b in image.branches_to([f.start]) {
+                let g = image.function(b.1) else continue
+                if not found.contains(g.start) and reads_string(image, g) {
+                    found.push(g.start)
+                }
             }
         }
     }
@@ -236,7 +318,7 @@ pub fn gateway_send(image: Image) -> u64 ! String {
 /// The future's state byte, the first byte load in a poll function, and
 /// whether the poll reaches the future through the box `self` points to.
 fn state_offset(image: Image, f: Range) -> (u64, bool)? {
-    let self_reg = arg_reg(image, 1)
+    let self_reg = sret_arg_reg(image, 0)
     var boxed_in: u8 = 255
     for s in steps_wide(image, f) {
         if s.kind == LOAD and s.base == self_reg and s.disp == 0 {

@@ -493,6 +493,6 @@ Only Linux x86-64 is built and tested. The ABI has room for the others: `Api.abi
 
 - Windows: loading with `LoadLibrary` (`CLibrary` does it), a vectored exception handler for the crash guard, `VirtualProtect` in the hook writer, and `ReadProcessMemory` in `safe_read`. The patch helper `patch_code` goes through (native/native_plugins_rt.c) has a `VirtualProtect` branch that hasn't been run.
 - macOS: dyld's image callbacks for `on_module`, and the same crash handler as Linux.
-- arm64: the hook writer and stub, and the Win64 and AAPCS64 stubs, which aren't written.
+- arm64: the hook writer, and the Win64 and AAPCS64 stubs for plugins, which aren't written. Until then a native plugin's hook fails with a message there.
 
 Locators read ELF, PE and Mach-O through the same `Image` (native/elf.calx), but finding functions by `Location` and references is x86-64 only.

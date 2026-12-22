@@ -19,7 +19,7 @@ import native.native_plugins_abi.{ABI_SYSV_X64, API_VERSION, ENTRY_BYTES, E_ACTI
 import native.plan.{PLAN_VERSION}
 import manifest.{PluginManifest, load_v3, plugins_v3}
 import std.c.{CLibrary}
-import std.env.{os, variable}
+import std.env.{arch, os, variable}
 import std.fs.{FsError, append_text, copy as copy_file, exists, list, make_dir_all, metadata, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.thread.{Task, sleep}
 import std.time.{Timestamp}
@@ -777,6 +777,9 @@ fn new_record(m: mut Manager, kind: u64, target: u64, stack: u64) -> u64 ! Strin
     unsafe { cinder_native_fns(u64(fns.as_mut_ptr().addr())) }
     poke(rec + R_INVOKE * 8, fns[0])
     poke(rec + R_ABI * 8, ABI_SYSV_X64)
+    if arch() != "x86_64" {
+        fail "native plugins can only hook on x86-64 so far"
+    }
     let code = try code_space(mut m, target, 640)
     var patch: List<u8> = []
     var original: u64 = 0
@@ -1966,6 +1969,9 @@ fn call2(f: u64, a: u64, b: u64) -> u64 {
 /// slot holding it.
 @test
 fn hooks() {
+    if arch() != "x86_64" {
+        return
+    }
     assert(init_manager(Toml.Table(LinkedMap()), 0, "test", "/tmp", "/dev/null"))
     let code = os_alloc_rw(0, usize.wrap(PAGE), false)
     // add: lea rax, [rdi + rsi]; ret. caller (at +64): call add; ret.
@@ -2234,6 +2240,9 @@ fn crash_guard_names_the_cause() ! FsError {
 /// waits for a restart.
 @test
 fn switch_off() ! FsError {
+    if arch() != "x86_64" {
+        return
+    }
     let cache = try temp_dir()
     assert(init_manager(Toml.Table(LinkedMap()), 0, "test", cache.copy(), "/dev/null"))
     let code = os_alloc_rw(0, usize.wrap(PAGE), false)
@@ -2397,6 +2406,9 @@ fn test_bus_call(name: String, json: String) -> String {
 /// dev mode reloading it. `make test-native` builds the fixture first.
 @test
 fn fixture_plugin() ! FsError {
+    if arch() != "x86_64" {
+        return
+    }
     let fixture = "build/native_fixture.so"
     assert(exists(fixture))
     let config = try temp_dir()

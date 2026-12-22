@@ -12,6 +12,8 @@ module native.video_locate
 // Hooking the wrappers sees every call Phoenix makes into the engine, from
 // the main image, without waiting for the library to load.
 
+import native.arm64
+import native.arm64.{Kind}
 import native.elf.{Image}
 import native.locate.{Found, hexs}
 import native.video_send_locate.{locate_voice_send}
@@ -130,13 +132,77 @@ pub fn engine_methods(image: Image, names: List<String>) -> List<EngineMethod> {
                     continue
                 }
                 let f = image.function(r.1) else continue
-                let shape = wrapper_shape(image.slice_at(f.start, usize.wrap(f.end - f.start)))
+                let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+                let shape = if image.arch == "arm64" { arm64_wrapper_shape(code) } else { wrapper_shape(code) }
                 out.push(EngineMethod { name: n.copy(), wrapper: f.start, size: f.end - f.start, slot: shape.0, out_words: shape.1 })
                 break
             }
         }
     }
     return out
+}
+
+/// `wrapper_shape` for ARM64: the slot is what `ldr xN, [xM, #DISP]` read
+/// before the first `blr xN`, and the result, whose address came in x8, is
+/// as long as what the wrapper stores or copies there.
+pub fn arm64_wrapper_shape(code: List<u8>) -> (u64, u64) {
+    var slot: u64 = 0
+    var bytes: u64 = 0
+    var loaded: [u64; 32] = [0u64; 32]
+    // Registers that hold the result's address.
+    var out: u32 = 1 << 8
+    var called = false
+    var to_out = false
+    var size: u64 = 0
+    var i: usize = 0
+    while i + 4 <= code.len() and i < 800 {
+        let insn = arm64.decode(code, i, u64(i))
+        if insn.kind == Kind.Ldr and insn.wide {
+            loaded[usize(insn.rd)] = insn.imm
+            out = out & ~(1u32 << u32(insn.rd))
+        } else if insn.kind == Kind.Ldp {
+            out = out & ~((1u32 << u32(insn.rd)) | (1u32 << u32(insn.rt2)))
+        } else if insn.kind == Kind.MovReg {
+            let from = (out & (1u32 << u32(insn.rn))) != 0
+            out = out & ~(1u32 << u32(insn.rd))
+            if from and insn.wide {
+                out = out | (1u32 << u32(insn.rd))
+            }
+            if insn.rd == 0 {
+                to_out = from
+            }
+        } else if insn.kind == Kind.AddImm or insn.kind == Kind.Adrp or insn.kind == Kind.Adr {
+            out = out & ~(1u32 << u32(insn.rd))
+        } else if insn.kind == Kind.Movz {
+            out = out & ~(1u32 << u32(insn.rd))
+            if insn.rd == 2 {
+                size = insn.imm
+            }
+        } else if insn.kind == Kind.Blr and slot == 0 {
+            slot = loaded[usize(insn.rn)]
+            called = true
+            out = out & 0x1FF80000
+        } else if (insn.kind == Kind.Bl or insn.kind == Kind.B) and called and to_out and size > bytes {
+            bytes = size
+            break
+        } else if called and (insn.kind == Kind.Str or insn.kind == Kind.Stp) and (out & (1u32 << u32(insn.rn))) != 0 {
+            let end = insn.imm + (if insn.kind == Kind.Stp { 16 } else { 8 })
+            bytes = if end > bytes { end } else { bytes }
+        } else if insn.kind == Kind.Ret and called {
+            break
+        }
+        if called {
+            if let v = arm64.vector(insn.raw) {
+                if not v.load and (out & (1u32 << u32(v.rn))) != 0 {
+                    let end = v.at + (if v.pair { 32 } else { 16 })
+                    bytes = if end > bytes { end } else { bytes }
+                }
+            }
+        }
+        i += 4
+    }
+    // A few words are as good as registers, as on x86-64.
+    return (slot, if bytes > 32 { (bytes + 7) / 8 } else { 0 })
 }
 
 /// The table slot a wrapper calls (`call *DISP(reg)`, the first indirect

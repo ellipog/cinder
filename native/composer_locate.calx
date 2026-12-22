@@ -1,7 +1,9 @@
 module native.composer_locate
 
+import native.arm64
+import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, MOV_IMM, Step, arg_reg, functions_at, hexs, loads_text, next_call, sp_reg, sret_arg_reg, steps_in}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, MOV_IMM, Step, arg_reg, functions_at, hexs, loads_text, next_call, sp_reg, sret_arg_reg, steps_in, steps_wide, trace}
 import native.x86.{decode}
 
 /// A function's steps, or none when `addr` isn't a function start or the
@@ -82,7 +84,48 @@ struct Cmp {
     imm: u64
 }
 
+/// `cmps` for ARM64: a field loaded into a register that the next few
+/// instructions compare with an immediate, or with 0 by `cbz` or `cbnz`.
+fn arm64_cmps(image: Image, range: Range) -> List<Cmp> {
+    var out: List<Cmp> = []
+    var from: [(u8, u64); 32] = [(0xFFu8, 0u64); 32]
+    var pc = range.start
+    while pc < range.end {
+        let w = image.u32_at(pc)
+        let insn = arm64.decode_word(w, pc)
+        if insn.kind == Kind.Ldr or insn.kind == Kind.Ldrb {
+            from[usize(insn.rd)] = (insn.rn, insn.imm)
+        } else if let m = arm64.memory(w) {
+            if m.load and not m.vector {
+                from[usize(m.rt)] = if m.by == 0xFF { (m.rn, m.at) } else { (0xFF, 0) }
+            }
+        } else if insn.kind == Kind.Cbz {
+            let f = from[usize(insn.rd)]
+            if f.0 != 0xFF {
+                out.push(Cmp { at: pc, base: f.0, disp: f.1, imm: 0 })
+            }
+        } else if (w & 0x7FC0001F) == 0x7100001F {
+            // cmp wN or xN, #imm
+            let f = from[usize((w >> 5) & 31)]
+            if f.0 != 0xFF {
+                out.push(Cmp { at: pc, base: f.0, disp: f.1, imm: u64((w >> 10) & 0xFFF) })
+            }
+        } else if insn.kind == Kind.Bl or insn.kind == Kind.Blr {
+            for r in 0usize..19 {
+                from[r] = (0xFF, 0)
+            }
+        } else if insn.kind == Kind.MovReg or insn.kind == Kind.Movz or insn.kind == Kind.AddImm {
+            from[usize(insn.rd)] = (0xFF, 0)
+        }
+        pc += 4
+    }
+    return out
+}
+
 fn cmps(image: Image, range: Range) -> List<Cmp> {
+    if image.arch == "arm64" {
+        return arm64_cmps(image, range)
+    }
     let code = image.slice_at(range.start, usize.wrap(range.end - range.start))
     var out: List<Cmp> = []
     var i: usize = 0
@@ -172,8 +215,9 @@ fn entities_in(image: Image, hs: List<Step>) -> Entities? {
     let a2 = arg_reg(image, 2)
     let a3 = arg_reg(image, 3)
     var upgrade: u64 = 0
+    let text = sret_arg_reg(image, 1)
     for k in 0..hs.len() {
-        if loads_at(image, hs, k, a2, "entity released") {
+        if loads_at(image, hs, k, text, "entity released") {
             var j = k
             while j > 0 {
                 j -= 1
@@ -214,7 +258,23 @@ struct Editor {
     weak_drop: u64
 }
 
-fn locate_editor(image: Image, update: u64) -> Editor ! String {
+/// The offset the ARM64 code in `f` adds to a pointer for x1 of the call at
+/// `call`, when it's too big for one instruction: the last immediate from
+/// 0x1000 up that it put in a register before.
+fn field_offset(image: Image, f: Range, call: u64) -> u64 {
+    var last: u64 = 0
+    for s in steps_wide(image, f) {
+        if s.at >= call {
+            break
+        }
+        if s.kind == MOV_IMM and s.disp >= 0x1000 and s.disp < 0x8000 {
+            last = s.disp
+        }
+    }
+    return last
+}
+
+fn locate_editor(image: Image, update: u64, drop: u64) -> Editor ! String {
     let a1 = arg_reg(image, 1)
     let a2 = arg_reg(image, 2)
     let a3 = arg_reg(image, 3)
@@ -232,6 +292,15 @@ fn locate_editor(image: Image, update: u64) -> Editor ! String {
                 continue
             }
             var offset: u64 = 0
+            if image.arch == "arm64" {
+                let ws = steps_wide(image, f)
+                for i in 0..ws.len() {
+                    if ws[i].at == ss[k].at {
+                        let at = trace(ws, i, a1)
+                        offset = if at.0 != 31 and at.1 >= 0x100 { at.1 } else { 0 }
+                    }
+                }
+            }
             var j = k
             while j > 0 and offset == 0 {
                 j -= 1
@@ -248,11 +317,34 @@ fn locate_editor(image: Image, update: u64) -> Editor ! String {
             // calls again.
             var got: List<u64> = []
             for s in cs {
-                if s.kind == CALL and s.disp != 0 {
+                if s.kind == CALL and (s.disp != 0 or (image.arch == "arm64" and s.target != 0)) {
                     got.push(s.target)
                 }
             }
             var n: usize = 3
+            if image.arch == "arm64" {
+                // Every call is direct, so the closure's own drops of a
+                // String are among them. The weak drop is what the entity's
+                // drop ends with, focus comes before it, and insert_text is
+                // the last call before focus that isn't one of those drops.
+                let ds = small(image, drop, 100) else continue
+                let last = ds.find(|s| s.kind == JUMP) else continue
+                var w: usize = 0
+                while w < got.len() and got[w] != last.target {
+                    w += 1
+                }
+                if offset == 0 {
+                    offset = field_offset(image, f, ss[k].at)
+                }
+                if w < 4 or w >= got.len() or offset == 0 {
+                    continue
+                }
+                var i = w - 2
+                while i > 1 and got.filter(|g| g == got[i]).len() > 1 {
+                    i -= 1
+                }
+                return Editor { offset: offset, name: name, clone: got[0], insert: got[i], focus: got[w - 1], weak_drop: got[w] }
+            }
             while n < got.len() {
                 if got[n + 1..].any(|g| g == got[n]) {
                     break
@@ -286,7 +378,66 @@ struct PaneMenu {
 /// right before calling close. The popover loads `chat-menu-wrap` as an
 /// element id and copies the "+" button's bounds out of an `Rc` cell for
 /// the attach menu.
+/// `locate_pane_menu` for ARM64, whose handlers call close far from where
+/// they load the name: the popover starts by checking the state, and close
+/// is what's called with the pane right after both its fields are read.
+fn arm64_pane_menu(image: Image) -> PaneMenu ! String {
+    let fs = functions_loading(image, "chat-menu-wrap")
+    for p in fs {
+        let ss = steps_wide(image, p)
+        let first = cmps(image, p)
+        if loads_text(image, ss, "chat-text-menu-wrap") == none or first.is_empty() or first[0].imm != 2 {
+            continue
+        }
+        let state = first[0].disp
+        // The menu's kind is a word or two after its state.
+        let kd = first.find(|c| c.disp > state and c.disp <= state + 0x20) else continue
+        let kind = kd.disp
+        var anchor: u64 = 0
+        for k in 0..ss.len() {
+            if not loads_at(image, ss, k, sret_arg_reg(image, 0), "chat-menu-wrap") or anchor != 0 {
+                continue
+            }
+            var j = k
+            while j > 0 and anchor == 0 {
+                j -= 1
+                let s = ss[j]
+                if s.kind == LOAD and s.base != 31 and s.base != 29 and s.disp >= 0x100 and s.disp < state {
+                    anchor = s.disp
+                }
+            }
+        }
+        var close: u64 = 0
+        for f in fs {
+            if f.start == p.start {
+                continue
+            }
+            let hs = steps_wide(image, f)
+            for k in 0..hs.len() {
+                if hs[k].kind != LOAD or hs[k].disp != state {
+                    continue
+                }
+                let c = next_call(hs, k) else continue
+                if c < k + 8 and hs[k..c].any(|s| s.kind == LOAD and s.disp == kind and s.base == hs[k].base) and trace(hs, c, 0) == trace(hs, k, hs[k].base) {
+                    close = hs[c].target
+                }
+            }
+        }
+        if close == 0 {
+            fail "pane menu close not found"
+        }
+        if anchor == 0 {
+            fail "pane menu popover layout not found"
+        }
+        return PaneMenu { close: close, state: state, kind: kind, popover: p, anchor: anchor }
+    }
+    fail "pane menu popover not found"
+}
+
 fn locate_pane_menu(image: Image) -> PaneMenu ! String {
+    if image.arch == "arm64" {
+        return try arm64_pane_menu(image)
+    }
     let a0 = arg_reg(image, 0)
     let a1 = arg_reg(image, 1)
     let sp = sp_reg(image)
@@ -352,12 +503,13 @@ fn locate_toggle(image: Image, menu: PaneMenu) -> (u64, u64) ! String {
             continue
         }
         let ss = steps_in(image, f)
-        if not ss.any(|s| s.kind == JUMP and s.target == menu.close) {
+        if image.arch != "arm64" and not ss.any(|s| s.kind == JUMP and s.target == menu.close) {
             continue
         }
         let a0 = arg_reg(image, 0)
         let cs = cmps(image, f)
-        if cs.is_empty() or cs[0].base != a0 or cs[0].disp != 0 or cs[0].imm != 1 {
+        // The channel's tag, which ARM64 may test as "not 0".
+        if cs.is_empty() or cs[0].base != a0 or cs[0].disp != 0 or not (cs[0].imm == 1 or (image.arch == "arm64" and cs[0].imm == 0)) {
             continue
         }
         if not has_cmp(cs, menu.state, 2) or not has_cmp(cs, menu.kind, 0) {
@@ -375,7 +527,7 @@ fn locate_toggle(image: Image, menu: PaneMenu) -> (u64, u64) ! String {
         }
     }
     if found.len() != 1 {
-        fail "pane menu toggle not found ({found.len()} candidates)"
+        fail "pane menu toggle not found ({found.len()} candidates: {found.map(|x| hexs(x.0)).join(", ")})"
     }
     return found[0]
 }
@@ -392,9 +544,11 @@ struct Attach {
 
 fn locate_attach(image: Image) -> Attach ! String {
     let a0 = arg_reg(image, 0)
-    let a2 = arg_reg(image, 2)
-    let a3 = arg_reg(image, 3)
-    let a4 = arg_reg(image, 4)
+    let arm = image.arch == "arm64"
+    // After the result's address, which ARM64 has apart.
+    let a2: u8 = if arm { 1 } else { arg_reg(image, 2) }
+    let a3: u8 = if arm { 2 } else { arg_reg(image, 3) }
+    let a4: u8 = if arm { 3 } else { arg_reg(image, 4) }
     let sp = sp_reg(image)
     for f in functions_at(image, "discord-desktop-chat/src/chat/pane_attach_menu.rs") {
         let ss = steps_in(image, f)
@@ -412,12 +566,12 @@ fn locate_attach(image: Image) -> Attach ! String {
                 }
             }
             let s = site else continue
-            if ss[s].disp == 0 or (image.arch == "x86_64" and (image.u8_at(ss[s].at) != 0xFF or image.u8_at(ss[s].at + 1) != 0x15)) {
+            if (ss[s].disp == 0 and image.arch != "arm64") or (image.arch == "x86_64" and (image.u8_at(ss[s].at) != 0xFF or image.u8_at(ss[s].at + 1) != 0x15)) {
                 continue
             }
             var slot: u64? = none
             var q = s + 1
-            while q < ss.len() and q < s + 4 {
+            while q < ss.len() and q < s + (if arm { 9 } else { 4 }) {
                 if ss[q].kind == LEA and (a4 == 0xFF or ss[q].reg == a4) and ss[q].base == sp {
                     slot = some(ss[q].disp)
                 }
@@ -426,6 +580,13 @@ fn locate_attach(image: Image) -> Attach ! String {
             let rc = slot else continue
             // `if rc.strong - 1 == 0 { drop_slow(&rc) }`
             var r = s + 2
+            while arm and r + 1 < ss.len() {
+                // The count's load can come some way before.
+                if ss[r].kind == LEA and ss[r].reg == a0 and ss[r].base == sp and ss[r].disp == rc and ss[r + 1].kind == CALL {
+                    return Attach { builder: f.start, site: ss[s].at, rc_drop: ss[r + 1].target }
+                }
+                r += 1
+            }
             while r + 1 < ss.len() {
                 let loaded = ss[r - 1].kind == LOAD and ss[r - 1].base == sp and ss[r - 1].disp == rc
                 if loaded and ss[r].kind == LEA and ss[r].reg == a0 and ss[r].base == sp and ss[r].disp == rc and ss[r + 1].kind == CALL {
@@ -481,7 +642,7 @@ pub fn locate_composer_menu(image: Image, found: mut Found, hooks: mut List<Stri
             return false
         },
     }
-    let ed = match locate_editor(image, e.update) {
+    let ed = match locate_editor(image, e.update, e.drop) {
         ok(x) => x,
         err(why) => {
             found.problems.push("composer menu: {why}")

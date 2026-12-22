@@ -24,9 +24,10 @@ import native.bus.{Call, Reply}
 import native.config.{config_dir, plugin_on}
 import native.discord.{call2, call3}
 import native.dispatch.{CALL, MainJob, MainPoster, main_poster}
-import native.hook.{CodeArena, copy_mem, ctx_get, ctx_set, install_hook, os_safe_read, peek, poke, read_mem, write_bytes}
+import native.hook.{CodeArena, Running, copy_mem, ctx_get, ctx_set, install_hook, os_safe_read, peek, poke, read_mem, write_bytes}
+import native.out_reg.{takes_out}
 import native.theme_file.{Layer, color_text, mix, mix_fonts, plugin_theme, read_font, theme_from_json, theme_from_toml, theme_plugins, shown, unknown_scopes}
-import std.env.{os}
+import std.env.{arch, os}
 import std.fs
 import std.fs.{append_text}
 import std.json
@@ -38,6 +39,7 @@ import std.toml.{Toml}
 @link("cinder_theme_rt")
 extern "C" {
     fn cinder_theme_ptr(addr: u64) -> *u8
+    fn cinder_theme_into(f: u64, out: u64, a: u64, b: u64)
     fn cinder_theme_set_state(addr: u64)
     fn cinder_theme_state() -> u64
     fn cinder_theme_lock()
@@ -868,7 +870,12 @@ fn usable(block: u64, map: u64, slot: u64, font: u64, ts: u64) -> bool {
     }
     // The platform's own font_id, vtable+0x30: Result<FontId> with a zero
     // tag byte for Ok. An Err's error is left alone; it's once per family.
-    _ = call3(peek(p.1 + 0x30), out, p.0, renamed(block, font, name, n))
+    let look = peek(p.1 + 0x30)
+    if arch() == "aarch64" and takes_out(Running {}, look) {
+        unsafe { cinder_theme_into(look, out, p.0, renamed(block, font, name, n)) }
+    } else {
+        _ = call3(look, out, p.0, renamed(block, font, name, n))
+    }
     let found = (peek(out) & 0xFF) == 0
     unsafe { free(out) }
     poke(check_at, if found { 1 } else { 2 })

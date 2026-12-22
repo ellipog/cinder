@@ -2,7 +2,7 @@ module native.locate
 
 import native.arm64
 import native.arm64.{Kind}
-import native.elf.{Image, Range}
+import native.elf.{Image, KEPT, Range}
 import native.layout.{Area, Layout}
 import native.x86.{Branch, decode}
 
@@ -35,6 +35,9 @@ pub const JUMP: u8 = 8
 pub const LOAD8: u8 = 9
 pub const STORE8: u8 = 10
 pub const MOV_REG: u8 = 11
+/// Only from `steps_wide` on ARM64: loads and stores of 16 bytes.
+pub const LOAD16: u8 = 12
+pub const STORE16: u8 = 13
 
 pub const RCX: u8 = 1
 pub const RDX: u8 = 2
@@ -237,13 +240,16 @@ fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
         let insn = arm64.decode(code, i, pc)
         match insn.kind {
             Kind.Bl => {
-                out.push(Step { at: pc, kind: CALL, target: insn.target, reg: 0, base: 0, disp: 0 })
-                page_mask = 0
-                got_mask = 0
-                imm_mask = 0
+                out.push(Step { at: pc, kind: CALL, target: image.through(insn.target), reg: 0, base: 0, disp: 0 })
+                page_mask = page_mask & KEPT
+                got_mask = got_mask & KEPT
+                imm_mask = imm_mask & KEPT
             },
             Kind.B => {
-                out.push(Step { at: pc, kind: JUMP, target: insn.target, reg: 0, base: 0, disp: 0 })
+                // A tail call of another library's function, such as memcpy,
+                // is a call like any other to the locators.
+                let to = image.through(insn.target)
+                out.push(Step { at: pc, kind: if to == 0 { CALL } else { JUMP }, target: to, reg: 0, base: 0, disp: 0 })
                 page_mask = 0
                 got_mask = 0
                 imm_mask = 0
@@ -350,11 +356,11 @@ fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
                     imm_mask = imm_mask & ~bit
                 }
                 out.push(Step { at: pc, kind: LOAD, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
-                out.push(Step { at: pc, kind: LOAD, target: 0, reg: insn.rt2, base: insn.rn, disp: insn.imm.wrapping_add(8) })
+                out.push(Step { at: pc, kind: LOAD, target: 0, reg: insn.rt2, base: insn.rn, disp: insn.imm.wrapping_add(if insn.wide { 8 } else { 4 }) })
             },
             Kind.Stp => {
                 out.push(Step { at: pc, kind: STORE, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
-                out.push(Step { at: pc, kind: STORE, target: 0, reg: insn.rt2, base: insn.rn, disp: insn.imm.wrapping_add(8) })
+                out.push(Step { at: pc, kind: STORE, target: 0, reg: insn.rt2, base: insn.rn, disp: insn.imm.wrapping_add(if insn.wide { 8 } else { 4 }) })
             },
             Kind.Movz => {
                 if insn.rd < 31 {
@@ -409,9 +415,9 @@ fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
                     let slot = got_slot[usize(insn.rn)]
                     out.push(Step { at: pc, kind: CALL, target: image.u64_at(slot), reg: 0, base: 0, disp: slot })
                 }
-                page_mask = 0
-                got_mask = 0
-                imm_mask = 0
+                page_mask = page_mask & KEPT
+                got_mask = got_mask & KEPT
+                imm_mask = imm_mask & KEPT
             },
             Kind.Br => {
                 if insn.rn < 31 and (got_mask & (1u32 << u32(insn.rn))) != 0 {
@@ -427,7 +433,66 @@ fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
                 got_mask = 0
                 imm_mask = 0
             },
-            _ => {},
+            Kind.SubImm => {
+                if insn.rd < 31 {
+                    let bit = 1u32 << u32(insn.rd)
+                    page_mask = page_mask & ~bit
+                    got_mask = got_mask & ~bit
+                    imm_mask = imm_mask & ~bit
+                    out.push(Step { at: pc, kind: LEA, target: 0, reg: insn.rd, base: insn.rn, disp: 0u64.wrapping_sub(insn.imm) })
+                }
+            },
+            _ => {
+                // An offset too big for the instruction, put in a register.
+                if let m = arm64.memory(insn.raw) {
+                    if m.by < 31 and not m.vector and (imm_mask & (1u32 << u32(m.by))) != 0 {
+                        let at = imm_val[usize(m.by)] << u64(m.shift)
+                        let known = m.rt == 31 or (imm_mask & (1u32 << u32(m.rt))) != 0
+                        if m.size == 0 and not m.load and known {
+                            out.push(Step { at: pc, kind: STORE_IMM8, target: if m.rt == 31 { 0 } else { imm_val[usize(m.rt)] & 0xFF }, reg: m.rt, base: m.rn, disp: at })
+                        }
+                        if m.size >= 2 or (m.size == 0 and wide) {
+                            let kind = if m.size == 0 { if m.load { LOAD8 } else { STORE8 } } else if m.load { LOAD } else { STORE }
+                            out.push(Step { at: pc, kind: kind, target: 0, reg: m.rt, base: m.rn, disp: at })
+                        }
+                    }
+                    if m.load and not m.vector and m.rt < 31 {
+                        let bit = 1u32 << u32(m.rt)
+                        page_mask = page_mask & ~bit
+                        got_mask = got_mask & ~bit
+                        imm_mask = imm_mask & ~bit
+                    }
+                }
+                if let a = arm64.added(insn.raw) {
+                    if a.2 < 31 and a.0 < 31 and (imm_mask & (1u32 << u32(a.2))) != 0 {
+                        out.push(Step { at: pc, kind: LEA, target: 0, reg: a.0, base: a.1, disp: imm_val[usize(a.2)] })
+                    }
+                    if a.0 < 31 {
+                        let bit = 1u32 << u32(a.0)
+                        page_mask = page_mask & ~bit
+                        got_mask = got_mask & ~bit
+                        imm_mask = imm_mask & ~bit
+                    }
+                }
+                if wide {
+                    if let v = arm64.vector(insn.raw) {
+                        let kind = if v.load { LOAD16 } else { STORE16 }
+                        out.push(Step { at: pc, kind: kind, target: 0, reg: v.rt, base: v.rn, disp: v.at })
+                        if v.pair {
+                            out.push(Step { at: pc, kind: kind, target: 0, reg: 0xFF, base: v.rn, disp: v.at.wrapping_add(16) })
+                        }
+                    }
+                }
+                if let m = arm64.moving(insn.raw) {
+                    if m.rt != 0xFF {
+                        out.push(Step { at: pc, kind: if m.load { LOAD } else { STORE }, target: 0, reg: m.rt, base: m.rn, disp: m.at })
+                    }
+                    if m.rn != ARM64_SP {
+                        out.push(Step { at: pc, kind: LEA, target: 0, reg: m.rn, base: m.rn, disp: m.by })
+                        page_mask = page_mask & ~(1u32 << u32(m.rn))
+                    }
+                }
+            },
         }
         i += 4
     }
@@ -440,6 +505,80 @@ pub fn calls(ss: List<Step>) -> List<usize> {
     for k in 0..ss.len() {
         if ss[k].kind == CALL {
             out.push(k)
+        }
+    }
+    return out
+}
+
+/// Where the address in `reg` before step `k` of `steps_wide` came from:
+/// the register it started in and how far past it the address is. It reads
+/// straight back through the code, so it's for registers set the same way
+/// on every path.
+pub fn trace(ss: List<Step>, k: usize, reg: u8) -> (u8, u64) {
+    var r = reg
+    var off: u64 = 0
+    var j = k
+    while j > 0 {
+        j -= 1
+        let s = ss[j]
+        if s.kind == CALL and r <= 18 {
+            break
+        }
+        if s.reg != r {
+            continue
+        }
+        if s.kind == LEA {
+            off = off.wrapping_add(s.disp)
+            r = s.base
+        } else if s.kind == MOV_REG {
+            r = s.base
+        } else if s.kind == LOAD or s.kind == LEA_RIP or s.kind == MOV_IMM or s.kind == LOAD8 {
+            break
+        }
+    }
+    return (r, off)
+}
+
+/// `trace`, and when the register was loaded from memory, from where: the
+/// load's base, displacement, and how far past what it loaded `reg` is.
+/// Two calls given the same value have the same one.
+pub fn origin(ss: List<Step>, k: usize, reg: u8) -> (u8, u64, u64) {
+    let from = trace(ss, k, reg)
+    var j = k
+    while j > 0 {
+        j -= 1
+        if ss[j].kind == LOAD and ss[j].reg == from.0 {
+            return (ss[j].base, ss[j].disp, from.1)
+        }
+        if ss[j].kind == CALL and from.0 <= 18 {
+            break
+        }
+    }
+    return (from.0, u64.MAX, from.1)
+}
+
+/// The fields a derived `Debug` impl prints on ARM64, by name, with their
+/// offsets: each call gets the name in x1, its length in x2 and the field's
+/// address, from the value in x0, in x3.
+pub fn debug_fields(image: Image, f: Range) -> List<(String, u64)> {
+    let ss = steps_wide(image, f)
+    var out: List<(String, u64)> = []
+    var name: u64 = 0
+    var len: u64 = 0
+    for k in 0..ss.len() {
+        if ss[k].kind == LEA_RIP and ss[k].reg == 1 {
+            name = ss[k].target
+        } else if ss[k].kind == MOV_IMM and ss[k].reg == 2 {
+            len = ss[k].disp
+        } else if ss[k].kind == CALL {
+            if name != 0 and len > 0 and len < 64 {
+                let from = trace(ss, k, 3)
+                if from.0 == 0 and from.1 > 0 {
+                    out.push((image.text_at(name, usize.wrap(len)), from.1))
+                }
+            }
+            name = 0
+            len = 0
         }
     }
     return out
@@ -708,6 +847,14 @@ pub fn locate_div(image: Image, found: mut Found) -> bool {
             }
             q += 1
         }
+        if size == 0 and image.arch == "arm64" {
+            // Small enough to move without memcpy: up to the last word stored.
+            for s in gs[gc[1]..gc[2]] {
+                if s.kind == STORE and s.base != sp and s.disp + 8 > size {
+                    size = s.disp + 8
+                }
+            }
+        }
         if off > 0 and size > off and gs[gc[0]].target != gs[gc[1]].target {
             push_any = gs[gc[1]].target
             into_any = gs[gc[0]].target
@@ -856,7 +1003,7 @@ fn locate_button_gap(image: Image, found: mut Found) -> bool {
             continue
         }
         let setter = next_call(ss, k + 1) else continue
-        if setter > k + 5 or not sets_gap(image, ss[setter].target, gap) {
+        if setter > k + (if image.arch == "arm64" { 8 } else { 5 }) or not sets_gap(image, ss[setter].target, gap) {
             continue
         }
         let spacing = ss[k + 1].target
@@ -898,10 +1045,19 @@ pub fn locate_style(image: Image, found: mut Found) -> bool {
     let ss = steps_in(image, f)
     var align_items: u64 = 0
     var gap: u64 = 0
+    if image.arch == "arm64" {
+        for p in debug_fields(image, f) {
+            if p.0 == "align_items" {
+                align_items = p.1
+            } else if p.0 == "gap" {
+                gap = p.1
+            }
+        }
+    }
     let name_reg = arg_reg(image, 1)
     let val_reg = arg_reg(image, 3)
     for k in 0..ss.len() {
-        if ss[k].kind != LEA_RIP or ss[k].reg != name_reg {
+        if image.arch == "arm64" or ss[k].kind != LEA_RIP or ss[k].reg != name_reg {
             continue
         }
         var off: u64 = 0

@@ -25,10 +25,9 @@ module native.call_idle_locate
 //     macOS x86-64     0x10b437d20  from 0x10bc13660, 0x10bc13760, 0x10bcf42e0
 //     macOS arm64      0x10ac6bf04  from 0x10aeda5ec, 0x10b074af0, 0x10b142a28
 //
-// The steps decoder reads x86-64 only, so arm64 builds aren't located yet.
 
 import native.elf.{Image}
-import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, RSP, Step, arg_reg, hexs, is_location, lea_before, steps_in}
+import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, RSP, Step, arg_reg, hexs, is_location, lea_before, sret_arg_reg, steps_in}
 
 /// The config name the callers load, and its length.
 const NAME: str = "CallIdleManager"
@@ -79,8 +78,8 @@ pub fn call_before(ss: List<Step>, k: usize) -> usize? {
 
 /// For the config name loaded at step `k`, the call just before it and the
 /// `Location` it was passed in `arg`, the third argument register.
-pub fn asked_before(ss: List<Step>, k: usize, arg: u8) -> (usize, u64)? {
-    if not passes_name(ss.copy(), k, arg) {
+pub fn asked_before(ss: List<Step>, k: usize, arg: u8, len: u8) -> (usize, u64)? {
+    if not passes_name(ss.copy(), k, len) {
         return none
     }
     let c = call_before(ss.copy(), k) else return none
@@ -118,7 +117,7 @@ pub fn idle_check(image: Image) -> u64 {
                 if ss[k].kind != LEA_RIP or ss[k].target != h {
                     continue
                 }
-                let asked = asked_before(ss.copy(), k, arg) else continue
+                let asked = asked_before(ss.copy(), k, arg, sret_arg_reg(image, 1)) else continue
                 let target = ss[asked.0].target
                 if target != 0 and in_calls_rs(image, asked.1) and not found.contains(target) {
                     found.push(target)
@@ -174,7 +173,7 @@ fn finds_it_in_linux() {
         lea_stack(0x165b953e, 7, RSP, 0x20),
         mov_imm(0x165b9543, RDX, 15),
     ]
-    let got = asked_before(ss.copy(), 3, third_arg("sysv")) else {
+    let got = asked_before(ss.copy(), 3, third_arg("sysv"), third_arg("sysv")) else {
         panic("not found")
     }
     assert(ss[got.0].target == 0x15dbb410)
@@ -194,13 +193,13 @@ fn finds_it_in_windows() {
         lea_stack(0x14c7354b4, 7, RSP, 0x30),
         mov_imm(0x14c7354b9, R8, 15),
     ]
-    let got = asked_before(ss.copy(), 3, third_arg("win64")) else {
+    let got = asked_before(ss.copy(), 3, third_arg("win64"), third_arg("win64")) else {
         panic("not found")
     }
     assert(ss[got.0].target == 0x14c110ac0)
     assert(got.1 == 0x156f9f670)
     // Read with Linux's registers, nothing matches.
-    assert(asked_before(ss, 3, third_arg("sysv")) == none)
+    assert(asked_before(ss, 3, third_arg("sysv"), third_arg("sysv")) == none)
 }
 
 @test
@@ -217,7 +216,7 @@ fn finds_it_in_intel_macos() {
         lea_stack(0x10bc13885, 7, 5, 0xffffffffffffff30),
         mov_imm(0x10bc1388c, RDX, 15),
     ]
-    let got = asked_before(ss, 3, third_arg("sysv")) else {
+    let got = asked_before(ss, 3, third_arg("sysv"), third_arg("sysv")) else {
         panic("not found")
     }
     assert(got.0 == 2 and got.1 == 0x1183bfcb8)
@@ -249,12 +248,12 @@ fn needs_a_call_with_a_location() {
         lea_rip(0x1008, RSI, 0x5ca8760),
         mov_imm(0x1010, RDX, 15),
     ]
-    assert(asked_before(ss, 1, RDX) == none)
+    assert(asked_before(ss, 1, RDX, RDX) == none)
     let bare: List<Step> = [
         lea_stack(0x1000, RSI, RSP, 0x10),
         call(0x1004, 0x2000),
         lea_rip(0x1008, RSI, 0x5ca8760),
         mov_imm(0x1010, RDX, 15),
     ]
-    assert(asked_before(bare, 2, RDX) == none)
+    assert(asked_before(bare, 2, RDX, RDX) == none)
 }

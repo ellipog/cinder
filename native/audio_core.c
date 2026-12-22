@@ -870,6 +870,311 @@ int32_t cinder_audio_tap_state(void) {
     return atomic_load(&engine_patched) ? atomic_load(&patches_done) : -atomic_load(&patches_done) - 1;
 }
 
+#elif defined(__APPLE__)
+
+/* ---- The tap (macOS) ------------------------------------------------------
+ *
+ * The engine plays and records with CoreAudio's audio units, imported. It
+ * hands a unit a render callback, which fills each buffer to play, and calls
+ * AudioUnitRender for each buffer the microphone has. The tap points those
+ * imports in the engine alone at its own: the render callback becomes the
+ * tap's, which calls the engine's and then runs the buffer through
+ * `process`, and what AudioUnitRender gives goes through it before the
+ * engine sees it. Sound Discord captures from other apps (an IOProc) isn't
+ * touched. */
+#include <AudioToolbox/AudioToolbox.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <stdlib.h>
+
+#define UNITS 32
+#define BUS_OUTPUT 0
+#define BUS_INPUT 1
+
+/* The sound format of one direction, in one word so the audio thread reads
+ * all of it at once: fmt, whether each channel has its own buffer, channels
+ * and rate. */
+static uint64_t pack_format(const AudioStreamBasicDescription *d) {
+    int fmt = FMT_NONE;
+    if (d->mFormatID == kAudioFormatLinearPCM && !(d->mFormatFlags & kAudioFormatFlagIsBigEndian)) {
+        if ((d->mFormatFlags & kAudioFormatFlagIsFloat) && d->mBitsPerChannel == 32) fmt = FMT_F32;
+        if ((d->mFormatFlags & kAudioFormatFlagIsSignedInteger) && d->mBitsPerChannel == 16) fmt = FMT_S16;
+    }
+    uint64_t apart = (d->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    return 1ull << 63 | (uint64_t)fmt << 56 | apart << 48 | (uint64_t)(d->mChannelsPerFrame & 0xFFFF) << 32 |
+           (uint32_t)d->mSampleRate;
+}
+static int format_fmt(uint64_t f) { return (int)(f >> 56 & 0x7F); }
+static uint32_t format_channels(uint64_t f) { return (uint32_t)(f >> 32 & 0xFFFF); }
+
+/* An audio unit the engine set up. Slots are never given to another unit
+ * while the engine could still be called through them: they're static, and
+ * a unit's callbacks have stopped before it's disposed of. */
+struct unit {
+    _Atomic(void *) key;
+    /* The engine's callback and its context, together: the audio thread may
+     * read them while they change. A replaced pair is never freed. */
+    _Atomic(AURenderCallbackStruct *) render;
+    /* What it plays, then what it records. */
+    _Atomic uint64_t format[2];
+    _Atomic uint64_t buffers[2];
+};
+static struct unit units[UNITS];
+static atomic_flag units_lock = ATOMIC_FLAG_INIT;
+
+typedef OSStatus (*set_property_fn)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32);
+typedef OSStatus (*get_property_fn)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, void *, UInt32 *);
+typedef OSStatus (*unit_fn)(AudioUnit);
+typedef OSStatus (*render_fn)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *);
+static _Atomic(set_property_fn) real_set_property;
+static _Atomic(unit_fn) real_initialize;
+static _Atomic(unit_fn) real_dispose;
+static _Atomic(render_fn) real_render;
+
+static struct unit *find_unit(void *key) {
+    if (!key) return 0;
+    for (int i = 0; i < UNITS; i++)
+        if (atomic_load_explicit(&units[i].key, memory_order_acquire) == key) return &units[i];
+    return 0;
+}
+
+/* The unit's slot, taken if it has none. Runs where the engine sets it up,
+ * not on the audio thread. */
+static struct unit *unit_for(void *key) {
+    struct unit *u = find_unit(key);
+    if (u || !key) return u;
+    while (atomic_flag_test_and_set_explicit(&units_lock, memory_order_acquire)) relax();
+    for (int i = 0; !u && i < UNITS; i++) {
+        if (atomic_load(&units[i].key)) continue;
+        u = &units[i];
+        atomic_store(&u->render, (AURenderCallbackStruct *)0);
+        for (int d = 0; d < 2; d++) {
+            atomic_store(&u->format[d], 0);
+            atomic_store(&u->buffers[d], 0);
+        }
+        atomic_store_explicit(&u->key, key, memory_order_release);
+    }
+    atomic_flag_clear_explicit(&units_lock, memory_order_release);
+    return u;
+}
+
+/* Runs a buffer list through a direction. Channels in buffers of their own
+ * are put side by side for the filters, and back. */
+static void process_list(struct unit *u, int32_t direction, AudioBufferList *list, UInt32 frames) {
+    uint64_t f = atomic_load_explicit(&u->format[direction == DIR_INPUT], memory_order_relaxed);
+    uint32_t channels = format_channels(f), rate = (uint32_t)f, n = list->mNumberBuffers;
+    int fmt = format_fmt(f);
+    if (fmt == FMT_NONE || !n) return;
+    if (n == 1) {
+        AudioBuffer *b = &list->mBuffers[0];
+        process(direction, b->mData, b->mDataByteSize, fmt, b->mNumberChannels ? b->mNumberChannels : channels, rate, 1);
+    } else if (fmt == FMT_F32 && (uint64_t)n * frames <= SCRATCH) {
+        for (uint32_t c = 0; c < n; c++)
+            if (!list->mBuffers[c].mData || list->mBuffers[c].mDataByteSize < frames * 4) return;
+        for (uint32_t c = 0; c < n; c++)
+            for (uint32_t i = 0; i < frames; i++) scratch[i * n + c] = ((float *)list->mBuffers[c].mData)[i];
+        process(direction, scratch, frames * n * 4, FMT_F32, n, rate, 1);
+        if (busy(direction))
+            for (uint32_t c = 0; c < n; c++)
+                for (uint32_t i = 0; i < frames; i++) ((float *)list->mBuffers[c].mData)[i] = scratch[i * n + c];
+    } else {
+        return;
+    }
+    atomic_fetch_add_explicit(&u->buffers[direction == DIR_INPUT], 1, memory_order_relaxed);
+}
+
+static OSStatus tap_play(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *at, UInt32 bus, UInt32 frames,
+                         AudioBufferList *list) {
+    struct unit *u = ctx;
+    AURenderCallbackStruct *render = atomic_load_explicit(&u->render, memory_order_acquire);
+    if (!render) return noErr;
+    OSStatus r = render->inputProc(render->inputProcRefCon, flags, at, bus, frames, list);
+    if (r != noErr || !list) return r;
+    process_list(u, DIR_OUTPUT, list, frames);
+    /* A filter may have made sound where the engine had none. */
+    if (flags && busy(DIR_OUTPUT)) *flags &= ~(AudioUnitRenderActionFlags)kAudioUnitRenderAction_OutputIsSilence;
+    return r;
+}
+
+static OSStatus tap_render(AudioUnit unit, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *at, UInt32 bus,
+                           UInt32 frames, AudioBufferList *list) {
+    OSStatus r = atomic_load_explicit(&real_render, memory_order_relaxed)(unit, flags, at, bus, frames, list);
+    struct unit *u = r == noErr && bus == BUS_INPUT && list ? find_unit(unit) : 0;
+    if (u) process_list(u, DIR_INPUT, list, frames);
+    return r;
+}
+
+static OSStatus tap_set_property(AudioUnit unit, AudioUnitPropertyID id, AudioUnitScope scope, AudioUnitElement bus,
+                                 const void *data, UInt32 size) {
+    set_property_fn real = atomic_load(&real_set_property);
+    if (id == kAudioUnitProperty_SetRenderCallback && bus == BUS_OUTPUT && data && size >= sizeof(AURenderCallbackStruct)) {
+        const AURenderCallbackStruct *cb = data;
+        struct unit *u = cb->inputProc ? unit_for(unit) : 0;
+        AURenderCallbackStruct *theirs = u ? malloc(sizeof *theirs) : 0;
+        if (theirs) {
+            AURenderCallbackStruct ours = {tap_play, u};
+            *theirs = *cb;
+            AURenderCallbackStruct *was = atomic_exchange(&u->render, theirs);
+            OSStatus r = real(unit, id, scope, bus, &ours, sizeof ours);
+            if (r != noErr) atomic_store(&u->render, was);
+            return r;
+        }
+    }
+    OSStatus r = real(unit, id, scope, bus, data, size);
+    if (r == noErr && id == kAudioUnitProperty_StreamFormat && data && size >= sizeof(AudioStreamBasicDescription)) {
+        /* What the engine gives the output bus, and takes from the input's. */
+        int input = bus == BUS_INPUT && scope == kAudioUnitScope_Output;
+        struct unit *u = input || (bus == BUS_OUTPUT && scope == kAudioUnitScope_Input) ? unit_for(unit) : 0;
+        if (u) atomic_store(&u->format[input], pack_format(data));
+    }
+    return r;
+}
+
+/* The formats are final once a unit is set up: read the ones the engine
+ * left as they were. */
+static OSStatus tap_initialize(AudioUnit unit) {
+    OSStatus r = atomic_load(&real_initialize)(unit);
+    struct unit *u = find_unit(unit);
+    get_property_fn get = (get_property_fn)dlsym(RTLD_DEFAULT, "AudioUnitGetProperty");
+    for (int d = 0; r == noErr && u && get && d < 2; d++) {
+        AudioStreamBasicDescription f = {0};
+        UInt32 size = sizeof f;
+        if (get(unit, kAudioUnitProperty_StreamFormat, d ? kAudioUnitScope_Output : kAudioUnitScope_Input,
+                d ? BUS_INPUT : BUS_OUTPUT, &f, &size) == noErr && f.mSampleRate > 0)
+            atomic_store(&u->format[d], pack_format(&f));
+    }
+    return r;
+}
+
+static OSStatus tap_dispose(AudioUnit unit) {
+    OSStatus r = atomic_load(&real_dispose)(unit);
+    struct unit *u = find_unit(unit);
+    if (u) atomic_store_explicit(&u->key, (void *)0, memory_order_release);
+    return r;
+}
+
+/* What the tap has seen, as on Linux. */
+int32_t cinder_audio_streams(char *out, int32_t cap) {
+    int32_t at = 0;
+    if (cap > 0) out[0] = 0;
+    for (int i = 0; i < UNITS; i++) {
+        struct unit *u = &units[i];
+        if (!atomic_load(&u->key)) continue;
+        for (int d = 0; d < 2; d++) {
+            uint64_t f = atomic_load(&u->format[d]), n = atomic_load(&u->buffers[d]);
+            if (!f || !n) continue;
+            char line[96];
+            int len = snprintf(line, sizeof line, "coreaudio %s %s %u %u %llu\n", d ? "input" : "output",
+                               format_fmt(f) == FMT_S16 ? "s16" : format_fmt(f) == FMT_F32 ? "f32" : "other",
+                               format_channels(f), (uint32_t)f, (unsigned long long)n);
+            if (len <= 0 || at + len >= cap) return at;
+            memcpy(out + at, line, (size_t)len + 1);
+            at += len;
+        }
+    }
+    return at;
+}
+
+/* -- Finding and patching the engine's imports -- */
+
+void cinder_native_patch_words(const uint64_t *words, size_t count, int32_t *results);
+
+static const struct {
+    const char *name;
+    void *tap;
+    void *real_slot;
+} unit_names[] = {
+    {"_AudioUnitSetProperty", (void *)tap_set_property, (void *)&real_set_property},
+    {"_AudioUnitInitialize", (void *)tap_initialize, (void *)&real_initialize},
+    {"_AudioComponentInstanceDispose", (void *)tap_dispose, (void *)&real_dispose},
+    {"_AudioUnitRender", (void *)tap_render, (void *)&real_render},
+};
+#define NAMES (sizeof unit_names / sizeof unit_names[0])
+
+static char engine_name[128];
+static _Atomic int32_t engine_patched;
+static _Atomic int32_t patches_done;
+
+/* Points the audio unit functions the image imports at the tap. Each import
+ * is a pointer in a section the symbol table names, and the real function is
+ * what the pointer already holds. Gives how many it patched. */
+static int patch_image(const struct mach_header_64 *mh, intptr_t slide) {
+    const struct load_command *lc = (const void *)(mh + 1);
+    const struct segment_command_64 *linkedit = 0;
+    const struct symtab_command *symtab = 0;
+    const struct dysymtab_command *dysymtab = 0;
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const char *)lc + lc->cmdsize)) {
+        if (lc->cmd == LC_SEGMENT_64 && strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT) == 0)
+            linkedit = (const void *)lc;
+        if (lc->cmd == LC_SYMTAB) symtab = (const void *)lc;
+        if (lc->cmd == LC_DYSYMTAB) dysymtab = (const void *)lc;
+    }
+    if (!linkedit || !symtab || !dysymtab) return 0;
+    const char *file = (const char *)(linkedit->vmaddr + slide - linkedit->fileoff);
+    const struct nlist_64 *syms = (const void *)(file + symtab->symoff);
+    const char *strs = file + symtab->stroff;
+    const uint32_t *indirect = (const void *)(file + dysymtab->indirectsymoff);
+    int patched = 0;
+    lc = (const void *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const char *)lc + lc->cmdsize)) {
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *seg = (const void *)lc;
+        const struct section_64 *sect = (const void *)(seg + 1);
+        for (uint32_t s = 0; s < seg->nsects; s++) {
+            uint32_t type = sect[s].flags & SECTION_TYPE;
+            if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) continue;
+            void **slots = (void **)(sect[s].addr + slide);
+            for (uint64_t k = 0; k < sect[s].size / 8 && sect[s].reserved1 + k < dysymtab->nindirectsyms; k++) {
+                uint32_t sym = indirect[sect[s].reserved1 + k];
+                if (sym & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS) || sym >= symtab->nsyms) continue;
+                const char *name = strs + syms[sym].n_un.n_strx;
+                for (size_t t = 0; t < NAMES; t++) {
+                    if (strcmp(name, unit_names[t].name) != 0) continue;
+                    void *was = __atomic_load_n(&slots[k], __ATOMIC_ACQUIRE);
+                    if (!was || was == unit_names[t].tap) continue;
+                    atomic_store((_Atomic(void *) *)unit_names[t].real_slot, was);
+                    uint64_t words[3] = {(uint64_t)(uintptr_t)&slots[k], (uint64_t)(uintptr_t)was,
+                                         (uint64_t)(uintptr_t)unit_names[t].tap};
+                    int32_t result = 2;
+                    cinder_native_patch_words(words, 1, &result);
+                    if (result == 0) patched++;
+                }
+            }
+        }
+    }
+    return patched;
+}
+
+/* dyld calls this for every image loaded, now and later, once its imports
+ * are bound and before anything in it runs. */
+static void image_added(const struct mach_header *mh, intptr_t slide) {
+    Dl_info info;
+    if (atomic_load(&engine_patched) || mh->magic != MH_MAGIC_64 || !dladdr(mh, &info) || !info.dli_fname) return;
+    const char *slash = strrchr(info.dli_fname, '/');
+    if (!strstr(slash ? slash : info.dli_fname, engine_name)) return;
+    atomic_store(&patches_done, patch_image((const struct mach_header_64 *)mh, slide));
+    atomic_store(&engine_patched, 1);
+}
+
+/* Starts the tap for the engine library whose name contains `engine`. Gives
+ * the imports patched so far, 0 while it isn't loaded, or -1 on failure. */
+int32_t cinder_audio_tap_install(const char *engine) {
+    if (!engine || !engine[0] || strlen(engine) >= sizeof engine_name) return -1;
+    if (!engine_name[0]) {
+        strncpy(engine_name, engine, sizeof engine_name - 1);
+        _dyld_register_func_for_add_image(image_added);
+    }
+    int32_t n = atomic_load(&patches_done);
+    return atomic_load(&engine_patched) && n == 0 ? -1 : n;
+}
+
+/* Whether the engine has been patched, and how many imports in all. */
+int32_t cinder_audio_tap_state(void) {
+    return atomic_load(&engine_patched) ? atomic_load(&patches_done) : -atomic_load(&patches_done) - 1;
+}
+
 #else
 
 int32_t cinder_audio_tap_install(const char *engine) {

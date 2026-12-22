@@ -1,7 +1,10 @@
 module native.views_locate
 
+import native.arm64
+import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, STORE8, Step, arg_reg, function_loading, functions_at, functions_at_line, hexs, is_location, normalize_path, sp_reg, steps, steps_in, steps_wide}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, STORE8, Step, arg_reg, debug_fields, function_loading, functions_at, functions_at_line, hexs, is_location, normalize_path, sp_reg, steps, steps_in, steps_wide, trace}
+import native.settings_locate.{hook_site}
 import native.x86.{decode}
 
 extern "C" {
@@ -266,10 +269,35 @@ fn returns_saved(image: Image, f: Range) -> bool {
     return false
 }
 
+/// Whether the ARM64 function whose steps start `ss` is given (captures,
+/// window, cx) and keeps the address of its result, from x8, as a render
+/// closure is and does. One with more arguments keeps those too.
+fn arm64_draws(ss: List<Step>) -> bool {
+    var out = false
+    var set: List<u8> = []
+    for s in ss {
+        if s.kind == CALL {
+            break
+        }
+        if s.kind == MOV_REG or s.kind == STORE {
+            let from = if s.kind == MOV_REG { s.base } else { s.reg }
+            if from >= 3 and from <= 7 and not set.contains(from) {
+                return false
+            }
+            out = out or (from == 8 and not set.contains(8))
+        }
+        if s.kind != STORE and s.kind != STORE8 and not set.contains(s.reg) {
+            set.push(s.reg)
+        }
+    }
+    return out
+}
+
 /// Functions that draw an entity's UI outside `AnyView`, named by the
 /// entity they update first, sorted by name and then biggest first.
 pub fn find_closures(image: Image, update: Update) -> List<ClosureInfo> {
     var sites: List<u64> = []
+    let arm = image.arch == "arm64"
     if update.slot != 0 {
         for r in image.rip_refs([update.slot]) {
             let at = r.1 - 2
@@ -279,7 +307,7 @@ pub fn find_closures(image: Image, update: Update) -> List<ClosureInfo> {
         }
     } else if update.callee != 0 {
         for r in image.branches_to([update.callee]) {
-            if image.u8_at(r.1) == 0xE8 {
+            if (arm and (image.u32_at(r.1) >> 26) == 0x25) or (not arm and image.u8_at(r.1) == 0xE8) {
                 sites.push(r.1)
             }
         }
@@ -298,18 +326,27 @@ pub fn find_closures(image: Image, update: Update) -> List<ClosureInfo> {
         if size < MIN_CLOSURE or site - f.start > MAX_PREFIX {
             continue
         }
-        let ss = steps_wide(image, Range { start: f.start, end: site + 6 })
+        let ss = steps_wide(image, Range { start: f.start, end: site + (if arm { 4 } else { 6 }) })
         if ss.is_empty() or ss[ss.len() - 1].at != site or ss[ss.len() - 1].kind != CALL {
             continue
         }
         let k = ss.len() - 1
-        let name_at = set_before(ss, k, LEA_RIP, RDX, 16) else continue
-        let len = set_before(ss, k, MOV_IMM, RCX, 16) else continue
+        let name_at = set_before(ss, k, LEA_RIP, if arm { 2 } else { RDX }, 16) else continue
+        let len = set_before(ss, k, MOV_IMM, if arm { 3 } else { RCX }, 16) else continue
         if len == 0 or len > 512 {
             continue
         }
         let name = image.text_at(name_at, usize.wrap(len))
-        if not type_path(name.copy()) or library_type(name.copy()) or not saves_rdi(ss) or not returns_saved(image, f) {
+        if not type_path(name.copy()) or library_type(name.copy()) {
+            continue
+        }
+        if arm {
+            if arm64_draws(ss) and hookable(image, f) {
+                out.push(ClosureInfo { name: name, start: f.start, size: size })
+            }
+            continue
+        }
+        if not saves_rdi(ss) or not returns_saved(image, f) {
             continue
         }
         // More than six arguments: the window and the app aren't in rdx
@@ -321,6 +358,14 @@ pub fn find_closures(image: Image, update: Update) -> List<ClosureInfo> {
     }
     out.sort_by(|a, b| if a.name == b.name { b.size.cmp(a.size) } else { a.name.cmp(b.name) })
     return out
+}
+
+/// Whether the hook engine can send `f`'s calls elsewhere.
+fn hookable(image: Image, f: Range) -> bool {
+    return match hook_site(image, f) {
+        ok(_) => true,
+        err(_) => false,
+    }
 }
 
 /// Whether an entity's type is one of Rust's own, such as an `Option`
@@ -613,6 +658,16 @@ pub fn style_fields(image: Image) -> (u64, u64) {
     let ss = steps_in(image, f)
     var visibility: u64 = 0
     var opacity: u64 = 0
+    if image.arch == "arm64" {
+        for p in debug_fields(image, f) {
+            if p.0 == "visibility" {
+                visibility = p.1
+            } else if p.0 == "opacity" {
+                opacity = p.1
+            }
+        }
+        return (visibility, opacity)
+    }
     let name_reg = arg_reg(image, 1)
     let len_reg = arg_reg(image, 2)
     let val_reg = arg_reg(image, 3)
@@ -706,6 +761,9 @@ fn compact_box(image: Image, v: u64) -> bool {
         }
         let f = image.function(ss[k].target) else continue
         let fields = steps_wide(image, f)
+        if image.arch == "arm64" {
+            return [0x285u64, 0x287, 0x288].all(|off| fields.any(|s| s.kind == LOAD8 and s.disp == off))
+        }
         for off in [0x275u64, 0x277, 0x278] {
             if not fields.any(|s| s.kind == LOAD8 and s.disp == off + 16) or not fields.any(|s| s.kind == STORE8 and s.base == sp and s.disp == off) {
                 return false
@@ -746,6 +804,136 @@ fn row_box_vtable(image: Image) -> u64 {
     return compact_box_in(image, functions_at(image, "leyline/src/gpui_backend.rs"))
 }
 
+/// Div's request_layout in an ARM64 build, every copy of it: the method
+/// itself, once for Div and once for Stateful<Div>, and inlined into the
+/// Drawable of each. All four hand the layout to the same function, which
+/// nothing else calls. `lf` is Div's Drawable.
+struct Layouts {
+    methods: List<u64>
+    drawables: List<u64>
+}
+
+fn arm64_layouts(image: Image, lf: Range, id: u64, inner: u64) -> Layouts? {
+    var tried: List<u64> = []
+    for s in steps_wide(image, lf) {
+        if s.kind != CALL or s.target == 0 or tried.contains(s.target) {
+            continue
+        }
+        tried.push(s.target)
+        var out = Layouts { methods: [], drawables: [] }
+        var others = 0
+        for b in image.branches_to([s.target]) {
+            let f = image.function(b.1) else continue
+            if out.methods.contains(f.start) or out.drawables.contains(f.start) {
+                continue
+            }
+            let fs = steps_wide(image, f)
+            // A Drawable marks itself taken (strb wzr, [x0]) and reads the
+            // Div's id; the method reads the Div's prepaint listener.
+            var taken = false
+            var listener = false
+            var pc = f.start
+            while pc < f.end and pc < f.start + 0x60 {
+                let w = image.u32_at(pc)
+                taken = taken or w == 0x3900001F
+                listener = listener or w == 0xF9401000
+                pc += 4
+            }
+            if taken and fs.any(|x| x.kind == LOAD8 and x.disp == id) and fs.any(|x| x.kind == LOAD and x.disp == inner + 8) {
+                out.drawables.push(f.start)
+            } else if listener and fs.any(|x| x.kind == LEA and x.disp == 0x40) {
+                out.methods.push(f.start)
+            } else {
+                others += 1
+            }
+        }
+        if others == 0 and out.drawables.contains(lf.start) and out.drawables.len() == 2 and out.methods.len() == 2 {
+            return some(out)
+        }
+    }
+    return none
+}
+
+/// `locate_elements` for the vtable at `v` in an ARM64 build, where neither
+/// function goes through a slot.
+fn arm64_elements(image: Image, v: u64, found: mut Found) -> bool {
+    var inner: u64 = 0
+    for t in steps(image, image.u64_at(v + 0x18)) {
+        if t.kind == LEA and t.base == 0 {
+            inner = t.disp
+        }
+    }
+    let lf = image.function(image.through(image.u64_at(v + 0x20))) else return false
+    let pf = image.function(image.through(image.u64_at(v + 0x28))) else return false
+    // ldrb wN, [xM, #id]; cmp wN, #0xff
+    var id: u64 = 0
+    var pc = lf.start
+    while pc + 4 < lf.end and id == 0 {
+        let a = arm64.decode_word(image.u32_at(pc), pc)
+        if a.kind == Kind.Ldrb and a.imm >= 0x100 and arm64.compared(image.u32_at(pc + 4)) == some((a.rd, 0xFFu64)) {
+            id = a.imm
+        }
+        pc += 4
+    }
+    // prepaint(out, &mut Div, global id, inspector id, &bounds, &mut state,
+    // window, cx), with the bounds, state and result on the stack.
+    var div_prepaint: u64 = 0
+    let ps = steps_wide(image, pf)
+    for k in 0..ps.len() {
+        if ps[k].kind != CALL {
+            continue
+        }
+        var stack: List<u8> = []
+        var moved: List<u8> = []
+        var j = k
+        while j > 0 {
+            j -= 1
+            if ps[j].kind == CALL {
+                break
+            }
+            if ps[j].kind == LEA and (ps[j].base == 31 or ps[j].base == 29) {
+                stack.push(ps[j].reg)
+            }
+            if ps[j].kind == MOV_REG {
+                moved.push(ps[j].reg)
+            }
+        }
+        if stack.contains(3) and stack.contains(4) and stack.contains(8) and moved.contains(0) and moved.contains(5) and moved.contains(6) {
+            div_prepaint = ps[k].target
+        }
+    }
+    if inner == 0 or id == 0 or div_prepaint == 0 or not image.is_function_start(div_prepaint) {
+        return false
+    }
+    let dp = image.function(div_prepaint) else return false
+    let all = arm64_layouts(image, lf, id, inner) else return false
+    var every = all.methods.copy()
+    every.extend(all.drawables.copy())
+    for at in every {
+        let f = image.function(at) else return false
+        if not hookable(image, f) {
+            return false
+        }
+    }
+    if not hookable(image, dp) {
+        return false
+    }
+    let stateful = if all.drawables[0] == lf.start { all.drawables[1] } else { all.drawables[0] }
+    found.lines.push("div_vtable = {hexs(v)}")
+    found.lines.push("div_inner = {hexs(inner)}")
+    found.lines.push("div_layout = {hexs(all.methods[0])}")
+    found.lines.push("div_layout_twin = {hexs(all.methods[1])}")
+    found.lines.push("div_layout_plain = {hexs(lf.start)}")
+    found.lines.push("div_layout_stateful = {hexs(stateful)}")
+    found.lines.push("div_prepaint = {hexs(div_prepaint)}")
+    for name in ["layout_slot", "layout_slot_twin", "layout_slot_plain", "layout_slot_stateful"] {
+        found.lines.push("{name} = 0x0")
+    }
+    found.lines.push("prepaint_slot = 0x0")
+    found.lines.push("id_offset = {hexs(id)}")
+    return true
+}
+
 /// `Div`'s own `request_layout` and `prepaint` and where its element id
 /// is, from the `Drawable<Div>` vtable `div_into_any` loads:
 /// [drop, size, align, inner_element, request_layout, prepaint, ...], each
@@ -763,6 +951,12 @@ pub fn locate_elements(image: Image, gpui: Found, found: mut Found) -> bool {
         let v = s.target
         let size = image.u64_at(v + 8)
         if size < 0x80 or size > 0x400 or image.u64_at(v + 16) != 8 or not image.is_function_start(image.u64_at(v)) {
+            continue
+        }
+        if image.arch == "arm64" {
+            if arm64_elements(image, v, mut found) {
+                return true
+            }
             continue
         }
         // inner_element: `lea off(%rdi), %rax; ret`.
@@ -860,6 +1054,12 @@ fn header_part(image: Image) -> (u64, u64)? {
     if not ss.any(|s| s.kind == LEA_RIP and is_location(image, s.target) and location_path(image, s.target).ends_with("nav/toolbar.rs")) {
         return none
     }
+    if image.arch == "arm64" {
+        // Called straight from one place.
+        let keeps = steps_wide(image, f)
+        let out = keeps[..keeps.len().min(40)].any(|s| (s.kind == STORE and s.reg == 8 and s.base == 31) or (s.kind == MOV_REG and s.base == 8))
+        return if out and hookable(image, f) and image.branches_to([f.start]).len() == 1 { some((0, f.start)) } else { none }
+    }
     if not saves_rdi(steps_wide(image, f)) {
         return none
     }
@@ -877,6 +1077,9 @@ fn header_part(image: Image) -> (u64, u64)? {
 /// input's word that points at the message, and where the message keeps
 /// its id.
 fn body_part(image: Image) -> (u64, u64, u64, u64)? {
+    if image.arch == "arm64" {
+        return arm64_body_part(image)
+    }
     var tags: List<u64> = []
     for h in image.find_bytes(".rodata", "chat-row-".to_bytes()) {
         tags.push(h)
@@ -904,6 +1107,88 @@ fn body_part(image: Image) -> (u64, u64, u64, u64)? {
             continue
         }
         return some((slots[0], c.start, input, id))
+    }
+    return none
+}
+
+/// `body_part` for ARM64: the body keeps its message in a register and the
+/// id in a stack slot, which it loads right before it formats it.
+fn arm64_body_part(image: Image) -> (u64, u64, u64, u64)? {
+    var tags: List<u64> = []
+    for h in image.find_bytes(".rodata", "chat-row-".to_bytes()) {
+        tags.push(h - 1)
+        tags.push(h)
+    }
+    for f in functions_at(image, "chat/row_body.rs") {
+        let ss = steps_wide(image, f)
+        var given: List<u8> = [0]
+        for s in ss[..ss.len().min(60)] {
+            if s.kind == MOV_REG and s.base == 0 and not given.contains(s.reg) {
+                given.push(s.reg)
+            }
+            if s.kind == CALL {
+                break
+            }
+        }
+        var id: u64 = 0
+        for k in 0..ss.len() {
+            if ss[k].kind != LEA_RIP or not tags.contains(ss[k].target) or id != 0 {
+                continue
+            }
+            var j = k
+            var slot: u64? = none
+            while j > 0 and slot == none and k - j < 16 {
+                j -= 1
+                if ss[j].kind == LOAD and ss[j].base == 31 {
+                    slot = some(ss[j].disp)
+                }
+            }
+            let at = slot else continue
+            for i in 0..ss.len() {
+                if ss[i].kind != STORE or ss[i].base != 31 or ss[i].disp != at {
+                    continue
+                }
+                var b = i
+                while b > 0 and i - b < 20 {
+                    b -= 1
+                    if ss[b].reg == ss[i].reg and (ss[b].kind == LOAD or ss[b].kind == MOV_REG or ss[b].kind == LEA) {
+                        if ss[b].kind == LOAD and given.contains(ss[b].base) and ss[b].disp >= 0x100 {
+                            id = ss[b].disp
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if id == 0 {
+            continue
+        }
+        let calls = image.branches_to([f.start])
+        if calls.len() != 1 {
+            continue
+        }
+        let c = image.function(calls[0].1) else continue
+        if c.end - c.start > 0x400 or not hookable(image, c) or image.branches_to([c.start]).len() != 1 {
+            continue
+        }
+        let cs = steps_wide(image, c)
+        for k in 0..cs.len() {
+            if cs[k].at != calls[0].1 {
+                continue
+            }
+            // The message is the body's first argument, from a word of the
+            // input, the part's second.
+            var j = k
+            while j > 0 {
+                j -= 1
+                if cs[j].kind == LOAD and cs[j].reg == 0 {
+                    if trace(cs, j, cs[j].base) == (1u8, 0u64) {
+                        return some((0, c.start, cs[j].disp, id))
+                    }
+                    break
+                }
+            }
+        }
     }
     return none
 }
@@ -1053,6 +1338,16 @@ pub fn locate_views(image: Image, gpui: Found, found: mut Found) -> bool {
     var list = String("list = [\n")
     var count = 0
     for v in views {
+        if image.arch == "arm64" {
+            // No slot: Cinder makes one (native/hook.calx `detour`).
+            if let f = image.function(v.wrapper) {
+                if hookable(image, f) {
+                    list.push_str("  \"0x0 {hexs(v.wrapper)} {v.name}\",\n")
+                    count += 1
+                }
+            }
+            continue
+        }
         let slots = image.pointers_to(v.wrapper)
         if slots.len() != 1 {
             continue
@@ -1064,9 +1359,13 @@ pub fn locate_views(image: Image, gpui: Found, found: mut Found) -> bool {
     found.lines.push("count = {count}")
     found.lines.push(list)
     let closures = find_closures(image, both.1)
-    let slots = closure_slots(image, closures)
+    let slots = if image.arch == "arm64" { List<List<u64>>() } else { closure_slots(image, closures) }
     var cl = String("closures = [\n")
     for (i, c) in closures.enumerate() {
+        if image.arch == "arm64" {
+            cl.push_str("  \"{hexs(c.start)} 0x0 {c.name}\",\n")
+            continue
+        }
         if slots[i].is_empty() {
             continue
         }
@@ -1146,6 +1445,110 @@ fn defer_draw_fn(image: Image) -> u64? {
     return if found.len() == 1 { some(found[0]) } else { none }
 }
 
+/// `locate_layer` for ARM64.
+fn arm64_layer(image: Image, found: mut Found) {
+    // defer_draw(window, &child, priority, &clip, offset.x, offset.y): the
+    // clip on the stack in x3, and the window from prepaint's x5.
+    var draws: List<u64> = []
+    for f in functions_at(image, "elements/deferred.rs") {
+        if f.end - f.start > 0x200 {
+            continue
+        }
+        let ss = steps_wide(image, f)
+        for k in 0..ss.len() {
+            if ss[k].kind != CALL {
+                continue
+            }
+            var window = false
+            var clip = false
+            var child = false
+            var j = k
+            while j > 0 and ss[j - 1].kind != CALL {
+                j -= 1
+                window = window or (ss[j].kind == MOV_REG and ss[j].reg == 0 and ss[j].base == 5)
+                clip = clip or (ss[j].kind == LEA and ss[j].reg == 3 and (ss[j].base == 31 or ss[j].base == 29))
+                child = child or (ss[j].kind == LEA and ss[j].reg == 1 and ss[j].base == 31)
+            }
+            if window and clip and child and image.is_function_start(ss[k].target) and not draws.contains(ss[k].target) {
+                draws.push(ss[k].target)
+            }
+        }
+    }
+    if draws.len() != 1 {
+        found.problems.push("layer: Window::defer_draw not found")
+        return
+    }
+    // `should_insert_hitbox` starts `ldrb w9, [x0, #occlude]; mov w0, #1;
+    // cbnz w9`, after it keeps x0.
+    var tests: List<u64> = []
+    var pairs: List<u64> = []
+    var counts: List<u64> = []
+    let text = image.section(".text") else return
+    let code = image.slice_at(text.addr, usize.wrap(text.size))
+    var i: usize = 0
+    while i + 40 <= code.len() {
+        let w = u32(code[i]) | (u32(code[i + 1]) << 8) | (u32(code[i + 2]) << 16) | (u32(code[i + 3]) << 24)
+        let pc = text.addr + u64(i)
+        if w == 0x52800020 {
+            // mov w0, #1
+            let a = arm64.decode(code, i - 4, pc - 4)
+            let b = arm64.decode(code, i + 4, pc + 4)
+            let starts = image.is_function_start(pc - 4) or image.is_function_start(pc - 8)
+            if a.kind == Kind.Ldrb and a.rn == 0 and a.imm >= 0x100 and b.kind == Kind.Cbz and b.rd == a.rd and b.imm == 1 and starts and not tests.contains(a.imm) {
+                tests.push(a.imm)
+            }
+        } else if (w & 0xFFFFFFE0) == 0x52802020 {
+            // mov wN, #0x101, then a strh of it to the view, whose size is
+            // the next far field read.
+            var held: u8 = 0xFF
+            var k: usize = 1
+            while k < 9 {
+                let next = arm64.memory(u32(code[i + k * 4]) | (u32(code[i + k * 4 + 1]) << 8) | (u32(code[i + k * 4 + 2]) << 16) | (u32(code[i + k * 4 + 3]) << 24))
+                if let m = next {
+                    if not m.load and m.size == 1 and m.rt == u8.wrap(w & 31) {
+                        held = m.rn
+                    } else if m.load and held != 0xFF and m.rn == held and m.at >= 0x1000 {
+                        let at = m.at & ~7u64
+                        var known = false
+                        for (n, p) in pairs.enumerate() {
+                            if p == at {
+                                counts[n] += 1
+                                known = true
+                            }
+                        }
+                        if not known {
+                            pairs.push(at)
+                            counts.push(1)
+                        }
+                        break
+                    }
+                }
+                k += 1
+            }
+        }
+        i += 4
+    }
+    var best: usize = 0
+    var total: u64 = 0
+    for (n, c) in counts.enumerate() {
+        total += c
+        if c > counts[best] {
+            best = n
+        }
+    }
+    if pairs.is_empty() or counts[best] < 3 or counts[best] * 2 < total {
+        found.problems.push("layer: the viewport's size not found ({pairs.map(|p| hexs(p)).join(", ")}: {counts})")
+        return
+    }
+    if tests.len() != 1 {
+        found.problems.push("layer: the hitbox's mouse behaviour not found ({tests.map(|t| hexs(t)).join(", ")})")
+        return
+    }
+    found.lines.push("defer_draw = {hexs(draws[0])}")
+    found.lines.push("viewport = {hexs(pairs[best])}")
+    found.lines.push("occlude = {hexs(tests[0])}")
+}
+
 /// What Cinder needs to draw a dialog over the whole window
 /// (native/views.calx `draw_layer`), in one pass over .text:
 /// - `defer_draw`: `Window::defer_draw`.
@@ -1158,6 +1561,10 @@ fn defer_draw_fn(image: Image) -> u64? {
 ///   `movb $1, d(%rax)`.
 /// x86-64 SysV only: these are GPUI's Rust calling convention there.
 fn locate_layer(image: Image, found: mut Found) {
+    if image.arch == "arm64" {
+        arm64_layer(image, mut found)
+        return
+    }
     if image.arch != "x86_64" or image.abi != "sysv" {
         return
     }

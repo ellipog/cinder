@@ -21,7 +21,7 @@ module native.message_show
 import native.discord.{Scratch}
 import native.elf.{Image}
 import native.hook.{peek, poke}
-import native.locate.{CALL, LEA_RIP, LOAD, MOV_IMM, RCX, RDI, RDX, RSI, Found, Step, hexs, next_call, steps_in}
+import native.locate.{CALL, LEA_RIP, LOAD, MOV_IMM, RCX, RDI, RDX, RSI, Found, Step, hexs, next_call, steps_in, steps_wide, origin}
 import std.json.{Json, parse}
 import std.toml.{Toml}
 
@@ -85,6 +85,26 @@ fn sets_rcx(ss: List<Step>, from: usize, to: usize, n: u64) -> bool {
 /// The site's (dispatch, effects) when it is a local dispatch of the text
 /// at step `k`: `lea rdx, "MESSAGE_UPDATE"`, `mov ecx, 14`, the dispatch
 /// with the client in rsi, then the effects with the same client in rdi.
+/// `site` on ARM64, from `steps_wide`: the text in x1 and 14 in x2, with
+/// the client in x0 for both calls.
+fn arm64_site(ss: List<Step>, k: usize) -> (u64, u64)? {
+    let c1 = next_call(ss, k) else return none
+    if not ss[..c1].any(|s| s.at > ss[k].at - 0x40 and s.kind == MOV_IMM and s.reg == 2 and s.disp == u64(EVENT.len())) {
+        return none
+    }
+    let client = origin(ss, c1, 0)
+    // A drop or two can come between them.
+    var c2 = c1
+    for _ in 0..4 {
+        let next = next_call(ss, c2) else return none
+        c2 = next
+        if origin(ss, c2, 0) == client {
+            return some((ss[c1].target, ss[c2].target))
+        }
+    }
+    return none
+}
+
 fn site(ss: List<Step>, k: usize) -> (u64, u64)? {
     let c1 = next_call(ss, k) else return none
     if not sets_rcx(ss, k, c1, u64(EVENT.len())) {
@@ -109,12 +129,13 @@ pub fn locate_messages(image: Image, found: mut Found) -> bool {
             continue
         }
         seen.push(f.start)
-        let ss = steps_in(image, f)
+        let arm = image.arch == "arm64"
+        let ss = if arm { steps_wide(image, f) } else { steps_in(image, f) }
         for k in 0..ss.len() {
-            if ss[k].kind != LEA_RIP or ss[k].reg != RDX or not texts.contains(ss[k].target) {
+            if ss[k].kind != LEA_RIP or ss[k].reg != (if arm { 1 } else { RDX }) or not texts.contains(ss[k].target) {
                 continue
             }
-            let s = site(ss, k) else continue
+            let s = (if arm { arm64_site(ss, k) } else { site(ss, k) }) else continue
             if image.is_function_start(s.0) and image.is_function_start(s.1) {
                 found.lines.push("local_dispatch = {hexs(s.0)}")
                 found.lines.push("dispatch_effects = {hexs(s.1)}")

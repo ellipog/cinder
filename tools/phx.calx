@@ -2,6 +2,7 @@ module tools.phx
 
 import native.elf.{Image}
 import native.locate.{calls, functions_at, steps_in}
+import native.out_reg.{Code, takes_out}
 import native.plan.{plan}
 import native.x86.{decode}
 import std.env.{args}
@@ -19,10 +20,43 @@ fn parse_addr(text: String) -> u64 ! String {
     return n
 }
 
+/// An image's code, for `takes_out`.
+struct Filed {
+    image: Image
+}
+
+impl Code for Filed {
+    fn word(self, addr: u64) -> u32 {
+        let t = self.image.section(".text") else return 0
+        return if addr >= t.addr and addr < t.addr + t.size { self.image.u32_at(addr) } else { 0 }
+    }
+}
+
+/// A function's code with the addresses in it left out, hashed.
+fn shape(image: Image, start: u64, end: u64) -> String {
+    var h: u64 = 0xcbf29ce484222325
+    var page: u32 = 99
+    var pc = start
+    while pc < end {
+        var w = image.u32_at(pc)
+        if (w & 0x7C000000) == 0x14000000 {
+            w = w & 0xFC000000
+        } else if (w & 0x9F000000) == 0x90000000 {
+            page = w & 31
+            w = w & 0x9F00001F
+        } else if ((w >> 5) & 31) == page and ((w & 0x7F800000) == 0x11000000 or (w & 0x3B000000) == 0x39000000) {
+            w = w & 0xFFC003FF
+        }
+        h = (h ^ u64(w)).wrapping_mul(0x100000001b3)
+        pc += 4
+    }
+    return "{end - start} {h:x}"
+}
+
 fn main() ! String {
     let argv = args()
     if argv.len() < 2 {
-        fail "usage: phx BINARY (info|str TEXT|loc TEXT|xref ADDR|at PATH|func ADDR|callers ADDR|dis ADDR|ptrs ADDR|words ADDR [N]|fields ADDR|plan|atlas DIR)"
+        fail "usage: phx BINARY (info|str TEXT|loc TEXT|outs ADDR...|xref ADDR|at PATH|func ADDR|callers ADDR|dis ADDR|ptrs ADDR|words ADDR [N]|fields ADDR|plan|atlas DIR)"
     }
     let t0 = unsafe { Instant.now() }
     let image = try Image.open(argv[0])
@@ -39,6 +73,35 @@ fn main() ! String {
             println("{hits.len()} hits in {ms(t1)} ms")
             for h in hits {
                 println("  {hexu(h)} ptrs={image.pointers_to(h).len()}")
+            }
+        },
+        // Which of the addresses take their result's address in x8 (ARM64).
+        "outs" => {
+            let code = Filed { image: image }
+            for a in argv[2..] {
+                println("{a} {if takes_out(code, try parse_addr(a)) { "x8" } else { "-" }}")
+            }
+        },
+        // Functions with the same code as each address's, apart from the
+        // places their calls and loads go (ARM64). A hook on one misses
+        // calls to the others.
+        "twins" => {
+            var all = Map<String, List<u64>>()
+            for (k, at) in image.starts.enumerate() {
+                let end = image.ends[k]
+                if end - at >= 32 and end - at < 0x8000 {
+                    let key = shape(image, at, end)
+                    if not all.contains(key) {
+                        all.insert(key.copy(), [])
+                    }
+                    all[key].push(at)
+                }
+            }
+            for a in argv[2..] {
+                let f = image.function(try parse_addr(a)) else continue
+                let key = shape(image, f.start, f.end)
+                let same = if all.contains(key) { all[key].copy() } else { List<u64>() }
+                println("{a} {same.len()} {same.map(|x| hexu(x)).join(" ")}")
             }
         },
         "xref" => {

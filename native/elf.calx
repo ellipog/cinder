@@ -182,6 +182,14 @@ pub struct Image {
     idx_rip_data: List<u64> = []
     idx_br_off: List<u32> = []
     idx_br_data: List<u64> = []
+    /// ARM64: functions that are one `b target`, as `(target, function)`,
+    /// sorted. A branch reaches 128 MB, so the linker sends calls across a
+    /// bigger program through these. Calls to one count as calls to its
+    /// target.
+    relays: List<(u64, u64)> = []
+    /// Mach-O: `__stubs`, the jumps to other libraries' functions.
+    stubs_lo: u64 = 0
+    stubs_hi: u64 = 0
 }
 
 pub struct Range {
@@ -322,14 +330,7 @@ impl Image {
         if let rx = idx_rx {
             var r = rx
             if let built = r.wait() {
-                image.idx_ready = true
-                image.idx_img_lo = built.img_lo
-                image.idx_text_addr = built.text_addr
-                image.idx_text_end = built.text_end
-                image.idx_rip_off = built.rip_off
-                image.idx_rip_data = built.rip_data
-                image.idx_br_off = built.br_off
-                image.idx_br_data = built.br_data
+                image.take_index(built)
             }
         }
         return image
@@ -369,7 +370,7 @@ impl Image {
 
     pub fn from_layout(bytes: own List<u8>, found: own Layout) -> Image {
         let l = found
-        return Image {
+        var image = Image {
             bytes: bytes,
             sections: sections_of(l.sections),
             segments: segments_of(l.segments),
@@ -395,6 +396,118 @@ impl Image {
             idx_br_off: [],
             idx_br_data: [],
         }
+        if image.arch == "arm64" {
+            if let s = image.section("__TEXT,__stubs") {
+                image.stubs_lo = s.addr
+                image.stubs_hi = s.addr + s.size
+            }
+            image.relays = image.find_relays()
+            if let rx = start_text_index(image) {
+                var r = rx
+                if let built = r.wait() {
+                    image.take_index(built)
+                }
+            }
+        }
+        return image
+    }
+
+    fn take_index(mut self, built: own BuiltIndex) {
+        self.idx_ready = true
+        self.idx_img_lo = built.img_lo
+        self.idx_text_addr = built.text_addr
+        self.idx_text_end = built.text_end
+        self.idx_rip_off = built.rip_off
+        self.idx_rip_data = built.rip_data
+        self.idx_br_off = built.br_off
+        self.idx_br_data = built.br_data
+    }
+
+    fn find_relays(self) -> List<(u64, u64)> {
+        var out: List<(u64, u64)> = []
+        for i in 0..self.starts.len() {
+            if i < self.ends.len() and self.only_branch(i) {
+                let to = self.through(self.starts[i])
+                if to != self.starts[i] and to != 0 {
+                    out.push((to, self.starts[i]))
+                }
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    /// Where a branch to `addr` ends up on ARM64: past functions that are
+    /// only a branch, and 0 for another library's function, as a call
+    /// through an import's slot reads on ELF.
+    pub fn through(self, addr: u64) -> u64 {
+        var at = addr
+        for _ in 0..4 {
+            if at >= self.stubs_lo and at < self.stubs_hi {
+                return 0
+            }
+            let w = self.u32_at(at)
+            if (w >> 26) != 0x05 {
+                break
+            }
+            let i = self.function_index(at) else break
+            if self.starts[i] != at or i >= self.ends.len() or not self.only_branch(i) {
+                break
+            }
+            at = arm64.decode_word(w, at).target
+        }
+        return at
+    }
+
+    fn is_relay(self, addr: u64) -> bool {
+        let i = self.function_index(addr) else return false
+        return self.starts[i] == addr and i < self.ends.len() and self.only_branch(i)
+    }
+
+    /// Whether function `i` is one branch, with or without padding after it.
+    fn only_branch(self, i: usize) -> bool {
+        let at = self.starts[i]
+        let size = self.ends[i] - at
+        if (self.u32_at(at) >> 26) != 0x05 or size > 0x40 {
+            return false
+        }
+        var pad = at + 4
+        while pad < at + size {
+            let w = self.u32_at(pad)
+            if w != 0 and w != 0xD503201F {
+                return false
+            }
+            pad += 4
+        }
+        return true
+    }
+
+    /// `targets` and every relay to one of them, as `(address, target)`
+    /// sorted by address.
+    fn with_relays(self, targets: List<u64>) -> List<(u64, u64)> {
+        var out: List<(u64, u64)> = []
+        for t in targets {
+            if out.any(|p| p.0 == t) {
+                continue
+            }
+            out.push((t, t))
+            var lo: usize = 0
+            var hi = self.relays.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if self.relays[mid].0 < t {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            while lo < self.relays.len() and self.relays[lo].0 == t {
+                out.push((self.relays[lo].1, t))
+                lo += 1
+            }
+        }
+        out.sort()
+        return out
     }
 
     /// The section named `name`. In a PE or Mach-O image an ELF name means
@@ -798,7 +911,7 @@ impl Image {
             return out
         }
         if self.arch == "arm64" {
-            return self.arm64_rip_refs(targets)
+            return self.arm64_refs(targets)
         }
         if self.arch != "x86_64" {
             return out
@@ -924,7 +1037,62 @@ impl Image {
         return scan_branch_chunk(raw_addr, start, end, base, targets)
     }
 
+    /// What `rip_refs` gives on ARM64: code that makes one of `targets`'
+    /// addresses and, as on x86-64, branches to it.
+    fn arm64_refs(self, targets: List<u64>) -> List<(u64, u64)> {
+        var out = if self.idx_ready { self.indexed(self.idx_rip_off, self.idx_rip_data, targets) } else { self.arm64_rip_refs(targets) }
+        let text = self.section(".text") else return out
+        let code = targets.filter(|t| t >= text.addr and t < text.addr + text.size)
+        if not code.is_empty() {
+            out.extend(self.arm64_branches_to(code))
+        }
+        if targets.len() > 1 or out.len() > 1 {
+            out.sort_by_key(|p| p.1)
+        }
+        return out
+    }
+
+    /// The sites an index of the text lists for each of `targets`.
+    fn indexed(self, offs: List<u32>, data: List<u64>, targets: List<u64>) -> List<(u64, u64)> {
+        var out: List<(u64, u64)> = []
+        var prev: u64 = u64.MAX
+        for t in targets {
+            if t == prev or t < self.idx_img_lo or t - self.idx_img_lo > 0xFFFFFFFF {
+                continue
+            }
+            prev = t
+            let want = t - self.idx_img_lo
+            let b = idx_bucket(want)
+            for k in usize(offs[b])..usize(offs[b + 1]) {
+                if (data[k] >> 32) == want {
+                    out.push((t, self.idx_text_addr + (data[k] & 0xFFFFFFFFu64)))
+                }
+            }
+        }
+        return out
+    }
+
+    /// Branches to `targets` on ARM64, straight or through a relay.
     fn arm64_branches_to(self, targets: List<u64>) -> List<(u64, u64)> {
+        let wide = self.with_relays(targets)
+        let addrs = wide.map(|p| p.0)
+        let found = if self.idx_ready { self.indexed(self.idx_br_off, self.idx_br_data, addrs) } else { self.arm64_scan_branches(addrs) }
+        var out: List<(u64, u64)> = []
+        for f in found {
+            if self.is_relay(f.1) {
+                continue
+            }
+            if let p = wide.find(|p| p.0 == f.0) {
+                out.push((p.1, f.1))
+            }
+        }
+        if out.len() > 1 {
+            out.sort_by_key(|p| p.1)
+        }
+        return out
+    }
+
+    fn arm64_scan_branches(self, targets: List<u64>) -> List<(u64, u64)> {
         var out: List<(u64, u64)> = []
         let text = self.section(".text") else return out
         if text.size < 4 {
@@ -1037,11 +1205,11 @@ impl Image {
                             active = active & ~(1u32 << u32(insn.rd))
                         }
                     },
-                    Kind.Bl => active = 0,
+                    Kind.Bl => active = active & KEPT,
                     Kind.B => active = 0,
                     Kind.Ret => active = 0,
                     Kind.Br => active = 0,
-                    Kind.Blr => active = 0,
+                    Kind.Blr => active = active & KEPT,
                     _ => {
                         if insn.rd < 31 {
                             match insn.kind {
@@ -1156,6 +1324,9 @@ impl Image {
     }
 }
 
+/// The registers a call keeps on ARM64, x19 to x28.
+pub const KEPT: u32 = 0x1FF80000
+
 const IDX_BUCKETS: usize = 16384
 const IDX_THREADS: usize = 16
 
@@ -1207,11 +1378,110 @@ struct IdxScanJob {
     span_img: u64
     text_lo: u64
     span_text: u64
+    arm64: bool
     reply: Sender<IdxPart>
+}
+
+/// The index of `job`'s part of ARM64 code: the addresses it makes from
+/// `adrp` pages, and its direct branches. Pages a pair just before the
+/// part started are still known.
+fn arm64_index_part(job: IdxScanJob) -> IdxPart {
+    var rip: List<u64> = []
+    var br: List<u64> = []
+    rip.reserve((job.end - job.start) / 32)
+    br.reserve((job.end - job.start) / 32)
+    var rip_cnt: List<u32> = [0u32; IDX_BUCKETS]
+    var br_cnt: List<u32> = [0u32; IDX_BUCKETS]
+    var pages: [u64; 31] = [0u64; 31]
+    var active: u32 = 0
+    var i = if job.start >= job.text_off + 256 { job.start - 256 } else { job.text_off }
+    unsafe {
+        let p = addr_ptr(job.raw_addr)
+        while i + 4 <= job.end {
+            let pc = u64(i) + job.base
+            let insn = arm64.decode_word(ptr_u32_le(p, i), pc)
+            var target: u64 = 0
+            var branch = false
+            match insn.kind {
+                Kind.Bl => {
+                    active = active & KEPT
+                    branch = true
+                    target = insn.target
+                },
+                Kind.B => {
+                    active = 0
+                    branch = true
+                    target = insn.target
+                },
+                Kind.Blr => active = active & KEPT,
+                Kind.Br => active = 0,
+                Kind.Ret => active = 0,
+                Kind.Adrp => {
+                    if insn.rd < 31 {
+                        pages[usize(insn.rd)] = insn.target
+                        active = active | (1u32 << u32(insn.rd))
+                    }
+                },
+                Kind.Adr => {
+                    target = insn.target
+                    active = active & ~(1u32 << u32(insn.rd))
+                },
+                Kind.LdrLit => {
+                    target = insn.target
+                    active = active & ~(1u32 << u32(insn.rd))
+                },
+                Kind.AddImm => {
+                    if insn.rn < 31 and (active & (1u32 << u32(insn.rn))) != 0 {
+                        target = pages[usize(insn.rn)].wrapping_add(insn.imm)
+                    }
+                    active = active & ~(1u32 << u32(insn.rd))
+                },
+                Kind.Ldr => {
+                    if insn.rn < 31 and (active & (1u32 << u32(insn.rn))) != 0 {
+                        target = pages[usize(insn.rn)].wrapping_add(insn.imm)
+                    }
+                    active = active & ~(1u32 << u32(insn.rd))
+                },
+                Kind.Ldrb => {
+                    if insn.rn < 31 and (active & (1u32 << u32(insn.rn))) != 0 {
+                        target = pages[usize(insn.rn)].wrapping_add(insn.imm)
+                    }
+                    active = active & ~(1u32 << u32(insn.rd))
+                },
+                Kind.Ldp => active = active & ~((1u32 << u32(insn.rd)) | (1u32 << u32(insn.rt2))),
+                Kind.Movz => active = active & ~(1u32 << u32(insn.rd)),
+                Kind.Movn => active = active & ~(1u32 << u32(insn.rd)),
+                Kind.MovReg => active = active & ~(1u32 << u32(insn.rd)),
+                _ => {},
+            }
+            if target != 0 and i >= job.start {
+                let off = target.wrapping_sub(job.img_lo)
+                let site = u64(i - job.text_off)
+                if off < job.span_img {
+                    let b = idx_bucket(off)
+                    if branch {
+                        br_cnt[b] += 1
+                        br.push((off << 32) | site)
+                    } else {
+                        rip_cnt[b] += 1
+                        rip.push((off << 32) | site)
+                    }
+                }
+            }
+            i += 4
+        }
+    }
+    return IdxPart { rip: rip, br: br, rip_cnt: rip_cnt, br_cnt: br_cnt }
 }
 
 impl Task for IdxScanJob {
     fn run(own self) {
+        if self.arm64 {
+            let part = arm64_index_part(self)
+            var to = self.reply
+            to.send(part)
+            return
+        }
         var rip: List<u64> = []
         var br: List<u64> = []
         rip.reserve((self.end - self.start) / 32)
@@ -1330,6 +1600,7 @@ struct IndexBuilder {
     text_addr: u64
     img_lo: u64
     img_hi: u64
+    arm64: bool
     reply: Sender<BuiltIndex>
 }
 
@@ -1341,7 +1612,7 @@ impl Task for IndexBuilder {
         let base = self.text_addr - u64(start)
         let span_img = self.img_hi - self.img_lo
         let span_text = u64(self.text_size)
-        let chunk = (self.text_size + IDX_THREADS - 1) / IDX_THREADS
+        let chunk = ((self.text_size + IDX_THREADS - 1) / IDX_THREADS + 3) & ~3usize
         var rxs: List<Receiver<IdxPart>> = []
         var threads: List<Thread> = []
         for t in 0..IDX_THREADS {
@@ -1364,6 +1635,7 @@ impl Task for IndexBuilder {
                 span_img: span_img,
                 text_lo: self.text_addr,
                 span_text: span_text,
+                arm64: self.arm64,
                 reply: tx,
             }) })
         }
@@ -1431,9 +1703,6 @@ impl Task for IndexBuilder {
 }
 
 fn start_text_index(image: Image) -> Receiver<BuiltIndex>? {
-    if image.arch != "x86_64" {
-        return none
-    }
     let text = image.section(".text") else return none
     if text.size < 1024 * 1024 {
         return none
@@ -1463,6 +1732,7 @@ fn start_text_index(image: Image) -> Receiver<BuiltIndex>? {
         text_addr: text.addr,
         img_lo: img_lo,
         img_hi: img_hi,
+        arm64: image.arch == "arm64",
         reply: tx,
     }) }
     return some(rx)
@@ -1839,4 +2109,27 @@ fn scans_arm64_refs_and_branches() {
     assert(brs == [(0x1040u64, 0x1008u64)])
     let slots = img.slot_branches([0x3040u64], false)
     assert(slots == [0x1014u64])
+}
+
+@test
+fn follows_arm64_relays() {
+    // 0x1000 calls the relay at 0x1008, which jumps to 0x100C. 0x1004 calls
+    // the import stub at 0x1010.
+    var bytes: List<u8> = []
+    let words: List<u32> = [arm64.encode_b(0x1000, 0x1008, true), arm64.encode_b(0x1004, 0x1010, true), arm64.encode_b(0x1008, 0x100C, false), 0xD65F03C0u32, 0xD503201Fu32]
+    for w in words {
+        for k in 0u32..4 {
+            bytes.push(u8.wrap(w >> (k * 8)))
+        }
+    }
+    var l = Layout.new("macho", "arm64", "apple-arm64", 0x1000)
+    l.sections.push(Area { name: ".text", addr: 0x1000, offset: 0, size: 16, flags: 0 })
+    l.sections.push(Area { name: "__TEXT,__stubs", addr: 0x1010, offset: 16, size: 4, flags: 0 })
+    l.segments.push(Area { name: "__TEXT", addr: 0x1000, offset: 0, size: 20, flags: 5 })
+    l.starts = [0x1000, 0x1008, 0x100C]
+    l.ends = [0x1008, 0x100C, 0x1010]
+    let img = Image.from_layout(bytes, l)
+    assert(img.through(0x1008) == 0x100C and img.through(0x100C) == 0x100C and img.through(0x1010) == 0)
+    assert(img.branches_to([0x100Cu64]) == [(0x100Cu64, 0x1000u64)])
+    assert(img.rip_refs([0x100Cu64]) == [(0x100Cu64, 0x1000u64)])
 }

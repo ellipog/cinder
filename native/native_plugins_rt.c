@@ -413,6 +413,34 @@ static void drop_lock(void) {
     __sync_lock_release(&patch_lock);
 }
 
+#ifdef __APPLE__
+/* A patch to executable pages on macOS, where no page is writable and
+ * executable at once and a signed one can't be made writable in place: the
+ * change goes into a copy, which then takes the pages' place in one step. A
+ * thread running them sees the old code or the new, never a page it can't
+ * run. */
+static int patch_code(uint64_t first, size_t span, uint64_t addr, const unsigned char *old, const unsigned char *now, size_t n) {
+    mach_port_t self = mach_task_self();
+    mach_vm_address_t copy = 0;
+    if (mach_vm_allocate(self, &copy, span, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return 2;
+    memcpy((void *)(uintptr_t)copy, (const void *)(uintptr_t)first, span);
+    int rc = swap_bytes(copy + (addr - first), old, now, n);
+    if (rc == 0) {
+        mach_vm_address_t at = first;
+        vm_prot_t cur = 0, max = 0;
+        flush_icache(copy, span);
+        if (mach_vm_protect(self, copy, span, 0, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS ||
+            mach_vm_remap(self, &at, span, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, self, copy, 0, &cur, &max,
+                          VM_INHERIT_COPY) != KERN_SUCCESS)
+            rc = 2;
+        else
+            flush_icache(addr, n);
+    }
+    mach_vm_deallocate(self, copy, span);
+    return rc;
+}
+#endif
+
 /* The patch, with the lock held. Each page is made writable, and stays
  * executable if it was, since other threads may be running it; then it
  * gets its own protection back. */
@@ -437,6 +465,9 @@ static int patch_locked(uint64_t addr, const unsigned char *old, const unsigned 
     int p0 = prot >= 0 ? prot : maps_prot(first);
     int p1 = last == first ? p0 : prot >= 0 ? prot : maps_prot(last);
     if (p0 < 0 || p1 < 0) return 2;
+#ifdef __APPLE__
+    if ((p0 | p1) & PROT_EXEC) return patch_code(first, (size_t)(last - first + size), addr, old, now, n);
+#endif
     if (mprotect((void *)(uintptr_t)first, size, p0 | PROT_READ | PROT_WRITE) != 0) return 2;
     int rc = 2;
     if (last == first || mprotect((void *)(uintptr_t)last, size, p1 | PROT_READ | PROT_WRITE) == 0) {

@@ -1,7 +1,10 @@
 module native.assets_locate
 
+import native.arm64
+import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, LEA_RIP, LOAD, RDX, hexs, steps_in}
+import native.locate.{CALL, Found, LEA_RIP, LOAD, MOV_IMM, RDX, STORE, hexs, sp_reg, steps_in}
+import native.settings_locate
 import native.x86.{Branch, decode}
 
 const RAX: u8 = 0
@@ -226,6 +229,36 @@ fn bundle_has(image: Image, desc: u64, prefix: str) -> bool {
 /// pointer and calls a vtable's `load` (`call *0x18(%reg)`), as
 /// `<AppAssets as AssetSource>::load` does.
 fn loader_shape(image: Image, f: Range, lottie: List<u64>, svg: List<u64>) -> bool {
+    if image.arch == "arm64" {
+        let ss = steps_in(image, f)
+        let both = ss.any(|s| s.kind == LEA_RIP and lottie.contains(s.target)) and ss.any(|s| s.kind == LEA_RIP and svg.contains(s.target))
+        if not both {
+            return false
+        }
+        var stores = false
+        var inner = false
+        var two: u8 = 0xFF
+        for s in ss {
+            if s.kind == MOV_IMM and s.disp == 0xFFFFFFFFFFFFFFFE {
+                two = s.reg
+            } else if s.kind == STORE and s.reg == two and two != 0xFF and s.base != sp_reg(image) {
+                stores = true
+            }
+        }
+        // ldr xN, [xM, #0x18]; ...; blr xN
+        var method: u8 = 0xFF
+        var pc = f.start
+        while pc < f.end {
+            let insn = arm64.decode_word(image.u32_at(pc), pc)
+            if insn.kind == Kind.Ldr and insn.wide and insn.imm == 0x18 {
+                method = insn.rd
+            } else if insn.kind == Kind.Blr and insn.rn == method {
+                inner = true
+            }
+            pc += 4
+        }
+        return stores and inner
+    }
     let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
     var sees_lottie = false
     var sees_svg = false
@@ -285,7 +318,42 @@ const SIDEBAR_TEXT: str = "us-logout"
 
 /// The table a leaf `fn(page: u8) -> IconName` at `f` reads, when it is
 /// `movzx eax, dil; lea rcx, [rip + table]; movzx eax, word [rcx + rax*2]; ret`.
+/// The tables of 16-bit entries that ARM64 code in `f` reads by index, and
+/// doesn't jump through: `ldrh wN, [xT, xI, lsl #1]`.
+fn arm64_tables(image: Image, f: Range) -> List<u64> {
+    var out: List<u64> = []
+    var made: [u64; 32] = [0u64; 32]
+    var pages: [u64; 32] = [0u64; 32]
+    var pc = f.start
+    while pc < f.end {
+        let insn = arm64.decode_word(image.u32_at(pc), pc)
+        if insn.kind == Kind.Adrp {
+            pages[usize(insn.rd)] = insn.target
+        } else if insn.kind == Kind.AddImm {
+            made[usize(insn.rd)] = if pages[usize(insn.rn)] != 0 { pages[usize(insn.rn)] + insn.imm } else { 0 }
+        } else if (insn.raw & 0xFFE0FC00) == 0x78607800 {
+            let t = made[usize((insn.raw >> 5) & 31)]
+            // A jump table's entry goes on to an add and a br.
+            let next = image.u32_at(pc + 4)
+            let jumps = (next & 0xFF200000) == 0x8B000000 or arm64.decode_word(image.u32_at(pc + 8), pc + 8).kind == Kind.Br
+            if t != 0 and not jumps and not out.contains(t) {
+                out.push(t)
+            }
+        }
+        pc += 4
+    }
+    return out
+}
+
 fn lookup_table(image: Image, f: u64) -> u64? {
+    if image.arch == "arm64" {
+        let r = image.function(f) else return none
+        if r.start != f or r.end - r.start > 0x20 {
+            return none
+        }
+        let found = arm64_tables(image, r)
+        return if found.len() == 1 { some(found[0]) } else { none }
+    }
     let code = image.slice_at(f, 16)
     let shape: List<u8> = [0x40, 0x0F, 0xB6, 0xC7, 0x48, 0x8D, 0x0D]
     if code.len() != 16 or code[0..7] != shape or code[11..16] != [0x0F, 0xB7, 0x04, 0x41, 0xC3] {
@@ -322,6 +390,13 @@ fn locate_page_icons(image: Image, refs: List<(u64, u64)>, sidebar_text: List<u6
                 tables.push(t)
             }
         }
+        if image.arch == "arm64" {
+            for t in arm64_tables(image, f) {
+                if not tables.contains(t) {
+                    tables.push(t)
+                }
+            }
+        }
     }
     if tables.len() != 1 {
         fail "{tables.len()} settings page icon tables"
@@ -340,6 +415,10 @@ fn locate_page_icons(image: Image, refs: List<(u64, u64)>, sidebar_text: List<u6
 /// why it can't: an undecodable or short branch in them, or a branch in
 /// `f` that lands inside them.
 fn hook_site(image: Image, f: Range) -> usize ! String {
+    if image.arch == "arm64" {
+        _ = try settings_locate.hook_site(image, f)
+        return 16
+    }
     let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
     var taken: usize = 0
     while taken < 5 {

@@ -2,22 +2,30 @@ module native.voice_device
 
 // The microphone and speaker voice messages use, opened for 48 kHz mono
 // 16-bit sound the system's way: PulseAudio's simple API on Linux, which
-// PipeWire serves too, and waveIn/waveOut on Windows, polled so nothing
-// calls back on a system thread. macOS isn't done: AudioQueue only calls
-// back, and a callback can't reach Calx state until std.memory.Global
-// lands in the installed Calx.
+// PipeWire serves too, waveIn/waveOut on Windows, polled so nothing calls
+// back on a system thread, and AudioQueue on macOS, which does: its
+// callback only marks the buffer it's given as done, in memory made for
+// that, and the rest polls those marks as on Windows.
 //
 // Every C library is opened while running, so libcinder builds the same
 // everywhere and a system without one fails with a message, not at load.
 // Pointers are passed as u64 addresses: the installed Calx can't make a
 // null pointer yet, and C passes both the same way.
 
+import native.hook.{copy_mem, peek, poke}
 import native.voice_encode.{FRAME, RATE}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.math.{sin}
 import std.thread
 import std.time.{Instant}
+
+// Atomic, so the sound in a buffer is there before its mark is.
+@link("cinder_native_rt")
+extern "C" {
+    fn cinder_native_store(addr: u64, value: u64)
+    fn cinder_native_cas(addr: u64, old: u64, new_value: u64) -> u64
+}
 
 type PaNew = extern "C" fn(u64, u64, i32, u64, u64, u64, u64, u64, u64) -> u64
 type PaIo = extern "C" fn(u64, u64, usize, u64) -> i32
@@ -65,6 +73,30 @@ struct Wave {
     next: usize
 }
 
+type QueueNew = extern "C" fn(u64, u64, u64, u64, u64, u32, u64) -> i32
+type QueueBuffer = extern "C" fn(u64, u32, u64) -> i32
+type QueueEnqueue = extern "C" fn(u64, u64, u32, u64) -> i32
+type QueueStart = extern "C" fn(u64, u64) -> i32
+type QueueEnd = extern "C" fn(u64, u8) -> i32
+type QueueCall = extern "C" fn(u64) -> i32
+type QueueSet = extern "C" fn(u64, u32, u64, u32) -> i32
+
+/// Words of `Queue.marks`: each buffer's address, then whether it's done.
+const MARKS_DONE: u64 = 8
+
+/// An AudioQueue on macOS.
+struct Queue {
+    handle: u64
+    enqueue: QueueEnqueue
+    reset: QueueCall
+    dispose: QueueEnd
+    /// Memory the callback marks finished buffers in. Never freed: it's
+    /// 128 bytes a recording, and a late callback may still write there.
+    marks: u64
+    /// The next buffer to finish.
+    next: u64
+}
+
 /// A tone for tests, so they never open the user's microphone.
 struct Synth {
     hz: f64
@@ -76,6 +108,7 @@ struct Synth {
 enum Backend {
     PulseBackend(Pulse)
     WaveBackend(Wave)
+    QueueBackend(Queue)
     SynthBackend(Synth)
     /// A speaker for tests: keeps what's played.
     SinkBackend(List<i16>)
@@ -126,6 +159,7 @@ impl Device {
         return match os() {
             "linux" => of(Backend.PulseBackend(try pulse(PA_STREAM_RECORD, device))),
             "windows" => of(Backend.WaveBackend(try wave(true, device))),
+            "macos" => of(Backend.QueueBackend(try queue(true, device))),
             other => fail "recording isn't supported on {other} yet",
         }
     }
@@ -135,6 +169,7 @@ impl Device {
         return match os() {
             "linux" => of(Backend.PulseBackend(try pulse(PA_STREAM_PLAYBACK, String()))),
             "windows" => of(Backend.WaveBackend(try wave(false, String()))),
+            "macos" => of(Backend.QueueBackend(try queue(false, String()))),
             other => fail "playback isn't supported on {other} yet",
         }
     }
@@ -163,6 +198,7 @@ impl Device {
                 return buf
             },
             WaveBackend(w) => return try wave_take(mut w),
+            QueueBackend(q) => return try queue_take(mut q),
             SynthBackend(s) => {
                 if s.at >= s.limit {
                     fail "the microphone stopped"
@@ -191,6 +227,7 @@ impl Device {
                 }
             },
             WaveBackend(w) => try wave_give(mut w, pcm),
+            QueueBackend(q) => try queue_give(mut q, pcm),
             SinkBackend(kept) => kept.extend(pcm),
             SynthBackend(_s) => fail "a microphone can't play",
         }
@@ -204,6 +241,8 @@ impl Device {
                 _ = unsafe { (p.flush)(p.conn, u64(error.as_mut_ptr().addr())) }
             },
             WaveBackend(w) => _ = unsafe { (w.reset)(w.handle) },
+            // Gives every queued buffer back as done.
+            QueueBackend(q) => _ = unsafe { (q.reset)(q.handle) },
             SinkBackend(kept) => kept.clear(),
             SynthBackend(s) => s.at = s.limit,
         }
@@ -219,6 +258,11 @@ impl Device {
             WaveBackend(w) => {
                 for _i in 0..WAVE_BUFFERS {
                     _ = wave_wait(mut w)
+                }
+            },
+            QueueBackend(q) => {
+                for k in 0u64..u64(WAVE_BUFFERS) {
+                    _ = queue_wait(q, k)
                 }
             },
             SinkBackend(_kept) => {},
@@ -246,6 +290,10 @@ impl Device {
         }
         if let PulseBackend(p) = me.backend {
             unsafe { (p.free)(p.conn) }
+        }
+        if let QueueBackend(q) = me.backend {
+            // At once: it stops, and frees its buffers.
+            _ = unsafe { (q.dispose)(q.handle, 1) }
         }
     }
 }
@@ -472,6 +520,226 @@ fn wave_give(w: mut Wave, pcm: List<i16>) ! String {
         w.next = (k + 1) % WAVE_BUFFERS
         at += n
     }
+}
+
+// --- macOS (AudioQueue) ------------------------------------------------------
+
+/// Marks `buffer` done in `marks`, on CoreAudio's thread.
+fn mark_done(marks: u64, buffer: u64) {
+    for k in 0u64..u64(WAVE_BUFFERS) {
+        if peek(marks + k * 8) == buffer {
+            unsafe { cinder_native_store(marks + (MARKS_DONE + k) * 8, 1) }
+        }
+    }
+}
+
+@export_c("cinder_voice_recorded")
+fn queue_recorded(marks: u64, _queue: u64, buffer: u64, _start: u64, _packets: u32, _sizes: u64) {
+    mark_done(marks, buffer)
+}
+
+@export_c("cinder_voice_played")
+fn queue_played(marks: u64, _queue: u64, buffer: u64) {
+    mark_done(marks, buffer)
+}
+
+fn queue(input: bool, device: String) -> Queue ! String {
+    let what = if input { "the microphone" } else { "the speaker" }
+    let lib = match unsafe { CLibrary.open("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox") } {
+        ok(l) => l,
+        err(_e) => fail "AudioToolbox is missing",
+    }
+    let system = match unsafe { CLibrary.open("libSystem.B.dylib") } {
+        ok(l) => l,
+        err(_e) => fail "libSystem is missing",
+    }
+    let marks = unsafe { system.symbol("calloc").to_fn<extern "C" fn(usize, usize) -> u64>()(16, 8) }
+    if marks == 0 {
+        fail "out of memory"
+    }
+    // AudioStreamBasicDescription: 48 kHz, linear PCM, signed and packed,
+    // 2 bytes a packet, 1 frame a packet, 2 bytes a frame, 1 channel, 16 bits.
+    var format: List<u8> = []
+    le64(mut format, f64(RATE).to_bits())
+    for v in [0x6C70636Du32, 12, 2, 1, 2, 1, 16, 0] {
+        le32(mut format, v)
+    }
+    var handle: List<u64> = [0]
+    let recorded: extern "C" fn(u64, u64, u64, u64, u32, u64) = queue_recorded
+    let played: extern "C" fn(u64, u64, u64) = queue_played
+    let callback = unsafe { if input { u64(recorded.addr()) } else { u64(played.addr()) } }
+    let made = unsafe {
+        let open = lib.symbol(if input { "AudioQueueNewInput" } else { "AudioQueueNewOutput" }).to_fn<QueueNew>()
+        open(u64(format.as_ptr().addr()), callback, marks, 0, 0, 0, u64(handle.as_mut_ptr().addr()))
+    }
+    if made != 0 {
+        fail "can't open {what}: CoreAudio error {made}"
+    }
+    let q = unsafe {
+        Queue {
+            handle: handle[0],
+            enqueue: lib.symbol("AudioQueueEnqueueBuffer").to_fn<QueueEnqueue>(),
+            reset: lib.symbol("AudioQueueReset").to_fn<QueueCall>(),
+            dispose: lib.symbol("AudioQueueDispose").to_fn<QueueEnd>(),
+            marks: marks,
+            next: 0,
+        }
+    }
+    if not device.is_empty() {
+        choose_device(lib, q.handle, device)
+    }
+    var failed: i32 = 0
+    for k in 0u64..u64(WAVE_BUFFERS) {
+        let r = unsafe { lib.symbol("AudioQueueAllocateBuffer").to_fn<QueueBuffer>()(q.handle, u32.wrap(FRAME_BYTES), marks + k * 8) }
+        if r != 0 {
+            failed = r
+        } else if input {
+            failed = unsafe { (q.enqueue)(q.handle, peek(marks + k * 8), 0, 0) }
+        } else {
+            // A speaker's buffers start out free.
+            poke(marks + (MARKS_DONE + k) * 8, 1)
+        }
+        if failed != 0 {
+            break
+        }
+    }
+    if failed == 0 {
+        failed = unsafe { lib.symbol("AudioQueueStart").to_fn<QueueStart>()(q.handle, 0) }
+    }
+    if failed != 0 {
+        _ = unsafe { (q.dispose)(q.handle, 1) }
+        fail "can't start {what}: CoreAudio error {failed}"
+    }
+    return q
+}
+
+/// Has the queue use the device with this UID. When there's none, it keeps
+/// the default one.
+fn choose_device(lib: CLibrary, handle: u64, device: String) {
+    let core = match unsafe { CLibrary.open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") } {
+        ok(l) => l,
+        err(_e) => return,
+    }
+    let name = cstr(device)
+    unsafe {
+        let text = core.symbol("CFStringCreateWithCString").to_fn<extern "C" fn(u64, u64, u32) -> u64>()(0, u64(name.as_ptr().addr()), 0x08000100)
+        if text == 0 {
+            return
+        }
+        let held: List<u64> = [text]
+        // kAudioQueueProperty_CurrentDevice, "aqcd".
+        _ = lib.symbol("AudioQueueSetProperty").to_fn<QueueSet>()(handle, 0x61716364, u64(held.as_ptr().addr()), 8)
+        core.symbol("CFRelease").to_fn<extern "C" fn(u64)>()(text)
+    }
+}
+
+/// Waits until buffer `k` is done: recorded, or played and free.
+fn queue_wait(q: Queue, k: u64) -> bool {
+    for _tries in 0..400 {
+        if unsafe { cinder_native_cas(q.marks + (MARKS_DONE + k) * 8, 1, 1) } == 1 {
+            return true
+        }
+        unsafe { thread.sleep(5000000) }
+    }
+    return false
+}
+
+fn queue_take(q: mut Queue) -> List<i16> ! String {
+    let k = q.next
+    if not queue_wait(q, k) {
+        fail "the microphone stopped"
+    }
+    // AudioQueueBuffer: its sound at 8, and how many bytes at 16.
+    let buffer = peek(q.marks + k * 8)
+    let bytes = (peek(buffer + 16) & 0xFFFFFFFF).min(u64(FRAME_BYTES)) & ~1
+    var out = zeros(FRAME)
+    copy_mem(unsafe { u64(out.as_mut_ptr().addr()) }, peek(buffer + 8), bytes)
+    poke(q.marks + (MARKS_DONE + k) * 8, 0)
+    let r = unsafe { (q.enqueue)(q.handle, buffer, 0, 0) }
+    if r != 0 {
+        fail "the microphone stopped: CoreAudio error {r}"
+    }
+    q.next = (k + 1) % u64(WAVE_BUFFERS)
+    return out
+}
+
+fn queue_give(q: mut Queue, pcm: List<i16>) ! String {
+    var at: usize = 0
+    while at < pcm.len() {
+        let k = q.next
+        if not queue_wait(q, k) {
+            fail "the speaker stopped"
+        }
+        let n = (pcm.len() - at).min(FRAME)
+        let part = pcm[at..at + n]
+        let buffer = peek(q.marks + k * 8)
+        copy_mem(peek(buffer + 8), unsafe { u64(part.as_ptr().addr()) }, u64(n * 2))
+        poke(buffer + 16, (peek(buffer + 16) & 0xFFFFFFFF00000000) | u64(n * 2))
+        poke(q.marks + (MARKS_DONE + k) * 8, 0)
+        let r = unsafe { (q.enqueue)(q.handle, buffer, 0, 0) }
+        if r != 0 {
+            fail "the speaker stopped: CoreAudio error {r}"
+        }
+        q.next = (k + 1) % u64(WAVE_BUFFERS)
+        at += n
+    }
+}
+
+@test
+fn queue_speaker_plays_in_real_time() {
+    if os() != "macos" {
+        return
+    }
+    // Silence, through the system's own speaker queue. The microphone isn't
+    // opened here: it's the user's.
+    let ok(device) = Device.speaker() else return
+    var out = device
+    let start = unsafe { Instant.now() }
+    out.write(zeros(FRAME * 20))!
+    out.drain()
+    let took = unsafe { Instant.now() }.nanos_since(start)
+    assert(took >= 250000000 and took < 3000000000)
+    // What's queued is dropped at once.
+    out.write(zeros(FRAME * 5))!
+    out.flush()
+    out.drain()
+    out.write([1, 2, 3])!
+    out.close()
+}
+
+@test
+fn queue_takes_what_was_recorded() {
+    // The queue's side of a recording, with buffers made here.
+    var sound: List<i16> = zeros(FRAME)
+    sound[0] = 7
+    sound[FRAME - 1] = -9
+    var buffer: List<u64> = [0, unsafe { u64(sound.as_ptr().addr()) }, u64(FRAME_BYTES), 0]
+    let at = unsafe { u64(buffer.as_mut_ptr().addr()) }
+    var marks: List<u64> = [at, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let words = unsafe { u64(marks.as_mut_ptr().addr()) }
+    let enqueue: extern "C" fn(u64, u64, u32, u64) -> i32 = fake_enqueue
+    let reset: extern "C" fn(u64) -> i32 = fake_reset
+    let dispose: extern "C" fn(u64, u8) -> i32 = fake_dispose
+    var q = Queue { handle: 0, enqueue: enqueue, reset: reset, dispose: dispose, marks: words, next: 0 }
+    queue_recorded(words, 0, at, 0, 0, 0)
+    assert(marks[8] == 1 and marks[9] == 0)
+    let got = queue_take(mut q)!
+    assert(got == sound and marks[8] == 0 and q.next == 1)
+}
+
+@export_c("cinder_voice_fake_enqueue")
+fn fake_enqueue(_queue: u64, _buffer: u64, _n: u32, _sizes: u64) -> i32 {
+    return 0
+}
+
+@export_c("cinder_voice_fake_reset")
+fn fake_reset(_queue: u64) -> i32 {
+    return 0
+}
+
+@export_c("cinder_voice_fake_dispose")
+fn fake_dispose(_queue: u64, _now: u8) -> i32 {
+    return 0
 }
 
 @test

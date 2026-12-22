@@ -11,7 +11,7 @@ import native.dispatch.{MainPoster, main_poster, make_dispatch}
 import native.ui_mount.{PanelDrag, composer_buttons, composer_first_buttons, dismiss_panel, make_ui, menu_built, menu_input, panel_motion, panel_press, panel_search, start_ui}
 import native.ui_views.{start_ui_views}
 import native.elf.{file_build_id}
-import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, image_base, install_hook, os_current_exe, os_pid, os_uid, peek, read_mem}
+import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, detour, image_base, install_hook, os_current_exe, os_pid, os_set_env, os_uid, peek, read_mem, result_first}
 import native.settings.{EXPERIMENTS_PAGE, NOT_OURS, PLUGINS_PAGE, Row, SWITCH_WORDS, Settings}
 import native.store_page.{PluginOn, STORE_BUTTONS, make_store_page, store_click, store_draw, store_rows, store_shows, store_text, store_update}
 import native.settings_kit.{Kit}
@@ -34,7 +34,7 @@ import native.theme_file.{with_themes}
 import native.host
 import std.bytes.{hex}
 import std.env.{os, variable}
-import std.fs.{append_text, exists, make_dir_all, metadata, read_text, write_text}
+import std.fs.{append_text, exists, make_dir_all, metadata, read_text, real_path, write_text}
 import std.process.{Command}
 import std.thread.{Task, sleep}
 import std.toml.{Toml, parse}
@@ -412,19 +412,22 @@ unsafe fn settings_page(s: mut State, ctx: *u64) -> i32 {
     let st = s.settings else return 0
     let gpui = s.gpui else return 0
     unsafe {
+        // The section host gets the page's host and context with the rest
+        // of its captures, or, with `section_direct`, one by one.
         let args = ctx_get(ctx, 2)
-        let page_host = peek(args)
+        let page_host = if st.section_direct { ctx_get(ctx, 1) } else { peek(args) }
         let which = st.which(peek(page_host + st.page_offset))
         if which == NOT_OURS {
             return 0
         }
-        s.entity = peek(peek(args + 0x20) + 8)
+        let page_cx = if st.section_direct { ctx_get(ctx, 5) } else { peek(args + 0x20) }
+        s.entity = peek(page_cx + 8)
         // Cinder's Experiments page (native/experiments_page.calx) in place
         // of Discord's staff page, which is never drawn.
         if which == EXPERIMENTS_PAGE {
-            keep_poster(main_poster(s.dispatch, peek(peek(args + 0x20)), st.notify), s.entity)
+            keep_poster(main_poster(s.dispatch, peek(page_cx), st.notify), s.entity)
         }
-        if s.store != 0 and store_update(s.store, s.dispatch, peek(peek(args + 0x20)), st.notify, s.entity) {
+        if s.store != 0 and store_update(s.store, s.dispatch, peek(page_cx), st.notify, s.entity) {
             reload_plugins(mut s)
         }
         let out = ctx_get(ctx, 0)
@@ -444,7 +447,7 @@ unsafe fn settings_page(s: mut State, ctx: *u64) -> i32 {
             return 1
         }
         if which != EXPERIMENTS_PAGE and s.store != 0 and kit.ready() {
-            store_draw(s.store, kit, which == PLUGINS_PAGE, page_host + st.page_offset, s.addr, s.entity, peek(peek(args + 0x20)), out)
+            store_draw(s.store, kit, which == PLUGINS_PAGE, page_host + st.page_offset, s.addr, s.entity, peek(page_cx), out)
             if s.page_renders == 1 {
                 log_line(s.log.copy(), "settings: Cinder's page shown")
             }
@@ -928,6 +931,7 @@ fn read_settings(plan: Toml, base: u64) -> Settings? {
         plugins_page: word(t, "plugins_page", 0),
         experiments_page: word(t, "experiments_page", 0),
         page_offset: word(t, "page_offset", 0),
+        section_direct: word(t, "section_direct", 0) == 1,
         desc_text: base + word(t, "desc_text", 0),
         text_any: base + word(t, "text_any", 0),
         child_text: base + word(t, "child_text", 0),
@@ -1188,6 +1192,117 @@ impl Task for Settled {
     }
 }
 
+/// The plan's tables of functions Cinder calls.
+const CALLED: [str; 7] = ["gpui", "settings", "composer", "ui", "views", "menu", "messages"]
+/// Functions in them that Cinder hooks instead, or only compares.
+const NOT_CALLED: [str; 10] = ["section", "visible", "name", "setter", "title", "div_layout", "div_layout_twin", "div_layout_plain", "div_layout_stateful", "div_prepaint"]
+
+fn rows_of(t: LinkedMap<String, Toml>, key: str) -> List<Toml> {
+    let v = t.find(String(key)) else return []
+    let Toml.Array(rows) = v.copy() else return []
+    return rows
+}
+
+fn int_of(t: LinkedMap<String, Toml>, key: str, missing: i64) -> i64 {
+    let v = t.find(String(key)) else return missing
+    return v.as_i64() ?? missing
+}
+
+/// Gives the functions of a `[views]` table that has no slots for them
+/// (`0x0`) words of Cinder's to be called through (`detour`), and puts
+/// those, and what they hold, in the table as slots and functions.
+fn view_words(t: mut LinkedMap<String, Toml>, base: u64, arena: mut CodeArena, statics: mut Statics, log: String) {
+    var made = 0
+    var failed = String()
+    for key in ["list", "parts", "closures"] {
+        let rows = rows_of(t, key)
+        if rows.is_empty() {
+            continue
+        }
+        var out: List<Toml> = []
+        for row in rows {
+            let text = row.as_str() ?? String()
+            let a = text.find(" ") else continue
+            let b = text[a + 1..].find(" ") else continue
+            let first = text[..a].copy()
+            let second = text[a + 1..a + 1 + b].copy()
+            let name = text[a + b + 2..].copy()
+            // Closures have their function first, then their slots.
+            let swapped = key == "closures"
+            let slot = if swapped { second.copy() } else { first.copy() }
+            let f = if swapped { first.copy() } else { second.copy() }
+            if slot != "0x0" {
+                out.push(row.copy())
+                continue
+            }
+            let at = u64.parse_radix(f.trim_prefix("0x").copy(), 16) else continue
+            match detour(mut arena, mut statics, base + at) {
+                ok(d) => {
+                    let word_at = "0x{d.0.wrapping_sub(base):x}"
+                    out.push(Toml.Str(if swapped { "{f} {word_at} {name}" } else { "{word_at} 0x{d.1.wrapping_sub(base):x} {name}" }))
+                    made += 1
+                },
+                err(e) => failed = e,
+            }
+        }
+        t.insert(String(key), Toml.Array(out))
+    }
+    for (slot_key, fn_key) in [("layout_slot", "div_layout"), ("layout_slot_twin", "div_layout_twin"), ("layout_slot_plain", "div_layout_plain"), ("layout_slot_stateful", "div_layout_stateful"), ("prepaint_slot", "div_prepaint")] {
+        let f = int_of(t, fn_key, 0)
+        if f == 0 or int_of(t, slot_key, 1) != 0 {
+            continue
+        }
+        match detour(mut arena, mut statics, base + u64.wrap(f)) {
+            ok(d) => {
+                t.insert(String(slot_key), Toml.Int(i64.wrap(d.0.wrapping_sub(base))))
+                t.insert(String(fn_key), Toml.Int(i64.wrap(d.1.wrapping_sub(base))))
+                made += 1
+            },
+            err(e) => failed = e,
+        }
+    }
+    if made > 0 or not failed.is_empty() {
+        log_line(log, "views: {made} functions called through Cinder's words{if failed.is_empty() { String() } else { ", some not: {failed}" }}")
+    }
+}
+
+/// `plan` with the functions Cinder calls ready to call as on x86-64, with
+/// the address of a result first (`result_first`). They're in `arena`, and
+/// addresses in a plan are from `base`.
+fn callable(plan: Toml, base: u64, arena: mut CodeArena, statics: mut Statics, log: String) -> Toml ! String {
+    let lo = word(plan, "code_start", 0)
+    let hi = word(plan, "code_end", 0)
+    if lo == 0 or hi <= lo {
+        return plan.copy()
+    }
+    let Toml.Table(top) = plan else return plan.copy()
+    var out: LinkedMap<String, Toml> = LinkedMap()
+    for (name, value) in top {
+        let Toml.Table(entries) = value else {
+            out.insert(name.copy(), value.copy())
+            continue
+        }
+        var table: LinkedMap<String, Toml> = LinkedMap()
+        for (key, v) in entries {
+            var put = v.copy()
+            if CALLED.any(|c| name == c) and not NOT_CALLED.any(|c| key == c) {
+                if let Toml.Int(n) = v {
+                    let at = u64.wrap(n)
+                    if at >= lo and at < hi {
+                        put = Toml.Int(i64.wrap((try result_first(mut arena, base + at)).wrapping_sub(base)))
+                    }
+                }
+            }
+            table.insert(key.copy(), put)
+        }
+        if name == "views" {
+            view_words(mut table, base, mut arena, mut statics, log.copy())
+        }
+        out.insert(name.copy(), Toml.Table(table))
+    }
+    return Toml.Table(out)
+}
+
 fn start_hooks(log: String) -> i32 ! String {
     let runtime_base = image_base()
     let have = running_build_id(runtime_base)
@@ -1197,8 +1312,8 @@ fn start_hooks(log: String) -> i32 ! String {
     if let err(_) = make_dir_all("{cache_dir()}/plans") {
         fail "cannot make {cache_dir()}/plans"
     }
-    let plan = try load_plan(log.copy(), have.copy())
-    let want = string(plan, "build_id", "")
+    let located = try load_plan(log.copy(), have.copy())
+    let want = string(located, "build_id", "")
     if want != have {
         fail "plan is for build {want}, running {have}"
     }
@@ -1206,11 +1321,12 @@ fn start_hooks(log: String) -> i32 ! String {
     // guard counts the crash against Cinder.
     native_guard(cache_dir(), have.copy(), log.copy())
     let guard_path = try guard(have.copy())
-    let plan_base = word(plan, "image_base", 0)
+    let plan_base = word(located, "image_base", 0)
     let base = runtime_base.wrapping_sub(plan_base)
-    let image_size = try number(plan, "image_size")
+    let image_size = try number(located, "image_size")
     var arena = try CodeArena.near(runtime_base, image_size, 1024 * 1024)
     var statics = try Statics.new(1024 * 1024)
+    let plan = try callable(located, base, mut arena, mut statics, log.copy())
     // Cinder's icon and the files Discord's asset loader gets from Cinder.
     let assets = prepare_assets(plan, mut statics, log.copy())
     let hooks = plan.get("hook") ?? Toml.Array([])
@@ -1402,8 +1518,56 @@ fn start_hooks(log: String) -> i32 ! String {
     return installed
 }
 
+/// On macOS, Discord can be opened from the Dock or by macOS itself, not
+/// only by `cinder launch`, which names Cinder's tool in CINDER_TOOL. Then
+/// it's found from this copy of Discord: `cinder.toml` next to the bundle
+/// names the release it was made with (platform/macos.calx), and `current`
+/// is the installed one if that release is gone.
+fn find_tool() {
+    if os() != "macos" or not (variable("CINDER_TOOL") ?? String()).is_empty() {
+        return
+    }
+    let exe = match os_current_exe() {
+        ok(path) => path,
+        err(_) => return,
+    }
+    if let tool = tool_for(exe) {
+        os_set_env("CINDER_TOOL", tool)
+    }
+}
+
+/// Cinder's tool for the copy of Discord that `exe` is in:
+/// `{data}/phoenix/phoenix-VERSION/Discord.app/Contents/MacOS/Discord`.
+fn tool_for(exe: String) -> String? {
+    let parts = exe.split("/")
+    let n = parts.len()
+    if n < 7 or parts[n - 4] != "Discord.app" {
+        return none
+    }
+    let dir = parts[..n - 4].join("/")
+    var found: List<String> = []
+    if let ok(some(text)) = read_text("{dir}/cinder.toml") {
+        if let ok(stamp) = parse(text) {
+            let made_with = stamp.get("release") ?? Toml.Str(String())
+            found.push("{made_with.as_str() ?? ""}/cinder")
+        }
+    }
+    if let ok(current) = real_path("{parts[..n - 6].join("/")}/current") {
+        found.push("{current}/cinder")
+    }
+    for tool in found {
+        if tool.starts_with("/") and exists(tool.copy()) {
+            return some(tool.copy())
+        }
+    }
+    return none
+}
+
 @export_c("cinder_native_start", on_panic: -1)
 fn start() -> i32 {
+    // Before anything here starts a thread, which could read the
+    // environment as it changes.
+    find_tool()
     let log = variable("CINDER_LOG") ?? "{cache_dir()}/native.log"
     let log_c = c_text(log.copy())
     unsafe { cinder_panic_log(log_c.as_ptr()) }

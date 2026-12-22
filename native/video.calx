@@ -23,9 +23,9 @@ module native.video
 import native.bus
 import native.bus.{Call, Reply}
 import native.video_send.{prepare_send, start_send}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.toml.{Toml}
-import std.fs.{append_text, exists, metadata, read_part, read_text}
+import std.fs.{append_text, metadata, read_part, read_text}
 import std.json.{Json, parse}
 import std.thread.{Task, sleep, stopping}
 
@@ -124,10 +124,8 @@ pub fn phoenix_data_dir() -> String {
         }
     }
     let home = variable("HOME") ?? String()
-    // macOS (unverified).
-    let mac = "{home}/Library/Application Support/discord/phoenix"
-    if exists(mac.copy()) {
-        return mac
+    if os() == "macos" {
+        return "{home}/Library/Application Support/libdiscord"
     }
     let xdg = variable("XDG_CONFIG_HOME") ?? String()
     if xdg.starts_with("/") {
