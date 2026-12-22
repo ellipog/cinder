@@ -616,7 +616,9 @@ fn locate_user_menu(image: Image, person: Range, items: Items) -> Range ! String
     let callers = callers_of(image, person.start)
     if callers.len() == 1 {
         let c = callers[0]
-        if c.end - c.start <= 0x600 and (uses_item_size(image, c, items.item_size) or makes_items(image, c, items.props_new, person.start)) {
+        // It makes the items itself on macOS, so it's longer there.
+        let limit: u64 = if image.arch == "arm64" { 0x4000 } else { 0x600 }
+        if c.end - c.start <= limit and (uses_item_size(image, c, items.item_size) or makes_items(image, c, items.props_new, person.start)) {
             return c
         }
     }

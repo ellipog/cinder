@@ -1237,10 +1237,14 @@ fn settings(image: Image) -> Values ! String {
     let ss_section = steps_wide(image, section)
     let section_tables = jump_tables(image, section)
     var page_offset: u64 = 0
+    var section_direct = false
     for k in 0..ss_section.len() {
         let s = ss_section[k]
         if s.kind == LOAD8 and k + 1 < ss_section.len() and ss_section[k + 1].kind == LEA_RIP and section_tables.any(|t| t.at == ss_section[k + 1].target) {
             page_offset = s.disp
+            // The host is the first capture, in the first argument itself
+            // when they aren't behind a pointer.
+            section_direct = image.arch == "arm64" and trace(ss_section, k, s.base) == (0u8, 0u64)
             break
         }
     }
@@ -1416,8 +1420,13 @@ fn settings(image: Image) -> Values ! String {
     // Button::variant (Secondary = 1) is set directly after Button::new on the
     // upload-logs button; Button::size sits 7 bytes before variant.
     var button_variant: u64 = 0
+    // ARM64 stores it from the stack pointer, past where the button is.
+    let button_at = if image.arch == "arm64" { trace(us, button_k, 8) } else { (0u8, 0u64) }
     for k in button_k + 1..click_k {
-        let s = us[k]
+        var s = us[k]
+        if button_at.0 == 31 and s.base == 31 {
+            s.disp = s.disp.wrapping_sub(button_at.1)
+        }
         if s.kind == STORE_IMM8 and s.target == 1 and s.disp >= 0x200 and s.disp < 0x500 {
             button_variant = s.disp
             break
@@ -1712,6 +1721,9 @@ fn settings(image: Image) -> Values ! String {
 
     out.lines.push("page = {hexs(page)}")
     out.lines.push("page_offset = {hexs(page_offset)}")
+    if section_direct {
+        out.lines.push("section_direct = 1")
+    }
     out.lines.push("visible = {hexs(visible[0])}")
     out.lines.push("name = {hexs(name.start)}")
     out.lines.push("section = {hexs(section.start)}")

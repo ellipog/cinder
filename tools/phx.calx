@@ -2,6 +2,7 @@ module tools.phx
 
 import native.elf.{Image}
 import native.locate.{calls, functions_at, steps_in}
+import native.out_reg.{Code, takes_out}
 import native.plan.{plan}
 import native.x86.{decode}
 import std.env.{args}
@@ -19,10 +20,22 @@ fn parse_addr(text: String) -> u64 ! String {
     return n
 }
 
+/// An image's code, for `takes_out`.
+struct Filed {
+    image: Image
+}
+
+impl Code for Filed {
+    fn word(self, addr: u64) -> u32 {
+        let t = self.image.section(".text") else return 0
+        return if addr >= t.addr and addr < t.addr + t.size { self.image.u32_at(addr) } else { 0 }
+    }
+}
+
 fn main() ! String {
     let argv = args()
     if argv.len() < 2 {
-        fail "usage: phx BINARY (info|str TEXT|loc TEXT|xref ADDR|at PATH|func ADDR|callers ADDR|dis ADDR|ptrs ADDR|words ADDR [N]|fields ADDR|plan|atlas DIR)"
+        fail "usage: phx BINARY (info|str TEXT|loc TEXT|outs ADDR...|xref ADDR|at PATH|func ADDR|callers ADDR|dis ADDR|ptrs ADDR|words ADDR [N]|fields ADDR|plan|atlas DIR)"
     }
     let t0 = unsafe { Instant.now() }
     let image = try Image.open(argv[0])
@@ -39,6 +52,13 @@ fn main() ! String {
             println("{hits.len()} hits in {ms(t1)} ms")
             for h in hits {
                 println("  {hexu(h)} ptrs={image.pointers_to(h).len()}")
+            }
+        },
+        // Which of the addresses take their result's address in x8 (ARM64).
+        "outs" => {
+            let code = Filed { image: image }
+            for a in argv[2..] {
+                println("{a} {if takes_out(code, try parse_addr(a)) { "x8" } else { "-" }}")
             }
         },
         "xref" => {

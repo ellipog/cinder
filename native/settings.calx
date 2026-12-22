@@ -16,6 +16,8 @@ pub struct Settings {
     pub experiments_page: u64
     /// Where the settings host keeps the page it shows, a byte.
     pub page_offset: u64
+    /// Whether the section host gets its captures as arguments of its own.
+    pub section_direct: bool = false
     pub desc_text: u64
     pub text_any: u64
     pub child_text: u64

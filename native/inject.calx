@@ -11,7 +11,7 @@ import native.dispatch.{MainPoster, main_poster, make_dispatch}
 import native.ui_mount.{PanelDrag, composer_buttons, composer_first_buttons, dismiss_panel, make_ui, menu_built, menu_input, panel_motion, panel_press, panel_search, start_ui}
 import native.ui_views.{start_ui_views}
 import native.elf.{file_build_id}
-import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, image_base, install_hook, os_current_exe, os_pid, os_uid, peek, read_mem}
+import native.hook.{CTX_RAX, CTX_RDX, CTX_STACK, CodeArena, Statics, ctx_get, ctx_set, image_base, install_hook, os_current_exe, os_pid, os_uid, peek, read_mem, result_first}
 import native.settings.{EXPERIMENTS_PAGE, NOT_OURS, PLUGINS_PAGE, Row, SWITCH_WORDS, Settings}
 import native.store_page.{PluginOn, STORE_BUTTONS, make_store_page, store_click, store_draw, store_rows, store_shows, store_text, store_update}
 import native.settings_kit.{Kit}
@@ -412,19 +412,22 @@ unsafe fn settings_page(s: mut State, ctx: *u64) -> i32 {
     let st = s.settings else return 0
     let gpui = s.gpui else return 0
     unsafe {
+        // The section host gets the page's host and context with the rest
+        // of its captures, or, with `section_direct`, one by one.
         let args = ctx_get(ctx, 2)
-        let page_host = peek(args)
+        let page_host = if st.section_direct { ctx_get(ctx, 1) } else { peek(args) }
         let which = st.which(peek(page_host + st.page_offset))
         if which == NOT_OURS {
             return 0
         }
-        s.entity = peek(peek(args + 0x20) + 8)
+        let page_cx = if st.section_direct { ctx_get(ctx, 5) } else { peek(args + 0x20) }
+        s.entity = peek(page_cx + 8)
         // Cinder's Experiments page (native/experiments_page.calx) in place
         // of Discord's staff page, which is never drawn.
         if which == EXPERIMENTS_PAGE {
-            keep_poster(main_poster(s.dispatch, peek(peek(args + 0x20)), st.notify), s.entity)
+            keep_poster(main_poster(s.dispatch, peek(page_cx), st.notify), s.entity)
         }
-        if s.store != 0 and store_update(s.store, s.dispatch, peek(peek(args + 0x20)), st.notify, s.entity) {
+        if s.store != 0 and store_update(s.store, s.dispatch, peek(page_cx), st.notify, s.entity) {
             reload_plugins(mut s)
         }
         let out = ctx_get(ctx, 0)
@@ -444,7 +447,7 @@ unsafe fn settings_page(s: mut State, ctx: *u64) -> i32 {
             return 1
         }
         if which != EXPERIMENTS_PAGE and s.store != 0 and kit.ready() {
-            store_draw(s.store, kit, which == PLUGINS_PAGE, page_host + st.page_offset, s.addr, s.entity, peek(peek(args + 0x20)), out)
+            store_draw(s.store, kit, which == PLUGINS_PAGE, page_host + st.page_offset, s.addr, s.entity, peek(page_cx), out)
             if s.page_renders == 1 {
                 log_line(s.log.copy(), "settings: Cinder's page shown")
             }
@@ -928,6 +931,7 @@ fn read_settings(plan: Toml, base: u64) -> Settings? {
         plugins_page: word(t, "plugins_page", 0),
         experiments_page: word(t, "experiments_page", 0),
         page_offset: word(t, "page_offset", 0),
+        section_direct: word(t, "section_direct", 0) == 1,
         desc_text: base + word(t, "desc_text", 0),
         text_any: base + word(t, "text_any", 0),
         child_text: base + word(t, "child_text", 0),
@@ -1188,6 +1192,45 @@ impl Task for Settled {
     }
 }
 
+/// The plan's tables of functions Cinder calls.
+const CALLED: [str; 6] = ["gpui", "settings", "composer", "ui", "views", "menu"]
+/// Functions in them that Cinder hooks instead, or only compares.
+const NOT_CALLED: [str; 5] = ["section", "visible", "name", "setter", "title"]
+
+/// `plan` with the functions Cinder calls ready to call as on x86-64, with
+/// the address of a result first (`result_first`). They're in `arena`, and
+/// addresses in a plan are from `base`.
+fn callable(plan: Toml, base: u64, arena: mut CodeArena) -> Toml ! String {
+    let lo = word(plan, "code_start", 0)
+    let hi = word(plan, "code_end", 0)
+    if lo == 0 or hi <= lo {
+        return plan.copy()
+    }
+    let Toml.Table(top) = plan else return plan.copy()
+    var out: LinkedMap<String, Toml> = LinkedMap()
+    for (name, value) in top {
+        let Toml.Table(entries) = value else {
+            out.insert(name.copy(), value.copy())
+            continue
+        }
+        var table: LinkedMap<String, Toml> = LinkedMap()
+        for (key, v) in entries {
+            var put = v.copy()
+            if CALLED.any(|c| name == c) and not NOT_CALLED.any(|c| key == c) {
+                if let Toml.Int(n) = v {
+                    let at = u64.wrap(n)
+                    if at >= lo and at < hi {
+                        put = Toml.Int(i64.wrap((try result_first(mut arena, base + at)).wrapping_sub(base)))
+                    }
+                }
+            }
+            table.insert(key.copy(), put)
+        }
+        out.insert(name.copy(), Toml.Table(table))
+    }
+    return Toml.Table(out)
+}
+
 fn start_hooks(log: String) -> i32 ! String {
     let runtime_base = image_base()
     let have = running_build_id(runtime_base)
@@ -1197,8 +1240,8 @@ fn start_hooks(log: String) -> i32 ! String {
     if let err(_) = make_dir_all("{cache_dir()}/plans") {
         fail "cannot make {cache_dir()}/plans"
     }
-    let plan = try load_plan(log.copy(), have.copy())
-    let want = string(plan, "build_id", "")
+    let located = try load_plan(log.copy(), have.copy())
+    let want = string(located, "build_id", "")
     if want != have {
         fail "plan is for build {want}, running {have}"
     }
@@ -1206,10 +1249,11 @@ fn start_hooks(log: String) -> i32 ! String {
     // guard counts the crash against Cinder.
     native_guard(cache_dir(), have.copy(), log.copy())
     let guard_path = try guard(have.copy())
-    let plan_base = word(plan, "image_base", 0)
+    let plan_base = word(located, "image_base", 0)
     let base = runtime_base.wrapping_sub(plan_base)
-    let image_size = try number(plan, "image_size")
+    let image_size = try number(located, "image_size")
     var arena = try CodeArena.near(runtime_base, image_size, 1024 * 1024)
+    let plan = try callable(located, base, mut arena)
     var statics = try Statics.new(1024 * 1024)
     // Cinder's icon and the files Discord's asset loader gets from Cinder.
     let assets = prepare_assets(plan, mut statics, log.copy())
