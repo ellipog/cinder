@@ -25,7 +25,7 @@ void *cinder_theme_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
  * wins. */
 #ifndef _WIN32
 __attribute__((weak)) void *cinder_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
-
+#endif
 /* Calls a Rust method that writes its result to `out`: its first argument on
  * x86-64, and x8 on ARM64. */
 void cinder_theme_into(uint64_t f, uint64_t out, uint64_t a, uint64_t b) {
@@ -45,7 +45,6 @@ void cinder_theme_into(uint64_t f, uint64_t out, uint64_t a, uint64_t b) {
     ((uint64_t(*)(uint64_t, uint64_t, uint64_t))(uintptr_t)f)(out, a, b);
 #endif
 }
-#endif
 
 void cinder_theme_set_state(uint64_t addr) { atomic_store(&theme_state, addr); }
 

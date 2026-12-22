@@ -59,7 +59,13 @@ impl Task for LocateJob {
         }
         unsafe {
             let img = addr_mut_ptr(self.image_addr).cast<Image>().to_box()
-            if self.kind == JOB_GPUI_VIEWS {
+            if img.value.format == "pe" and img.value.arch == "arm64" and self.kind != JOB_APP {
+                // The locators find much of this build now that they read
+                // ARM64, but none of it has run on Windows there.
+                if self.kind == JOB_GPUI_VIEWS {
+                    res.found.problems.push("only app events are on in Windows ARM64 builds so far")
+                }
+            } else if self.kind == JOB_GPUI_VIEWS {
                 let div_ok = locate_div(img.value, mut res.found)
                 let style_ok = locate_style(img.value, mut res.found)
                 if div_ok and style_ok {
