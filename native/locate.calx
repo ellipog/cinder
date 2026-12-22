@@ -2,7 +2,7 @@ module native.locate
 
 import native.arm64
 import native.arm64.{Kind}
-import native.elf.{Image, Range}
+import native.elf.{Image, KEPT, Range}
 import native.layout.{Area, Layout}
 import native.x86.{Branch, decode}
 
@@ -237,13 +237,13 @@ fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
         let insn = arm64.decode(code, i, pc)
         match insn.kind {
             Kind.Bl => {
-                out.push(Step { at: pc, kind: CALL, target: insn.target, reg: 0, base: 0, disp: 0 })
-                page_mask = 0
-                got_mask = 0
-                imm_mask = 0
+                out.push(Step { at: pc, kind: CALL, target: image.through(insn.target), reg: 0, base: 0, disp: 0 })
+                page_mask = page_mask & KEPT
+                got_mask = got_mask & KEPT
+                imm_mask = imm_mask & KEPT
             },
             Kind.B => {
-                out.push(Step { at: pc, kind: JUMP, target: insn.target, reg: 0, base: 0, disp: 0 })
+                out.push(Step { at: pc, kind: JUMP, target: image.through(insn.target), reg: 0, base: 0, disp: 0 })
                 page_mask = 0
                 got_mask = 0
                 imm_mask = 0
@@ -409,9 +409,9 @@ fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
                     let slot = got_slot[usize(insn.rn)]
                     out.push(Step { at: pc, kind: CALL, target: image.u64_at(slot), reg: 0, base: 0, disp: slot })
                 }
-                page_mask = 0
-                got_mask = 0
-                imm_mask = 0
+                page_mask = page_mask & KEPT
+                got_mask = got_mask & KEPT
+                imm_mask = imm_mask & KEPT
             },
             Kind.Br => {
                 if insn.rn < 31 and (got_mask & (1u32 << u32(insn.rn))) != 0 {
