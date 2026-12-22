@@ -236,6 +236,35 @@ pub fn decode_word(w: u32, pc: u64) -> Insn {
     return Insn { raw: w, kind: Kind.Other, rd: 0, rt2: 0, rn: 0, target: 0, imm: 0, shift: 0, wide: false }
 }
 
+/// A load or store of one register that also moves its base register.
+pub struct Moving {
+    pub load: bool
+    pub rt: u8
+    pub rn: u8
+    /// Where it reads or writes, from the base before it moves.
+    pub at: u64
+    /// How far the base moves.
+    pub by: u64
+}
+
+/// `LDR`/`STR` of a W or X register with pre- or post-indexing, or of any
+/// other one (a vector, a byte) with `rt` 0xFF.
+pub fn moving(w: u32) -> Moving? {
+    if (w & 0x3B200400) != 0x38000400 {
+        return none
+    }
+    let by = sx(u64((w >> 12) & 0x1FF), 9)
+    let pre = (w & 0x800) != 0
+    let word = (w & 0x04000000) == 0 and (w >> 31) != 0
+    return some(Moving {
+        load: (w & 0x00C00000) != 0,
+        rt: if word { u8.wrap(w & 31) } else { 0xFF },
+        rn: u8.wrap((w >> 5) & 31),
+        at: if pre { by } else { 0 },
+        by: by,
+    })
+}
+
 /// Decodes the instruction at byte offset `at` in `code`, where `at` has virtual address `pc`.
 pub fn decode(code: List<u8>, at: usize, pc: u64) -> Insn {
     if at + 4 > code.len() {

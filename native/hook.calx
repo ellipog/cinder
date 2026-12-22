@@ -222,8 +222,9 @@ pub fn os_mono_time() -> (u64, u32) {
         let nanos = u32.wrap((rem * 1000000000) / ufreq)
         return (secs, nanos)
     }
-    // CLOCK_MONOTONIC is 1 on Linux and 6 on macOS.
-    let clk: i32 = if os() == "macos" { 6 } else { 1 }
+    // CLOCK_MONOTONIC is 1 on Linux. Rust's Instant reads
+    // CLOCK_UPTIME_RAW, 8, on macOS.
+    let clk: i32 = if os() == "macos" { 8 } else { 1 }
     var ts: List<u64> = [0, 0]
     unsafe {
         let f = lib.symbol("clock_gettime").to_fn<extern "C" fn(i32, u64) -> i32>()
