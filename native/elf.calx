@@ -426,7 +426,7 @@ impl Image {
     fn find_relays(self) -> List<(u64, u64)> {
         var out: List<(u64, u64)> = []
         for i in 0..self.starts.len() {
-            if i < self.ends.len() and self.ends[i] - self.starts[i] == 4 {
+            if i < self.ends.len() and self.only_branch(i) {
                 let to = self.through(self.starts[i])
                 if to != self.starts[i] and to != 0 {
                     out.push((to, self.starts[i]))
@@ -451,7 +451,7 @@ impl Image {
                 break
             }
             let i = self.function_index(at) else break
-            if self.starts[i] != at or i >= self.ends.len() or self.ends[i] - at != 4 {
+            if self.starts[i] != at or i >= self.ends.len() or not self.only_branch(i) {
                 break
             }
             at = arm64.decode_word(w, at).target
@@ -461,7 +461,14 @@ impl Image {
 
     fn is_relay(self, addr: u64) -> bool {
         let i = self.function_index(addr) else return false
-        return self.starts[i] == addr and i < self.ends.len() and self.ends[i] - addr == 4
+        return self.starts[i] == addr and i < self.ends.len() and self.only_branch(i)
+    }
+
+    /// Whether function `i` is one branch, with or without padding after it.
+    fn only_branch(self, i: usize) -> bool {
+        let at = self.starts[i]
+        let size = self.ends[i] - at
+        return (self.u32_at(at) >> 26) == 0x05 and (size == 4 or (size == 8 and self.u32_at(at + 4) == 0))
     }
 
     /// `targets` and every relay to one of them, as `(address, target)`

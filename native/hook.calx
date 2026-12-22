@@ -686,6 +686,14 @@ fn arm64_emit_jump(out: mut List<u8>, dest: u64) {
     put_u64(mut out, dest)
 }
 
+/// Emits the conditional branch `near`, which goes 8 bytes on when it's
+/// taken, and makes that a jump to `dest`.
+fn arm64_emit_far(out: mut List<u8>, near: u32, dest: u64) {
+    put_u32(mut out, near)
+    put_u32(mut out, 0x14000005u32) // b +20
+    arm64_emit_jump(mut out, dest)
+}
+
 /// Relocates `take` bytes (4 or 16) of ARM64 instructions from `target` into
 /// a trampoline at `at`, then jumps back to `target + take`.
 pub fn relocate_arm64(code: List<u8>, target: u64, at: u64, take: usize) -> (List<u8>, usize) ! String {
@@ -730,6 +738,10 @@ pub fn relocate_arm64(code: List<u8>, target: u64, at: u64, take: usize) -> (Lis
                     let op: u32 = if insn.wide { 0xF9400000u32 } else { 0xB9400000u32 }
                     put_u32(mut out, op | (u32(insn.rd & 31) << 5) | u32(insn.rd & 31))
                 },
+                // The same branch to a jump at +8, and past it when not taken.
+                Kind.BCond => arm64_emit_far(mut out, (insn.raw & 0xFF00001Fu32) | 0x40, insn.target),
+                Kind.Cbz => arm64_emit_far(mut out, (insn.raw & 0xFF00001Fu32) | 0x40, insn.target),
+                Kind.Tbz => arm64_emit_far(mut out, (insn.raw & 0xFFF8001Fu32) | 0x40, insn.target),
                 _ => fail "unsupported PC-relative ARM64 instruction in hook site",
             }
         }
@@ -1170,6 +1182,40 @@ fn builds_win64_and_arm64_stubs_and_relocations() {
     let loaded = u64(rel.0[8]) | (u64(rel.0[9]) << 8) | (u64(rel.0[10]) << 16) | (u64(rel.0[11]) << 24)
     let back = u64(rel.0[24]) | (u64(rel.0[25]) << 8) | (u64(rel.0[26]) << 16) | (u64(rel.0[27]) << 24)
     assert(loaded == 0x3000 and back == 0x1004)
+}
+
+/// Calls the code at `at` with `x`.
+fn test_call(at: u64, x: u64) -> u64 {
+    var slot: List<u64> = [at]
+    unsafe {
+        let f = slot.as_mut_ptr().cast<extern "C" fn(u64) -> u64>().read()
+        return f(x)
+    }
+}
+
+@test
+fn moves_arm64_conditional_branches() {
+    if arch() != "aarch64" {
+        return
+    }
+    // cmp x0, #5; b.eq +16; cbz x0, +20; tbnz w0, #1, +24; mov x0, #1; ret;
+    // then mov x0, #2, #3 and #4, each with ret.
+    let words: List<u32> = [0xF100141Fu32, 0x540000A0u32, 0xB40000C0u32, 0x370800E0u32, 0xD2800020u32, 0xD65F03C0u32, 0xD2800040u32, 0xD65F03C0u32, 0xD2800060u32, 0xD65F03C0u32, 0xD2800080u32, 0xD65F03C0u32]
+    let pg = os_page_size()
+    let page = os_alloc_rw(0, usize.wrap(pg), false)
+    var code: List<u8> = []
+    for w in words {
+        put_u32(mut code, w)
+    }
+    write_bytes(page, code)
+    let moved = relocate_arm64(read_mem(page, 16), page, page + 0x100, 16)!
+    write_bytes(page + 0x100, moved.0)
+    assert(os_protect(page, usize.wrap(pg), PROT_READ | PROT_EXEC))
+    os_flush_icache(page, usize.wrap(pg))
+    for (x, want) in [(4u64, 1u64), (5, 2), (0, 3), (2, 4)] {
+        assert(test_call(page, x) == want)
+        assert(test_call(page + 0x100, x) == want)
+    }
 }
 
 @test

@@ -208,6 +208,13 @@ pub fn decode_word(w: u32, pc: u64) -> Insn {
         return Insn { raw: w, kind: kind, rd: rd, rt2: rt2, rn: rn, target: 0, imm: disp, shift: 0, wide: true }
     }
 
+    // 32-bit LDP / STP
+    if top10 == 0x29400000 or top10 == 0x29000000 {
+        let disp = sx(u64((w >> 15) & 0x7F), 7) << 2
+        let kind = if (w & 0x00400000) != 0 { Kind.Ldp } else { Kind.Stp }
+        return Insn { raw: w, kind: kind, rd: rd, rt2: rt2, rn: rn, target: 0, imm: disp, shift: 0, wide: false }
+    }
+
     // MOVZ / MOVN / MOVK: sf op[30:29] 100101 hw[22:21] imm16[20:5] Rd
     if (w & 0x1F800000) == 0x12800000 {
         let opc = (w >> 29) & 3
@@ -234,6 +241,41 @@ pub fn decode_word(w: u32, pc: u64) -> Insn {
     }
 
     return Insn { raw: w, kind: Kind.Other, rd: 0, rt2: 0, rn: 0, target: 0, imm: 0, shift: 0, wide: false }
+}
+
+/// A load or store of one or two 16-byte vector registers.
+pub struct Vector {
+    pub load: bool
+    pub pair: bool
+    pub rt: u8
+    pub rn: u8
+    pub at: u64
+}
+
+/// `LDR`, `STR`, `LDUR`, `STUR`, `LDP` and `STP` of Q registers.
+pub fn vector(w: u32) -> Vector? {
+    let rt = u8.wrap(w & 31)
+    let rn = u8.wrap((w >> 5) & 31)
+    let one = w & 0xFFC00000
+    if one == 0x3DC00000 or one == 0x3D800000 {
+        return some(Vector { load: one == 0x3DC00000, pair: false, rt: rt, rn: rn, at: u64((w >> 10) & 0xFFF) * 16 })
+    }
+    let near = w & 0xFFE00C00
+    if near == 0x3CC00000 or near == 0x3C800000 {
+        return some(Vector { load: near == 0x3CC00000, pair: false, rt: rt, rn: rn, at: sx(u64((w >> 12) & 0x1FF), 9) })
+    }
+    if one == 0xAD400000 or one == 0xAD000000 {
+        return some(Vector { load: one == 0xAD400000, pair: true, rt: rt, rn: rn, at: sx(u64((w >> 15) & 0x7F), 7) << 4 })
+    }
+    return none
+}
+
+/// The immediate `CMP Wn, #imm` compares with, and `Wn`.
+pub fn compared(w: u32) -> (u8, u64)? {
+    if (w & 0xFFC0001F) != 0x7100001F {
+        return none
+    }
+    return some((u8.wrap((w >> 5) & 31), u64((w >> 10) & 0xFFF)))
 }
 
 /// A load or store of one register that also moves its base register.

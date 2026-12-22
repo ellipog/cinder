@@ -35,6 +35,9 @@ pub const JUMP: u8 = 8
 pub const LOAD8: u8 = 9
 pub const STORE8: u8 = 10
 pub const MOV_REG: u8 = 11
+/// Only from `steps_wide` on ARM64: loads and stores of 16 bytes.
+pub const LOAD16: u8 = 12
+pub const STORE16: u8 = 13
 
 pub const RCX: u8 = 1
 pub const RDX: u8 = 2
@@ -243,7 +246,10 @@ fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
                 imm_mask = imm_mask & KEPT
             },
             Kind.B => {
-                out.push(Step { at: pc, kind: JUMP, target: image.through(insn.target), reg: 0, base: 0, disp: 0 })
+                // A tail call of another library's function, such as memcpy,
+                // is a call like any other to the locators.
+                let to = image.through(insn.target)
+                out.push(Step { at: pc, kind: if to == 0 { CALL } else { JUMP }, target: to, reg: 0, base: 0, disp: 0 })
                 page_mask = 0
                 got_mask = 0
                 imm_mask = 0
@@ -350,11 +356,11 @@ fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
                     imm_mask = imm_mask & ~bit
                 }
                 out.push(Step { at: pc, kind: LOAD, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
-                out.push(Step { at: pc, kind: LOAD, target: 0, reg: insn.rt2, base: insn.rn, disp: insn.imm.wrapping_add(8) })
+                out.push(Step { at: pc, kind: LOAD, target: 0, reg: insn.rt2, base: insn.rn, disp: insn.imm.wrapping_add(if insn.wide { 8 } else { 4 }) })
             },
             Kind.Stp => {
                 out.push(Step { at: pc, kind: STORE, target: 0, reg: insn.rd, base: insn.rn, disp: insn.imm })
-                out.push(Step { at: pc, kind: STORE, target: 0, reg: insn.rt2, base: insn.rn, disp: insn.imm.wrapping_add(8) })
+                out.push(Step { at: pc, kind: STORE, target: 0, reg: insn.rt2, base: insn.rn, disp: insn.imm.wrapping_add(if insn.wide { 8 } else { 4 }) })
             },
             Kind.Movz => {
                 if insn.rd < 31 {
@@ -428,6 +434,15 @@ fn decode_arm64_steps(image: Image, range: Range, wide: bool) -> List<Step> {
                 imm_mask = 0
             },
             _ => {
+                if wide {
+                    if let v = arm64.vector(insn.raw) {
+                        let kind = if v.load { LOAD16 } else { STORE16 }
+                        out.push(Step { at: pc, kind: kind, target: 0, reg: v.rt, base: v.rn, disp: v.at })
+                        if v.pair {
+                            out.push(Step { at: pc, kind: kind, target: 0, reg: 0xFF, base: v.rn, disp: v.at.wrapping_add(16) })
+                        }
+                    }
+                }
                 if let m = arm64.moving(insn.raw) {
                     if m.rt != 0xFF {
                         out.push(Step { at: pc, kind: if m.load { LOAD } else { STORE }, target: 0, reg: m.rt, base: m.rn, disp: m.at })

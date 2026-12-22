@@ -1,12 +1,17 @@
 module native.settings_locate
 
+import native.arm64
+import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, STORE8, STORE_IMM8, Step, arg_reg, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, location_slots_at, location_slots_at_line, next_call, sp_reg, sret_arg_reg, sret_reg, steps_wide}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, STORE16, STORE8, STORE_IMM8, Step, arg_reg, calls, functions_at, functions_at_line, hexs, is_location, lea_before, loads_text, location_slots_at, location_slots_at_line, next_call, sp_reg, sret_arg_reg, sret_reg, steps_wide, trace}
 import native.x86.{Branch, decode}
 
 /// Bytes the hook engine may overwrite at a function's entry: it copies the
 /// whole instructions that cover them into a trampoline.
 const HOOK_COVER: usize = 14
+/// On ARM64: a jump through a register, when the hooks' memory is too far
+/// for one branch.
+const HOOK_COVER_ARM64: u64 = 16
 
 /// The strings the settings locators start from.
 const NAME_KEY: str = "DESKTOP_PHOENIX_DEV"
@@ -155,7 +160,13 @@ fn scan_text(image: Image, direct: u64, slots: List<u64>, store: u64) -> TextSca
     targets.push(direct)
     targets.sort()
     let refs = image.rip_refs(targets)
-    let w = u32.wrap(store)
+    var w = u32.wrap(store)
+    if image.arch == "arm64" {
+        // strb w1, [x0, #store]
+        w = 0x39000001u32 | ((w & 0xFFF) << 10)
+        let word: List<u8> = [u8.wrap(w), u8.wrap(w >> 8), u8.wrap(w >> 16), u8.wrap(w >> 24)]
+        return TextScan { refs: refs, stores: image.find_bytes(".text", word).filter(|a| (a & 3) == 0) }
+    }
     let needle: List<u8> = [0x40, 0x88, 0xB7, u8.wrap(w), u8.wrap(w >> 8), u8.wrap(w >> 16), u8.wrap(w >> 24)]
     let stores = image.find_bytes(".text", needle)
     return TextScan { refs: refs, stores: stores }
@@ -180,10 +191,72 @@ fn sx32(v: u32) -> u64 {
     return u64.wrap(i64(i32.wrap(v)))
 }
 
+/// A jump table: on x86-64, words from the table to each arm. ARM64's have
+/// `width` bytes for each arm, the instructions from `base` to it.
+struct Table {
+    at: u64
+    base: u64
+    width: u64
+    count: u64
+}
+
+/// ARM64's jump tables in `f`: `adrp`/`add` of the table, `adr` of the base,
+/// `ldrb` or `ldrh` of an entry and `br`.
+fn arm64_jump_tables(image: Image, f: Range) -> List<Table> {
+    var out: List<Table> = []
+    let ro = image.section(".rodata") else return out
+    let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+    var pages: [u64; 32] = [0u64; 32]
+    var table: u64 = 0
+    var base: u64 = 0
+    var width: u64 = 0
+    var count: u64 = 256
+    var limit: u64 = 256
+    var i: usize = 0
+    while i + 4 <= code.len() {
+        let pc = f.start + u64(i)
+        let insn = arm64.decode(code, i, pc)
+        if insn.kind == Kind.Adrp {
+            pages[usize(insn.rd)] = insn.target
+        } else if insn.kind == Kind.AddImm {
+            let t = pages[usize(insn.rn)] + insn.imm
+            if pages[usize(insn.rn)] != 0 and t >= ro.addr and t < ro.addr + ro.size {
+                table = t
+                width = 0
+                base = 0
+            }
+            pages[usize(insn.rd)] = 0
+        } else if insn.kind == Kind.Adr {
+            base = insn.target
+        } else if (insn.raw & 0xFFE0EC00) == 0x38606800 {
+            width = 1
+        } else if (insn.raw & 0xFFE0EC00) == 0x78606800 {
+            width = 2
+        } else if insn.kind == Kind.BCond and insn.imm == 8 {
+            // b.hi past the table, after the compare with its last entry.
+            limit = count
+        } else if insn.kind == Kind.Br {
+            if table != 0 and base != 0 and width != 0 and not out.any(|t| t.at == table) {
+                out.push(Table { at: table, base: base, width: width, count: limit })
+            }
+            table = 0
+            limit = 256
+        }
+        if let c = arm64.compared(insn.raw) {
+            count = c.1 + 1
+        }
+        i += 4
+    }
+    return out
+}
+
 /// The jump tables `f` dispatches through: `lea table(%rip), r` followed
 /// within a few instructions by `jmp *r`, with the table in .rodata.
-fn jump_tables(image: Image, f: Range) -> List<u64> {
-    var out: List<u64> = []
+fn jump_tables(image: Image, f: Range) -> List<Table> {
+    if image.arch == "arm64" {
+        return arm64_jump_tables(image, f)
+    }
+    var out: List<Table> = []
     let ro = image.section(".rodata") else return out
     let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
     var table: u64 = 0
@@ -203,8 +276,8 @@ fn jump_tables(image: Image, f: Range) -> List<u64> {
                 since = 0
             }
         } else if insn.map == 0 and insn.opcode == 0xFF and insn.has_modrm and (u32(insn.modrm) >> 6) == 3 and ext == 4 and table != 0 and since < 4 {
-            if not out.contains(table) {
-                out.push(table)
+            if not out.any(|t| t.at == table) {
+                out.push(Table { at: table, base: table, width: 0, count: 256 })
             }
             table = 0
         }
@@ -215,12 +288,25 @@ fn jump_tables(image: Image, f: Range) -> List<u64> {
 }
 
 /// The targets of a jump table's entries, read until one leaves `f`.
-fn table_arms(image: Image, f: Range, table: u64) -> List<u64> {
+fn table_arms(image: Image, f: Range, table: Table) -> List<u64> {
     var out: List<u64> = []
-    for k in 0u64..256 {
-        let arm = table + sx32(image.u32_at(table + k * 4))
+    for k in 0u64..table.count {
+        let arm = if table.width == 0 {
+            table.at + sx32(image.u32_at(table.at + k * 4))
+        } else {
+            let low = u64(image.u8_at(table.at + k * table.width))
+            let high = if table.width == 2 { u64(image.u8_at(table.at + k * 2 + 1)) } else { 0 }
+            table.base + (low | (high << 8)) * 4
+        }
         if arm < f.start or arm >= f.end {
             break
+        }
+        if table.width != 0 and table.count == 256 and arm != table.base {
+            // No bound in the code: an arm starts where no code runs into it.
+            let before = arm64.decode_word(image.u32_at(arm - 4), arm - 4).kind
+            if before != Kind.B and before != Kind.Br and before != Kind.Ret and before != Kind.Bl {
+                break
+            }
         }
         out.push(arm)
     }
@@ -241,12 +327,53 @@ fn arm_loads(image: Image, f: Range, arm: u64, want: u64) -> bool {
     return false
 }
 
+/// `hook_site` for ARM64: no branch or jump-table arm may land inside the
+/// first HOOK_COVER_ARM64 bytes, and the hook engine must be able to move them.
+fn arm64_hook_site(image: Image, f: Range) -> String ! String {
+    let covered = f.start + HOOK_COVER_ARM64
+    if covered > f.end {
+        fail "function is shorter than {HOOK_COVER_ARM64} bytes"
+    }
+    var pc = f.start
+    while pc < f.end {
+        let insn = arm64.decode_word(image.u32_at(pc), pc)
+        let branches = insn.kind == Kind.B or insn.kind == Kind.BCond or insn.kind == Kind.Cbz or insn.kind == Kind.Tbz
+        if branches and insn.target > f.start and insn.target < covered {
+            fail "branch at {hexs(pc)} lands inside the entry"
+        }
+        pc += 4
+    }
+    for t in jump_tables(image, f) {
+        for arm in table_arms(image, f, t) {
+            if arm > f.start and arm < covered {
+                fail "jump-table arm lands inside the entry"
+            }
+        }
+    }
+    return "{HOOK_COVER_ARM64} bytes"
+}
+
+/// Whether the jump `s` leaves `f`: a tail call. On x86-64 those go through
+/// a GOT slot, which `disp` holds.
+fn tail_call(image: Image, f: Range, s: Step) -> bool {
+    if s.kind != JUMP or s.target == 0 {
+        return false
+    }
+    if image.arch == "arm64" {
+        return s.target < f.start or s.target >= f.end
+    }
+    return s.disp != 0
+}
+
 /// Checks that the hook engine can detour the function at `f`: the whole
 /// instructions covering its first HOOK_COVER bytes must decode, hold no
 /// rel8 branch, and no branch or jump-table arm in the function may land
 /// inside them. Gives the covered bytes, with a note for the RIP-relative
 /// and rel32 operands the engine has to fix up.
 pub fn hook_site(image: Image, f: Range) -> String ! String {
+    if image.arch == "arm64" {
+        return try arm64_hook_site(image, f)
+    }
     let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
     var notes: List<String> = []
     var n: usize = 0
@@ -312,6 +439,9 @@ struct Setter {
 }
 
 fn callback_setter(image: Image, ss: List<Step>) -> Setter? {
+    if image.arch == "arm64" {
+        return arm64_callback_setter(ss)
+    }
     for k in 0..ss.len() {
         let s = ss[k]
         if s.kind != STORE or s.disp < 0x100 or s.disp > 0x4000 {
@@ -331,6 +461,49 @@ fn callback_setter(image: Image, ss: List<Step>) -> Setter? {
                 }
             }
             j += 1
+        }
+    }
+    return none
+}
+
+/// `callback_setter` for ARM64, where one `stp` can store both words.
+fn arm64_callback_setter(ss: List<Step>) -> Setter? {
+    for k in 0..ss.len() {
+        let s = ss[k]
+        if s.kind != STORE or s.base == 31 {
+            continue
+        }
+        let hi = if k + 4 < ss.len() { k + 4 } else { ss.len() }
+        var second: usize = 0
+        for n in k + 1..hi {
+            if second == 0 and ss[n].kind == STORE and ss[n].base == s.base and ss[n].disp == s.disp + 8 {
+                second = n
+            }
+        }
+        if second == 0 {
+            continue
+        }
+        let t = ss[second]
+        var j = second
+        var vtable = false
+        while j > 0 {
+            j -= 1
+            if ss[j].kind == CALL {
+                break
+            }
+            if ss[j].reg == t.reg and ss[j].kind != STORE and ss[j].kind != STORE8 and ss[j].kind != STORE16 {
+                vtable = ss[j].kind == LEA_RIP
+                break
+            }
+        }
+        let offset = s.disp.wrapping_add(trace(ss, k, s.base).1)
+        if not vtable or offset < 0x100 or offset > 0x4000 {
+            continue
+        }
+        for m in second + 1..ss.len() {
+            if ss[m].kind == MOV_IMM and ss[m].reg == 2 and ss[m].disp > offset + 8 {
+                return some(Setter { offset: offset, size: ss[m].disp })
+            }
         }
     }
     return none
@@ -372,6 +545,13 @@ fn copied_before(image: Image, ss: List<Step>, k: usize) -> u64 {
 fn child_shape(image: Image, addr: u64) -> (u64, u64)? {
     let ss = body(image, addr, 200) else return none
     let cs = calls(ss)
+    if image.arch == "arm64" and cs.len() >= 2 and ss[cs[0]].target != 0 and ss[cs[1]].target != 0 {
+        // A Div is small enough to move without memcpy there.
+        let end = if cs.len() > 2 { cs[2] } else { ss.len() }
+        if ss[cs[1] + 1..end].filter(|s| s.kind == STORE16 and s.base != sp_reg(image)).len() >= 4 {
+            return some((ss[cs[0]].target, ss[cs[1]].target))
+        }
+    }
     if cs.len() < 3 or ss[cs[2]].target != 0 or ss[cs[0]].target == 0 or ss[cs[1]].target == 0 {
         return none
     }
@@ -438,7 +618,7 @@ fn builders_at(image: Image, anchors: List<(str, u32, u32)>) -> List<u64> ! Stri
         var best_n: usize = 0
         var tie = false
         for f in fs {
-            var n: usize = 0
+            var n: usize = if image.arch == "arm64" { image.branches_to([f.start]).len() } else { 0 }
             for o in owner {
                 if o.1 == f.start {
                     n += refs.filter(|r| r.0 == o.0).len()
@@ -936,6 +1116,7 @@ fn find_mana_switch(image: Image, sy: List<Step>, hits: List<(usize, u64)>, div_
 /// the same base register into `arg0`, `arg1`, `arg2`, then calls or jumps
 /// to `App::notify`. When `tail_only` is true, keeps only GOT tail-jumps.
 fn cx_notify_targets(image: Image, fs: List<Step>, tail_only: bool) -> List<u64> {
+    let arm = image.arch == "arm64"
     var out: List<u64> = []
     let a0 = arg_reg(image, 0)
     let a1 = arg_reg(image, 1)
@@ -946,7 +1127,7 @@ fn cx_notify_targets(image: Image, fs: List<Step>, tail_only: bool) -> List<u64>
             continue
         }
         if tail_only {
-            if s.kind != JUMP or s.disp == 0 {
+            if s.kind != JUMP or (s.disp == 0 and not arm) {
                 continue
             }
         } else if s.kind != CALL and s.kind != JUMP {
@@ -1058,7 +1239,7 @@ fn settings(image: Image) -> Values ! String {
     var page_offset: u64 = 0
     for k in 0..ss_section.len() {
         let s = ss_section[k]
-        if s.kind == LOAD8 and k + 1 < ss_section.len() and ss_section[k + 1].kind == LEA_RIP and section_tables.contains(ss_section[k + 1].target) {
+        if s.kind == LOAD8 and k + 1 < ss_section.len() and ss_section[k + 1].kind == LEA_RIP and section_tables.any(|t| t.at == ss_section[k + 1].target) {
             page_offset = s.disp
             break
         }
@@ -1100,6 +1281,26 @@ fn settings(image: Image) -> Values ! String {
             continue
         }
         let f = image.function(t) else continue
+        if image.arch == "arm64" {
+            // Compares instead of jump tables: a leaf that checks its first
+            // argument against many pages and takes bits out of its second.
+            var bits = false
+            var checked: List<u64> = []
+            for i in 0u64..(f.end - f.start) / 4 {
+                let w = image.u32_at(f.start + i * 4)
+                // ubfx or lsr of x1
+                bits = bits or (w & 0xFFC003E0) == 0xD3400020
+                if let c = arm64.compared(w) {
+                    if c.1 < 64 and not checked.contains(c.1) {
+                        checked.push(c.1)
+                    }
+                }
+            }
+            if bits and checked.len() >= 6 {
+                visible.push(t)
+            }
+            continue
+        }
         if jump_tables(image, f).is_empty() {
             continue
         }
@@ -1314,7 +1515,7 @@ fn settings(image: Image) -> Values ! String {
         }
     }
     if child_any.len() != 1 {
-        fail "{child_any.len()} child::<AnyElement> candidates"
+        fail "{child_any.len()} child::<AnyElement> candidates ({child_any.map(|a| hexs(a)).join(", ")})"
     }
     if into_any_outer.is_empty() {
         // Fallback: use Div::into_any directly when no outer jump stub is called here.
@@ -1343,7 +1544,7 @@ fn settings(image: Image) -> Values ! String {
             continue
         }
         let fs = steps_wide(image, f)
-        if fs.any(|s| s.kind == CALL and s.target != 0) and fs.any(|s| s.kind == JUMP and s.disp != 0) {
+        if fs.any(|s| s.kind == CALL and s.target != 0) and fs.any(|s| tail_call(image, f, s)) {
             setters.push(f.start)
         }
     }
@@ -1351,7 +1552,7 @@ fn settings(image: Image) -> Values ! String {
     for at in setters {
         let f = image.function(at) else continue
         for s in steps_wide(image, f) {
-            if s.kind == JUMP and s.disp != 0 and s.target != 0 and not notifies.contains(s.target) {
+            if tail_call(image, f, s) and not notifies.contains(s.target) {
                 notifies.push(s.target)
             }
         }
