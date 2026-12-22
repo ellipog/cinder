@@ -202,7 +202,7 @@ Plugins reach it through the views area: `"colors": {"background-base-low": "#10
 ## Not done yet
 
 - Checked with unit tests only, on themes laid out in memory as Phoenix lays them out. The check in a running Discord, in light and dark, is still to do.
-- Linux x86-64 only. The locator reads ELF, and finding the window list uses `process_vm_readv`. Windows and macOS need their own locators.
+- Tested on Linux x86-64 and macOS (Apple silicon).
 - High contrast colours stay Discord's when its high contrast setting is on.
 - Shadows and text sizes can't be changed.
 - Discord's own theme switch isn't a point.

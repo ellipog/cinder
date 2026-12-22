@@ -30,7 +30,7 @@ You can also download the binary for your system from the latest release and run
 
 If Phoenix is open, the install asks before closing it. Phoenix is asked to quit normally and is never force-quit.
 
-On macOS, run `cinder launch` to start Discord with Cinder. If Discord is open without Cinder, that closes it first. Discord's own icon starts it without Cinder. Cinder loads into its own copy of Discord, so it has to read Discord's folder, `~/Library/Application Support/discord`. macOS 27 blocks other apps from that folder without asking. The installer then opens **System Settings > Privacy & Security > Full Disk Access**, where you turn on your terminal app, and tries again when you press Enter. Full Disk Access lets everything you run in that terminal read all your files.
+On macOS, run `cinder launch` to start Discord with Cinder. If Discord is open without Cinder, that closes it first. Discord's own icon starts it without Cinder. Cinder loads into its own copy of Discord, so it has to read Discord's folder, `~/Library/Application Support/discord`. macOS 27 blocks other apps from that folder without asking. The installer then opens **System Settings > Privacy & Security > Full Disk Access**, where you turn on your terminal app, and tries again when you press Enter. Full Disk Access lets everything you run in that terminal read all your files. Krisp noise suppression is off in Cinder's copy, since it only runs in an app Discord signed; Discord offers Standard noise suppression instead.
 
 Cinder doesn't change Discord's files, so Discord keeps updating itself. When it restarts after an update, Cinder loads again.
 

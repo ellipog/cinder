@@ -174,7 +174,7 @@ When its engine starts, Discord sets both volumes and the input device it rememb
 ```
 
 - `device` is empty and `volume` is `null` until Discord sets them.
-- `streams` are the sound streams Discord's engine has open. `backend` is `pipewire` or `pulse`, `format` is `s16`, `f32` or `other`.
+- `streams` are the sound streams Discord's engine has open. `backend` is `pipewire`, `pulse` or `coreaudio`, `format` is `s16`, `f32` or `other`.
 - `tap` is whether Cinder could patch the engine's sound calls. Without it, levels, gains and filters do nothing.
 
 `audio.gain.set`, permission `audio.volume`. Scales the microphone before Discord's processing, or everything Discord plays. Answers `audio.state`.
@@ -371,7 +371,7 @@ These need a voice call, which the test instance never joins:
 
 - **Linux x86-64:** everything above.
 - **Windows:** the recorder's waveIn and waveOut code is written but untested. The tap, the `[audio]` locators and the hooks are Linux only, so the audio points, gain, boost, filters and `calls.idle_disconnect` do nothing there yet. The idle-call locator already finds `call_idle` in the Windows x86-64 build; the hook needs Cinder's Windows hook stub, which must keep `rax` and `rdx` after the call where the Linux stub does.
-- **macOS:** the recorder isn't done. AudioQueue only calls back, and a callback can't reach Calx state until `std.memory.Global` is in the installed Calx. There is no tap. The idle-call locator finds `call_idle` in the Intel build. Apple silicon needs the arm64 decoder, and a hook stub that keeps `x0` and `x1` where the Linux stub keeps `rax` and `rdx`.
+- **macOS (Apple silicon):** the hooks, the `[audio]` locators, `calls.idle_disconnect` and the tap work in Phoenix 2.0.101989. The tap points the media engine's AudioUnit imports at Cinder's as dyld loads it (tests/audio_tap_macos.calx). The recorder and preview use AudioQueue; recording from a real microphone hasn't been tested yet.
 
 ## Limits
 
