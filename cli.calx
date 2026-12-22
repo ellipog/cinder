@@ -2,7 +2,7 @@
 // `uninstall`, `update`, `status`, `version` and `help`. They run the steps
 // in setup.calx with progress lines on standard output.
 import gui.{run_window}
-import platform.{notify}
+import platform.{discord_blocked, notify, open_access_settings}
 import setup.{Installed, Opened, Question, Step, Ui, check_update, install, open_discord, status, uninstall, update, version}
 import std.env.{os, variable}
 import std.io.{Lines, flush, is_terminal}
@@ -143,6 +143,52 @@ fn flags(argv: List<String>, allowed: List<String>) -> List<String> ! Error {
     return found
 }
 
+/// The terminal app this runs in, by the name its settings use.
+fn terminal_app() -> String {
+    let name = variable("TERM_PROGRAM") ?? String()
+    if name == "iTerm.app" {
+        return String("iTerm")
+    }
+    if name == "Apple_Terminal" {
+        return String("Terminal")
+    }
+    return String("your terminal app")
+}
+
+/// Walks the user through letting Cinder read Discord's folder, trying again
+/// each time they press Enter. Gives whether Cinder can read it now.
+fn allow_access() -> bool {
+    let app = terminal_app()
+    println("")
+    println("One more step: macOS blocks other apps from Discord's folder, and Cinder needs to read it.")
+    println("Turn on Full Disk Access for {app}. It lets everything you run in {app} read all your files.")
+    println("If macOS wants to quit {app}, let it, then open it again and run `cinder launch`.")
+    println("")
+    print("Press Enter to open System Settings, or type s to skip: ")
+    flush()
+    var input = Lines()
+    var opened = false
+    loop {
+        let answer = input.next() else return false
+        if answer.trim().to_lower_root() == "s" {
+            return false
+        }
+        if not discord_blocked(home_dir()) {
+            return true
+        }
+        if opened {
+            println("Still blocked. If {app} is turned on, quit it fully with Cmd+Q, open it again and run `cinder launch`.")
+        } else {
+            if let err(reason) = open_access_settings() {
+                println("{reason}. Open System Settings > Privacy & Security > Full Disk Access yourself.")
+            }
+            opened = true
+        }
+        print("Turn on {app}, then press Enter to try again, or type s to skip: ")
+        flush()
+    }
+}
+
 fn report(done: Installed) {
     if done.changed {
         println("Cinder {done.version} is installed.")
@@ -153,11 +199,21 @@ fn report(done: Installed) {
     if not command.is_empty() and not done.on_path {
         println("Add {short(parent_dir(command) ?? String())} to PATH to run `cinder` from a terminal.")
     }
+    let run = if not command.is_empty() and done.on_path { String("cinder launch") } else { "'{done.program}' launch" }
+    if done.blocked {
+        println("Discord can't open with Cinder yet: macOS blocks Discord's folder.")
+        println("Turn on Full Disk Access for {terminal_app()} in System Settings > Privacy & Security, quit it and open it again, then run `{run}`.")
+        return
+    }
+    if os() == "macos" {
+        println("Run `{run}` to open Discord with Cinder. If Discord is open without Cinder, that closes it first.")
+        println("Discord's own icon opens it without Cinder.")
+        return
+    }
     if done.phoenix_open {
         println("Discord is open without this Cinder. Quit it from the tray, then open Discord again.")
         return
     }
-    let run = if not command.is_empty() and done.on_path { String("cinder launch") } else { "{short(done.program)} launch" }
     println("Discord opens with Cinder from your app launcher, or with `{run}`.")
 }
 
@@ -194,7 +250,12 @@ pub fn handle(argv: List<String>) -> bool ! Error {
     let command = argv[0].copy()
     if command == "install" {
         let found = try flags(argv, ["--yes"])
-        report(try install(Terminal { yes: found.contains("--yes"), prompt: true }))
+        let yes = found.contains("--yes")
+        var done = try install(Terminal { yes: yes, prompt: true })
+        if done.blocked and not yes and is_terminal() and stdin_terminal() {
+            done.blocked = not allow_access()
+        }
+        report(done)
     } else if command == "update" {
         let found = try flags(argv, ["--yes", "--check"])
         if found.contains("--check") {

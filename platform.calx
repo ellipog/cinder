@@ -289,6 +289,19 @@ pub fn prepare_phoenix(p: Paths) -> String? {
     return if os() == "macos" { macos.prepare(p) } else { none }
 }
 
+/// Whether the system keeps Cinder out of Discord's folder, so Discord can't
+/// start with Cinder until the user allows it (macOS).
+pub fn discord_blocked(home: String) -> bool {
+    return if os() == "macos" { macos.discord_blocked(home) } else { false }
+}
+
+/// Opens the system's settings for what `discord_blocked` tells of.
+pub fn open_access_settings() ! Error {
+    if os() == "macos" {
+        try macos.open_access_settings()
+    }
+}
+
 /// The folder with Cinder's copies of Phoenix, if there is one.
 pub fn phoenix_copies(p: Paths) -> String? {
     return if os() == "macos" { macos.copy_folder(p) } else { none }

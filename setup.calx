@@ -11,7 +11,7 @@ import migration.{bundled, old_core, remove_old_core, retire}
 import release as signing
 import native.elf.{file_build_id}
 import native.plan.{PLAN_VERSION}
-import platform.{add_command, add_discord_entry, add_launcher, asset, check_supported, close_phoenix, discord_backup, discord_entry, loaded_release, path_separator, paths, phoenix_copies, phoenix_exe, phoenix_version, prepare_phoenix, remove_command, remove_discord_entry, remove_launcher, remove_phoenix_copies, running_phoenix, target}
+import platform.{add_command, add_discord_entry, add_launcher, asset, check_supported, close_phoenix, discord_backup, discord_blocked, discord_entry, loaded_release, path_separator, paths, phoenix_copies, phoenix_exe, phoenix_version, prepare_phoenix, remove_command, remove_discord_entry, remove_launcher, remove_phoenix_copies, running_phoenix, target}
 import platform.paths.{Paths, Placed}
 import std.bytes.{hex, u64_le}
 import std.env.{is_elevated, os, variable}
@@ -424,6 +424,9 @@ pub struct Installed {
     pub launcher: String?
     /// Phoenix is still open without this release, so it loads Cinder only after a restart.
     pub phoenix_open: bool
+    /// The system keeps Cinder out of Discord's folder, so Discord can't start
+    /// with Cinder until the user allows it.
+    pub blocked: bool
 }
 
 fn phoenix_client<U: Ui>(ui: U, home: String) -> Process? {
@@ -512,7 +515,8 @@ fn install_locked<U: Ui>(ui: U, p: Paths, pack: Payload) -> Installed ! Error {
     if let client = found {
         let loaded = loaded_release(client.id())
         if loaded != some(release.copy()) or sunbird {
-            if ui.ask(Question.ClosePhoenix) {
+            // Closing it is no use while Cinder can't start it again.
+            if not discord_blocked(p.home) and ui.ask(Question.ClosePhoenix) {
                 close = some(client)
             } else {
                 open = true
@@ -593,6 +597,7 @@ fn install_locked<U: Ui>(ui: U, p: Paths, pack: Payload) -> Installed ! Error {
         on_path: on_path(bin),
         launcher: if launcher { some(p.launcher.copy()) } else { none },
         phoenix_open: open,
+        blocked: discord_blocked(p.home),
     }
 }
 
