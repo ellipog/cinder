@@ -34,7 +34,7 @@ jobs:
           - asset: cinder-windows-arm64.exe
             runner: windows-11-arm
           - asset: cinder-macos-arm64
-            runner: macos-14
+            runner: macos-26
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
