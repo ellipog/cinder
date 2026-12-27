@@ -6,7 +6,9 @@ module tools.build_dist
 // plugin worker, bundled Wasm plugin, and CLI, then packs the single-file
 // release binary and SHA256SUMS into build/dist/.
 
-import std.bytes.{hex, put_u32_be, u16_le, u32_le}
+import platform.win32.{wide}
+import std.bytes.{hex, put_u16_le, put_u32_be, u16_le, u32_le}
+import std.c.{CLibrary}
 import std.env.{arch, args, os, variable}
 import std.fs
 import std.hash.{Algorithm, file_digest}
@@ -377,6 +379,63 @@ fn archive_lib(ar: String?, lib: String, objs: List<String>) ! Error {
     try write_ar_archive(lib, objs)
 }
 
+/// Embeds `ico_path` into a Windows PE executable as RT_ICON / RT_GROUP_ICON
+/// resources (ID 1) using kernel32's BeginUpdateResourceW/UpdateResourceW.
+fn embed_win_icon(exe_path: String, ico_path: String) ! Error {
+    let ico = try fs.read(ico_path)
+    if ico.len() < 6 {
+        fail "Invalid .ico file."
+    }
+    let count = usize(u16_le(ico, 4))
+    if count == 0 or 6 + count * 16 > ico.len() {
+        fail "Truncated .ico directory."
+    }
+    let k = match unsafe { CLibrary.open("kernel32.dll") } {
+        ok(lib) => lib,
+        err(e) => fail e,
+    }
+    let begin_update = unsafe { k.symbol("BeginUpdateResourceW").to_fn<extern "C" fn(usize, i32) -> u64>() }
+    let update_res = unsafe { k.symbol("UpdateResourceW").to_fn<extern "C" fn(u64, usize, usize, u16, usize, u32) -> i32>() }
+    let end_update = unsafe { k.symbol("EndUpdateResourceW").to_fn<extern "C" fn(u64, i32) -> i32>() }
+    let path_w = wide(exe_path.replace("/", "\\"))
+    let h = unsafe { begin_update(path_w.as_ptr().addr(), 0) }
+    if h == 0 {
+        fail "BeginUpdateResourceW failed for {exe_path}"
+    }
+    var grp = List<u8>()
+    put_u16_le(mut grp, 0)
+    put_u16_le(mut grp, 1)
+    put_u16_le(mut grp, u16.wrap(count))
+    for i in 0..count {
+        let e = 6 + i * 16
+        let sz = usize(u32_le(ico, e + 8))
+        let off = usize(u32_le(ico, e + 12))
+        if off + sz > ico.len() {
+            _ = unsafe { end_update(h, 1) }
+            fail "Truncated .ico image."
+        }
+        let img = ico[off..off + sz].copy()
+        let icon_id = i + 1
+        let res_ok = unsafe { update_res(h, 3, icon_id, 0x0409, img.as_ptr().addr(), u32.wrap(img.len())) }
+        if res_ok == 0 {
+            _ = unsafe { end_update(h, 1) }
+            fail "UpdateResourceW(RT_ICON) failed."
+        }
+        for k_byte in 0usize..12 {
+            grp.push(ico[e + k_byte])
+        }
+        put_u16_le(mut grp, u16.wrap(icon_id))
+    }
+    let ok_grp = unsafe { update_res(h, 14, 1, 0x0409, grp.as_ptr().addr(), u32.wrap(grp.len())) }
+    if ok_grp == 0 {
+        _ = unsafe { end_update(h, 1) }
+        fail "UpdateResourceW(RT_GROUP_ICON) failed."
+    }
+    if unsafe { end_update(h, 0) } == 0 {
+        fail "EndUpdateResourceW failed."
+    }
+}
+
 fn copy_file_mode(src: String, dst: String, mode: u32) ! Error {
     if let dir = parent_dir(dst) {
         try fs.make_dir_all(dir)
@@ -552,6 +611,9 @@ fn main() ! Error {
                     // Best-effort strip on Windows.
                 }
             }
+        }
+        if fs.is_file("brand/cinder.ico") {
+            try embed_win_icon(staged_exe.copy(), String("brand/cinder.ico"))
         }
     }
 

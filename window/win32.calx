@@ -1,0 +1,617 @@
+module window.win32
+
+import platform.win32.{wide}
+import std.bytes.{put_u16_le, put_u32_le, u16_le, u32_le}
+import std.c.{CLibrary}
+import std.memory.{Global}
+import window.canvas.{Backend, Canvas, Input, Key}
+
+// Native Win32 window backend for the Cinder installer. Draws a borderless
+// window (`decorated() == false`) so `window.calx` renders Cinder's own
+// header and close button, with Windows 11 rounded corners, shadow, drag,
+// and Cinder's taskbar icon. Opens user32, gdi32, kernel32 and (optionally)
+// dwmapi at runtime so this module builds cleanly on every OS.
+
+const CS_HREDRAW: u32 = 0x0002
+const CS_VREDRAW: u32 = 0x0001
+const CS_DROPSHADOW: u32 = 0x00020000
+const WS_POPUP: u32 = 0x80000000
+const WS_SYSMENU: u32 = 0x00080000
+const WS_MINIMIZEBOX: u32 = 0x00020000
+const WS_STYLE: u32 = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX
+
+const SW_SHOWNORMAL: i32 = 1
+const GWLP_USERDATA: i32 = -21
+const SM_CXSCREEN: i32 = 0
+const SM_CYSCREEN: i32 = 1
+const HTCLIENT: u32 = 1
+const HTCAPTION: u64 = 2
+
+const IDC_ARROW: usize = 32512
+const IDC_HAND: usize = 32649
+
+const WM_DESTROY: u32 = 0x0002
+const WM_PAINT: u32 = 0x000F
+const WM_CLOSE: u32 = 0x0010
+const WM_QUIT: u32 = 0x0012
+const WM_ERASEBKGND: u32 = 0x0014
+const WM_SETCURSOR: u32 = 0x0020
+const WM_SETICON: u32 = 0x0080
+const WM_NCLBUTTONDOWN: u32 = 0x00A1
+const WM_KEYDOWN: u32 = 0x0100
+const WM_MOUSEMOVE: u32 = 0x0200
+const WM_LBUTTONDOWN: u32 = 0x0201
+const WM_LBUTTONUP: u32 = 0x0202
+const WM_CAPTURECHANGED: u32 = 0x0215
+const WM_MOUSELEAVE: u32 = 0x02A3
+const WM_DPICHANGED: u32 = 0x02E0
+
+const SWP_NOZORDER: u32 = 0x0004
+const SWP_NOACTIVATE: u32 = 0x0010
+const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410
+
+const ICON_SMALL: u64 = 0
+const ICON_BIG: u64 = 1
+
+const VK_TAB: u64 = 0x09
+const VK_RETURN: u64 = 0x0D
+const VK_SHIFT: i32 = 0x10
+const VK_ESCAPE: u64 = 0x1B
+
+const PM_NOREMOVE: u32 = 0x0000
+const PM_REMOVE: u32 = 0x0001
+const QS_ALLINPUT: u32 = 0x04FF
+const TME_LEAVE: u32 = 0x00000002
+
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33
+const DWMWCP_ROUND: u32 = 2
+
+const APP_ICO: [u8; 12057] = embed("../brand/cinder.ico")
+
+// Indices into `words`, shared with `wnd_proc` via GWLP_USERDATA.
+const W_ARROW: usize = 0
+const W_HAND: usize = 1
+const W_WANT_HAND: usize = 2
+const W_CLOSE: usize = 3
+const W_REDRAW: usize = 4
+const W_GONE: usize = 5
+const W_DPI: usize = 6
+const W_UNCAPTURE: usize = 7
+const W_HWND: usize = 8
+
+fn signed_lo16(v: i64) -> i32 {
+    let u = u16.wrap(v & 0xFFFF)
+    return i32(i16.wrap(u))
+}
+
+fn signed_hi16(v: i64) -> i32 {
+    let u = u16.wrap((v >> 16) & 0xFFFF)
+    return i32(i16.wrap(u))
+}
+
+unsafe fn word_at(p: *i64, i: usize) -> i64 {
+    return unsafe { p.add(i).read() }
+}
+
+unsafe fn put_word(p: *i64, i: usize, v: i64) {
+    unsafe { p.add(i).write(v) }
+}
+
+/// Extracts an `HICON` of the closest size to `want` from `APP_ICO`.
+fn load_app_icon(user32: CLibrary, want: i32) -> u64 {
+    if not user32.has("CreateIconFromResourceEx") {
+        return 0
+    }
+    var data = List<u8>()
+    for b in APP_ICO {
+        data.push(b)
+    }
+    if data.len() < 6 {
+        return 0
+    }
+    let count = usize(u16_le(data, 4))
+    var best_off: usize = 0
+    var best_len: usize = 0
+    var best_diff: i32 = 999999
+    for i in 0..count {
+        let e = 6 + i * 16
+        if e + 16 > data.len() {
+            break
+        }
+        let w = if data[e] == 0 { 256 } else { i32(data[e]) }
+        let sz = usize(u32_le(data, e + 8))
+        let off = usize(u32_le(data, e + 12))
+        if off + sz > data.len() {
+            continue
+        }
+        let diff = if w >= want { w - want } else { want - w }
+        if diff < best_diff {
+            best_diff = diff
+            best_off = off
+            best_len = sz
+        }
+    }
+    if best_len == 0 {
+        return 0
+    }
+    let slice = data[best_off..best_off + best_len].copy()
+    let create = unsafe { user32.symbol("CreateIconFromResourceEx").to_fn<extern "C" fn(usize, u32, i32, u32, i32, i32, u32) -> u64>() }
+    return unsafe { create(slice.as_ptr().addr(), u32.wrap(slice.len()), 1, 0x00030000, want, want, 0) }
+}
+
+struct User32Cache {
+    get_long: extern "C" fn(u64, i32) -> *i64
+    def_proc: extern "C" fn(u64, u32, u64, i64) -> i64
+    validate: extern "C" fn(u64, usize) -> i32
+    set_cursor: extern "C" fn(u64) -> u64
+    set_window_pos: extern "C" fn(u64, u64, i32, i32, i32, i32, u32) -> i32
+    copy_rect: extern "C" fn(*i32, i64) -> i32
+    has_pos: bool
+    has_copy_rect: bool
+}
+
+unsafe impl Send for User32Cache {}
+
+fn copy_cache(c: User32Cache) -> User32Cache {
+    return User32Cache {
+        get_long: c.get_long,
+        def_proc: c.def_proc,
+        validate: c.validate,
+        set_cursor: c.set_cursor,
+        set_window_pos: c.set_window_pos,
+        copy_rect: c.copy_rect,
+        has_pos: c.has_pos,
+        has_copy_rect: c.has_copy_rect,
+    }
+}
+
+@export_c("cinder_win32_wnd_proc")
+fn wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
+    let cached = unsafe { Global<User32Cache>.take() } else return 0
+    let u = copy_cache(cached)
+    unsafe { Global<User32Cache>.put(cached) }
+    unsafe {
+        let ptr = (u.get_long)(hwnd, GWLP_USERDATA)
+        if ptr.is_null() {
+            return (u.def_proc)(hwnd, msg, wparam, lparam)
+        }
+        if msg == WM_CLOSE {
+            put_word(ptr, W_CLOSE, 1)
+            return 0
+        }
+        if msg == WM_DESTROY {
+            put_word(ptr, W_GONE, 1)
+            return 0
+        }
+        if msg == WM_ERASEBKGND {
+            return 1
+        }
+        if msg == WM_PAINT {
+            _ = (u.validate)(hwnd, 0)
+            put_word(ptr, W_REDRAW, 1)
+            return 0
+        }
+        if msg == WM_SETCURSOR {
+            if u32.wrap(lparam & 0xFFFF) == HTCLIENT {
+                let cur = if word_at(ptr, W_WANT_HAND) != 0 { u64.wrap(word_at(ptr, W_HAND)) } else { u64.wrap(word_at(ptr, W_ARROW)) }
+                _ = (u.set_cursor)(cur)
+                return 1
+            }
+        }
+        if msg == WM_CAPTURECHANGED {
+            if u64.wrap(lparam) != u64.wrap(word_at(ptr, W_HWND)) {
+                put_word(ptr, W_UNCAPTURE, 1)
+            }
+            return 0
+        }
+        if msg == WM_DPICHANGED {
+            let dpi = u32.wrap(wparam & 0xFFFF)
+            if dpi >= 48 and dpi <= 960 {
+                put_word(ptr, W_DPI, i64(dpi))
+            }
+            if lparam != 0 and u.has_pos and u.has_copy_rect {
+                var rect: List<i32> = [0; 4]
+                if (u.copy_rect)(rect.as_mut_ptr(), lparam) != 0 {
+                    let left = rect[0]
+                    let top = rect[1]
+                    let right = rect[2]
+                    let bottom = rect[3]
+                    _ = (u.set_window_pos)(hwnd, 0, left, top, right - left, bottom - top, SWP_NOZORDER | SWP_NOACTIVATE)
+                }
+            }
+            put_word(ptr, W_REDRAW, 1)
+            return 0
+        }
+        return (u.def_proc)(hwnd, msg, wparam, lparam)
+    }
+}
+
+struct Fns {
+    get_module_handle: extern "C" fn(usize) -> u64
+    get_last_error: extern "C" fn() -> u32
+    register_class: extern "C" fn(usize) -> u16
+    create_window: extern "C" fn(u32, usize, usize, u32, i32, i32, i32, i32, u64, u64, u64, usize) -> u64
+    destroy_window: extern "C" fn(u64) -> i32
+    show_window: extern "C" fn(u64, i32) -> i32
+    set_window_long_ptr: extern "C" fn(u64, i32, i64) -> i64
+    set_window_pos: extern "C" fn(u64, u64, i32, i32, i32, i32, u32) -> i32
+    send_message: extern "C" fn(u64, u32, u64, i64) -> i64
+    get_system_metrics: extern "C" fn(i32) -> i32
+    load_cursor: extern "C" fn(u64, usize) -> u64
+    set_cursor: extern "C" fn(u64) -> u64
+    destroy_icon: extern "C" fn(u64) -> i32
+    peek_message: extern "C" fn(usize, u64, u32, u32, u32) -> i32
+    translate_message: extern "C" fn(usize) -> i32
+    dispatch_message: extern "C" fn(usize) -> i64
+    msg_wait: extern "C" fn(u32, usize, i32, u32, u32) -> u32
+    track_mouse_event: extern "C" fn(usize) -> i32
+    set_capture: extern "C" fn(u64) -> u64
+    release_capture: extern "C" fn() -> i32
+    get_key_state: extern "C" fn(i32) -> i16
+    get_dc: extern "C" fn(u64) -> u64
+    release_dc: extern "C" fn(u64, u64) -> i32
+    set_dibits_to_device: extern "C" fn(u64, i32, i32, u32, u32, i32, i32, u32, u32, usize, usize, u32) -> i32
+}
+
+fn load(user32: CLibrary, gdi32: CLibrary, kernel32: CLibrary) -> Fns ! Error {
+    unsafe {
+        return Fns {
+            get_module_handle: kernel32.symbol("GetModuleHandleW").to_fn<extern "C" fn(usize) -> u64>(),
+            get_last_error: kernel32.symbol("GetLastError").to_fn<extern "C" fn() -> u32>(),
+            register_class: user32.symbol("RegisterClassExW").to_fn<extern "C" fn(usize) -> u16>(),
+            create_window: user32.symbol("CreateWindowExW").to_fn<extern "C" fn(u32, usize, usize, u32, i32, i32, i32, i32, u64, u64, u64, usize) -> u64>(),
+            destroy_window: user32.symbol("DestroyWindow").to_fn<extern "C" fn(u64) -> i32>(),
+            show_window: user32.symbol("ShowWindow").to_fn<extern "C" fn(u64, i32) -> i32>(),
+            set_window_long_ptr: user32.symbol("SetWindowLongPtrW").to_fn<extern "C" fn(u64, i32, i64) -> i64>(),
+            set_window_pos: user32.symbol("SetWindowPos").to_fn<extern "C" fn(u64, u64, i32, i32, i32, i32, u32) -> i32>(),
+            send_message: user32.symbol("SendMessageW").to_fn<extern "C" fn(u64, u32, u64, i64) -> i64>(),
+            get_system_metrics: user32.symbol("GetSystemMetrics").to_fn<extern "C" fn(i32) -> i32>(),
+            load_cursor: user32.symbol("LoadCursorW").to_fn<extern "C" fn(u64, usize) -> u64>(),
+            set_cursor: user32.symbol("SetCursor").to_fn<extern "C" fn(u64) -> u64>(),
+            destroy_icon: user32.symbol("DestroyIcon").to_fn<extern "C" fn(u64) -> i32>(),
+            peek_message: user32.symbol("PeekMessageW").to_fn<extern "C" fn(usize, u64, u32, u32, u32) -> i32>(),
+            translate_message: user32.symbol("TranslateMessage").to_fn<extern "C" fn(usize) -> i32>(),
+            dispatch_message: user32.symbol("DispatchMessageW").to_fn<extern "C" fn(usize) -> i64>(),
+            msg_wait: user32.symbol("MsgWaitForMultipleObjects").to_fn<extern "C" fn(u32, usize, i32, u32, u32) -> u32>(),
+            track_mouse_event: user32.symbol("TrackMouseEvent").to_fn<extern "C" fn(usize) -> i32>(),
+            set_capture: user32.symbol("SetCapture").to_fn<extern "C" fn(u64) -> u64>(),
+            release_capture: user32.symbol("ReleaseCapture").to_fn<extern "C" fn() -> i32>(),
+            get_key_state: user32.symbol("GetKeyState").to_fn<extern "C" fn(i32) -> i16>(),
+            get_dc: user32.symbol("GetDC").to_fn<extern "C" fn(u64) -> u64>(),
+            release_dc: user32.symbol("ReleaseDC").to_fn<extern "C" fn(u64, u64) -> i32>(),
+            set_dibits_to_device: gdi32.symbol("SetDIBitsToDevice").to_fn<extern "C" fn(u64, i32, i32, u32, u32, i32, i32, u32, u32, usize, usize, u32) -> i32>(),
+        }
+    }
+}
+
+pub struct Win32 {
+    user32: CLibrary
+    gdi32: CLibrary
+    kernel32: CLibrary
+    f: Fns
+    hwnd: u64
+    icon_big: u64
+    icon_small: u64
+    factor: f64
+    tracking: bool
+    words: List<i64>
+    msg: List<u64>
+}
+
+impl Win32 {
+    pub fn open(width: i32, height: i32, title: String, app_id: String) -> Win32 ! Error {
+        let user32 = match unsafe { CLibrary.open("user32.dll") } {
+            ok(lib) => lib,
+            err(e) => fail e,
+        }
+        let gdi32 = match unsafe { CLibrary.open("gdi32.dll") } {
+            ok(lib) => lib,
+            err(e) => fail e,
+        }
+        let kernel32 = match unsafe { CLibrary.open("kernel32.dll") } {
+            ok(lib) => lib,
+            err(e) => fail e,
+        }
+        let f = try load(user32, gdi32, kernel32)
+        unsafe {
+            let has_pos = user32.has("SetWindowPos")
+            let has_copy = user32.has("CopyRect")
+            let dummy_copy = if has_copy {
+                user32.symbol("CopyRect").to_fn<extern "C" fn(*i32, i64) -> i32>()
+            } else {
+                user32.symbol("ValidateRect").to_fn<extern "C" fn(*i32, i64) -> i32>()
+            }
+            Global<User32Cache>.put(User32Cache {
+                get_long: user32.symbol("GetWindowLongPtrW").to_fn<extern "C" fn(u64, i32) -> *i64>(),
+                def_proc: user32.symbol("DefWindowProcW").to_fn<extern "C" fn(u64, u32, u64, i64) -> i64>(),
+                validate: user32.symbol("ValidateRect").to_fn<extern "C" fn(u64, usize) -> i32>(),
+                set_cursor: f.set_cursor,
+                set_window_pos: f.set_window_pos,
+                copy_rect: dummy_copy,
+                has_pos: has_pos,
+                has_copy_rect: has_copy,
+            })
+        }
+        // Best-effort Per-Monitor V2 DPI awareness so text and logo are sharp.
+        if user32.has("SetProcessDpiAwarenessContext") {
+            unsafe {
+                let set_dpi = user32.symbol("SetProcessDpiAwarenessContext").to_fn<extern "C" fn(i64) -> i32>()
+                _ = set_dpi(-4)
+            }
+        }
+        var sys_dpi: u32 = 96
+        var factor: f64 = 1.0
+        if user32.has("GetDpiForSystem") {
+            let dpi = unsafe { user32.symbol("GetDpiForSystem").to_fn<extern "C" fn() -> u32>()() }
+            if dpi >= 48 and dpi <= 960 {
+                sys_dpi = dpi
+                factor = f64(dpi) / 96.0
+            }
+        }
+        let hinst = unsafe { (f.get_module_handle)(0) }
+        let arrow = unsafe { (f.load_cursor)(0, IDC_ARROW) }
+        let hand = unsafe { (f.load_cursor)(0, IDC_HAND) }
+        let icon_big = load_app_icon(user32, 48)
+        let icon_small = load_app_icon(user32, 16)
+        let class_name = wide(app_id)
+        let title_w = wide(title)
+
+        // WNDCLASSEXW (80 bytes on x64 / arm64).
+        var wc: List<u64> = [0; 10]
+        wc[0] = 80u64 | (u64(CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW) << 32)
+        let proc_fn: extern "C" fn(u64, u32, u64, i64) -> i64 = wnd_proc
+        wc[1] = unsafe { u64(proc_fn.addr()) }
+        wc[3] = hinst
+        wc[4] = icon_big
+        wc[5] = arrow
+        wc[8] = unsafe { u64(class_name.as_ptr().addr()) }
+        wc[9] = icon_small
+        if unsafe { (f.register_class)(wc.as_ptr().addr()) } == 0 {
+            let code = unsafe { (f.get_last_error)() }
+            if code != ERROR_CLASS_ALREADY_EXISTS {
+                fail "RegisterClassExW failed (error {code})."
+            }
+        }
+
+        let phys_w = i32.wrap(i64.round(f64(width) * factor))
+        let phys_h = i32.wrap(i64.round(f64(height) * factor))
+        let screen_w = unsafe { (f.get_system_metrics)(SM_CXSCREEN) }
+        let screen_h = unsafe { (f.get_system_metrics)(SM_CYSCREEN) }
+        let pos_x = (screen_w - phys_w) / 2
+        let pos_y = (screen_h - phys_h) / 2
+
+        let hwnd = unsafe {
+            (f.create_window)(
+                0,
+                class_name.as_ptr().addr(),
+                title_w.as_ptr().addr(),
+                WS_STYLE,
+                pos_x,
+                pos_y,
+                phys_w,
+                phys_h,
+                0,
+                0,
+                hinst,
+                0,
+            )
+        }
+        if hwnd == 0 {
+            fail "CreateWindowExW failed."
+        }
+
+        if icon_big != 0 {
+            _ = unsafe { (f.send_message)(hwnd, WM_SETICON, ICON_BIG, i64.wrap(icon_big)) }
+        }
+        if icon_small != 0 {
+            _ = unsafe { (f.send_message)(hwnd, WM_SETICON, ICON_SMALL, i64.wrap(icon_small)) }
+        }
+
+        // Best-effort Windows 11 rounded corners on the borderless window.
+        if let ok(dwm) = unsafe { CLibrary.open("dwmapi.dll") } {
+            if dwm.has("DwmSetWindowAttribute") {
+                let set_attr = unsafe { dwm.symbol("DwmSetWindowAttribute").to_fn<extern "C" fn(u64, u32, usize, u32) -> i32>() }
+                let pref: u32 = DWMWCP_ROUND
+                _ = unsafe { set_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, addr_of(pref).addr(), 4) }
+            }
+        }
+
+        // Re-check per-window DPI if available and resize when it differs.
+        if user32.has("GetDpiForWindow") {
+            let wdpi = unsafe { user32.symbol("GetDpiForWindow").to_fn<extern "C" fn(u64) -> u32>()(hwnd) }
+            if wdpi >= 48 and wdpi <= 960 and wdpi != sys_dpi {
+                factor = f64(wdpi) / 96.0
+                let new_w = i32.wrap(i64.round(f64(width) * factor))
+                let new_h = i32.wrap(i64.round(f64(height) * factor))
+                let new_x = (screen_w - new_w) / 2
+                let new_y = (screen_h - new_h) / 2
+                _ = unsafe { (f.set_window_pos)(hwnd, 0, new_x, new_y, new_w, new_h, SWP_NOZORDER | SWP_NOACTIVATE) }
+            }
+        }
+
+        var words: List<i64> = [0; 16]
+        words[W_ARROW] = i64.wrap(arrow)
+        words[W_HAND] = i64.wrap(hand)
+        words[W_HWND] = i64.wrap(hwnd)
+        let words_ptr = unsafe { i64.wrap(words.as_ptr().addr()) }
+        _ = unsafe { (f.set_window_long_ptr)(hwnd, GWLP_USERDATA, words_ptr) }
+        _ = unsafe { (f.show_window)(hwnd, SW_SHOWNORMAL) }
+
+        return Win32 {
+            user32: user32,
+            gdi32: gdi32,
+            kernel32: kernel32,
+            f: f,
+            hwnd: hwnd,
+            icon_big: icon_big,
+            icon_small: icon_small,
+            factor: factor,
+            tracking: false,
+            words: words,
+            msg: [0; 6],
+        }
+    }
+
+    fn key_for_vk(self, vk: u64) -> Key? {
+        if vk == VK_RETURN {
+            return some(Key.Enter)
+        }
+        if vk == VK_ESCAPE {
+            return some(Key.Escape)
+        }
+        if vk == VK_TAB {
+            let shift = unsafe { (self.f.get_key_state)(VK_SHIFT) } < 0
+            return some(if shift { Key.Back } else { Key.Tab })
+        }
+        return none
+    }
+}
+
+impl Backend for Win32 {
+    fn scale(self) -> f64 {
+        return self.factor
+    }
+
+    fn decorated(self) -> bool {
+        return false
+    }
+
+    fn wait(mut self, timeout_ms: i32, out: mut List<Input>) -> bool {
+        if self.words[W_GONE] != 0 {
+            return false
+        }
+        let has_msg = unsafe { (self.f.peek_message)(self.msg.as_ptr().addr(), 0, 0, 0, PM_NOREMOVE) }
+        if has_msg == 0 and timeout_ms > 0 {
+            _ = unsafe { (self.f.msg_wait)(0, 0, 0, u32.wrap(timeout_ms), QS_ALLINPUT) }
+        }
+        while unsafe { (self.f.peek_message)(self.msg.as_ptr().addr(), 0, 0, 0, PM_REMOVE) } != 0 {
+            let message = u32.wrap(self.msg[1] & 0xFFFFFFFF)
+            let wparam = self.msg[2]
+            let lparam = i64.wrap(self.msg[3])
+            if message == WM_QUIT {
+                return false
+            }
+            if message == WM_MOUSEMOVE {
+                if not self.tracking {
+                    let tme: List<u64> = [24u64 | (u64(TME_LEAVE) << 32), self.hwnd, 0]
+                    _ = unsafe { (self.f.track_mouse_event)(tme.as_ptr().addr()) }
+                    self.tracking = true
+                }
+                let x = f64(signed_lo16(lparam)) / self.factor
+                let y = f64(signed_hi16(lparam)) / self.factor
+                out.push(Input.Move { x: x, y: y })
+            } else if message == WM_MOUSELEAVE {
+                self.tracking = false
+                out.push(Input.Leave)
+            } else if message == WM_LBUTTONDOWN {
+                _ = unsafe { (self.f.set_capture)(self.hwnd) }
+                let x = f64(signed_lo16(lparam)) / self.factor
+                let y = f64(signed_hi16(lparam)) / self.factor
+                out.push(Input.Press { x: x, y: y })
+            } else if message == WM_LBUTTONUP {
+                _ = unsafe { (self.f.release_capture)() }
+                let x = f64(signed_lo16(lparam)) / self.factor
+                let y = f64(signed_hi16(lparam)) / self.factor
+                out.push(Input.Release { x: x, y: y })
+            } else if message == WM_KEYDOWN {
+                if let k = self.key_for_vk(wparam) {
+                    out.push(Input.Key(k))
+                }
+            }
+            _ = unsafe { (self.f.translate_message)(self.msg.as_ptr().addr()) }
+            _ = unsafe { (self.f.dispatch_message)(self.msg.as_ptr().addr()) }
+        }
+        if self.words[W_UNCAPTURE] != 0 {
+            self.words[W_UNCAPTURE] = 0
+            self.tracking = false
+            out.push(Input.Release { x: -1.0, y: -1.0 })
+            out.push(Input.Leave)
+        }
+        let new_dpi = self.words[W_DPI]
+        if new_dpi >= 48 and new_dpi <= 960 {
+            self.words[W_DPI] = 0
+            self.factor = f64(u32.wrap(new_dpi)) / 96.0
+            out.push(Input.Redraw)
+        }
+        if self.words[W_CLOSE] != 0 {
+            self.words[W_CLOSE] = 0
+            out.push(Input.Close)
+        }
+        if self.words[W_REDRAW] != 0 {
+            self.words[W_REDRAW] = 0
+            out.push(Input.Redraw)
+        }
+        return self.words[W_GONE] == 0
+    }
+
+    fn present(mut self, canvas: Canvas) -> bool {
+        if self.hwnd == 0 or self.words[W_GONE] != 0 {
+            return false
+        }
+        let hdc = unsafe { (self.f.get_dc)(self.hwnd) }
+        if hdc == 0 {
+            return false
+        }
+        var hdr = List<u8>()
+        put_u32_le(mut hdr, 40)
+        put_u32_le(mut hdr, u32.wrap(canvas.width))
+        put_u32_le(mut hdr, u32.wrap(-i64.wrap(canvas.height)))
+        put_u16_le(mut hdr, 1)
+        put_u16_le(mut hdr, 32)
+        put_u32_le(mut hdr, 0)
+        put_u32_le(mut hdr, 0)
+        put_u32_le(mut hdr, 0)
+        put_u32_le(mut hdr, 0)
+        put_u32_le(mut hdr, 0)
+        put_u32_le(mut hdr, 0)
+        let w = u32.wrap(canvas.width)
+        let h = u32.wrap(canvas.height)
+        let drawn = unsafe {
+            (self.f.set_dibits_to_device)(
+                hdc,
+                0,
+                0,
+                w,
+                h,
+                0,
+                0,
+                0,
+                h,
+                canvas.pixels.as_ptr().addr(),
+                hdr.as_ptr().addr(),
+                0,
+            )
+        }
+        _ = unsafe { (self.f.release_dc)(self.hwnd, hdc) }
+        return drawn > 0
+    }
+
+    fn drag(mut self) {
+        if self.hwnd != 0 {
+            _ = unsafe { (self.f.release_capture)() }
+            _ = unsafe { (self.f.send_message)(self.hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0) }
+        }
+    }
+
+    fn hand(mut self, on: bool) {
+        self.words[W_WANT_HAND] = if on { 1 } else { 0 }
+        let cur = if on { u64.wrap(self.words[W_HAND]) } else { u64.wrap(self.words[W_ARROW]) }
+        _ = unsafe { (self.f.set_cursor)(cur) }
+    }
+
+    fn close(mut self) {
+        if self.hwnd != 0 {
+            _ = unsafe { (self.f.set_window_long_ptr)(self.hwnd, GWLP_USERDATA, 0) }
+            _ = unsafe { (self.f.destroy_window)(self.hwnd) }
+            self.hwnd = 0
+        }
+        if self.icon_big != 0 {
+            _ = unsafe { (self.f.destroy_icon)(self.icon_big) }
+            self.icon_big = 0
+        }
+        if self.icon_small != 0 {
+            _ = unsafe { (self.f.destroy_icon)(self.icon_small) }
+            self.icon_small = 0
+        }
+    }
+}

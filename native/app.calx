@@ -48,7 +48,9 @@ pub const APP_INIT: u8 = 5
 /// GPUI's `PlatformInput` tags for key events.
 const KEY_DOWN: u64 = 7
 /// Bytes in a `PlatformInput`, which the input closure takes by value.
-const INPUT_BYTES: usize = 0x48
+fn input_bytes() -> usize {
+    return if os() == "windows" { 0x58 } else { 0x48 }
+}
 /// Where a key event keeps its key (a Rust `String`: capacity, pointer,
 /// length) and its modifiers (control, alt, shift, platform, function).
 const KEY_AT: u64 = 0x08
@@ -67,8 +69,13 @@ const WORK_WINDOW: u8 = 3
 
 /// The window methods, as their vtable slots' distance from `set_title`'s,
 /// in GPUI's `PlatformWindow` order.
-const ACTIVATE: i64 = -0x20
-const IS_ACTIVE: i64 = -0x18
+fn activate_slot() -> i64 {
+    return if os() == "windows" { -0x30 } else { -0x20 }
+}
+
+fn is_active_slot() -> i64 {
+    return if os() == "windows" { -0x20 } else { -0x18 }
+}
 const MINIMIZE: i64 = 0x10
 const ZOOM: i64 = 0x18
 const TOGGLE_FULLSCREEN: i64 = 0x20
@@ -586,7 +593,7 @@ unsafe fn on_input(ctx: *u64) -> i32 {
         if trace {
             var words = String()
             var at: u64 = 0
-            while at < u64(INPUT_BYTES) {
+            while at < u64(input_bytes()) {
                 words.push_str(" {peek(input + at):x}")
                 at += 8
             }
@@ -1121,11 +1128,11 @@ fn window_call(action: String, window: u64, vtable: u64, platform: u64, platform
     }
     let data = peek(window + platform)
     if action == "state" {
-        let focused = (call1(method(vt, title_slot, IS_ACTIVE), data) & 1) == 1
+        let focused = (call1(method(vt, title_slot, is_active_slot()), data) & 1) == 1
         let full = (call1(method(vt, title_slot, IS_FULLSCREEN), data) & 1) == 1
         return "=\{\"focused\":{focused},\"fullscreen\":{full}\}"
     }
-    let d = if action == "focus" { ACTIVATE } else if action == "minimize" { MINIMIZE } else if action == "maximize" { ZOOM } else if action == "fullscreen" { TOGGLE_FULLSCREEN } else { 0 }
+    let d = if action == "focus" { activate_slot() } else if action == "minimize" { MINIMIZE } else if action == "maximize" { ZOOM } else if action == "fullscreen" { TOGGLE_FULLSCREEN } else { 0 }
     if d == 0 {
         return "no window action \"{action}\""
     }
@@ -1161,7 +1168,7 @@ fn press(input: u64, closure: u64, alloc: u64, combo: Combo?) -> String {
     }
     write_bytes(text, key.copy())
     var event: List<u8> = []
-    for _ in 0usize..INPUT_BYTES {
+    for _ in 0usize..input_bytes() {
         event.push(0)
     }
     let ev = unsafe { u64(event.as_ptr().addr()) }

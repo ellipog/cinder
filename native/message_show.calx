@@ -21,7 +21,7 @@ module native.message_show
 import native.discord.{Scratch}
 import native.elf.{Image}
 import native.hook.{peek, poke}
-import native.locate.{CALL, LEA_RIP, LOAD, MOV_IMM, RCX, RDI, RDX, RSI, Found, Step, hexs, next_call, steps_in, steps_wide, origin}
+import native.locate.{CALL, LEA_RIP, LOAD, MOV_IMM, Found, Step, arg_reg, hexs, next_call, steps_in, steps_wide, origin}
 import std.json.{Json, parse}
 import std.toml.{Toml}
 
@@ -72,10 +72,10 @@ fn load_before(ss: List<Step>, k: usize, reg: u8) -> (u8, u64)? {
     return none
 }
 
-/// Whether `mov ecx, n` comes between steps `from` and `to`.
-fn sets_rcx(ss: List<Step>, from: usize, to: usize, n: u64) -> bool {
+/// Whether `mov reg, n` comes between steps `from` and `to`.
+fn sets_reg(ss: List<Step>, from: usize, to: usize, reg: u8, n: u64) -> bool {
     for j in from..to {
-        if ss[j].kind == MOV_IMM and ss[j].reg == RCX and ss[j].disp == n {
+        if ss[j].kind == MOV_IMM and ss[j].reg == reg and ss[j].disp == n {
             return true
         }
     }
@@ -105,14 +105,14 @@ fn arm64_site(ss: List<Step>, k: usize) -> (u64, u64)? {
     return none
 }
 
-fn site(ss: List<Step>, k: usize) -> (u64, u64)? {
+fn site(image: Image, ss: List<Step>, k: usize) -> (u64, u64)? {
     let c1 = next_call(ss, k) else return none
-    if not sets_rcx(ss, k, c1, u64(EVENT.len())) {
+    if not sets_reg(ss, k, c1, arg_reg(image, 3), u64(EVENT.len())) {
         return none
     }
-    let client = load_before(ss, c1, RSI) else return none
+    let client = load_before(ss, c1, arg_reg(image, 1)) else return none
     let c2 = next_call(ss, c1) else return none
-    let arg = load_before(ss, c2, RDI) else return none
+    let arg = load_before(ss, c2, arg_reg(image, 0)) else return none
     if arg.0 != client.0 or arg.1 != client.1 {
         return none
     }
@@ -123,19 +123,20 @@ fn site(ss: List<Step>, k: usize) -> (u64, u64)? {
 pub fn locate_messages(image: Image, found: mut Found) -> bool {
     let texts = image.find_bytes(".rodata", String(EVENT).to_bytes())
     var seen: List<u64> = []
+    let arm = image.arch == "arm64"
+    let name_reg = if arm { 1u8 } else { arg_reg(image, 2) }
     for r in image.rip_refs(texts.copy()) {
         let f = image.function(r.1) else continue
         if seen.contains(f.start) {
             continue
         }
         seen.push(f.start)
-        let arm = image.arch == "arm64"
         let ss = if arm { steps_wide(image, f) } else { steps_in(image, f) }
         for k in 0..ss.len() {
-            if ss[k].kind != LEA_RIP or ss[k].reg != (if arm { 1 } else { RDX }) or not texts.contains(ss[k].target) {
+            if ss[k].kind != LEA_RIP or ss[k].reg != name_reg or not texts.contains(ss[k].target) {
                 continue
             }
-            let s = (if arm { arm64_site(ss, k) } else { site(ss, k) }) else continue
+            let s = (if arm { arm64_site(ss, k) } else { site(image, ss, k) }) else continue
             if image.is_function_start(s.0) and image.is_function_start(s.1) {
                 found.lines.push("local_dispatch = {hexs(s.0)}")
                 found.lines.push("dispatch_effects = {hexs(s.1)}")

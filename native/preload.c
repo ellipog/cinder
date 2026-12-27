@@ -18,7 +18,7 @@ __declspec(dllexport) void cinder_win_install_panic_hook(void) {
 }
 
 /* Calx can't turn an integer address into a pointer, so it asks C. */
-void *cinder_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
+__declspec(dllexport) void *cinder_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
 
 #elif defined(__APPLE__)
 

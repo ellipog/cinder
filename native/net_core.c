@@ -476,7 +476,29 @@ static void hold_unspin(void) { atomic_flag_clear_explicit(&hold_lock, memory_or
 
 static struct waker waker_clone(uint64_t cx) {
     struct waker none = {0, 0};
-#if defined(__x86_64__) || defined(__aarch64__) || defined(_M_X64) || defined(_M_ARM64)
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+    /* Rust's `RawWakerVTable::clone` is `extern "Rust"`, which on Win64 takes
+     * `data` in `rcx` and returns the 16-byte `RawWaker` pair in `rax:rdx`
+     * (not via Win64 C's hidden `sret` pointer). */
+    if (!cx) return none;
+    const uint64_t *w = (const uint64_t *)(uintptr_t) * (const uint64_t *)(uintptr_t)cx;
+    if (!w || !w[0]) return none;
+    const uint64_t *vt = (const uint64_t *)(uintptr_t)w[0];
+    uint64_t a = vt[0], b = 0, c = w[1];
+    __asm__ volatile(
+        "push %%rbx\n\t"
+        "mov %%rsp, %%rbx\n\t"
+        "and $-16, %%rsp\n\t"
+        "sub $32, %%rsp\n\t"
+        "call *%%rax\n\t"
+        "mov %%rbx, %%rsp\n\t"
+        "pop %%rbx\n\t"
+        : "+a"(a), "=d"(b), "+c"(c)
+        :
+        : "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc");
+    struct waker out = {a, b};
+    return out;
+#elif defined(__x86_64__) || defined(__aarch64__) || defined(_M_X64) || defined(_M_ARM64)
     if (!cx) return none;
     const uint64_t *w = (const uint64_t *)(uintptr_t) * (const uint64_t *)(uintptr_t)cx;
     if (!w || !w[0]) return none;
@@ -651,7 +673,11 @@ int32_t cinder_net_holds(void) {
 /* For unit tests: a waker that counts its clones, wakes and drops. */
 static _Atomic int64_t fake_wakes, fake_wakers;
 
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+static void fake_waker_clone(void);
+#else
 static struct waker fake_waker_clone(uint64_t data);
+#endif
 static void fake_waker_wake(uint64_t data) {
     (void)data;
     atomic_fetch_add(&fake_wakes, 1);
@@ -667,11 +693,29 @@ static void fake_waker_drop(uint64_t data) {
 }
 static void *fake_waker_vtable[4] = {(void *)fake_waker_clone, (void *)fake_waker_wake, (void *)fake_waker_by_ref,
                                      (void *)fake_waker_drop};
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+static void fake_waker_count_inc(void) { atomic_fetch_add(&fake_wakers, 1); }
+static __attribute__((naked)) void fake_waker_clone(void) {
+    __asm__ volatile(
+        "push %%rbx\n\t"
+        "sub $32, %%rsp\n\t"
+        "mov %%rcx, %%rbx\n\t"
+        "call %P0\n\t"
+        "lea %P1(%%rip), %%rax\n\t"
+        "mov %%rbx, %%rdx\n\t"
+        "add $32, %%rsp\n\t"
+        "pop %%rbx\n\t"
+        "ret\n\t"
+        :
+        : "i"(fake_waker_count_inc), "i"(fake_waker_vtable));
+}
+#else
 static struct waker fake_waker_clone(uint64_t data) {
     atomic_fetch_add(&fake_wakers, 1);
     struct waker w = {(uint64_t)(uintptr_t)fake_waker_vtable, data};
     return w;
 }
+#endif
 static uint64_t fake_waker[2] = {0, 7};
 static uint64_t fake_context[1];
 

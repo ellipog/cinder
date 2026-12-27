@@ -22,7 +22,7 @@ module native.app_locate
 import native.arm64
 import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, MOV_IMM, functions_at_line, hexs, location_slots_at, steps_in}
+import native.locate.{CALL, Found, LOAD, MOV_IMM, MOV_REG, RCX, RDX, R8, functions_at_line, hexs, location_slots_at, steps_in, steps_wide}
 
 /// `mov %rdx,%r14; mov %rsi,%r15; mov %rdi,%rbx; mov disp32(%rdi),%rdi`.
 fn title_start() -> List<u8> {
@@ -107,11 +107,70 @@ fn keeps_text(code: List<u8>, from: usize, to: usize) -> bool {
     return ptr and len
 }
 
+/// `set_window_title` on Win64: saves window (rcx), title ptr (rdx) and len
+/// (r8), loads `self.platform_window.data` into rcx (`mov disp32(%rcx), %rcx`),
+/// loads the vtable from `data + 8`, loads the method at `slot` (or calls
+/// directly through it) and calls `set_title`.
+fn win64_titles(image: Image) -> List<(u64, u64, u64, u64)> {
+    var out: List<(u64, u64, u64, u64)> = []
+    for h in image.find_bytes(".text", [0x48u8, 0x8B, 0x89]) {
+        let f = image.function(h) else continue
+        if h < f.start or h - f.start > 0x40 or f.end - h < 16 {
+            continue
+        }
+        let data = le32(image.slice_at(h + 3, 4), 0)
+        if data < 0x3000 or data >= 0x10000 or data % 8 != 0 {
+            continue
+        }
+        let end = if h + 0x30 < f.end { h + 0x30 } else { f.end }
+        let ss = steps_wide(image, Range { start: f.start, end: end })
+        var saved_ptr = false
+        var saved_len = false
+        var saved_win: u8 = 0xFF
+        var vtable_reg: u8 = 0xFF
+        var slot: u64 = 0
+        var called = false
+        for s in ss {
+            if s.at < h {
+                if s.kind == MOV_REG {
+                    if s.base == RCX {
+                        saved_win = s.reg
+                    } else if s.base == RDX {
+                        saved_ptr = true
+                    } else if s.base == R8 {
+                        saved_len = true
+                    }
+                }
+            } else if s.at > h {
+                if s.kind == LOAD and s.disp == data + 8 and (s.base == saved_win or s.base == RCX) {
+                    vtable_reg = s.reg
+                } else if s.kind == LOAD and vtable_reg != 0xFF and s.base == vtable_reg and s.disp >= 0x18 and s.disp <= 0x400 and s.disp % 8 == 0 {
+                    slot = s.disp
+                } else if s.kind == CALL and slot != 0 {
+                    called = true
+                    break
+                }
+            }
+        }
+        if saved_ptr and saved_len and called and not out.any(|x| x.0 == f.start) {
+            out.push((f.start, data, data + 8, slot))
+        }
+    }
+    return out
+}
+
 /// `Window::set_window_title` and the platform window's place in the
 /// Window: (function, box data offset, box vtable offset, set_title slot).
 fn locate_title(image: Image) -> (u64, u64, u64, u64) ! String {
     if image.arch == "arm64" {
         let found = arm64_titles(image)
+        if found.len() != 1 {
+            fail "set_window_title: {found.len()} candidates ({found.map(|f| hexs(f.0)).join(", ")})"
+        }
+        return found[0]
+    }
+    if image.abi == "win64" {
+        let found = win64_titles(image)
         if found.len() != 1 {
             fail "set_window_title: {found.len()} candidates ({found.map(|f| hexs(f.0)).join(", ")})"
         }

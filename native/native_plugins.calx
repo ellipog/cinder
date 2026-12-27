@@ -14,8 +14,8 @@ module native.native_plugins
 import native.bus
 import native.config.{config_dir, plugin_on, set_plugin}
 import native.dispatch_locate.{HEADER}
-import native.hook.{PROT_EXEC, PROT_READ, os_alloc_rw, os_current_exe, os_dlsym_self, os_free, os_mono_time, os_page_size, os_protect, os_set_env, os_yield, peek, poke, read_mem, relocate, stub, write_bytes}
-import native.native_plugins_abi.{ABI_SYSV_X64, API_VERSION, ENTRY_BYTES, E_ACTIVE, E_AFTER, E_BEFORE, E_PLUGIN, E_RECORD, E_REPLACE, E_USER, HOOK_CALL, HOOK_FUNCTION, HOOK_SLOT, MAX_ENTRIES, OP_BUS_CALL, OP_BUS_EMIT, OP_BUS_FILTER, OP_BUS_OFFER, OP_BUS_PERMISSION, OP_BUS_PROVIDE, OP_BUS_WANTS, OP_HOOK, OP_LOG, OP_MODULE, OP_ON_MODULE, OP_POST_MAIN, OP_TEXT, OP_UNHOOK, PHASE_AFTER, PHASE_BEFORE, PHASE_REPLACE, RECORD_BYTES, R_ABI, R_COUNT, R_ENTRIES_AT, R_INVOKE, R_KIND, R_ORIGINAL, R_STACK, R_TARGET, SKIP, TABLE_WORDS, TEXT_BUILD_ID, TEXT_CACHE, TEXT_DATA, TEXT_EXE, TEXT_LIBRARY, TEXT_NAME, TEXT_PLAN}
+import native.hook.{PROT_EXEC, PROT_READ, os_alloc_rw, os_current_exe, os_dlsym_self, os_free, os_mono_time, os_page_size, os_protect, os_qpc, os_set_env, os_yield, peek, poke, read_mem, relocate, stub, write_bytes}
+import native.native_plugins_abi.{ABI_AAPCS64, ABI_SYSV_X64, ABI_WIN64, API_VERSION, ENTRY_BYTES, E_ACTIVE, E_AFTER, E_BEFORE, E_PLUGIN, E_RECORD, E_REPLACE, E_USER, HOOK_CALL, HOOK_FUNCTION, HOOK_SLOT, MAX_ENTRIES, OP_BUS_CALL, OP_BUS_EMIT, OP_BUS_FILTER, OP_BUS_OFFER, OP_BUS_PERMISSION, OP_BUS_PROVIDE, OP_BUS_WANTS, OP_HOOK, OP_LOG, OP_MODULE, OP_ON_MODULE, OP_POST_MAIN, OP_TEXT, OP_UNHOOK, PHASE_AFTER, PHASE_BEFORE, PHASE_REPLACE, RECORD_BYTES, R_ABI, R_COUNT, R_ENTRIES_AT, R_INVOKE, R_KIND, R_ORIGINAL, R_STACK, R_TARGET, SKIP, TABLE_WORDS, TEXT_BUILD_ID, TEXT_CACHE, TEXT_DATA, TEXT_EXE, TEXT_LIBRARY, TEXT_NAME, TEXT_PLAN}
 import native.plan.{PLAN_VERSION}
 import manifest.{PluginManifest, load_v3, plugins_v3}
 import std.c.{CLibrary}
@@ -36,6 +36,7 @@ extern "C" {
     fn cinder_native_fns(out: u64)
     fn cinder_native_guard_add(lo: u64, hi: u64, name: u64, len: u64)
     fn cinder_native_guard_install(dir: u64, len: u64) -> i32
+    fn cinder_native_enum_modules(bases: u64, paths: u64, paths_cap: u64, max_mods: i32) -> i32
     fn cinder_native_patch(addr: u64, old: u64, now: u64, n: u64, prot: i32) -> i32
     fn calloc(n: u64, size: u64) -> u64
     fn malloc(n: u64) -> u64
@@ -539,8 +540,27 @@ impl Task for Settled {
     }
 }
 
+/// The ABI constant for this host's calling convention.
+fn host_abi() -> u64 {
+    if arch() == "aarch64" {
+        return ABI_AAPCS64
+    }
+    if os() == "windows" {
+        return ABI_WIN64
+    }
+    return ABI_SYSV_X64
+}
+
+fn same_module_path(a: String, b: String) -> bool {
+    if os() == "windows" {
+        return a.replace("\\", "/").to_lower_root() == b.replace("\\", "/").to_lower_root()
+    }
+    return a == b
+}
+
 // ---------------------------------------------------------------------------
-// Loaded libraries, from the dynamic loader's `r_debug` list.
+// Loaded libraries, from the dynamic loader's `r_debug` list (Linux) or
+// `EnumProcessModules` (Windows).
 
 fn r_debug() -> u64 {
     if os() != "linux" {
@@ -551,6 +571,37 @@ fn r_debug() -> u64 {
 
 fn loaded_modules(rd: u64) -> List<Module> {
     var out: List<Module> = []
+    if os() == "windows" {
+        let max_mods: u64 = 512
+        let paths_cap: u64 = 131072
+        let bases = unsafe { calloc(max_mods, 8) }
+        let paths = unsafe { calloc(1, paths_cap) }
+        if bases == 0 or paths == 0 {
+            if bases != 0 {
+                unsafe { free(bases) }
+            }
+            if paths != 0 {
+                unsafe { free(paths) }
+            }
+            return out
+        }
+        let n = unsafe { cinder_native_enum_modules(bases, paths, paths_cap, i32.wrap(max_mods)) }
+        var pos: u64 = 0
+        var i: i32 = 0
+        while i < n and pos < paths_cap {
+            let p = c_text(paths + pos)
+            if not p.is_empty() {
+                out.push(Module { path: p.copy(), base: peek(bases + u64.wrap(i) * 8) })
+            }
+            pos += u64(p.len()) + 1
+            i += 1
+        }
+        unsafe {
+            free(bases)
+            free(paths)
+        }
+        return out
+    }
     if rd == 0 {
         return out
     }
@@ -568,16 +619,28 @@ fn loaded_modules(rd: u64) -> List<Module> {
 }
 
 fn file_name(path: String) -> String {
-    let parts = path.split("/")
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
     if parts.is_empty() {
         return path.copy()
     }
     return parts[parts.len() - 1].copy()
 }
 
-/// Where an ELF image loaded at `base` ends: its last PT_LOAD.
+/// Where an ELF or PE image loaded at `base` ends.
 fn module_end(base: u64) -> u64 {
     let head = read_mem(base, 64)
+    // PE image (Windows): MZ header -> PE\0\0 -> OptionalHeader.SizeOfImage.
+    if head[0] == 0x4D and head[1] == 0x5A {
+        let lfanew = peek(base + 0x3C) & 0xFFFFFFFF
+        if lfanew >= 0x40 and lfanew < 0x1000 and (peek(base + lfanew) & 0xFFFFFFFF) == 0x00004550 {
+            let size_of_image = peek(base + lfanew + 80) & 0xFFFFFFFF
+            if size_of_image > 0 {
+                return base + size_of_image
+            }
+        }
+        return base
+    }
     if head[0] != 0x7F or head[1] != 0x45 or head[2] != 0x4C or head[3] != 0x46 {
         return base
     }
@@ -652,6 +715,32 @@ fn code_space(m: mut Manager, near: u64, need: u64) -> u64 ! String {
         k += 1
     }
     fail "no free memory near 0x{near:x}"
+}
+
+/// On Windows with Control Flow Guard (CFG), marks 16-byte-aligned entry
+/// offsets in `[base, base + size)` as valid indirect call targets.
+/// Mirrors `native.hook.os_cfg_allow` (currently private to `native.hook`).
+fn cfg_allow(base: u64, size: u64, offsets: List<u64>) {
+    if os() != "windows" or offsets.is_empty() {
+        return
+    }
+    let kb = match unsafe { CLibrary.open("kernelbase.dll") } {
+        ok(lib) => lib,
+        err(_) => return,
+    }
+    if not kb.has("SetProcessValidCallTargets") {
+        return
+    }
+    var info: List<u64> = []
+    for off in offsets {
+        info.push(off)
+        info.push(1)
+    }
+    unsafe {
+        let f = kb.symbol("SetProcessValidCallTargets").to_fn<extern "C" fn(u64, u64, usize, u32, usize) -> i32>()
+        // -1 = GetCurrentProcess() pseudo-handle.
+        _ = f(0xFFFFFFFFFFFFFFFFu64, base, usize.wrap(size), u32.wrap(offsets.len()), info.as_ptr().addr())
+    }
 }
 
 fn write_code(at: u64, bytes: List<u8>) ! String {
@@ -776,7 +865,7 @@ fn new_record(m: mut Manager, kind: u64, target: u64, stack: u64) -> u64 ! Strin
     var fns: List<u64> = [0, 0]
     unsafe { cinder_native_fns(u64(fns.as_mut_ptr().addr())) }
     poke(rec + R_INVOKE * 8, fns[0])
-    poke(rec + R_ABI * 8, ABI_SYSV_X64)
+    poke(rec + R_ABI * 8, host_abi())
     if arch() != "x86_64" {
         fail "native plugins can only hook on x86-64 so far"
     }
@@ -825,6 +914,15 @@ fn new_record(m: mut Manager, kind: u64, target: u64, stack: u64) -> u64 ! Strin
         }
     }
     try write_code(stub_at, stub(0, rec, m.pre, m.post, original, u32.wrap(stack)))
+    if os() == "windows" {
+        let page_sz = os_page_size()
+        let page = code & ~(page_sz - 1)
+        var entries: List<u64> = [stub_at - page]
+        if original >= page and original < page + page_sz and original != stub_at and (original & 15) == 0 {
+            entries.push(original - page)
+        }
+        cfg_allow(page, page_sz, entries)
+    }
     poke(rec + R_ORIGINAL * 8, original)
     poke(rec + R_STUB * 8, stub_at)
     put_saved(rec, R_SAVED, read_mem(target, patch.len()), R_SAVED_LEN)
@@ -1119,9 +1217,14 @@ fn post_task(p: Poster, f: u64, data: u64, status: u64) -> bool {
     }
     poke(task + p.task_vtable, p.tasks)
     poke(task + p.location_at, p.location)
-    let (secs, ns) = os_mono_time()
-    poke(task + p.secs_at, secs)
-    write_bytes(task + p.nanos_at, [u8.wrap(ns), u8.wrap(ns >> 8), u8.wrap(ns >> 16), u8.wrap(ns >> 24)])
+    if os() == "windows" {
+        // Rust's `std::time::Instant` on Windows is a single 8-byte QPC tick count.
+        poke(task + p.secs_at, os_qpc())
+    } else {
+        let (secs, ns) = os_mono_time()
+        poke(task + p.secs_at, secs)
+        write_bytes(task + p.nanos_at, [u8.wrap(ns), u8.wrap(ns >> 8), u8.wrap(ns >> 16), u8.wrap(ns >> 24)])
+    }
     poke(task + HEADER, f)
     poke(task + HEADER + 8, data)
     poke(task + HEADER + 16, status)
@@ -1359,7 +1462,7 @@ fn request(handle: u64, op: u64, req: u64) -> i64 {
                 let lib = text_arg(req, 0)
                 let now = if m.value.module_hook != 0 { m.value.modules.copy() } else { loaded_modules(m.value.r_debug) }
                 for mod in now {
-                    if result != 0 and (file_name(mod.path) == lib or mod.path == lib) {
+                    if result != 0 and (same_module_path(file_name(mod.path), lib.copy()) or same_module_path(mod.path, lib.copy())) {
                         poke(word_at(req, 2), mod.base)
                         poke(word_at(req, 2) + 8, module_end(mod.base))
                         result = 0
@@ -1794,7 +1897,7 @@ fn load(p: NativePlugin, base: u64, guard_name: String, dev_log: String) ! Strin
     // A crash in its code from here on is the plugin's.
     let rd = r_debug()
     for mod in loaded_modules(rd) {
-        if mod.path == p.library {
+        if same_module_path(mod.path, p.library.copy()) {
             let n = guard_name.to_bytes()
             unsafe { cinder_native_guard_add(mod.base, module_end(mod.base), ptr_bytes(n), u64(n.len())) }
         }
@@ -1814,7 +1917,7 @@ fn load(p: NativePlugin, base: u64, guard_name: String, dev_log: String) ! Strin
         _ = m.into_ptr()
     }
     unlock(root)
-    let words: List<u64> = [API_VERSION, TABLE_WORDS, handle, base, ABI_SYSV_X64, fns[0], fns[1], unsafe { u64(req_fn.addr()) }]
+    let words: List<u64> = [API_VERSION, TABLE_WORDS, handle, base, host_abi(), fns[0], fns[1], unsafe { u64(req_fn.addr()) }]
     for (i, w) in words.enumerate() {
         poke(table + u64(i) * 8, w)
     }
@@ -1974,8 +2077,10 @@ fn hooks() {
     }
     assert(init_manager(Toml.Table(LinkedMap()), 0, "test", "/tmp", "/dev/null"))
     let code = os_alloc_rw(0, usize.wrap(PAGE), false)
-    // add: lea rax, [rdi + rsi]; ret. caller (at +64): call add; ret.
-    var bytes: List<u8> = [0x48, 0x8D, 0x04, 0x37, 0xC3]
+    // add: lea rax, [rcx + rdx]; ret on Win64, lea rax, [rdi + rsi]; ret on SysV.
+    // caller (at +64): call add; ret.
+    let add_bytes: List<u8> = if os() == "windows" { [0x48, 0x8D, 0x04, 0x11, 0xC3] } else { [0x48, 0x8D, 0x04, 0x37, 0xC3] }
+    var bytes: List<u8> = add_bytes.copy()
     while bytes.len() < 64 {
         bytes.push(0xCC)
     }
@@ -2015,7 +2120,7 @@ fn hooks() {
     assert(call2(code, 2, 3) == 33)
     assert(test_unhook(one, e1) == 0)
     assert(call2(code, 2, 3) == 5)
-    assert(read_mem(code, 5) == [0x48u8, 0x8D, 0x04, 0x37, 0xC3])
+    assert(read_mem(code, 5) == add_bytes)
     // Hooked again after it was put back.
     let e3 = test_hook(one, HOOK_FUNCTION, code, (0, after, 0), 7)
     assert(call2(code, 2, 3) == 12)
@@ -2246,7 +2351,8 @@ fn switch_off() ! FsError {
     let cache = try temp_dir()
     assert(init_manager(Toml.Table(LinkedMap()), 0, "test", cache.copy(), "/dev/null"))
     let code = os_alloc_rw(0, usize.wrap(PAGE), false)
-    write_bytes(code, [0x48, 0x8D, 0x04, 0x37, 0xC3])
+    let add_bytes: List<u8> = if os() == "windows" { [0x48, 0x8D, 0x04, 0x11, 0xC3] } else { [0x48, 0x8D, 0x04, 0x37, 0xC3] }
+    write_bytes(code, add_bytes.copy())
     _ = os_protect(code, usize.wrap(PAGE), PROT_READ | PROT_EXEC)
     let after_fn: extern "C" fn(u64, u64, u64) -> i32 = test_after
     let after = unsafe { u64(after_fn.addr()) }
@@ -2255,7 +2361,7 @@ fn switch_off() ! FsError {
     assert(call2(code, 2, 3) == 12)
     assert(native_switch("Live", false) == "Off. Restart Discord to unload it.")
     assert(call2(code, 2, 3) == 5)
-    assert(read_mem(code, 5) == [0x48u8, 0x8D, 0x04, 0x37, 0xC3])
+    assert(read_mem(code, 5) == add_bytes)
     assert(native_switch("Live", true) == "Restart Discord to start it.")
     assert(call2(code, 2, 3) == 5)
     reset_manager()
@@ -2409,7 +2515,7 @@ fn fixture_plugin() ! FsError {
     if arch() != "x86_64" {
         return
     }
-    let fixture = "build/native_fixture.so"
+    let fixture = "build/native_fixture{library_ext()}"
     assert(exists(fixture))
     let config = try temp_dir()
     test_config(config.copy())
@@ -2423,11 +2529,12 @@ fn fixture_plugin() ! FsError {
     // through the slot at 128; ret. At 136, a slot of its own.
     let code = os_alloc_rw(0, usize.wrap(PAGE), false)
     var bytes: List<u8> = []
+    let add_bytes: List<u8> = if os() == "windows" { [0x48, 0x8D, 0x04, 0x11, 0xC3] } else { [0x48, 0x8D, 0x04, 0x37, 0xC3] }
     for at in [0u64, 32] {
         while u64(bytes.len()) < at {
             bytes.push(0xCC)
         }
-        bytes.extend([0x48, 0x8D, 0x04, 0x37, 0xC3])
+        bytes.extend(add_bytes.copy())
     }
     while bytes.len() < 72 {
         bytes.push(0xCC)

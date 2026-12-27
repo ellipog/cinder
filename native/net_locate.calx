@@ -131,10 +131,35 @@ fn freed_with(image: Image, at: u64, hops: u32) -> u64 {
     return 0
 }
 
+/// bytes' shared vtable on PE x86_64: its first entry, clone, is small,
+/// bumps the atomic refcount (`lock` prefix) and loads the vtable, and its
+/// last, drop, frees 0x18 bytes.
+fn pe_shared_vtable(image: Image) -> u64 {
+    for p in image.pointers {
+        let f = image.function(p.0) else continue
+        let size = f.end - f.start
+        if f.start != p.0 or size < 0x18 or size > 0x80 or not image.is_function_start(image.u64_at(p.1 + 32)) {
+            continue
+        }
+        let code = image.slice_at(f.start, usize.wrap(size))
+        if not code.contains(0xF0u8) {
+            continue
+        }
+        let ss = steps_in(image, f)
+        if not ss.any(|s| s.kind == LEA_RIP and s.target == p.1) {
+            continue
+        }
+        if freed_with(image, image.u64_at(p.1 + 32), 3) != 0 {
+            return p.1
+        }
+    }
+    return 0
+}
+
 /// `(alloc, dealloc, shared vtable)`.
 pub fn locate_memory(image: Image) -> (u64, u64, u64) ! String {
-    if image.arch == "arm64" {
-        let vt = arm64_shared_vtable(image)
+    if image.arch == "arm64" or image.format == "pe" {
+        let vt = if image.arch == "arm64" { arm64_shared_vtable(image) } else { pe_shared_vtable(image) }
         if vt == 0 {
             fail "bytes' shared vtable not found"
         }
@@ -181,12 +206,20 @@ fn with_alloc(image: Image, dealloc: u64, vtable: u64) -> (u64, u64, u64) ! Stri
     if dealloc == 0 or not image.is_function_start(dealloc) {
         fail "dealloc not found"
     }
-    // alloc is the shim right before dealloc, and both pass the same
-    // allocator object.
-    let before = image.function(dealloc - 1) else fail "alloc not found"
-    if before.end != dealloc {
-        fail "alloc not found"
+    // alloc is the shim right before dealloc (allowing up to 15 bytes of
+    // alignment padding), and both pass the same allocator object.
+    var before_opt: Range? = none
+    var p = dealloc
+    while p > 0 and dealloc - p < 16 {
+        p -= 1
+        if let f = image.function(p) {
+            if f.end <= dealloc and dealloc - f.end < 16 {
+                before_opt = some(f)
+            }
+            break
+        }
     }
+    let before = before_opt else fail "alloc not found"
     let alloc_refs = lea_targets(steps_in(image, before))
     let dealloc_refs = lea_targets(steps(image, dealloc))
     if dealloc_refs.is_empty() or not alloc_refs.contains(dealloc_refs[0]) {

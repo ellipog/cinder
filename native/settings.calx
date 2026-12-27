@@ -463,6 +463,12 @@ impl Settings {
 
     /// Asks Discord to draw the settings host with entity id `entity` again.
     pub fn refresh(self, app: u64, entity: u64) {
+        if self.notify == 0 or app < 0x10000 or entity == 0 {
+            return
+        }
+        if peek(app - 8) != u64.MAX {
+            return
+        }
         _ = call3(self.notify, app, entity & 0xFFFFFFFF, entity >> 32)
     }
 }

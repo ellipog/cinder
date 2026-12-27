@@ -321,7 +321,9 @@ uint64_t cinder_host_now_ns(void) {
     LARGE_INTEGER f, c;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&c);
-    return (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+    uint64_t q = (uint64_t)c.QuadPart;
+    uint64_t fq = (uint64_t)f.QuadPart;
+    return (q / fq) * 1000000000ULL + ((q % fq) * 1000000000ULL) / fq;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

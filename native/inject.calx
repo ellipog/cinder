@@ -7,7 +7,7 @@ import native.plan.{PLAN_VERSION}
 import native.assets.{button_lottie, cinder_icon, prepare_assets}
 import native.composer.{composer_button_spec, composer_button_unused, composer_handlers, composer_hooked, composer_plugins, make_composer}
 import native.sidebar.{add_group, read_groups}
-import native.dispatch.{MainPoster, main_poster, make_dispatch}
+import native.dispatch.{MainPoster, dispatch_app, dispatch_poster, main_poster, make_dispatch}
 import native.ui_mount.{PanelDrag, composer_buttons, composer_first_buttons, dismiss_panel, make_ui, menu_built, menu_input, panel_motion, panel_press, panel_search, start_ui}
 import native.ui_views.{start_ui_views}
 import native.elf.{file_build_id}
@@ -397,7 +397,8 @@ fn pre(id: u64, ctx: *u64, state: *u8) -> i32 {
             for r in 0usize..6 {
                 regs.push_str(" {ctx_get(ctx, r):x}")
             }
-            let ret = peek(ctx_get(ctx, CTX_STACK) - 8)
+            let ret_off: u64 = if os() == "windows" { 0x38 } else { 8 }
+            let ret = peek(ctx_get(ctx, CTX_STACK) - ret_off)
             let rva = ret - s.value.base
             log_line(s.value.log.copy(), "{s.value.names[i]} enter args{regs} from 0x{rva:x}")
         }
@@ -493,26 +494,72 @@ fn plugin_rows(s: State) -> List<Row> {
     return rows
 }
 
+fn resolve_app(candidate: u64, dispatch: u64) -> u64 {
+    if candidate >= 0x10000 and peek(candidate - 8) == u64.MAX {
+        return candidate
+    }
+    let known = dispatch_app(dispatch)
+    if known >= 0x10000 {
+        return known
+    }
+    return candidate
+}
+
+fn safe_refresh(st: Settings, dispatch: u64, app: u64, entity: u64) {
+    if entity == 0 {
+        return
+    }
+    let real_app = resolve_app(app, dispatch)
+    if real_app >= 0x10000 and peek(real_app - 8) == u64.MAX {
+        st.refresh(real_app, entity)
+        return
+    }
+    if let p = dispatch_poster(dispatch) {
+        var mp = p
+        _ = mp.refresh(entity)
+    }
+}
+
+/// No-op `drop_in_place` for Cinder's `dyn Fn` vtables so dropping an `Rc`
+/// never jumps to address 0 (which also trips Windows Control Flow Guard).
+@export_c("cinder_drop_noop", on_panic: 0)
+fn drop_noop(p: u64) -> i32 {
+    _ = p
+    return 0
+}
+
 /// A button on Cinder's page was clicked: `data` holds the state and the
 /// button's index into `buttons`.
 @export_c("cinder_button", on_panic: 0)
 fn button_clicked(data: u64, event: u64, window: u64, app: u64) -> i32 {
     _ = event
     _ = window
+    if data < 0x10000 {
+        return 0
+    }
+    var payload = data
+    if peek(payload) < 0x10000 {
+        if peek(payload) <= 64 and peek(payload + 8) <= 64 and peek(payload + 16) >= 0x10000 {
+            payload = payload + 16
+        } else {
+            return 0
+        }
+    }
     unsafe {
-        let s = cinder_ptr(peek(data)).cast<State>().to_box()
-        let k = usize.wrap(peek(data + 8))
-        if is_page_index(peek(data + 8)) {
-            if experiments_click(peek(data + 8), false, s.value.menu, window, app) {
+        let s = cinder_ptr(peek(payload)).cast<State>().to_box()
+        let k = usize.wrap(peek(payload + 8))
+        let real_app = resolve_app(app, s.value.dispatch)
+        if is_page_index(peek(payload + 8)) {
+            if experiments_click(peek(payload + 8), false, s.value.menu, window, real_app) {
                 if let st = s.value.settings {
-                    st.refresh(app, s.value.entity)
+                    safe_refresh(st, s.value.dispatch, real_app, s.value.entity)
                 }
             }
-        } else if peek(data + 8) >= STORE_BUTTONS and s.value.store != 0 {
+        } else if peek(payload + 8) >= STORE_BUTTONS and s.value.store != 0 {
             if let st = s.value.settings {
-                let poster = main_poster(s.value.dispatch, app, st.notify)
-                if store_click(s.value.store, peek(data + 8), poster, s.value.entity, switch_plugin) {
-                    st.refresh(app, s.value.entity)
+                let poster = main_poster(s.value.dispatch, real_app, st.notify) ?? dispatch_poster(s.value.dispatch)
+                if store_click(s.value.store, peek(payload + 8), poster, s.value.entity, switch_plugin) {
+                    safe_refresh(st, s.value.dispatch, real_app, s.value.entity)
                 }
             }
         } else if k < s.value.buttons.len() {
@@ -520,7 +567,7 @@ fn button_clicked(data: u64, event: u64, window: u64, app: u64) -> i32 {
             log_line(s.value.log.copy(), "settings: button {what}")
             var poster: MainPoster? = none
             if let st = s.value.settings {
-                poster = main_poster(s.value.dispatch, app, st.notify)
+                poster = main_poster(s.value.dispatch, real_app, st.notify) ?? dispatch_poster(s.value.dispatch)
             }
             if let p = poster {
                 // Off the UI thread; the page redraws from the main thread after.
@@ -531,7 +578,7 @@ fn button_clicked(data: u64, event: u64, window: u64, app: u64) -> i32 {
                     err(e) => log_line(s.value.log.copy(), "settings: {what}: {e}"),
                 }
                 if let st = s.value.settings {
-                    st.refresh(app, s.value.entity)
+                    safe_refresh(st, s.value.dispatch, real_app, s.value.entity)
                 }
             }
         }
@@ -652,12 +699,24 @@ fn switch_plugin(name: String, on: bool) -> String {
 @export_c("cinder_switch", on_panic: 0)
 fn switch_changed(data: u64, checked: u8, window: u64, app: u64) -> i32 {
     _ = window
+    if data < 0x10000 {
+        return 0
+    }
+    var payload = data
+    if peek(payload) < 0x10000 {
+        if peek(payload) <= 64 and peek(payload + 8) <= 64 and peek(payload + 16) >= 0x10000 {
+            payload = payload + 16
+        } else {
+            return 0
+        }
+    }
     let on = checked != 0
     unsafe {
-        var s = cinder_ptr(peek(data)).cast<State>().to_box()
-        let k = usize.wrap(peek(data + 8))
-        if is_page_index(peek(data + 8)) {
-            _ = experiments_click(peek(data + 8), on, s.value.menu, window, app)
+        var s = cinder_ptr(peek(payload)).cast<State>().to_box()
+        let k = usize.wrap(peek(payload + 8))
+        let real_app = resolve_app(app, s.value.dispatch)
+        if is_page_index(peek(payload + 8)) {
+            _ = experiments_click(peek(payload + 8), on, s.value.menu, window, real_app)
         } else if k < s.value.plugins.len() {
             s.value.plugins[k].on = on
             let name = s.value.plugins[k].name.copy()
@@ -669,7 +728,7 @@ fn switch_changed(data: u64, checked: u8, window: u64, app: u64) -> i32 {
             theme_switched(name.copy(), on)
         }
         if let st = s.value.settings {
-            st.refresh(app, s.value.entity)
+            safe_refresh(st, s.value.dispatch, real_app, s.value.entity)
         }
         _ = s.into_ptr()
     }
@@ -973,21 +1032,23 @@ fn read_settings(plan: Toml, base: u64) -> Settings? {
 
 /// `st` with Cinder's switch vtable, and the page's static text in `s`.
 fn make_settings(st: Settings, s: mut State, statics: mut Statics) -> Settings ! String {
+    let drop_fn: extern "C" fn(u64) -> i32 = drop_noop
+    let drop_addr = unsafe { u64(drop_fn.addr()) }
     let switch_fn: extern "C" fn(u64, u8, u64, u64) -> i32 = switch_changed
     let switch_addr = unsafe { u64(switch_fn.addr()) }
-    let vtable = try statics.words([0, SWITCH_WORDS * 8, 8, switch_addr, switch_addr, switch_addr])
+    let vtable = try statics.words([drop_addr, SWITCH_WORDS * 8, 8, switch_addr, switch_addr, switch_addr])
     s.page_name = try static_text(mut statics, "Cinder")
     s.plugins_name = try static_text(mut statics, "Plugins")
     s.plugins_title = s.plugins_name
     let button_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = button_clicked
     let button_addr = unsafe { u64(button_fn.addr()) }
-    let button_vtable = try statics.words([0, SWITCH_WORDS * 8, 8, button_addr, button_addr, button_addr])
+    let button_vtable = try statics.words([drop_addr, SWITCH_WORDS * 8, 8, button_addr, button_addr, button_addr])
     let on_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = switch_toggle_on
     let on_addr = unsafe { u64(on_fn.addr()) }
-    let toggle_on_vtable = try statics.words([0, SWITCH_WORDS * 8, 8, on_addr, on_addr, on_addr])
+    let toggle_on_vtable = try statics.words([drop_addr, SWITCH_WORDS * 8, 8, on_addr, on_addr, on_addr])
     let off_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = switch_toggle_off
     let off_addr = unsafe { u64(off_fn.addr()) }
-    let toggle_off_vtable = try statics.words([0, SWITCH_WORDS * 8, 8, off_addr, off_addr, off_addr])
+    let toggle_off_vtable = try statics.words([drop_addr, SWITCH_WORDS * 8, 8, off_addr, off_addr, off_addr])
     var out = st
     out.vtable = vtable
     out.button_vtable = button_vtable
@@ -998,11 +1059,11 @@ fn make_settings(st: Settings, s: mut State, statics: mut Statics) -> Settings !
 
 /// `m` with Cinder's pair thunk and click vtable.
 fn make_menu(m: Menu, arena: mut CodeArena, statics: mut Statics) -> Menu ! String {
+    let drop_fn: extern "C" fn(u64) -> i32 = drop_noop
+    let drop_addr = unsafe { u64(drop_fn.addr()) }
     let click_fn: extern "C" fn(u64, u64, u64, u64) -> i32 = menu_click
     let click_addr = unsafe { u64(click_fn.addr()) }
-    // Discord frees each item's Rc with this size and alignment and skips
-    // a null drop_in_place.
-    let vtable = try statics.words([0, PAYLOAD_WORDS * 8, 8, click_addr, click_addr, click_addr])
+    let vtable = try statics.words([drop_addr, PAYLOAD_WORDS * 8, 8, click_addr, click_addr, click_addr])
     let pair = try arena.put(pair_thunk())
     return Menu {
         item_size: m.item_size,
@@ -1272,9 +1333,7 @@ fn view_words(t: mut LinkedMap<String, Toml>, base: u64, arena: mut CodeArena, s
 fn callable(plan: Toml, base: u64, arena: mut CodeArena, statics: mut Statics, log: String) -> Toml ! String {
     let lo = word(plan, "code_start", 0)
     let hi = word(plan, "code_end", 0)
-    if lo == 0 or hi <= lo {
-        return plan.copy()
-    }
+    let wrap = lo != 0 and hi > lo
     let Toml.Table(top) = plan else return plan.copy()
     var out: LinkedMap<String, Toml> = LinkedMap()
     for (name, value) in top {
@@ -1285,7 +1344,7 @@ fn callable(plan: Toml, base: u64, arena: mut CodeArena, statics: mut Statics, l
         var table: LinkedMap<String, Toml> = LinkedMap()
         for (key, v) in entries {
             var put = v.copy()
-            if CALLED.any(|c| name == c) and not NOT_CALLED.any(|c| key == c) {
+            if wrap and CALLED.any(|c| name == c) and not NOT_CALLED.any(|c| key == c) {
                 if let Toml.Int(n) = v {
                     let at = u64.wrap(n)
                     if at >= lo and at < hi {

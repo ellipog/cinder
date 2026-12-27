@@ -17,7 +17,7 @@ permissions:
 
 env:
   # The Calx that builds the release. Bump it on purpose, not by accident.
-  CALX_VERSION: 0.1.0-nightly.202612171854
+  CALX_VERSION: 0.1.0-nightly.202612241351
 
 jobs:
   build:
@@ -34,7 +34,7 @@ jobs:
           - asset: cinder-windows-arm64.exe
             runner: windows-11-arm
           - asset: cinder-macos-arm64
-            runner: macos-15
+            runner: macos-14
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7

@@ -148,6 +148,10 @@ pub fn prepare_send(plan: Toml, base: u64, log: String) {
         return
     }
     let code = read_mem(at, 6)
+    if code[0] == 0xE8 {
+        prepare_arm64(base, size, at, base + alloc, base + dealloc, log)
+        return
+    }
     if code[0] != 0xFF or code[1] != 0x15 {
         note(log, "video: the voice gateway send isn't an indirect call; video.codecs is off")
         return
@@ -229,7 +233,8 @@ fn hook_arm64(base: u64, size: u64, site: u64, alloc: u64, dealloc: u64) -> u64 
     let state = try statics.words([alloc, dealloc])
     let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = send_pre_arm64
     let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = send_post
-    var arena = try CodeArena.near(base, size, 16384)
+    let near = image_base()
+    var arena = try CodeArena.near(if near != 0 { near } else { base }, size, 16384)
     let callee = try install_call(mut arena, site, 0, state, unsafe { u64(pre_fn.addr()) }, unsafe { u64(post_fn.addr()) }, 0)
     try arena.seal()
     return callee
@@ -266,7 +271,7 @@ fn turn(h: mut SendHook, on: bool) {
     if on == h.on or (not on and h.forced) {
         return
     }
-    if arch() == "aarch64" {
+    if arch() == "aarch64" or h.original.is_empty() {
         h.on = on
         note(h.log.copy(), "video: video.codecs hook {if on { "on" } else { "off" }}")
         return

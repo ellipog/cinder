@@ -55,8 +55,8 @@ void *cinder_views_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
    views module's tests link without it. */
 #ifndef _WIN32
 __attribute__((weak))
-#endif
 void *cinder_ptr(uint64_t addr) { return (void *)(uintptr_t)addr; }
+#endif
 
 uint64_t cinder_views_load(uint64_t addr) {
     return __atomic_load_n((const uint64_t *)(uintptr_t)addr, __ATOMIC_ACQUIRE);
@@ -74,11 +74,38 @@ uint64_t cinder_views_code(uint64_t size) {
 #endif
 }
 
+#ifdef _WIN32
+typedef struct {
+    uintptr_t Offset;
+    uintptr_t Flags;
+} cinder_cfg_target_t;
+
+typedef BOOL(WINAPI *cinder_set_cfg_fn)(HANDLE, PVOID, SIZE_T, ULONG, cinder_cfg_target_t *);
+
+static void cinder_views_cfg_allow(uint64_t addr, uint64_t size) {
+    HMODULE kb = GetModuleHandleA("kernelbase.dll");
+    if (!kb) return;
+    cinder_set_cfg_fn fn = (cinder_set_cfg_fn)(void *)GetProcAddress(kb, "SetProcessValidCallTargets");
+    if (!fn) return;
+    size_t count = (size_t)(size / 16);
+    if (count == 0) return;
+    cinder_cfg_target_t *info = (cinder_cfg_target_t *)HeapAlloc(GetProcessHeap(), 0, count * sizeof(*info));
+    if (!info) return;
+    for (size_t i = 0; i < count; i++) {
+        info[i].Offset = i * 16;
+        info[i].Flags = 1; /* CFG_CALL_TARGET_VALID */
+    }
+    fn(GetCurrentProcess(), (void *)(uintptr_t)addr, (SIZE_T)size, (ULONG)count, info);
+    HeapFree(GetProcessHeap(), 0, info);
+}
+#endif
+
 int cinder_views_seal(uint64_t addr, uint64_t size) {
 #ifdef _WIN32
     DWORD old = 0;
     if (!VirtualProtect((void *)(uintptr_t)addr, (SIZE_T)size, PAGE_EXECUTE_READ, &old)) return -1;
     FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)addr, (SIZE_T)size);
+    cinder_views_cfg_allow(addr, size);
     return 0;
 #else
     if (mprotect((void *)(uintptr_t)addr, (size_t)size, PROT_READ | PROT_EXEC) != 0) return -1;

@@ -24,6 +24,7 @@ const MAP_FIXED_NOREPLACE: i32 = 0x100000
 const AT_PHDR: u64 = 3
 const MEM_COMMIT_RESERVE: u32 = 0x3000
 const MEM_RELEASE: u32 = 0x8000
+const PAGE_READONLY: u32 = 0x02
 const PAGE_READWRITE: u32 = 0x04
 const PAGE_EXECUTE_READ: u32 = 0x20
 const PAGE_EXECUTE_READWRITE: u32 = 0x40
@@ -106,8 +107,10 @@ pub fn os_protect(addr: u64, size: usize, prot: i32) -> bool {
             PAGE_EXECUTE_READWRITE
         } else if (prot & PROT_EXEC) != 0 {
             PAGE_EXECUTE_READ
-        } else {
+        } else if (prot & PROT_WRITE) != 0 {
             PAGE_READWRITE
+        } else {
+            PAGE_READONLY
         }
         var old: u32 = 0
         unsafe {
@@ -238,6 +241,20 @@ pub fn os_mono_time() -> (u64, u32) {
 pub fn os_mono_ns() -> u64 {
     let (s, ns) = os_mono_time()
     return s * 1000000000 + u64(ns)
+}
+
+/// Raw Windows `QueryPerformanceCounter` tick count, which is Rust's
+/// `std::time::Instant` representation on Windows.
+pub fn os_qpc() -> u64 {
+    if os() != "windows" {
+        return 0
+    }
+    let lib = open_sys_lib() else return 0
+    var now: i64 = 0
+    unsafe {
+        _ = lib.symbol("QueryPerformanceCounter").to_fn<extern "C" fn(*i64) -> i32>()(addr_of(mut now))
+    }
+    return u64.wrap(now)
 }
 
 fn utf16_to_string(units: List<u16>, n: usize) -> String {
@@ -498,6 +515,32 @@ struct Overwritten {
     was: List<u8>
 }
 
+/// On Windows with Control Flow Guard (CFG), marks every 16-byte-aligned entry
+/// offset in `[base, base + size)` as a valid indirect call target so the host
+/// can call stubs and thunks through `__guard_dispatch_icall_fptr`.
+fn os_cfg_allow(base: u64, size: u64, offsets: List<u64>) {
+    if os() != "windows" or offsets.is_empty() {
+        return
+    }
+    let kb = match unsafe { CLibrary.open("kernelbase.dll") } {
+        ok(lib) => lib,
+        err(_) => return,
+    }
+    if not kb.has("SetProcessValidCallTargets") {
+        return
+    }
+    var info: List<u64> = []
+    for off in offsets {
+        info.push(off)
+        info.push(1)
+    }
+    unsafe {
+        let f = kb.symbol("SetProcessValidCallTargets").to_fn<extern "C" fn(u64, u64, usize, u32, usize) -> i32>()
+        // -1 = GetCurrentProcess() pseudo-handle.
+        _ = f(0xFFFFFFFFFFFFFFFFu64, base, usize.wrap(size), u32.wrap(offsets.len()), info.as_ptr().addr())
+    }
+}
+
 /// Executable memory near the image for stubs and trampolines.
 pub struct CodeArena {
     pub start: u64
@@ -505,6 +548,8 @@ pub struct CodeArena {
     pub used: u64
     // Hook sites already jumping into the arena, for `seal` to put back.
     sites: List<Overwritten>
+    // 16-byte-aligned offsets of stubs/thunks placed in this arena (for Windows CFG).
+    entries: List<u64>
 }
 
 impl CodeArena {
@@ -518,7 +563,7 @@ impl CodeArena {
             if got != 0 {
                 let dist = if got >= base { got - base } else { base - got }
                 if dist <= max_dist or arch() == "aarch64" {
-                    return CodeArena { start: got, size: size, used: 0, sites: [] }
+                    return CodeArena { start: got, size: size, used: 0, sites: [], entries: [] }
                 }
                 _ = os_free(got, usize.wrap(size))
             }
@@ -529,7 +574,7 @@ impl CodeArena {
         if arch() == "aarch64" {
             let any = os_alloc_rw(0, usize.wrap(size), false)
             if any != 0 {
-                return CodeArena { start: any, size: size, used: 0, sites: [] }
+                return CodeArena { start: any, size: size, used: 0, sites: [], entries: [] }
             }
         }
         fail "no free memory near the image"
@@ -542,6 +587,7 @@ impl CodeArena {
         }
         write_bytes(self.start + at, bytes)
         self.used = at + u64(bytes.len())
+        self.entries.push(at)
         return self.start + at
     }
 
@@ -564,6 +610,7 @@ impl CodeArena {
             fail "cannot make hook arena executable; its hooks were taken out"
         }
         os_flush_icache(self.start, usize.wrap(self.size))
+        os_cfg_allow(self.start, self.size, self.entries.copy())
     }
 }
 
@@ -878,6 +925,69 @@ pub fn stub_x86_win64(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stac
     return c
 }
 
+/// Unified Win64 x86-64 stub for internal Cinder hooks: mirrors SysV and
+/// `stub_arm64_view` by placing args 0..5 in `ctx[0..5]` (loading Win64's
+/// 5th and 6th stack args from `[rbp+0x30]` and `[rbp+0x38]` into `ctx[4]`
+/// and `ctx[5]`), setting `ctx[28] = rbp + 0x40` (arg 6+), and forwarding
+/// `ctx[4]`, `ctx[5]`, plus `stack_args` words from `rbp + 0x40` into the
+/// callee's stack frame above the 32-byte shadow space with 16-byte alignment.
+pub fn stub_x86_win64_view(id: u64, state: u64, pre: u64, post: u64, tramp: u64, stack_args: u32) -> List<u8> {
+    var c: List<u8> = []
+    // push rbp; mov rbp, rsp; sub rsp, 0x100 (16-byte aligned; ctx at [rsp])
+    put_all(mut c, [0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00])
+    // Save rcx, rdx, r8, r9 -> ctx[0..3] ([rsp+0x00..0x18])
+    put_all(mut c, [0x48, 0x89, 0x0C, 0x24, 0x48, 0x89, 0x54, 0x24, 0x08, 0x4C, 0x89, 0x44, 0x24, 0x10, 0x4C, 0x89, 0x4C, 0x24, 0x18])
+    // Load [rbp+0x30] -> ctx[4] ([rsp+0x20]), [rbp+0x38] -> ctx[5] ([rsp+0x28])
+    put_all(mut c, [0x48, 0x8B, 0x45, 0x30, 0x48, 0x89, 0x44, 0x24, 0x20, 0x48, 0x8B, 0x45, 0x38, 0x48, 0x89, 0x44, 0x24, 0x28])
+    // Save xmm0..xmm3 -> ctx[6..13] ([rsp+0x30..0x60])
+    put_all(mut c, [0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x30, 0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x40, 0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x50, 0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x60])
+    // ctx[28] = rbp + 0x40 (7th argument slot, matching SysV ctx[28])
+    put_all(mut c, [0x48, 0x8D, 0x45, 0x40, 0x48, 0x89, 0x84, 0x24, 0xE0, 0x00, 0x00, 0x00])
+    call_handler_win64(mut c, id, state, pre)
+    put_all(mut c, [0x85, 0xC0, 0x0F, 0x85])
+    let skip_at = c.len()
+    put_u32(mut c, 0)
+    // Reload rcx, rdx, r8, r9 and xmm0..xmm3
+    put_all(mut c, [0x48, 0x8B, 0x0C, 0x24, 0x48, 0x8B, 0x54, 0x24, 0x08, 0x4C, 0x8B, 0x44, 0x24, 0x10, 0x4C, 0x8B, 0x4C, 0x24, 0x18])
+    put_all(mut c, [0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x30, 0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x40, 0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x50, 0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x60])
+    // Push (stack_args + 2) words above the 32-byte shadow space, keeping
+    // 16-byte stack alignment before `call r11`.
+    let pad = (stack_args & 1) == 1
+    if pad {
+        put_all(mut c, [0x48, 0x83, 0xEC, 0x08])
+    }
+    var k = stack_args
+    while k > 0 {
+        k -= 1
+        put_all(mut c, [0xFF, 0xB5])
+        put_u32(mut c, 0x40 + k * 8)
+    }
+    // Push ctx[5] ([rbp-0xD8]) then ctx[4] ([rbp-0xE0]).
+    put_all(mut c, [0xFF, 0xB5, 0x28, 0xFF, 0xFF, 0xFF])
+    put_all(mut c, [0xFF, 0xB5, 0x20, 0xFF, 0xFF, 0xFF])
+    // 32-byte Win64 shadow space for tramp
+    put_all(mut c, [0x48, 0x83, 0xEC, 0x20])
+    put_all(mut c, [0x49, 0xBB])
+    put_u64(mut c, tramp)
+    put_all(mut c, [0x41, 0xFF, 0xD3])
+    let pop = 0x20u32 + (stack_args + 2) * 8 + if pad { 8 } else { 0 }
+    put_all(mut c, [0x48, 0x81, 0xC4])
+    put_u32(mut c, pop)
+    // Save rax, rdx, xmm0, xmm1 -> ctx[22..27]
+    put_all(mut c, [0x48, 0x89, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x94, 0x24, 0xB8, 0x00, 0x00, 0x00])
+    put_all(mut c, [0xF3, 0x0F, 0x7F, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x7F, 0x8C, 0x24, 0xD0, 0x00, 0x00, 0x00])
+    call_handler_win64(mut c, id, state, post)
+    let skip = u32.wrap(c.len() - (skip_at + 4))
+    c[skip_at] = u8.wrap(skip)
+    c[skip_at + 1] = u8.wrap(skip >> 8)
+    c[skip_at + 2] = u8.wrap(skip >> 16)
+    c[skip_at + 3] = u8.wrap(skip >> 24)
+    put_all(mut c, [0x48, 0x8B, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x94, 0x24, 0xB8, 0x00, 0x00, 0x00])
+    put_all(mut c, [0xF3, 0x0F, 0x6F, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x6F, 0x8C, 0x24, 0xD0, 0x00, 0x00, 0x00])
+    put_all(mut c, [0xC9, 0xC3])
+    return c
+}
+
 /// ARM64 stub (shared across Linux arm64, macOS arm64 and Windows arm64):
 /// saves x0..x5 -> ctx[0..5], q0..q7 -> ctx[6..21], stack args ptr -> ctx[28],
 /// x6, x7, x8 -> ctx[29..31], calls pre(id, ctx, state), calls tramp with
@@ -1029,29 +1139,49 @@ pub fn result_first(arena: mut CodeArena, f: u64) -> u64 ! String {
     return try arena.put(c)
 }
 
-/// Sends every call of the ARM64 function at `target` through a word of
-/// Cinder's own, which starts out holding the function: storing a stub there
-/// hooks it and storing the function back unhooks it, both safe while
-/// Phoenix runs. Gives the word and the function to store. For functions
-/// Phoenix calls directly, where other builds call through a GOT slot.
+/// Sends every call of the function at `target` through a word of Cinder's
+/// own, which starts out holding the function: storing a stub there hooks it
+/// and storing the function back unhooks it, both safe while Phoenix runs.
+/// Gives the word and the function to store. For functions Phoenix calls
+/// directly, where other builds call through a GOT slot.
 pub fn detour(arena: mut CodeArena, statics: mut Statics, target: u64) -> (u64, u64) ! String {
     let at = (arena.start + arena.used + 15) & ~(15)
-    let moved = try relocate_arm64(read_code(target, 16), target, at, 16)
+    if arch() == "aarch64" {
+        let moved = try relocate_arm64(read_code(target, 16), target, at, 16)
+        let original = try arena.put(moved.0)
+        if original != at {
+            fail "a detour's code moved while building it"
+        }
+        let word = try statics.words([original])
+        var c: List<u8> = []
+        // ldr x16, #16; ldr x16, [x16]; br x16; nop; .quad word
+        put_u32(mut c, 0x58000090u32)
+        put_u32(mut c, 0xF9400210u32)
+        put_u32(mut c, 0xD61F0200u32)
+        put_u32(mut c, 0xD503201Fu32)
+        put_u64(mut c, word)
+        let through = try arena.put(c)
+        var patch: List<u8> = []
+        arm64_emit_jump(mut patch, through)
+        try write_site(mut arena, target, patch)
+        return (word, original)
+    }
+    let moved = try relocate_x86(read_code(target, 32), target, at)
     let original = try arena.put(moved.0)
     if original != at {
         fail "a detour's code moved while building it"
     }
     let word = try statics.words([original])
-    var c: List<u8> = []
-    // ldr x16, #16; ldr x16, [x16]; br x16; nop; .quad word
-    put_u32(mut c, 0x58000090u32)
-    put_u32(mut c, 0xF9400210u32)
-    put_u32(mut c, 0xD61F0200u32)
-    put_u32(mut c, 0xD503201Fu32)
+    // mov r11, word; jmp qword ptr [r11]
+    var c: List<u8> = [0x49, 0xBB]
     put_u64(mut c, word)
+    put_all(mut c, [0x41, 0xFF, 0x23])
     let through = try arena.put(c)
-    var patch: List<u8> = []
-    arm64_emit_jump(mut patch, through)
+    var patch: List<u8> = [0xE9]
+    put_u32(mut patch, try rel32(target + 5, through))
+    while patch.len() < moved.1 {
+        patch.push(0xCC)
+    }
     try write_site(mut arena, target, patch)
     return (word, original)
 }
@@ -1185,6 +1315,9 @@ pub fn stub_on(target: u64, id: u64, state: u64, pre: u64, post: u64, tramp: u64
     if arch() == "aarch64" {
         return stub_arm64_view(id, state, pre, post, tramp, stack_args, takes_out(Running {}, target))
     }
+    if os() == "windows" {
+        return stub_x86_win64_view(id, state, pre, post, tramp, stack_args)
+    }
     return stub(id, state, pre, post, tramp, stack_args)
 }
 
@@ -1247,7 +1380,7 @@ pub fn install(arena: mut CodeArena, target: u64, id: u64, state: u64, pre: u64,
     if tramp != tramp_at {
         fail "trampoline moved while building it"
     }
-    let entry = try arena.put(stub(id, state, pre, post, tramp, stack_args))
+    let entry = try arena.put(stub_on(target, id, state, pre, post, tramp, stack_args))
     var patch: List<u8> = [0xE9]
     put_u32(mut patch, try rel32(target + 5, entry))
     while patch.len() < relocated.1 {
@@ -1286,21 +1419,31 @@ fn install_call_arm64(arena: mut CodeArena, site: u64, id: u64, state: u64, pre:
     return call.target
 }
 
-/// Hooks one `call *slot(%rip)` at `site`: points that call at a stub that
-/// calls the function the slot holds. Other callers aren't affected. Gives
-/// the called function's address.
+/// Hooks one `call *slot(%rip)` or direct `call rel32` at `site`: points
+/// that call at a stub that calls the original callee. Other callers aren't
+/// affected. Gives the called function's address.
 pub fn install_call(arena: mut CodeArena, site: u64, id: u64, state: u64, pre: u64, post: u64, stack_args: u32) -> u64 ! String {
     if arch() == "aarch64" {
         return try install_call_arm64(mut arena, site, id, state, pre, post, stack_args)
     }
     let code = read_code(site, 6)
+    if code[0] == 0xE8 {
+        let disp = u64(code[1]) | (u64(code[2]) << 8) | (u64(code[3]) << 16) | (u64(code[4]) << 24)
+        let disp64 = if (code[4] & 0x80) != 0 { disp | 0xFFFFFFFF00000000 } else { disp }
+        let callee = (site + 5).wrapping_add(disp64)
+        let entry = try arena.put(stub_on(callee, id, state, pre, post, callee, stack_args))
+        var patch: List<u8> = [0xE8]
+        put_u32(mut patch, try rel32(site + 5, entry))
+        try write_site(mut arena, site, patch)
+        return callee
+    }
     if code[0] != 0xFF or code[1] != 0x15 {
-        fail "the hook site isn't an indirect call"
+        fail "the hook site isn't a call"
     }
     let disp = u64(code[2]) | (u64(code[3]) << 8) | (u64(code[4]) << 16) | (u64(code[5]) << 24)
     let disp64 = if (code[5] & 0x80) != 0 { disp | 0xFFFFFFFF00000000 } else { disp }
-    let callee = peek(site + 6 + disp64)
-    let entry = try arena.put(stub(id, state, pre, post, callee, stack_args))
+    let callee = peek((site + 6).wrapping_add(disp64))
+    let entry = try arena.put(stub_on(callee, id, state, pre, post, callee, stack_args))
     // call rel32, then a nop so the return lands on the next instruction.
     var patch: List<u8> = [0xE8]
     put_u32(mut patch, try rel32(site + 5, entry))
@@ -1583,4 +1726,136 @@ fn failed_seal_puts_hook_sites_back() {
     }
     assert(read_mem(page, 6) == function and read_mem(page + 16, 7) == call)
     assert(test_perms(page) == "r-xp")
+}
+
+@export_c("cinder_test_win64_view_pre", on_panic: 0)
+fn test_win64_view_pre(id: u64, ctx: *u64, state: *u8) -> i32 {
+    unsafe {
+        if id == 11 and state.is_null() {
+            ctx_set(ctx, 4, ctx_get(ctx, 4) * 2)
+            ctx_set(ctx, 5, ctx_get(ctx, 5) * 3)
+            let more = ctx_get(ctx, CTX_STACK)
+            poke(more, peek(more) + 100)
+        } else if id == 12 and state.is_null() {
+            ctx_set(ctx, 4, ctx_get(ctx, 4) + 10)
+            ctx_set(ctx, 5, ctx_get(ctx, 5) + 20)
+        } else if id == 13 and state.is_null() {
+            ctx_set(ctx, CTX_RAX, 999)
+            return 1
+        }
+    }
+    return 0
+}
+
+@export_c("cinder_test_win64_view_post", on_panic: 0)
+fn test_win64_view_post(id: u64, ctx: *u64, state: *u8) -> i32 {
+    unsafe {
+        if (id == 11 or id == 12) and state.is_null() {
+            ctx_set(ctx, CTX_RAX, ctx_get(ctx, CTX_RAX) + 1000)
+        }
+    }
+    return 0
+}
+
+@test
+fn win64_view_stub_call_sites_and_detour() {
+    if os() != "windows" or arch() != "x86_64" {
+        return
+    }
+    let pg = os_page_size()
+    let page = os_alloc_rw(0, usize.wrap(pg), false)
+    assert(page != 0)
+    // 0x00: 7-arg Win64 fn checking 16-byte stack alignment with movaps [rsp], xmm0:
+    //   sub rsp, 0x18; movaps [rsp], xmm0; mov rax, rcx; add rax, rdx;
+    //   add rax, r8; add rax, r9; add rax, [rsp+0x40]; add rax, [rsp+0x48];
+    //   add rax, [rsp+0x50]; add rsp, 0x18; ret
+    let sum7: List<u8> = [
+        0x48, 0x83, 0xEC, 0x18,
+        0x0F, 0x29, 0x04, 0x24,
+        0x48, 0x89, 0xC8,
+        0x48, 0x01, 0xD0,
+        0x4C, 0x01, 0xC0,
+        0x4C, 0x01, 0xC8,
+        0x48, 0x03, 0x44, 0x24, 0x40,
+        0x48, 0x03, 0x44, 0x24, 0x48,
+        0x48, 0x03, 0x44, 0x24, 0x50,
+        0x48, 0x83, 0xC4, 0x18,
+        0xC3,
+    ]
+    // 0x40: 6-arg Win64 fn checking 16-byte stack alignment (tests stack_args=0).
+    let sum6: List<u8> = [
+        0x48, 0x83, 0xEC, 0x18,
+        0x0F, 0x29, 0x04, 0x24,
+        0x48, 0x89, 0xC8,
+        0x48, 0x01, 0xD0,
+        0x4C, 0x01, 0xC0,
+        0x4C, 0x01, 0xC8,
+        0x48, 0x03, 0x44, 0x24, 0x40,
+        0x48, 0x03, 0x44, 0x24, 0x48,
+        0x48, 0x83, 0xC4, 0x18,
+        0xC3,
+    ]
+    // 0x80: callee (rcx + 10)
+    let callee: List<u8> = [0x48, 0x89, 0xC8, 0x48, 0x83, 0xC0, 0x0A, 0xC3]
+    // 0xA0: alt callee (rcx + 50)
+    let alt: List<u8> = [0x48, 0x89, 0xC8, 0x48, 0x83, 0xC0, 0x32, 0xC3]
+    // 0xC0: direct caller: sub rsp, 0x28; call 0x80 (rel32 = -0x49); add rax, 1; add rsp, 0x28; ret
+    var direct_caller: List<u8> = [0x48, 0x83, 0xEC, 0x28, 0xE8]
+    put_u32(mut direct_caller, rel32(page + 0xC0 + 9, page + 0x80)!)
+    put_all(mut direct_caller, [0x48, 0x83, 0xC0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3])
+    // 0xE0: indirect caller: sub rsp, 0x28; call [rip+disp] (slot at 0x100); add rax, 2; add rsp, 0x28; ret
+    var indirect_caller: List<u8> = [0x48, 0x83, 0xEC, 0x28, 0xFF, 0x15]
+    put_u32(mut indirect_caller, rel32(page + 0xE0 + 10, page + 0x100)!)
+    put_all(mut indirect_caller, [0x48, 0x83, 0xC0, 0x02, 0x48, 0x83, 0xC4, 0x28, 0xC3])
+    // 0x120: skip target (returns 42)
+    let skip_fn: List<u8> = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]
+
+    write_bytes(page, sum7)
+    write_bytes(page + 0x40, sum6)
+    write_bytes(page + 0x80, callee)
+    write_bytes(page + 0xA0, alt)
+    write_bytes(page + 0xC0, direct_caller)
+    write_bytes(page + 0xE0, indirect_caller)
+    poke(page + 0x100, page + 0x80)
+    write_bytes(page + 0x120, skip_fn)
+    assert(os_protect(page, usize.wrap(pg), PROT_READ | PROT_EXEC))
+    os_flush_icache(page, usize.wrap(pg))
+
+    var arena = CodeArena.near(page & ~(0xFFFF), 0x10000, 0x10000)!
+    var statics = Statics.new(4096)!
+    let pre_fn: extern "C" fn(u64, *u64, *u8) -> i32 = test_win64_view_pre
+    let post_fn: extern "C" fn(u64, *u64, *u8) -> i32 = test_win64_view_post
+    let call_post: extern "C" fn(u64, *u64, *u8) -> i32 = test_call_post
+    let pre_addr = unsafe { u64(pre_fn.addr()) }
+    let post_addr = unsafe { u64(post_fn.addr()) }
+    let call_post_addr = unsafe { u64(call_post.addr()) }
+
+    _ = install(mut arena, page, 11, 0, pre_addr, post_addr, 1)!
+    _ = install(mut arena, page + 0x40, 12, 0, pre_addr, post_addr, 0)!
+    _ = install(mut arena, page + 0x120, 13, 0, pre_addr, post_addr, 0)!
+    assert(install_call(mut arena, page + 0xC4, 4, 0, pre_addr, call_post_addr, 0)! == page + 0x80)
+    assert(install_call(mut arena, page + 0xE4, 4, 0, pre_addr, call_post_addr, 0)! == page + 0x80)
+    let d = detour(mut arena, mut statics, page + 0x80)!
+    arena.seal()!
+
+    // 7-arg hook (odd stack_args=1): 1+2+3+4 + (5*2) + (6*3) + (7+100) + 1000 = 1145
+    var s7: List<u64> = [page]
+    let r7 = unsafe { s7.as_mut_ptr().cast<extern "C" fn(u64, u64, u64, u64, u64, u64, u64) -> u64>().read()(1, 2, 3, 4, 5, 6, 7) }
+    assert(r7 == 1145)
+    // 6-arg hook (even stack_args=0): 1+2+3+4 + (5+10) + (6+20) + 1000 = 1051
+    var s6: List<u64> = [page + 0x40]
+    let r6 = unsafe { s6.as_mut_ptr().cast<extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64>().read()(1, 2, 3, 4, 5, 6) }
+    assert(r6 == 1051)
+    // Pre-skip returns 999 without calling post.
+    assert(test_call(page + 0x120, 0) == 999)
+    // Direct E8 and indirect FF 15 call-site hooks.
+    assert(test_call(page + 0xC0, 5) == 116)
+    assert(test_call(page + 0xE0, 5) == 117)
+    // Detour: original, swapped, and restored.
+    assert(peek(d.0) == d.1)
+    assert(test_call(page + 0x80, 5) == 15)
+    poke(d.0, page + 0xA0)
+    assert(test_call(page + 0x80, 5) == 55)
+    poke(d.0, d.1)
+    assert(test_call(page + 0x80, 5) == 15)
 }

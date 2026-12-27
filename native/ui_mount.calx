@@ -18,7 +18,7 @@ import native.hook.{Statics, peek}
 import native.inspect_files.{cache_root}
 import native.media_target.{MediaOffsets, MenuTarget, menu_targets, read_media_offsets}
 import native.message_show.{Ask, Shower, read_show, read_shower, show_now}
-import native.theme.{chat_palette, plain_backing, redraw_windows}
+import native.theme.{chat_palette_sample, desktop_dark, plain_backing, redraw_windows}
 import native.ui_render.{ChatSurface, ID_STRIDE, Kit, MAGIC, paint_items, paint_layers, surface_hsl, track_fraction}
 import native.ui_settings.{SETTINGS_PLUGIN, setting_change, settings_page_text}
 import native.ui_state.{Clicking, HANDLERS, Handler, HitBox as Rect, Item, NEW, PICKER, PanelHover, Picker, READY, Toast, Ui, answer, clicking, compose, event_value, fixture_items, fixture_reply, mount_key, new_ui, read_fixture}
@@ -134,6 +134,8 @@ struct Mounts {
     /// A chat pane's entity, redrawn so a toast can show from its render.
     chat: u64
     chat_channel: u64 = 0
+    /// Whether `ui.dark` came from a matched chat surface.
+    dark_seen: bool = false
     /// Where a chat pane keeps its channel id, from the plan's `[composer]`.
     channel_at: u64
     started: Instant
@@ -1732,6 +1734,20 @@ pub fn show_toasts(window: u64, app: u64) {
 // ---------------------------------------------------------------------------
 // Views
 
+/// Whether the active theme is dark: the last matched chat surface when
+/// known, or the desktop preference otherwise.
+pub fn active_dark() -> bool? {
+    if let b = hold(false) {
+        let seen = b.value.dark_seen
+        let dark = b.value.ui.dark
+        put_back(b)
+        if seen {
+            return some(dark)
+        }
+    }
+    return desktop_dark()
+}
+
 /// Draws the plugin UI at `point` for `instance` into `out`, an AnyElement
 /// slot, as one flex Div holding every plugin's nodes in a row. For hooks
 /// inside a view's render, on the main thread. The first time an instance
@@ -1787,15 +1803,36 @@ impl Background {
             self.palette_index = none
             self.surface = none
         }
-        if let p = chat_palette(fills, ink, self.palette_index) {
-            self.palette_index = some(p.index)
-            if let b = hold(false) {
-                var m = b
-                m.value.ui.dark = surface_hsl(p.chat).2 < 0.5
-                put_back(m)
+        let empty = fills.is_empty() and ink == none
+        if empty and self.palette_index == none {
+            return
+        }
+        if let found = chat_palette_sample(fills, ink, self.palette_index) {
+            let p = found.0
+            if found.1 {
+                self.palette_index = some(p.index)
+                if let b = hold(false) {
+                    var m = b
+                    m.value.ui.dark = surface_hsl(p.chat).2 < 0.5
+                    m.value.dark_seen = true
+                    put_back(m)
+                }
+                let raised = if let c = p.raised { some(surface_hsl(c)) } else { none }
+                self.surface = some(ChatSurface { base: surface_hsl(p.chat), raised: raised, border: p.border })
+                return
             }
-            let raised = if let c = p.raised { some(surface_hsl(c)) } else { none }
-            self.surface = some(ChatSurface { base: surface_hsl(p.chat), raised: raised, border: p.border })
+            // Desktop fallback is tentative: never commit palette_index or
+            // ui.dark, and don't flip an existing surface on unmatched frames.
+            if self.surface != none {
+                return
+            }
+            for c in fills {
+                if not plain_backing(c) {
+                    self.surface = some(ChatSurface { base: surface_hsl(c) })
+                    return
+                }
+            }
+            self.surface = some(ChatSurface { base: surface_hsl(p.chat) })
             return
         }
         for c in fills {

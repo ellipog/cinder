@@ -286,7 +286,7 @@ fn windows_in(kind: String, data: List<u8>, file: String) -> Clip? ! String {
     if let err(e) = write(file, data) {
         fail "can't write a temporary file: {e}"
     }
-    let cmd = Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-STA", "-Command", String(WINDOWS_CLIP)]).env("CINDER_CLIP_KIND", kind.copy()).env("CINDER_CLIP_FILE", file.copy())
+    let cmd = Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-STA", "-Command", String(WINDOWS_CLIP)]).env("CINDER_CLIP_KIND", kind.copy()).env("CINDER_CLIP_FILE", file.copy())
     let out = try run(cmd, "PowerShell")
     try succeeded(out, "the clipboard")
     if out.text().trim() != "1" {

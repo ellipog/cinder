@@ -203,9 +203,9 @@ fn exe_name() -> String {
 fn current_release(data: String) -> String? {
     if os() == "windows" {
         if let ok(text) = fs.read_text("{data}/current.txt") {
-            let rel = (text ?? String()).trim().copy()
+            let rel = (text ?? String()).trim().replace("\\", "/")
             if rel.starts_with("releases/") {
-                return some(rel.trim_prefix("releases/").copy())
+                return some(rel.trim_prefix("releases/").trim_suffix("/").copy())
             }
         }
     }
@@ -217,13 +217,14 @@ fn current_release(data: String) -> String? {
     if not entry.target.starts_with("releases/") {
         return none
     }
-    return some(entry.target.trim_prefix("releases/").copy())
+    return some(entry.target.trim_prefix("releases/").trim_suffix("/").copy())
 }
 
 /// The active release directory, or `none` when no release is active.
 pub fn active_release_folder(data: String) -> String? {
     let id = current_release(data) else return none
-    return some("{data}/releases/{id}")
+    let sep = if os() == "windows" { "\\" } else { "/" }
+    return some("{data}{sep}releases{sep}{id}")
 }
 
 /// The installed version, or `none` when Cinder isn't installed, for the
@@ -312,7 +313,8 @@ fn unpack<U: Ui>(ui: U, dir: String, pack: Payload, exe_hash: String) ! Error {
     }
     let archive = try Tar.open(bytes)
     for file in pack.manifest.files {
-        if file.name.starts_with("/") or file.name.contains("..") or file.name == "cinder" or file.name == "cinder.exe" {
+        let lower_name = file.name.to_lower_root()
+        if file.name.starts_with("/") or file.name.contains("\\") or file.name.contains(":") or file.name.contains("..") or lower_name == "cinder" or lower_name == "cinder.exe" {
             fail "Invalid file in the payload: {file.name}"
         }
         let content = try archive.read_named(file.name)
@@ -401,10 +403,32 @@ fn prune(data: String, keep: List<String>) ! Error {
     }
 }
 
+fn norm_path(path: String) -> String {
+    if os() == "windows" {
+        return path.replace("/", "\\").trim_prefix("\\\\?\\").trim_suffix("\\").to_lower_root()
+    }
+    return path.trim_suffix("/").copy()
+}
+
+fn same_path(a: String, b: String) -> bool {
+    return norm_path(a) == norm_path(b)
+}
+
+fn path_under(path: String, folder: String) -> String? {
+    let sep = if os() == "windows" { "\\" } else { "/" }
+    let p = norm_path(path)
+    let prefix = "{norm_path(folder)}{sep}"
+    if not p.starts_with(prefix) {
+        return none
+    }
+    return some(p[prefix.len()..].copy())
+}
+
 /// Whether `dir` is one of the folders in PATH.
 fn on_path(dir: String) -> bool {
     let path = variable("PATH") ?? String()
-    return path.split(path_separator()).any(|entry| entry == dir or entry == "{dir}/")
+    let want = norm_path(dir)
+    return path.split(path_separator()).any(|entry| not entry.is_empty() and norm_path(entry.copy()) == want)
 }
 
 /// What `install` did.
@@ -514,7 +538,8 @@ fn install_locked<U: Ui>(ui: U, p: Paths, pack: Payload) -> Installed ! Error {
     var in_use: String? = none
     if let client = found {
         let loaded = loaded_release(client.id())
-        if loaded != some(release.copy()) or sunbird {
+        let matches = if let dir = loaded.copy() { same_path(dir, release.copy()) } else { false }
+        if not matches or sunbird {
             // Closing it is no use while Cinder can't start it again.
             if not discord_blocked(p.home) and ui.ask(Question.ClosePhoenix) {
                 close = some(client)
@@ -554,6 +579,7 @@ fn install_locked<U: Ui>(ui: U, p: Paths, pack: Payload) -> Installed ! Error {
             }
         }
     }
+    let command = placed(ui, p.command, try add_command(p))
     let launcher = placed(ui, p.launcher, try add_launcher(p))
     let entry = discord_entry(p)
     if not entry.is_empty() {
@@ -563,7 +589,6 @@ fn install_locked<U: Ui>(ui: U, p: Paths, pack: Payload) -> Installed ! Error {
         }
         _ = placed(ui, entry, added.0)
     }
-    let command = placed(ui, p.command, try add_command(p))
     let record = Record {
         version: pack.version.copy(),
         release: id.copy(),
@@ -577,8 +602,8 @@ fn install_locked<U: Ui>(ui: U, p: Paths, pack: Payload) -> Installed ! Error {
         keep.push(old)
     }
     if let dir = in_use {
-        if dir.starts_with("{p.data}/releases/") {
-            keep.push(dir.trim_prefix("{p.data}/releases/").copy())
+        if let rel = path_under(dir, "{p.data}/releases") {
+            keep.push(rel)
         }
     }
     if not unsure {
@@ -650,7 +675,7 @@ fn default_config(home: String) -> String {
 
 fn purge<U: Ui>(ui: U, p: Paths) ! Error {
     let config = default_config(p.home)
-    if p.config != config {
+    if not same_path(p.config.copy(), config.copy()) {
         ui.note("Left {p.config} in place: CINDER_CONFIG names it.")
     }
     for dir in [config, p.cache.copy()] {
@@ -703,7 +728,7 @@ fn remove_install<U: Ui>(ui: U, p: Paths) ! Error {
     }
     if let client = phoenix_client(ui, p.home) {
         if let dir = loaded_release(client.id()) {
-            if dir.starts_with("{p.data}/") {
+            if path_under(dir, p.data.copy()) != none {
                 ui.note("Discord keeps Cinder loaded until it restarts.")
             }
         }

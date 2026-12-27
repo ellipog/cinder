@@ -11,6 +11,7 @@ import std.thread.{Task}
 import std.time.{Instant}
 import window.canvas.{Backend, Canvas, Input, Key, label, shrink}
 import window.wayland.{Wayland}
+import window.win32.{Win32}
 import window.x11.{X11}
 
 const WIDTH: i32 = 520
@@ -50,6 +51,19 @@ const CLOSE: i64 = 1000
 /// Shows the installer window and installs from it. Gives false when there's
 /// no window to show, so the caller installs without one.
 pub fn show() -> bool {
+    if os() == "windows" {
+        var app = match App.new() {
+            ok(found) => found,
+            err(_) => return false,
+        }
+        match Win32.open(WIDTH, HEIGHT, String("Cinder"), String(APP_ID)) {
+            ok(w) => {
+                drive(w, mut app)
+                return true
+            },
+            err(_) => return false,
+        }
+    }
     if os() != "linux" {
         return false
     }
@@ -214,9 +228,22 @@ fn opened(link: Link) -> Update {
 
 /// `path` with the home folder written as `~`.
 fn short(path: String) -> String {
-    let home = variable("HOME") ?? String()
-    if home.len() > 1 and path.starts_with("{home}/") {
-        return "~{path.trim_prefix(home)}"
+    let home = if os() == "windows" {
+        variable("USERPROFILE") ?? variable("HOME") ?? String()
+    } else {
+        variable("HOME") ?? String()
+    }
+    let h = home.trim_suffix("\\").trim_suffix("/")
+    if h.len() > 1 {
+        if os() == "windows" {
+            let hl = h.replace("/", "\\").to_lower_root()
+            let pl = path.replace("/", "\\").to_lower_root()
+            if pl.len() == path.len() and pl.starts_with("{hl}\\") {
+                return "~{path[hl.len()..]}"
+            }
+        } else if path.starts_with("{h}/") {
+            return "~{path.trim_prefix(h)}"
+        }
     }
     return path.copy()
 }

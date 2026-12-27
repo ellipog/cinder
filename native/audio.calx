@@ -19,6 +19,7 @@ module native.audio
 import native.bus
 import native.bus.{Call, Reply}
 import native.hook.{ctx_get, ctx_set, peek, Statics}
+import std.env.{os}
 import std.fs.{append_text}
 import std.json.{Json, parse}
 import std.thread.{Task, sleep}
@@ -41,6 +42,20 @@ extern "C" {
 const CELL_AUDIO: i32 = 1
 /// The engine library the tap patches.
 const ENGINE: str = "libdiscord_media_core"
+
+fn engine_name() -> String {
+    return if os() == "windows" { String("discord_media_core") } else { String(ENGINE) }
+}
+
+/// The `ctx` word holding the `f32` volume argument: `xmm0` (`ctx[6]`) on
+/// SysV/ARM64; on Win64 positional XMM registers put arg 1 in `xmm1`
+/// (`ctx[8]`) and `user_volume`'s arg 3 in `xmm3` (`ctx[12]`).
+fn volume_slot(kind: u64) -> usize {
+    if os() == "windows" {
+        return if kind == K_USER_VOLUME { 12 } else { 8 }
+    }
+    return 6
+}
 /// The most a gain or a per-user boost multiplies by: 4 is +12 dB.
 pub const MAX_FACTOR: f64 = 4.0
 /// How often `audio.levels` is told the loudness.
@@ -91,7 +106,7 @@ pub fn start_audio(log: String) {
     _ = bus.provide("audio.state", "audio.devices", state_capability)
     _ = bus.provide("audio.gain.set", "audio.volume", gain_capability)
     _ = bus.provide("audio.user_volume.boost", "audio.volume", boost_capability)
-    var name = String(ENGINE).to_bytes()
+    var name = engine_name().to_bytes()
     name.push(0)
     let tapped = unsafe { cinder_audio_tap_install(name.as_ptr()) }
     note(log.copy(), if tapped < 0 { "audio: the frame tap couldn't patch dlopen or the engine" } else { "audio: frame tap in ({tapped} imports so far)" })
@@ -216,23 +231,24 @@ fn audio_pre(id: u64, ctx: *u64, block: *u8) -> i32 {
             bus.emit("audio.device", "\{\"direction\":\"{direction}\",\"id\":{Json.Str(text)}\}")
         }
     } else if kind == K_INPUT_VOLUME or kind == K_OUTPUT_VOLUME {
-        let volume = f64(f32_of(unsafe { ctx_get(ctx, 6) }))
+        let volume = f64(f32_of(unsafe { ctx_get(ctx, volume_slot(kind)) }))
         with_seen(Seen { kind: kind, text: String(), value: volume, user: 0 })
         if bus.wants("audio.volume") {
             let direction = if kind == K_INPUT_VOLUME { "input" } else { "output" }
             bus.emit("audio.volume", "\{\"direction\":\"{direction}\",\"volume\":{volume}\}")
         }
     } else if kind == K_USER_VOLUME {
-        // rdx = the user's id, xmm0 = the volume the slider set.
+        // arg 2 = the user's id; volume is in xmm0 (SysV/ARM64) or xmm3 (Win64).
         let user = unsafe { ctx_get(ctx, 2) }
-        let word = unsafe { ctx_get(ctx, 6) }
+        let slot = volume_slot(kind)
+        let word = unsafe { ctx_get(ctx, slot) }
         let volume = f32_of(word)
         var applied = volume
         if let s = snapshot() {
             applied = boosted(s.boosts, user, volume)
         }
         if applied != volume {
-            unsafe { ctx_set(ctx, 6, (word & 0xFFFFFFFF00000000) | u64(applied.to_bits())) }
+            unsafe { ctx_set(ctx, slot, (word & 0xFFFFFFFF00000000) | u64(applied.to_bits())) }
         }
         with_seen(Seen { kind: kind, text: String(), value: f64(applied), user: user })
         if bus.wants("audio.user_volume") {
@@ -439,6 +455,16 @@ fn roles_have_kinds() {
     assert(kind_of("audio_input_device") == K_INPUT_DEVICE)
     assert(kind_of("user_volume") == K_USER_VOLUME)
     assert(kind_of("video_engine") == 0)
+    if os() == "windows" {
+        assert(engine_name() == "discord_media_core")
+        assert(volume_slot(K_INPUT_VOLUME) == 8)
+        assert(volume_slot(K_OUTPUT_VOLUME) == 8)
+        assert(volume_slot(K_USER_VOLUME) == 12)
+    } else {
+        assert(engine_name() == "libdiscord_media_core")
+        assert(volume_slot(K_INPUT_VOLUME) == 6)
+        assert(volume_slot(K_USER_VOLUME) == 6)
+    }
 }
 
 @test

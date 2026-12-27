@@ -123,6 +123,9 @@ pub fn engine_methods(image: Image, names: List<String>) -> List<EngineMethod> {
     targets.sort()
     let refs = image.rip_refs(targets)
     for n in names {
+        var best: EngineMethod? = none
+        var has_best = false
+        var found_hookable = false
         for t in texts {
             if t.1 != n {
                 continue
@@ -134,9 +137,23 @@ pub fn engine_methods(image: Image, names: List<String>) -> List<EngineMethod> {
                 let f = image.function(r.1) else continue
                 let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
                 let shape = if image.arch == "arm64" { arm64_wrapper_shape(code) } else { wrapper_shape(code) }
-                out.push(EngineMethod { name: n.copy(), wrapper: f.start, size: f.end - f.start, slot: shape.0, out_words: shape.1 })
+                let m = EngineMethod { name: n.copy(), wrapper: f.start, size: f.end - f.start, slot: shape.0, out_words: shape.1 }
+                if m.hookable() {
+                    best = some(m)
+                    found_hookable = true
+                    break
+                }
+                if not has_best {
+                    best = some(m)
+                    has_best = true
+                }
+            }
+            if found_hookable {
                 break
             }
+        }
+        if let m = best {
+            out.push(m)
         }
     }
     return out
@@ -205,14 +222,19 @@ pub fn arm64_wrapper_shape(code: List<u8>) -> (u64, u64) {
     return (slot, if bytes > 32 { (bytes + 7) / 8 } else { 0 })
 }
 
-/// The table slot a wrapper calls (`call *DISP(reg)`, the first indirect
-/// call through a register), and the words it copies to its caller's result
-/// (`mov %rdi,%rbx` first, then `mov $N,%ecx; rep movsq`).
+/// The table slot a wrapper calls (`call *DISP(reg)` on SysV, or
+/// `mov DISP(reg), %rax; ...; call *__guard_dispatch_icall_fptr(%rip)` on
+/// Win64 CFG), and the words it copies to its caller's result
+/// (`mov %rdi,%rbx` or `mov %rcx,%rbx` first, then `mov $N,%ecx; rep movsq`).
 pub fn wrapper_shape(code: List<u8>) -> (u64, u64) {
     var slot: u64 = 0
     var words: u64 = 0
-    var keeps_rdi = false
+    var keeps_out = false
+    var out_reg: u8 = 0
     var last_ecx: u64 = 0
+    var last_r8d: u64 = 0
+    var to_out = false
+    var rax_slot: u64 = 0
     var i: usize = 0
     var n = 0
     while i < code.len() and n < 200 {
@@ -221,29 +243,67 @@ pub fn wrapper_shape(code: List<u8>) -> (u64, u64) {
             break
         }
         let op = insn.opcode
-        // `mov %rdi,%rbx` (48 89 fb) in the first few instructions.
-        if n < 4 and i + 3 <= code.len() and code[i] == 0x48 and code[i + 1] == 0x89 and code[i + 2] == 0xFB {
-            keeps_rdi = true
+        // `mov %rdi,%rbx` (48 89 fb, SysV), `mov %rcx,%rbx` (48 89 cb, Win64),
+        // or `mov %rcx,%rsi` (48 89 ce, Win64) in the prologue before the call.
+        if slot == 0 and n < 16 and i + 3 <= code.len() and code[i] == 0x48 and code[i + 1] == 0x89 {
+            if code[i + 2] == 0xFB or code[i + 2] == 0xCB {
+                keeps_out = true
+                out_reg = 3
+            } else if code[i + 2] == 0xCE {
+                keeps_out = true
+                out_reg = 6
+            }
         }
         if insn.map == 0 and op == 0xB9 and not insn.rex_w and insn.len == 5 {
             last_ecx = u64(code[i + 1]) | (u64(code[i + 2]) << 8) | (u64(code[i + 3]) << 16) | (u64(code[i + 4]) << 24)
         }
+        // Win64 memcpy size: `mov $N, %r8d` (41 B8 imm32) + `mov %rsi/%rbx, %rcx` + `call`.
+        if slot != 0 and words == 0 and keeps_out {
+            if i + 6 <= code.len() and code[i] == 0x41 and code[i + 1] == 0xB8 {
+                last_r8d = u64(code[i + 2]) | (u64(code[i + 3]) << 8) | (u64(code[i + 4]) << 16) | (u64(code[i + 5]) << 24)
+            } else if i + 3 <= code.len() and code[i] == 0x48 and code[i + 1] == 0x89 and ((out_reg == 6 and code[i + 2] == 0xF1) or (out_reg == 3 and code[i + 2] == 0xD9)) {
+                to_out = true
+            } else if op == 0xE8 and to_out and last_r8d > 32 {
+                words = (last_r8d + 7) / 8
+            } else if op == 0xC3 {
+                break
+            }
+        }
         // rep movsq: f3 48 a5.
-        if words == 0 and keeps_rdi and i + 3 <= code.len() and code[i] == 0xF3 and code[i + 1] == 0x48 and code[i + 2] == 0xA5 {
+        if words == 0 and keeps_out and i + 3 <= code.len() and code[i] == 0xF3 and code[i + 1] == 0x48 and code[i + 2] == 0xA5 {
             words = last_ecx
         }
-        if slot == 0 and insn.map == 0 and op == 0xFF and insn.has_modrm and insn.rip_disp_at == 0 {
+        // Win64 CFG loads the function pointer from the engine table into %rax
+        // (`mov DISP(reg), %rax`) before calling `*__guard_dispatch_icall_fptr(%rip)`.
+        if slot == 0 and insn.map == 0 and op == 0x8B and insn.rex_w and insn.has_modrm and insn.rip_disp_at == 0 {
+            let m = u32(insn.modrm)
+            let reg = (m >> 3) & 7
+            let mode = m >> 6
+            let rm = m & 7
+            let rex: u8 = if insn.opcode_at > 0 and (code[i + insn.opcode_at - 1] & 0xF0) == 0x40 { code[i + insn.opcode_at - 1] } else { 0 }
+            if reg == 0 and (rex & 4) == 0 and (mode == 1 or mode == 2) and rm != 4 and rm != 5 {
+                let at = i + insn.opcode_at + 2
+                if mode == 1 and (code[at] & 0x80) == 0 {
+                    rax_slot = u64(code[at])
+                } else if mode == 2 {
+                    rax_slot = u64(code[at]) | (u64(code[at + 1]) << 8) | (u64(code[at + 2]) << 16) | (u64(code[at + 3]) << 24)
+                }
+            }
+        }
+        if slot == 0 and insn.map == 0 and op == 0xFF and insn.has_modrm {
             let m = u32(insn.modrm)
             let ext = (m >> 3) & 7
             let mode = m >> 6
             let rm = m & 7
-            if ext == 2 and (mode == 1 or mode == 2) and rm != 4 {
+            if insn.rip_disp_at == 0 and ext == 2 and (mode == 1 or mode == 2) and rm != 4 {
                 let at = i + insn.opcode_at + 2
                 slot = if mode == 1 {
                     u64(code[at])
                 } else {
                     u64(code[at]) | (u64(code[at + 1]) << 8) | (u64(code[at + 2]) << 16) | (u64(code[at + 3]) << 24)
                 }
+            } else if ext == 2 and rax_slot != 0 and (insn.rip_disp_at > 0 or (mode == 3 and rm == 0)) {
+                slot = rax_slot
             }
         }
         i += insn.len
@@ -312,6 +372,27 @@ fn register_return_has_no_result_size() {
     let shape = wrapper_shape(code)
     assert(shape.0 == 0x1A8)
     assert(shape.1 == 0)
+}
+
+@test
+fn win64_cfg_wrapper_slot_and_result_size() {
+    // codec_capabilities in Windows Phoenix 2.0.102170 (CFG icall):
+    // push %rbp; push %rsi; push %rdi; push %rbx; sub $0xe8,%rsp;
+    // lea 0x80(%rsp),%rbp; movq $-2,0x60(%rbp); mov %rcx,%rbx; mov (%rdx),%rax;
+    // mov 8(%rdx),%rcx; mov 0x30(%rax),%rax; call *disp32(%rip); test %al,%al;
+    // je; lea -0x58(%rbp),%rsi; mov $9,%ecx; mov %rbx,%rdi; rep movsq.
+    let code: List<u8> = [
+        0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xE8, 0x00, 0x00, 0x00,
+        0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00,
+        0x48, 0xC7, 0x45, 0x60, 0xFE, 0xFF, 0xFF, 0xFF,
+        0x48, 0x89, 0xCB, 0x48, 0x8B, 0x02, 0x48, 0x8B, 0x4A, 0x08, 0x48, 0x8B, 0x40, 0x30,
+        0xFF, 0x15, 0x95, 0x0C, 0x94, 0x0A, 0x84, 0xC0, 0x74, 0x1E,
+        0x48, 0x8D, 0x75, 0xA8, 0xB9, 0x09, 0x00, 0x00, 0x00, 0x48, 0x89, 0xDF, 0xF3, 0x48, 0xA5,
+        0xC3,
+    ]
+    let shape = wrapper_shape(code)
+    assert(shape.0 == 0x30)
+    assert(shape.1 == 9)
 }
 
 @test

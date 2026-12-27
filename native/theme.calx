@@ -27,6 +27,7 @@ import native.dispatch.{CALL, MainJob, MainPoster, main_poster}
 import native.hook.{CodeArena, Running, copy_mem, ctx_get, ctx_set, install_hook, os_safe_read, peek, poke, read_mem, write_bytes}
 import native.out_reg.{takes_out}
 import native.theme_file.{Layer, color_text, mix, mix_fonts, plugin_theme, read_font, theme_from_json, theme_from_toml, theme_plugins, shown, unknown_scopes}
+import std.c.{CLibrary}
 import std.env.{arch, os}
 import std.fs
 import std.fs.{append_text}
@@ -230,6 +231,27 @@ pub fn stop_theme() {
 
 /// Only a first-frame fallback. Never run a command from a layout callback.
 fn desktop_scheme() -> bool? {
+    if os() == "windows" {
+        let subkey = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        let value = "AppsUseLightTheme\0"
+        var data: List<u32> = [0u32]
+        var size: List<u32> = [4u32]
+        var status: i32 = -1
+        unsafe {
+            if let ok(adv) = CLibrary.open("advapi32.dll") {
+                let p = adv.symbol("RegGetValueA")
+                if not p.is_null() {
+                    let get_val = p.to_fn<extern "C" fn(u64, *const u8, *const u8, u32, u64, *u32, *u32) -> i32>()
+                    // HKEY_CURRENT_USER = 0x80000001, RRF_RT_REG_DWORD = 0x10.
+                    status = get_val(0x80000001u64, subkey.as_ptr(), value.as_ptr(), 0x10u32, 0u64, data.as_mut_ptr(), size.as_mut_ptr())
+                }
+            }
+        }
+        if status == 0 {
+            return some(data[0] == 0)
+        }
+        return none
+    }
     if os() != "linux" {
         return none
     }
@@ -247,7 +269,7 @@ fn desktop_scheme() -> bool? {
 
 /// Builds the theme state from the plan and makes it the process's. Gives
 /// the record font hooks read, or 0 when the plan can't be used.
-fn make_state(plan: Toml, base: u64, log: String, dispatch: u64, files: own List<Layer>, desktop_dark: bool? = none) -> u64 {
+fn make_state(plan: Toml, base: u64, log: String, dispatch: u64, files: own List<Layer>, scheme_dark: bool? = none) -> u64 {
     let t = plan.get("theme") else return 0
     let themes = plan_word(t, "themes")
     let count = plan_word(t, "theme_count")
@@ -291,7 +313,7 @@ fn make_state(plan: Toml, base: u64, log: String, dispatch: u64, files: own List
     let refresh = plan_word(t, "window_refresh")
     let state = ThemeState {
         log: log.copy(),
-        desktop_dark: desktop_dark,
+        desktop_dark: scheme_dark,
         themes: base + themes,
         size: plan_word(t, "theme_size"),
         count: count,
@@ -479,9 +501,27 @@ pub struct ChatPalette {
     pub border: u32?
 }
 
+/// The desktop light/dark preference read at startup, when known.
+pub fn desktop_dark() -> bool? {
+    let b = lock_state() else return none
+    let dark = b.value.desktop_dark
+    unlock_state(b)
+    return dark
+}
+
 /// The table contains every Appearance choice. Prefer the window's actual
 /// paints; the desktop preference is only a fallback for ambiguous frames.
 pub fn chat_palette(fills: List<u32>, ink: u32?, previous: u64?) -> ChatPalette? {
+    if let found = chat_palette_sample(fills, ink, previous) {
+        return some(found.0)
+    }
+    return none
+}
+
+/// Like `chat_palette`, with whether the palette matched the sampled paints
+/// (or a confirmed `previous` index) rather than only falling back to the
+/// desktop preference. Empty samples without `previous` return `none`.
+pub fn chat_palette_sample(fills: List<u32>, ink: u32?, previous: u64?) -> (ChatPalette, bool)? {
     var b = lock_state() else return none
     // The splash window can finish discovery before themes become ready.
     if not b.value.ready and peek32(b.value.once) == 0 {
@@ -490,11 +530,12 @@ pub fn chat_palette(fills: List<u32>, ink: u32?, previous: u64?) -> ChatPalette?
             _ = apply(mut b.value)
         }
     }
-    var choice = if b.value.ready { match_chat(b.value, fills, ink, previous) } else { none }
-    if choice == none {
+    let sampled = not fills.is_empty() or ink != none
+    var choice = if b.value.ready { match_chat_sample(b.value, fills, ink, previous) } else { none }
+    if choice == none and sampled {
         if let dark = b.value.desktop_dark {
             let base = if dark { 0x313338ffu32 } else { 0xffffffffu32 }
-            choice = some(ChatPalette { index: b.value.count, chat: base, raised: none, border: none })
+            choice = some((ChatPalette { index: b.value.count, chat: base, raised: none, border: none }, false))
         }
     }
     unlock_state(b)
@@ -517,7 +558,7 @@ pub fn plain_backing(c: u32) -> bool {
     return c == 0x000000ff or c == 0xffffffff
 }
 
-fn match_chat(s: ThemeState, fills: List<u32>, ink: u32?, previous: u64?) -> ChatPalette? {
+fn match_chat_sample(s: ThemeState, fills: List<u32>, ink: u32?, previous: u64?) -> (ChatPalette, bool)? {
     let same_ink = if let last = previous {
         ink != none and last < s.count and ink == opaque_token(s, last, "text-default")
     } else {
@@ -567,14 +608,24 @@ fn match_chat(s: ThemeState, fills: List<u32>, ink: u32?, previous: u64?) -> Cha
     }
     // An unmatched paint may be a button, highlight or overlay. It is
     // not a reason to discard a known palette or tint the entire chat.
-    let t = if let choice = selected { choice } else { fallback ?? s.count }
+    let sampled = not fills.is_empty() or ink != none
+    var t = s.count
+    var matched = false
+    if let choice = selected {
+        t = choice
+        matched = true
+    } else if sampled {
+        if let fb = fallback {
+            t = fb
+        }
+    }
     if t == s.count {
         return none
     }
     let chat = opaque_token(s, t, "chat-background") ?? (opaque_token(s, t, "background-base-low") ?? 0)
     let raised = opaque_token(s, t, "background-surface-high")
     let border = live_color(s, t, "border-subtle")
-    return some(ChatPalette { index: t, chat: chat, raised: raised, border: border })
+    return some((ChatPalette { index: t, chat: chat, raised: raised, border: border }, matched))
 }
 
 fn encode(shifts: List<u32>, rgba: u32) -> u32 {
@@ -1500,9 +1551,14 @@ fn colours_apply() ! String {
         state.value.desktop_dark = some(false)
         unlock_state(state)
     }
+    assert(chat_palette([], none, none) == none)
     assert(chat_palette([0x2b9262ff], none, none) == some(switched))
     assert(chat_palette([0x000000ff], none, none) == some(switched))
     assert(chat_palette([0x313338ff], some(0xdbdee1ff), none) == some(dark_again))
+    let tentative = chat_palette_sample([0x2b9262ff], none, none) else panic("missing fallback")
+    assert(not tentative.1 and tentative.0 == switched)
+    let confirmed = chat_palette_sample([0x313338ff], some(0xdbdee1ff), none) else panic("missing match")
+    assert(confirmed.1 and confirmed.0 == dark_again)
 
     stop_theme()
     bus.reset()

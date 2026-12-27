@@ -106,8 +106,13 @@ fn wrapper(image: Image, handler_at: u64) -> u64? {
             continue
         }
         let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
-        // sub rsp,0x28; ...; mov byte [rsp+0x20],1; lea rsi,[rsp+8]; call
-        let mark: List<u8> = [0xc6, 0x44, 0x24, 0x20, 0x01, 0x48, 0x8d, 0x74, 0x24, 0x08, 0xe8]
+        let mark: List<u8> = if image.abi == "win64" {
+            // sub rsp,0x48; ...; mov byte [rsp+0x40],1; lea rdx,[rsp+0x28]; call
+            [0xc6, 0x44, 0x24, 0x40, 0x01, 0x48, 0x8d, 0x54, 0x24, 0x28, 0xe8]
+        } else {
+            // sub rsp,0x28; ...; mov byte [rsp+0x20],1; lea rsi,[rsp+8]; call
+            [0xc6, 0x44, 0x24, 0x20, 0x01, 0x48, 0x8d, 0x74, 0x24, 0x08, 0xe8]
+        }
         var i: usize = 0
         while i + mark.len() <= code.len() {
             if code[i..i + mark.len()] == mark {
@@ -262,8 +267,8 @@ pub fn locate_experiments(image: Image, found: mut Found, hooks: mut List<String
     // pref, then the function that re-applies experiments with the client.
     var direct: List<u64> = []
     var k = h.2 + 1
-    // The reducer's call is direct too on ARM64, and goes first.
-    var reducers = if image.arch == "arm64" { 1 } else { 0 }
+    // The reducer's call is direct too on ARM64 and PE, and goes first.
+    var reducers = if image.arch == "arm64" or image.format == "pe" { 1 } else { 0 }
     while k < ss.len() and direct.len() < 2 {
         if ss[k].kind == CALL and is_call(image, ss[k].at) {
             if reducers > 0 {

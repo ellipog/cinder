@@ -23,12 +23,12 @@ import native.setting_values.{setting_now, setting_text, stepped, toggle_pick, w
 import native.settings_model.{Checked, Folder, Listed, Listing, Local, Submission, asks_first, command_words, detail_of, dev_cards, experiment_counts, installed_cards, phoenix_build, read_check, read_folders, read_listing, read_pending, read_version, restart_tool, review_queue, search_cards, search_reviews, short, store_cards, tilde, update_count}
 import native.settings_pages.{ABOUT, ACTIONS, DEVELOPMENT, DISCOVER, Home, INSTALLED, Plugins, REVIEW, SETTINGS, UPDATE_AVAILABLE, UPDATE_CHECKING, UPDATE_LATEST, UPDATE_READY, UPDATE_UNKNOWN, UPDATE_UPDATING, Ui, home_page, home_state, plugins_layered, plugins_page}
 import native.theme_file.{theme_only, with_themes}
-import native.ui_mount.{draw_settings_page}
+import native.ui_mount.{active_dark, draw_settings_page}
 import native.views.{draw_layer, layers_drawn, want_layer}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{append_text, exists, make_dir_all, read_text, remove_file, write_text}
 import std.json.{Json, parse as json_parse}
-import std.process.{Command, Stdio, attach}
+import std.process.{Command, Stdio, attach, exit}
 import std.thread.{Task, sleep}
 import std.toml.{Toml, parse}
 import native.media_clip.{set_clip_text}
@@ -106,6 +106,9 @@ struct Report {
     /// when it has none.
     readme_for: String = ""
     readme: Shown? = none
+    /// The plugin just installed and turned on, and what switching it said.
+    enabled_name: String = ""
+    enabled_said: String = ""
 }
 
 fn report() -> Report {
@@ -128,6 +131,7 @@ struct Job {
     poster: MainPoster?
     entity: u64
     log: String
+    switch: (fn(String, bool) -> String)? = none
 }
 
 /// What the pages show and the commands their controls run.
@@ -230,11 +234,18 @@ fn check_on_start() -> bool {
     return switch_value("cinder", "check_updates") ?? true
 }
 
-/// Whether the pages draw dark. Cinder doesn't know which of Discord's
-/// themes is on yet (native/theme.calx knows each theme's colours, not
-/// which one shows), so they draw light.
+/// Whether the pages draw dark, from the active theme or the desktop
+/// preference when no chat surface has matched yet.
 fn page_dark() -> bool {
-    return false
+    return active_dark() ?? false
+}
+
+fn home_dir() -> String {
+    let home = variable("HOME") ?? String()
+    if not home.is_empty() {
+        return home
+    }
+    return variable("USERPROFILE") ?? String()
 }
 
 /// The Experiments row's counts: how many experiments are on, and how many
@@ -420,6 +431,13 @@ fn apply(page: mut StorePage, r: own Report) {
         page.problem = r.problem.copy()
         page.detail = r.detail.copy()
     }
+    if not r.enabled_name.is_empty() {
+        if r.enabled_said.is_empty() {
+            _ = page.said.remove(r.enabled_name)
+        } else {
+            page.said.insert(r.enabled_name.copy(), r.enabled_said.copy())
+        }
+    }
     if r.changed {
         page.changed = true
         page.stale = true
@@ -500,7 +518,7 @@ fn draw_home(page: mut StorePage, k: Kit) -> Element {
         experiments_on: if let c = counts { some(c.0) } else { none },
         experiments_overridden: if let c = counts { c.1 } else { 0 },
         check_on_start: check_on_start(),
-        folder: tilde("{config_dir()}/plugins", variable("HOME") ?? String()),
+        folder: tilde("{config_dir()}/plugins", home_dir()),
     }
     return home_page(k, mut page.ui, home)
 }
@@ -568,7 +586,7 @@ fn draw_plugins(page: mut StorePage, k: Kit, entity: u64, app: u64) -> Element {
             p.empty = String("Nothing to review")
         },
         DEVELOPMENT => {
-            p.cards = search_cards(dev_cards(page.folders.copy(), page.listing.plugins.copy(), variable("HOME") ?? String()), p.query.copy())
+            p.cards = search_cards(dev_cards(page.folders.copy(), page.listing.plugins.copy(), home_dir()), p.query.copy())
             p.empty = String("No development folders")
         },
         _ => {
@@ -1013,7 +1031,7 @@ fn click(page: mut StorePage, number: u64, poster: MainPoster?, entity: u64, swi
         note(page.log.copy(), "settings: busy, {cmd} not run")
         return false
     }
-    let j = store_job(cmd.copy(), found.1.copy(), page.to_page.copy(), poster.copy(), entity, page.log.copy())
+    let j = store_job(cmd.copy(), found.1.copy(), page.to_page.copy(), poster.copy(), entity, page.log.copy(), switch)
     page.asking_update = String()
     page.busy = j.what.copy()
     page.problem = String()
@@ -1215,7 +1233,13 @@ fn navigate(page: mut StorePage, to: String) -> bool {
 
 /// Opens `target`, a link or a folder, with the desktop's own app.
 fn open(log: String, target: String) {
-    let cmd = Command.new("xdg-open").arg(target.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+    let cmd = if os() == "windows" {
+        Command.new("cmd.exe").args(["/c", "start", "", target.copy()]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+    } else if os() == "macos" {
+        Command.new("open").arg(target.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+    } else {
+        Command.new("xdg-open").arg(target.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+    }
     if let err(e) = cmd.spawn() {
         note(log, "settings: cannot open {target}: {e}")
     }
@@ -1236,6 +1260,9 @@ fn restart(log: String, by_hand: str) -> String {
     match cmd.spawn() {
         ok(_) => {
             note(log, "settings: restarting Discord with {current}")
+            if os() == "windows" {
+                exit(0)
+            }
             // SIGTERM, as Cinder's installer closes Phoenix.
             if let p = attach(pid) {
                 if let err(e) = p.signal(15) {
@@ -1249,8 +1276,9 @@ fn restart(log: String, by_hand: str) -> String {
 }
 
 /// The job behind a store command.
-fn store_job(cmd: String, busy: String, to_page: own Sender<Report>, poster: own MainPoster?, entity: u64, log: own String) -> Job {
+fn store_job(cmd: String, busy: String, to_page: own Sender<Report>, poster: own MainPoster?, entity: u64, log: own String, switch: fn(String, bool) -> String) -> Job {
     var j = job(STORE, if busy.is_empty() { cmd.copy() } else { busy.copy() }, to_page, poster, entity, log)
+    j.switch = some(switch)
     let words = command_words(cmd.copy())
     j.list = true
     if cmd == "store refresh" {
@@ -1337,10 +1365,18 @@ impl Task for Job {
         }
         var problem = String()
         var detail = String()
+        var enabled_name = String()
+        var enabled_said = String()
         if not self.action.is_empty() {
             if let err(e) = tool(self.action.copy(), COMMAND_MS) {
                 problem = "{self.what} failed."
                 detail = e
+            } else if self.action.len() >= 3 and self.action[0] == "store" and self.action[1] == "install" {
+                if let sw = self.switch {
+                    let name = self.action[2].copy()
+                    enabled_name = name.copy()
+                    enabled_said = sw(name, true)
+                }
             }
         }
         if self.refresh {
@@ -1354,6 +1390,8 @@ impl Task for Job {
         var r = report()
         r.done = true
         r.changed = self.changes
+        r.enabled_name = enabled_name
+        r.enabled_said = enabled_said
         if self.list {
             let found = list_store()
             if let l = found.0 {

@@ -1,7 +1,7 @@
 import manifest.{MANIFEST_LIMIT, MODULE_LIMIT, bounded_read, check_manifest, menu_entries, snowflake, validate}
 import sdk.{DARK, LIGHT, TEXT_LIMIT}
 import std.c.{CLibrary}
-import std.env.{args}
+import std.env.{args, os}
 import std.fs.{absolute}
 
 @link("cinder_bridge")
@@ -83,9 +83,38 @@ fn action(argv: List<String>) -> String ! Error {
     return try text_call(try bounded_read(argv[2], MODULE_LIMIT), export, id, extra, MEMORY_LIMIT, TEXT_FUEL)
 }
 
+fn is_windows_abs(path: String) -> bool {
+    let b = path.to_bytes()
+    if b.len() >= 3 {
+        let drive = (b[0] >= 0x41 and b[0] <= 0x5A) or (b[0] >= 0x61 and b[0] <= 0x7A)
+        if drive and b[1] == 0x3A and (b[2] == 0x5C or b[2] == 0x2F) {
+            return true
+        }
+    }
+    return path.starts_with("\\\\")
+}
+
+fn native_ext() -> String {
+    let sys = os()
+    if sys == "windows" {
+        return String(".dll")
+    }
+    if sys == "macos" {
+        return String(".dylib")
+    }
+    return String(".so")
+}
+
 fn native(path: String, appearance: i32) -> i32 ! String {
-    if not path.starts_with("/") or not path.ends_with(".so") {
-        fail "trusted native plugins require an absolute .so path"
+    let valid = if os() == "windows" {
+        is_windows_abs(path.copy()) and path.to_lower_root().ends_with(".dll")
+    } else if os() == "macos" {
+        path.starts_with("/") and (path.ends_with(".dylib") or path.ends_with(".so"))
+    } else {
+        path.starts_with("/") and path.ends_with(".so")
+    }
+    if not valid {
+        fail "trusted native plugins require an absolute {native_ext()} path"
     }
     unsafe {
         let library = try CLibrary.open(path)
@@ -156,7 +185,7 @@ fn rejects_unsupported_manifests_and_missing_grants() ! Error {
 
 @test
 fn same_plugin_on_both_backends() ! Error {
-    let path = try absolute("build/cinder_accent.so")
+    let path = try absolute("build/cinder_accent{native_ext()}")
     for grant in ["--grant-light", "--grant-dark"] {
         let expected = if grant == "--grant-light" { 0x000000 } else { 0xFFFFFF }
         assert(try run(["examples/cinder_accent.toml", "build/cinder_accent.wasm", String(grant)]) == expected)

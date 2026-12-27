@@ -14,6 +14,7 @@ import platform.win32.{Kernel32, Program, SELF, first_argument, from_wide, maybe
 import std.c.{CLibrary}
 import std.env.{variable}
 import std.fs
+import std.memory.{Global}
 
 const CREATE_SUSPENDED: u32 = 0x4
 
@@ -50,20 +51,33 @@ fn own_base(k: Kernel32) -> u64 ! Error {
     return try k.module_at(unsafe { u64(entry.addr()) })
 }
 
+struct CreateProcessCache {
+    f: extern "C" fn(*const u16, *u16, u64, u64, i32, u32, u64, *const u16, *u8, *u8) -> i32
+}
+
+unsafe impl Send for CreateProcessCache {}
+
 /// Calls the CreateProcessW that does the work, in kernelbase.dll. kernel32's
 /// own CreateProcessW calls through its imports, which point at the hook.
-/// Gives none when kernelbase.dll has none.
-// It resolves and calls in one: calx can't yet return a C function with
-// pointer parameters inside a result.
+/// Caches the resolved pointer in a process-global cell. Gives none when
+/// kernelbase.dll has none.
 unsafe fn real_create_process(app: *const u16, line: *u16, process_attrs: u64, thread_attrs: u64, inherit: i32, flags: u32, env: u64, dir: *const u16, info: *u8, out: *u8) -> i32? {
+    if let cached = unsafe { Global<CreateProcessCache>.take() } {
+        let f = cached.f
+        unsafe { Global<CreateProcessCache>.put(CreateProcessCache { f: f }) }
+        return unsafe { some(f(app, line, process_attrs, thread_attrs, inherit, flags, env, dir, info, out)) }
+    }
     let lib = match unsafe { CLibrary.open("kernelbase.dll") } {
         ok(found) => found,
         err(_) => return none,
     }
     if not lib.has("CreateProcessW") {
+        unsafe { lib.close() }
         return none
     }
-    return unsafe { some(lib.symbol("CreateProcessW").to_fn<extern "C" fn(*const u16, *u16, u64, u64, i32, u32, u64, *const u16, *u8, *u8) -> i32>()(app, line, process_attrs, thread_attrs, inherit, flags, env, dir, info, out)) }
+    let f = unsafe { lib.symbol("CreateProcessW").to_fn<extern "C" fn(*const u16, *u16, u64, u64, i32, u32, u64, *const u16, *u8, *u8) -> i32>() }
+    unsafe { Global<CreateProcessCache>.put(CreateProcessCache { f: f }) }
+    return unsafe { some(f(app, line, process_attrs, thread_attrs, inherit, flags, env, dir, info, out)) }
 }
 
 /// The text at `p`, up to its closing 0.
@@ -130,7 +144,7 @@ fn create_process_w(app: *const u16, line: *u16, process_attrs: u64, thread_attr
         log_line("follow: kernelbase.dll has no CreateProcessW")
         return 0
     }
-    if not discord or started == 0 {
+    if not discord or started == 0 or unsafe { out.is_null() } {
         return started
     }
     let process = unsafe { out.cast<u64>().read() }
@@ -153,36 +167,41 @@ fn patch_imports(k: Kernel32, base: u64, from: List<u64>, to: u64) -> usize ! Er
     if u32_at(head, 0) != 0x4550 or u16_at(head, 24) != 0x20B {
         return 0
     }
+    let size_of_image = u64(u32_at(head, 24 + 56))
+    let num_dirs = u32_at(head, 24 + 108)
+    if size_of_image < 0x100 or num_dirs <= 1 {
+        return 0
+    }
     let imports = u64(u32_at(head, 24 + 112 + 8))
-    if imports == 0 {
+    if imports == 0 or imports + 20 > size_of_image {
         return 0
     }
     var changed: usize = 0
-    var at = base + imports
+    var at_rva = imports
     var count = 0
-    while count < 4096 {
-        let entry = try k.read(SELF, at, 20)
+    while count < 4096 and at_rva + 20 <= size_of_image {
+        let entry = try k.read(SELF, base + at_rva, 20)
         let thunks = u64(u32_at(entry, 16))
         if u32_at(entry, 12) == 0 and thunks == 0 {
             break
         }
-        if thunks != 0 {
-            var slot = base + thunks
+        if thunks != 0 and thunks + 8 <= size_of_image {
+            var slot_rva = thunks
             var n = 0
-            while n < 65536 {
-                let value = try k.read_u64(SELF, slot)
+            while n < 65536 and slot_rva + 8 <= size_of_image {
+                let value = try k.read_u64(SELF, base + slot_rva)
                 if value == 0 {
                     break
                 }
                 if from.contains(value) {
-                    try k.swap_pointer(slot, to)
+                    try k.swap_pointer(base + slot_rva, to)
                     changed += 1
                 }
-                slot += 8
+                slot_rva += 8
                 n += 1
             }
         }
-        at += 20
+        at_rva += 20
         count += 1
     }
     return changed

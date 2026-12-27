@@ -210,6 +210,7 @@ int32_t cinder_wasm_text(const uint8_t *bytes, size_t len, int64_t memory_bytes,
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef _WIN32
+#include <wchar.h>
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -240,8 +241,43 @@ static _Atomic int32_t opened;
 static atomic_flag open_lock = ATOMIC_FLAG_INIT;
 
 #ifdef _WIN32
-#define WASMTIME_FILE "wasmtime.dll"
-#elif defined(__APPLE__)
+#define WASMTIME_FILE L"wasmtime.dll"
+
+static int join_wasmtime_w(wchar_t *out, size_t cap, const wchar_t *path) {
+    size_t n = wcslen(path);
+    if (n >= cap) return 0;
+    wmemcpy(out, path, n + 1);
+    while (n > 0 && out[n - 1] != L'/' && out[n - 1] != L'\\') n--;
+    const wchar_t *rest = L"build/" WASMTIME_FILE;
+    size_t rlen = wcslen(rest);
+    if (n + rlen + 1 > cap) return 0;
+    wmemcpy(out + n, rest, rlen + 1);
+    return 1;
+}
+
+static int file_exists_w(const wchar_t *path) {
+    DWORD attr = GetFileAttributesW(path);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* Where an installed Cinder keeps Wasmtime: build/ in the folder cinder.dll
+ * was loaded from, or next to CINDER_TOOL. */
+static int beside_cinder_w(wchar_t *out, size_t cap) {
+    HMODULE self = NULL;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)(void *)beside_cinder_w, &self)) {
+        wchar_t buf[4096];
+        DWORD n = GetModuleFileNameW(self, buf, 4096);
+        if (n > 0 && n < 4096 && join_wasmtime_w(out, cap, buf) && file_exists_w(out))
+            return 1;
+    }
+    const wchar_t *tool = _wgetenv(L"CINDER_TOOL");
+    if (tool && tool[0] && join_wasmtime_w(out, cap, tool) && file_exists_w(out))
+        return 1;
+    return 0;
+}
+#else
+#ifdef __APPLE__
 #define WASMTIME_FILE "libwasmtime.dylib"
 #else
 #define WASMTIME_FILE "libwasmtime.so"
@@ -258,32 +294,27 @@ static int join_wasmtime(char *out, size_t cap, const char *path) {
     return 1;
 }
 
+static int file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
 /* Where an installed Cinder keeps Wasmtime: build/ in the folder libcinder
  * was loaded from, or next to CINDER_TOOL (needed on macOS where libcinder
  * is copied into Discord.app/Contents/Frameworks/). */
 static int beside_cinder(char *out, size_t cap) {
-#ifdef _WIN32
-    HMODULE self = NULL;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCSTR)(void *)beside_cinder, &self)) {
-        char buf[4096];
-        DWORD n = GetModuleFileNameA(self, buf, sizeof buf);
-        if (n > 0 && n < sizeof buf && join_wasmtime(out, cap, buf)) return 1;
-    }
-#else
     Dl_info info;
-    if (dladdr((void *)beside_cinder, &info) && info.dli_fname && join_wasmtime(out, cap, info.dli_fname)) {
-        FILE *f = fopen(out, "rb");
-        if (f) {
-            fclose(f);
-            return 1;
-        }
-    }
-#endif
+    if (dladdr((void *)beside_cinder, &info) && info.dli_fname && join_wasmtime(out, cap, info.dli_fname) &&
+        file_exists(out))
+        return 1;
     const char *tool = getenv("CINDER_TOOL");
-    if (tool && tool[0] && join_wasmtime(out, cap, tool)) return 1;
+    if (tool && tool[0] && join_wasmtime(out, cap, tool) && file_exists(out))
+        return 1;
     return 0;
 }
+#endif
 
 /* The interface version native/host_wasm.calx checks before it calls
  * anything else. Raise both together when a function here changes. */
@@ -298,6 +329,19 @@ int32_t cinder_wasm_open(const uint8_t *path, size_t len) {
     while (atomic_flag_test_and_set(&open_lock)) {
     }
     if (!atomic_load(&opened)) {
+#ifdef _WIN32
+        wchar_t file[4096];
+        int ok = len < 4096 - 32;
+        if (ok && len) {
+            int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)len, file, 4095);
+            ok = wn > 0;
+            if (ok) file[wn] = 0;
+        } else if (ok) {
+            ok = beside_cinder_w(file, 4096);
+        }
+        HMODULE lib = ok ? LoadLibraryW(file) : NULL;
+#define FIND(f) p_##f = (__typeof__(p_##f))(void *)GetProcAddress(lib, #f); ok = ok && p_##f;
+#else
         char file[4096];
         int ok = len < sizeof file - 32;
         if (ok && len) {
@@ -306,10 +350,6 @@ int32_t cinder_wasm_open(const uint8_t *path, size_t len) {
         } else if (ok) {
             ok = beside_cinder(file, sizeof file);
         }
-#ifdef _WIN32
-        HMODULE lib = ok ? LoadLibraryA(file) : NULL;
-#define FIND(f) p_##f = (__typeof__(p_##f))(void *)GetProcAddress(lib, #f); ok = ok && p_##f;
-#else
         void *lib = ok ? dlopen(file, RTLD_NOW | RTLD_LOCAL) : NULL;
 #define FIND(f) p_##f = (__typeof__(p_##f))dlsym(lib, #f); ok = ok && p_##f;
 #endif

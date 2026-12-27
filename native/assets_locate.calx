@@ -188,18 +188,25 @@ fn locate_path_fn(image: Image, refs: List<(u64, u64)>, records: u64) -> u64? {
 }
 
 /// Compressed asset bundles: a descriptor starts with a pointer to its
-/// names (`{ptr, len, entry}`, laid out right before it) and their count,
-/// and has the blob, which opens with a zstd frame or dictionary, at 0x30.
+/// names (`{ptr, len, entry}`) and their count, and has the blob, which
+/// opens with a zstd frame or dictionary, at 0x30.
 fn bundles(image: Image) -> List<u64> {
     var out: List<u64> = []
     for pair in image.pointers {
         let target = pair.0
         let slot = pair.1
-        if target >= slot or slot - target > 24 * 100000 or (slot - target) % 24 != 0 {
-            continue
-        }
-        if image.u64_at(slot + 8) * 24 != slot - target {
-            continue
+        if image.format != "pe" {
+            if target >= slot or slot - target > 24 * 100000 or (slot - target) % 24 != 0 {
+                continue
+            }
+            if image.u64_at(slot + 8) * 24 != slot - target {
+                continue
+            }
+        } else {
+            let count = image.u64_at(slot + 8)
+            if count == 0 or count > 100000 or not in_section(image, ".rodata", target) {
+                continue
+            }
         }
         let blob = image.u64_at(slot + 0x30)
         if not in_section(image, ".rodata", blob) {
@@ -264,6 +271,7 @@ fn loader_shape(image: Image, f: Range, lottie: List<u64>, svg: List<u64>) -> bo
     var sees_svg = false
     var none_store = false
     var inner_call = false
+    var loaded_18 = false
     var i: usize = 0
     while i < code.len() {
         let insn = decode(code, i)
@@ -277,11 +285,18 @@ fn loader_shape(image: Image, f: Range, lottie: List<u64>, svg: List<u64>) -> bo
         }
         let ext = (u32(insn.modrm) >> 3) & 7
         let mode = u32(insn.modrm) >> 6
-        if insn.map == 0 and insn.opcode == 0xC7 and insn.rex_w and ext == 0 and mode != 3 and rd32(code, i + insn.len - 4) == 0xFFFFFFFE {
+        if insn.map == 0 and insn.opcode == 0xC7 and insn.rex_w and ext == 0 and mode != 3 and (insn.modrm & 7) != 4 and (insn.modrm & 7) != 5 and rd32(code, i + insn.len - 4) == 0xFFFFFFFE {
             none_store = true
         }
-        if insn.map == 0 and insn.opcode == 0xFF and insn.has_modrm and ext == 2 and mode == 1 and (insn.modrm & 7) != 4 and code[i + insn.opcode_at + 2] == 0x18 {
-            inner_call = true
+        if insn.map == 0 and insn.opcode == 0x8B and insn.rex_w and insn.has_modrm and mode == 1 and (insn.modrm & 7) != 4 and code[i + insn.opcode_at + 2] == 0x18 {
+            loaded_18 = true
+        }
+        if insn.map == 0 and insn.opcode == 0xFF and insn.has_modrm and ext == 2 {
+            if mode == 1 and (insn.modrm & 7) != 4 and code[i + insn.opcode_at + 2] == 0x18 {
+                inner_call = true
+            } else if image.format == "pe" and insn.modrm == 0x15 and loaded_18 {
+                inner_call = true
+            }
         }
         i += insn.len
     }
@@ -308,7 +323,7 @@ fn locate_loader(image: Image, refs: List<(u64, u64)>, lottie: List<u64>, svg: L
         }
     }
     if found.len() != 1 {
-        fail "{found.len()} asset loader candidates"
+        fail "{found.len()} asset loader candidates ({found.map(|f| hexs(f.start)).join(", ")})"
     }
     return found[0]
 }
@@ -354,6 +369,36 @@ fn lookup_table(image: Image, f: u64) -> u64? {
         let found = arm64_tables(image, r)
         return if found.len() == 1 { some(found[0]) } else { none }
     }
+    if image.abi == "win64" {
+        let r = image.function(f) else return none
+        if r.start != f or r.end - r.start > 0x20 {
+            return none
+        }
+        let code = image.slice_at(r.start, usize.wrap(r.end - r.start))
+        var table: u64 = 0
+        var has_zxb = false
+        var has_zxw = false
+        var has_ret = false
+        var i: usize = 0
+        while i < code.len() {
+            let insn = decode(code, i)
+            if insn.len == 0 {
+                break
+            }
+            if insn.map == 1 and insn.opcode == 0xB6 and insn.has_modrm and (u32(insn.modrm) >> 6) == 3 and (insn.modrm & 7) == 1 {
+                has_zxb = true
+            } else if insn.map == 0 and insn.opcode == 0x8D and insn.rip_disp_at > 0 {
+                table = r.start + u64(i + insn.len) + u64.wrap(i64(i32.wrap(rd32(code, i + insn.rip_disp_at))))
+            } else if insn.map == 1 and insn.opcode == 0xB7 and insn.has_modrm and (insn.modrm & 7) == 4 {
+                has_zxw = true
+            } else if insn.map == 0 and insn.opcode == 0xC3 {
+                has_ret = true
+                break
+            }
+            i += insn.len
+        }
+        return if has_zxb and has_zxw and has_ret and table != 0 { some(table) } else { none }
+    }
     let code = image.slice_at(f, 16)
     let shape: List<u8> = [0x40, 0x0F, 0xB6, 0xC7, 0x48, 0x8D, 0x0D]
     if code.len() != 16 or code[0..7] != shape or code[11..16] != [0x0F, 0xB7, 0x04, 0x41, 0xC3] {
@@ -369,6 +414,42 @@ fn u16_at(image: Image, at: u64) -> u64 {
 /// The settings sidebar's page icons: a `[u16]` of icon ids by page, which
 /// the sidebar (the function that loads "us-logout") reads through a leaf
 /// `lookup_table` checks, called with the page it also names.
+/// Tables of 16-bit entries that x86-64 code in `f` reads by scaled index
+/// (`lea reg, [rip + table]; ...; movw/movzwl (reg, idx, 2)`).
+fn x86_tables(image: Image, f: Range) -> List<u64> {
+    var out: List<u64> = []
+    let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+    var rip_reg: u8 = 0xFF
+    var rip_addr: u64 = 0
+    var rip_at: usize = 0
+    var i: usize = 0
+    while i < code.len() {
+        let insn = decode(code, i)
+        if insn.len == 0 {
+            break
+        }
+        let rex: u8 = if insn.opcode_at > 0 and (code[i + insn.opcode_at - 1] & 0xF0) == 0x40 { code[i + insn.opcode_at - 1] } else { 0 }
+        let reg = u8.wrap((u32(insn.modrm) >> 3) & 7) | (if (rex & 4) != 0 { 8 } else { 0 })
+        if insn.map == 0 and insn.opcode == 0x8D and insn.rip_disp_at > 0 {
+            rip_reg = reg
+            rip_addr = f.start + u64(i + insn.len) + u64.wrap(i64(i32.wrap(rd32(code, i + insn.rip_disp_at))))
+            rip_at = i + insn.len
+        } else if rip_addr != 0 and i - rip_at <= 16 and insn.has_modrm and (insn.modrm & 7) == 4 and (u32(insn.modrm) >> 6) == 0 {
+            let is_16_load = (insn.map == 1 and insn.opcode == 0xB7) or (insn.map == 0 and insn.opcode == 0x8B and i < i + insn.opcode_at and code[i] == 0x66)
+            if is_16_load {
+                let sib = code[i + insn.opcode_at + 2]
+                let scale = u32(sib) >> 6
+                let base = (sib & 7) | (if (rex & 1) != 0 { 8 } else { 0 })
+                if scale == 1 and base == rip_reg and not out.contains(rip_addr) {
+                    out.push(rip_addr)
+                }
+            }
+        }
+        i += insn.len
+    }
+    return out
+}
+
 fn locate_page_icons(image: Image, refs: List<(u64, u64)>, sidebar_text: List<u64>, icons: Icons) -> u64 ! String {
     var seen: List<u64> = []
     var tables: List<u64> = []
@@ -392,6 +473,12 @@ fn locate_page_icons(image: Image, refs: List<(u64, u64)>, sidebar_text: List<u6
         }
         if image.arch == "arm64" {
             for t in arm64_tables(image, f) {
+                if not tables.contains(t) {
+                    tables.push(t)
+                }
+            }
+        } else if image.abi == "win64" {
+            for t in x86_tables(image, f) {
                 if not tables.contains(t) {
                     tables.push(t)
                 }

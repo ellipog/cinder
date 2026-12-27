@@ -150,7 +150,7 @@ const POINTER: u8 = 5
 
 /// Mana Text's styles by the size and weight docs/plugins/ui.md names,
 /// as (pixels, weight, Mana's variant). Read off Discord's own pages.
-const TEXT_STYLES: [(f32, u16, u32); 6] = [(14.0, 400, 0xf), (16.0, 500, 0x7), (16.0, 600, 0x7), (20.0, 600, 0x8), (12.0, 400, 0xf), (24.0, 700, 0x8)]
+const TEXT_STYLES: [(f32, u16, u32); 6] = [(14.0, 400, 15), (16.0, 500, 19), (16.0, 600, 20), (20.0, 600, 5), (12.0, 400, 12), (24.0, 700, 7)]
 
 /// Mana Text's colours, by Discord token. Mana's own order is Default,
 /// Strong, Subtle, Muted, Link, Brand, Critical, Positive, Warning,
@@ -277,6 +277,16 @@ pub fn hsla(rgba: u32) -> List<f32> {
     return [h / 6.0, s, l, a]
 }
 
+/// Light-theme fallbacks for surface/border tokens on Cinder's own boxes.
+const TOKEN_LIGHT_RGBA: [(str, u32); 6] = [
+    ("background-default", 0xFFFFFFFF),
+    ("background-secondary", 0xF2F3F5FF),
+    ("background-tertiary", 0xE3E5E8FF),
+    ("border-default", 0xD4D7DCFF),
+    ("border-subtle", 0x80848E40),
+    ("border-strong", 0xC4C9CEFF),
+]
+
 /// The RGBA a paint stands for on Cinder's boxes, or none.
 pub fn paint_rgba(p: Paint) -> u32? {
     if p.kind == RGBA {
@@ -290,6 +300,18 @@ pub fn paint_rgba(p: Paint) -> u32? {
         }
     }
     return none
+}
+
+/// The RGBA a paint stands for in light or dark mode, or none.
+pub fn paint_rgba_for(p: Paint, dark: bool) -> u32? {
+    if p.kind == TOKEN and not dark {
+        for t in TOKEN_LIGHT_RGBA {
+            if t.0 == p.token {
+                return some(t.1)
+            }
+        }
+    }
+    return paint_rgba(p)
 }
 
 fn hsla_bytes(rgba: u32) -> List<u8> {
@@ -366,7 +388,7 @@ fn justify_value(j: u8) -> u8 {
 
 /// Non-solid fills have a different layout.
 pub fn solid_surface(at: u64) -> (f32, f32, f32)? {
-    if peek(at) & 0xffffffff != 0 {
+    if peek(at) != 0 {
         return none
     }
     return opaque_hsla(at + 8)
@@ -646,12 +668,12 @@ impl Kit {
     }
 
     /// Sets the common box props of `n` on the Div at `div`.
-    fn apply_box(self, div: u64, n: Node) {
-        self.apply_box_style(self.style(div), n)
+    fn apply_box(self, div: u64, n: Node, dark: bool = true) {
+        self.apply_box_style(self.style(div), n, dark)
     }
 
     /// Sets the common box props of `n` on the style at `st`.
-    fn apply_box_style(self, st: u64, n: Node) {
+    fn apply_box_style(self, st: u64, n: Node, dark: bool = true) {
         if n.width.kind != AUTO {
             poke(st + self.size, len_word(n.width))
         }
@@ -682,7 +704,7 @@ impl Kit {
         if not edges_zero(n.margin) {
             poke_edges(st + self.margin, n.margin)
         }
-        if let rgba = paint_rgba(n.background) {
+        if let rgba = paint_rgba_for(n.background, dark) {
             // Option<Fill>: a solid Background, tag 0 in sRGB, then its colour.
             var b: List<u8> = [0u8; 72]
             let c = hsla_bytes(rgba)
@@ -693,7 +715,7 @@ impl Kit {
         }
         if n.border_width > 0.0 {
             poke_edges(st + self.border_widths, Edges { top: n.border_width, right: n.border_width, bottom: n.border_width, left: n.border_width })
-            if let rgba = paint_rgba(n.border_color) {
+            if let rgba = paint_rgba_for(n.border_color, dark) {
                 var b = u32_bytes(1)
                 b.extend(hsla_bytes(rgba))
                 write_bytes(st + self.border_color, b)
@@ -1229,7 +1251,7 @@ impl Painter {
         var child = Scratch.new(ANY)
         let div = k.div(column, mut a, mut b)
         k.apply_flex(div, n)
-        k.apply_box(div, n)
+        k.apply_box(div, n, ui.dark)
         let crop = n.is_crop()
         for c in n.children {
             if n.role == "chat_crop" and ui.chat_aspect > 0.0 {
@@ -1466,12 +1488,12 @@ impl Painter {
     }
 
     /// Puts the element at `inner` in a Div with `n`'s box props, at `at`.
-    fn wrap_box(self, n: Node, inner: u64, at: u64) {
+    fn wrap_box(self, n: Node, inner: u64, at: u64, dark: bool = true) {
         let k = self.kit
         var a = Scratch.new(DIV)
         var b = Scratch.new(DIV)
         let div = k.div(false, mut a, mut b)
-        k.apply_box(div, n)
+        k.apply_box(div, n, dark)
         _ = call2(k.push_any, div + k.div_children, inner)
         _ = call2(k.div_into_any, at, div)
     }
@@ -1805,7 +1827,7 @@ impl Painter {
             return false
         }
         if boxed(n) {
-            self.wrap_box(n, inner.at(), at)
+            self.wrap_box(n, inner.at(), at, ui.dark)
         }
         return true
     }
@@ -1843,14 +1865,14 @@ fn picker_label(label: String, size: f32) -> Node {
     return n
 }
 
-/// Phoenix groups headings in pairs, body text in triples. After body 21-23
-/// come tiny labels (24-26), not a larger body size.
+/// Phoenix groups headings in pairs (SM 2-3, MD 4-5, LG 6-7), body text in
+/// triples (XS 12-14, SM 15-17, MD 18-20, LG 21-23).
 fn panel_variant(size: f32, weight: u16) -> u32 {
     if size >= 16.0 {
-        let heading = if size >= 20.0 { 10u32 } else { 8u32 }
+        let heading = if size >= 20.0 { 4u32 } else { 2u32 }
         return heading + (if weight >= 600 { 1 } else { 0 })
     }
-    let base = if size > 0.0 and size <= 12.0 { 18u32 } else { 21u32 }
+    let base = if size > 0.0 and size <= 12.0 { 12u32 } else { 15u32 }
     return base + (if weight >= 600 { 2 } else if weight >= 500 { 1 } else { 0 })
 }
 
@@ -2199,6 +2221,9 @@ fn bubble_colors_follow_the_chat() {
         assert(tinted.0 == surface.0 and tinted.1 == surface.1 and tinted.2 != surface.2)
         surface_fill(fill.at(), surface, 0.4)
         assert(solid_surface(fill.at()) == none)
+        surface_fill(fill.at(), surface, 1.0)
+        poke(fill.at(), 2u64 << 32)
+        assert(solid_surface(fill.at()) == none)
     }
 }
 
@@ -2209,6 +2234,10 @@ fn converts_colours() ! String {
     let g = hsla(0x808080FF)
     assert(g[1] == 0.0 and g[2] > 0.5 and g[2] < 0.51)
     assert(paint_rgba(Paint { kind: TOKEN, token: "background-brand", rgba: 0 }) == some(0x5865F2FFu32))
+    assert(paint_rgba_for(Paint { kind: TOKEN, token: "background-secondary", rgba: 0 }, true) == some(0x2B2D31FFu32))
+    assert(paint_rgba_for(Paint { kind: TOKEN, token: "background-secondary", rgba: 0 }, false) == some(0xF2F3F5FFu32))
+    assert(paint_rgba_for(Paint { kind: TOKEN, token: "border-subtle", rgba: 0 }, true) == some(0x3F4147FFu32))
+    assert(paint_rgba_for(Paint { kind: TOKEN, token: "border-subtle", rgba: 0 }, false) == some(0x80848E40u32))
     assert(len_word(Len { kind: PERCENT, v: 50.0 }) == (2 | (u64(0.5f32.to_bits()) << 32)))
     assert(text_variant(0.0, 400) == 0xf)
     assert(text_color(Paint { kind: TOKEN, token: "text-critical", rgba: 0 }) == 6)
@@ -2220,11 +2249,9 @@ fn converts_colours() ! String {
 
 @test
 fn panel_titles_use_headings_not_micro_labels() {
-    // Measured in Phoenix at 100%: "Translator" is 81x24 in heading 9,
-    // 66x18 in body 22 and just 34x9 in label 26.
-    assert(panel_variant(16.0, 600) == 9)
-    assert(panel_variant(14.0, 500) == 22)
-    assert(panel_variant(12.0, 600) == 20)
+    assert(panel_variant(16.0, 600) == 3)
+    assert(panel_variant(14.0, 500) == 16)
+    assert(panel_variant(12.0, 600) == 14)
 }
 
 @test

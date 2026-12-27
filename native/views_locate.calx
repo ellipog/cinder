@@ -3,7 +3,7 @@ module native.views_locate
 import native.arm64
 import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, STORE8, Step, arg_reg, debug_fields, function_loading, functions_at, functions_at_line, hexs, is_location, normalize_path, sp_reg, steps, steps_in, steps_wide, trace}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, RCX, RDI, RDX, RSI, RSP, STORE, STORE8, STORE_IMM8, Step, arg_reg, debug_fields, function_loading, functions_at, functions_at_line, functions_loading, hexs, is_location, normalize_path, sp_reg, steps, steps_in, steps_wide, trace}
 import native.settings_locate.{hook_site}
 import native.x86.{decode}
 
@@ -217,15 +217,16 @@ pub fn find_views(image: Image) -> (List<ViewInfo>, Update) {
     return (out, best)
 }
 
-/// Whether one of the first steps keeps rdi, the return pointer, in a
-/// register or on the stack.
-fn saves_rdi(ss: List<Step>) -> bool {
+/// Whether one of the first steps keeps the return pointer (rdi on SysV,
+/// rcx on Win64) in a register or on the stack.
+fn saves_sret(image: Image, ss: List<Step>) -> bool {
+    let r = arg_reg(image, 0)
     var n: usize = 0
     for s in ss {
         if n >= 24 {
             return false
         }
-        if (s.kind == MOV_REG and s.base == RDI) or (s.kind == STORE and s.reg == RDI and s.base == RSP) {
+        if (s.kind == MOV_REG and s.base == r) or (s.kind == STORE and s.reg == r and (s.base == RSP or s.base == RBP)) {
             return true
         }
         n += 1
@@ -331,8 +332,8 @@ pub fn find_closures(image: Image, update: Update) -> List<ClosureInfo> {
             continue
         }
         let k = ss.len() - 1
-        let name_at = set_before(ss, k, LEA_RIP, if arm { 2 } else { RDX }, 16) else continue
-        let len = set_before(ss, k, MOV_IMM, if arm { 3 } else { RCX }, 16) else continue
+        let name_at = set_before(ss, k, LEA_RIP, arg_reg(image, 2), 16) else continue
+        let len = set_before(ss, k, MOV_IMM, arg_reg(image, 3), 16) else continue
         if len == 0 or len > 512 {
             continue
         }
@@ -346,12 +347,14 @@ pub fn find_closures(image: Image, update: Update) -> List<ClosureInfo> {
             }
             continue
         }
-        if not saves_rdi(ss) or not returns_saved(image, f) {
+        if not saves_sret(image, ss) or not returns_saved(image, f) {
             continue
         }
-        // More than six arguments: the window and the app aren't in rdx
-        // and rcx, so it isn't a render closure (CIN-46).
-        if stack_args_read(image.slice_at(f.start, usize.wrap(if size > ENTRY_BYTES { ENTRY_BYTES } else { size }))) > 0 {
+        // More than the register arguments: the window and the app aren't in
+        // their expected registers, so it isn't a render closure (CIN-46).
+        // Win64 has 32 bytes (4 words) of shadow space above the return address.
+        let max_stack: u32 = if image.abi == "win64" { 4 } else { 0 }
+        if stack_args_read(image.slice_at(f.start, usize.wrap(if size > ENTRY_BYTES { ENTRY_BYTES } else { size }))) > max_stack {
             continue
         }
         out.push(ClosureInfo { name: name, start: f.start, size: size })
@@ -654,47 +657,54 @@ pub fn closure_slots(image: Image, closures: List<ClosureInfo>) -> List<List<u64
 /// Where StyleRefinement keeps `visibility` and `opacity`, read from its
 /// Debug impl as native/ui_locate.calx reads the others. Zero for one not found.
 pub fn style_fields(image: Image) -> (u64, u64) {
-    let f = function_loading(image, "StyleRefinement") else return (0, 0)
-    let ss = steps_in(image, f)
     var visibility: u64 = 0
     var opacity: u64 = 0
-    if image.arch == "arm64" {
-        for p in debug_fields(image, f) {
-            if p.0 == "visibility" {
-                visibility = p.1
-            } else if p.0 == "opacity" {
-                opacity = p.1
-            }
-        }
-        return (visibility, opacity)
-    }
     let name_reg = arg_reg(image, 1)
     let len_reg = arg_reg(image, 2)
     let val_reg = arg_reg(image, 3)
-    for k in 0..ss.len() {
-        if ss[k].kind != LEA_RIP or ss[k].reg != name_reg {
+    for f in functions_loading(image, "StyleRefinement") {
+        if image.arch == "arm64" {
+            for p in debug_fields(image, f) {
+                if p.0 == "visibility" {
+                    visibility = p.1
+                } else if p.0 == "opacity" {
+                    opacity = p.1
+                }
+            }
+            if visibility != 0 and opacity != 0 {
+                return (visibility, opacity)
+            }
             continue
         }
-        var off: u64 = 0
-        var len: u64 = 0
-        let lo = if k >= 5 { k - 5 } else { 0 }
-        let hi = if k + 4 < ss.len() { k + 4 } else { ss.len() }
-        for j in lo..hi {
-            if ss[j].kind == LEA and ss[j].reg == val_reg and off == 0 {
-                off = ss[j].disp
+        let ss = steps_in(image, f)
+        for k in 0..ss.len() {
+            if ss[k].kind != LEA_RIP or ss[k].reg != name_reg {
+                continue
             }
-            if j > k and ss[j].kind == MOV_IMM and ss[j].reg == len_reg {
-                len = ss[j].disp
+            var off: u64 = 0
+            var len: u64 = 0
+            let lo = if k >= 8 { k - 8 } else { 0 }
+            let hi = if k + 4 < ss.len() { k + 4 } else { ss.len() }
+            for j in lo..hi {
+                if ss[j].kind == LEA and ss[j].reg == val_reg and off == 0 {
+                    off = ss[j].disp
+                }
+                if j > k and ss[j].kind == MOV_IMM and ss[j].reg == len_reg {
+                    len = ss[j].disp
+                }
+            }
+            if off == 0 or len == 0 or len > 32 {
+                continue
+            }
+            let name = image.text_at(ss[k].target, usize.wrap(len))
+            if name == "visibility" and visibility == 0 {
+                visibility = off
+            } else if name == "opacity" and opacity == 0 {
+                opacity = off
             }
         }
-        if off == 0 or len == 0 or len > 32 {
-            continue
-        }
-        let name = image.text_at(ss[k].target, usize.wrap(len))
-        if name == "visibility" and visibility == 0 {
-            visibility = off
-        } else if name == "opacity" and opacity == 0 {
-            opacity = off
+        if visibility != 0 and opacity != 0 {
+            break
         }
     }
     return (visibility, opacity)
@@ -720,14 +730,18 @@ fn found_value(found: Found, key: str) -> u64? {
     return none
 }
 
-/// The offset `cmpb $0xff, disp32(%rsi)` compares in `f`: where an
+/// The offset `cmpb $0xff, disp32(%reg)` compares in `f`: where an
 /// `Interactivity` keeps its `Option<ElementId>`, 0xff meaning none.
 fn id_compare(image: Image, f: Range) -> u64 {
     let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
     var p: usize = 0
     while p + 7 <= code.len() {
-        if code[p] == 0x80 and code[p + 1] == 0xBE and code[p + 6] == 0xFF {
-            return u64(code[p + 2]) | (u64(code[p + 3]) << 8) | (u64(code[p + 4]) << 16) | (u64(code[p + 5]) << 24)
+        let mod_ok = if image.abi == "win64" { (code[p + 1] & 0xF8) == 0xB8 } else { code[p + 1] == 0xBE }
+        if code[p] == 0x80 and mod_ok and code[p + 6] == 0xFF {
+            let d = u64(code[p + 2]) | (u64(code[p + 3]) << 8) | (u64(code[p + 4]) << 16) | (u64(code[p + 5]) << 24)
+            if d >= 0x100 and d < 0x2000 {
+                return d
+            }
         }
         p += 1
     }
@@ -761,7 +775,7 @@ fn compact_box(image: Image, v: u64) -> bool {
         }
         let f = image.function(ss[k].target) else continue
         let fields = steps_wide(image, f)
-        if image.arch == "arm64" {
+        if image.arch == "arm64" or image.abi == "win64" {
             return [0x285u64, 0x287, 0x288].all(|off| fields.any(|s| s.kind == LOAD8 and s.disp == off))
         }
         for off in [0x275u64, 0x277, 0x278] {
@@ -934,6 +948,123 @@ fn arm64_elements(image: Image, v: u64, found: mut Found) -> bool {
     return true
 }
 
+/// Div's request_layout on PE x86_64: the method itself (1 if ICF-merged, or 2
+/// for Div and Stateful<Div>), plus the 2 Drawables with it inlined.
+fn win64_layouts(image: Image, lf: Range, id: u64, inner: u64) -> Layouts? {
+    var tried: List<u64> = []
+    for s in steps_wide(image, lf) {
+        if s.kind != CALL or s.target == 0 or tried.contains(s.target) {
+            continue
+        }
+        tried.push(s.target)
+        var out = Layouts { methods: [], drawables: [] }
+        var others = 0
+        for b in image.branches_to([s.target]) {
+            let f = image.function(b.1) else continue
+            if out.methods.contains(f.start) or out.drawables.contains(f.start) {
+                continue
+            }
+            let fs = steps_wide(image, f)
+            let taken = fs.any(|x| x.kind == STORE_IMM8 and x.target == 0 and x.disp == 0 and x.base != RSP and x.base != RBP)
+            if taken and id_compare(image, f) == id and fs.any(|x| x.kind == LOAD and x.disp == inner + 8) {
+                out.drawables.push(f.start)
+            } else if fs.any(|x| x.kind == LOAD and x.disp == 0x20 and x.base != RSP and x.base != RBP) {
+                out.methods.push(f.start)
+            } else {
+                others += 1
+            }
+        }
+        if others == 0 and out.drawables.contains(lf.start) and out.drawables.len() == 2 and (out.methods.len() == 1 or out.methods.len() == 2) {
+            return some(out)
+        }
+    }
+    return none
+}
+
+/// `locate_elements` for PE x86_64 where calls are direct E8 and Div::request_layout
+/// is inlined into Drawable<Div>::request_layout.
+fn win64_elements(image: Image, v: u64, found: mut Found) -> bool {
+    var inner: u64 = 0
+    for t in steps(image, image.u64_at(v + 0x18)) {
+        if t.kind == LEA and t.base == RCX {
+            inner = t.disp
+        }
+    }
+    let lf = image.function(through_thunk(image, image.u64_at(v + 0x20))) else return false
+    let pf = image.function(through_thunk(image, image.u64_at(v + 0x28))) else return false
+    let id = id_compare(image, lf)
+    var div_prepaint: u64 = 0
+    let ps = steps_wide(image, pf)
+    for k in 0..ps.len() {
+        if ps[k].kind != CALL {
+            continue
+        }
+        var has_out = false
+        var has_div = false
+        var has_bounds = false
+        var has_state = false
+        var has_win = false
+        var has_cx = false
+        var j = k
+        var back = 0
+        while j > 0 and back < 16 {
+            j -= 1
+            back += 1
+            if ps[j].kind == CALL {
+                break
+            }
+            if ps[j].kind == LEA and ps[j].reg == RCX and (ps[j].base == RSP or ps[j].base == RBP) {
+                has_out = true
+            }
+            if ps[j].kind == MOV_REG and ps[j].reg == RDX {
+                has_div = true
+            }
+            if ps[j].kind == STORE and ps[j].base == RSP {
+                has_bounds = has_bounds or ps[j].disp == 0x20
+                has_state = has_state or ps[j].disp == 0x28
+                has_win = has_win or ps[j].disp == 0x30
+                has_cx = has_cx or ps[j].disp == 0x38
+            }
+        }
+        if has_out and has_div and has_bounds and has_state and has_win and has_cx {
+            div_prepaint = ps[k].target
+        }
+    }
+    if inner == 0 or id == 0 or div_prepaint == 0 or not image.is_function_start(div_prepaint) {
+        return false
+    }
+    let dp = image.function(div_prepaint) else return false
+    let all = win64_layouts(image, lf, id, inner) else return false
+    var every = all.methods.copy()
+    every.extend(all.drawables.copy())
+    for at in every {
+        let f = image.function(at) else return false
+        if not hookable(image, f) {
+            return false
+        }
+    }
+    if not hookable(image, dp) {
+        return false
+    }
+    let stateful = if all.drawables[0] == lf.start { all.drawables[1] } else { all.drawables[0] }
+    found.lines.push("div_vtable = {hexs(v)}")
+    found.lines.push("div_inner = {hexs(inner)}")
+    found.lines.push("div_layout = {hexs(all.methods[0])}")
+    if all.methods.len() == 2 {
+        found.lines.push("div_layout_twin = {hexs(all.methods[1])}")
+        found.lines.push("layout_slot_twin = 0x0")
+    }
+    found.lines.push("div_layout_plain = {hexs(lf.start)}")
+    found.lines.push("div_layout_stateful = {hexs(stateful)}")
+    found.lines.push("div_prepaint = {hexs(div_prepaint)}")
+    found.lines.push("layout_slot = 0x0")
+    found.lines.push("layout_slot_plain = 0x0")
+    found.lines.push("layout_slot_stateful = 0x0")
+    found.lines.push("prepaint_slot = 0x0")
+    found.lines.push("id_offset = {hexs(id)}")
+    return true
+}
+
 /// `Div`'s own `request_layout` and `prepaint` and where its element id
 /// is, from the `Drawable<Div>` vtable `div_into_any` loads:
 /// [drop, size, align, inner_element, request_layout, prepaint, ...], each
@@ -955,6 +1086,12 @@ pub fn locate_elements(image: Image, gpui: Found, found: mut Found) -> bool {
         }
         if image.arch == "arm64" {
             if arm64_elements(image, v, mut found) {
+                return true
+            }
+            continue
+        }
+        if image.format == "pe" {
+            if win64_elements(image, v, mut found) {
                 return true
             }
             continue
@@ -1060,8 +1197,11 @@ fn header_part(image: Image) -> (u64, u64)? {
         let out = keeps[..keeps.len().min(40)].any(|s| (s.kind == STORE and s.reg == 8 and s.base == 31) or (s.kind == MOV_REG and s.base == 8))
         return if out and hookable(image, f) and image.branches_to([f.start]).len() == 1 { some((0, f.start)) } else { none }
     }
-    if not saves_rdi(steps_wide(image, f)) {
+    if not saves_sret(image, steps_wide(image, f)) {
         return none
+    }
+    if image.format == "pe" {
+        return if hookable(image, f) and image.branches_to([f.start]).len() == 1 { some((0, f.start)) } else { none }
     }
     let slots = image.pointers_to(f.start)
     if slots.len() != 1 or image.rip_refs([slots[0]]).len() != 1 {
@@ -1087,8 +1227,10 @@ fn body_part(image: Image) -> (u64, u64, u64, u64)? {
     if tags.is_empty() {
         return none
     }
+    let msg_reg = arg_reg(image, 1)
+    let input_reg = arg_reg(image, 2)
     for f in functions_at(image, "chat/row_body.rs") {
-        let id = row_id_field(steps_wide(image, f), tags.copy()) else continue
+        let id = row_id_field_abi(steps_wide(image, f), tags.copy(), msg_reg) else continue
         let calls = image.branches_to([f.start])
         if calls.len() != 1 {
             continue
@@ -1098,10 +1240,16 @@ fn body_part(image: Image) -> (u64, u64, u64, u64)? {
             continue
         }
         let cs = steps_wide(image, c)
-        if not saves_rdi(cs.copy()) {
+        if not saves_sret(image, cs.copy()) {
             continue
         }
-        let input = input_word(cs, calls[0].1) else continue
+        let input = input_word_abi(cs, calls[0].1, msg_reg, input_reg) else continue
+        if image.format == "pe" {
+            if hookable(image, c) and image.branches_to([c.start]).len() == 1 {
+                return some((0, c.start, input, id))
+            }
+            continue
+        }
         let slots = image.pointers_to(c.start)
         if slots.len() != 1 or image.rip_refs([slots[0]]).len() != 1 {
             continue
@@ -1209,13 +1357,19 @@ fn writes(s: Step, r: u8) -> bool {
 /// `chat-row-<id>` element id, whose text starts at one of `tags`. Gives
 /// the id's offset in the message.
 fn row_id_field(ss: List<Step>, tags: List<u64>) -> u64? {
+    return row_id_field_abi(ss, tags, RSI)
+}
+
+fn row_id_field_abi(ss: List<Step>, tags: List<u64>, msg_reg: u8) -> u64? {
     var kept: u64? = none
+    var frame: u8 = RSP
     for (n, s) in ss.enumerate() {
         if n >= 40 {
             break
         }
-        if s.kind == STORE and s.reg == RSI and s.base == RSP {
+        if s.kind == STORE and s.reg == msg_reg and (s.base == RSP or s.base == RBP) {
             kept = some(s.disp)
+            frame = s.base
             break
         }
     }
@@ -1233,13 +1387,13 @@ fn row_id_field(ss: List<Step>, tags: List<u64>) -> u64? {
             if ss[j].kind == CALL {
                 break
             }
-            if ss[j].kind == LOAD and ss[j].base == RSP {
+            if ss[j].kind == LOAD and ss[j].base == frame {
                 slot = some(ss[j].disp)
                 break
             }
         }
         let at = slot else continue
-        if let off = id_from(ss.copy(), at, arg, k) {
+        if let off = id_from(ss.copy(), at, arg, k, frame) {
             return some(off)
         }
     }
@@ -1250,12 +1404,12 @@ fn row_id_field(ss: List<Step>, tags: List<u64>) -> u64? {
 /// step `end` is of a value read as `[r + off]`, where `r` was just loaded
 /// from the stack slot `arg`. The body uses the slot for other values
 /// first.
-fn id_from(ss: List<Step>, at: u64, arg: u64, end: usize) -> u64? {
+fn id_from(ss: List<Step>, at: u64, arg: u64, end: usize, frame: u8) -> u64? {
     var i = end
     while i > 0 {
         i -= 1
         let s = ss[i]
-        if s.kind != STORE or s.base != RSP or s.disp != at {
+        if s.kind != STORE or s.base != frame or s.disp != at {
             continue
         }
         // What the stored register was loaded from.
@@ -1266,7 +1420,7 @@ fn id_from(ss: List<Step>, at: u64, arg: u64, end: usize) -> u64? {
             if not writes(v, s.reg) {
                 continue
             }
-            if v.kind != LOAD or v.base == RSP {
+            if v.kind != LOAD or v.base == frame {
                 break
             }
             // And the pointer it was read through, from `arg`.
@@ -1277,7 +1431,7 @@ fn id_from(ss: List<Step>, at: u64, arg: u64, end: usize) -> u64? {
                 if not writes(w, v.base) {
                     continue
                 }
-                if w.kind == LOAD and w.base == RSP and w.disp == arg {
+                if w.kind == LOAD and w.base == frame and w.disp == arg {
                     return some(v.disp)
                 }
                 break
@@ -1290,9 +1444,13 @@ fn id_from(ss: List<Step>, at: u64, arg: u64, end: usize) -> u64? {
 }
 
 /// Which word of a function's third argument it passes as the second
-/// argument of its call at `call`: `mov off(%r), %rsi` right before it,
-/// with `r` a copy of rdx.
+/// argument of its call at `call`: `mov off(%r), %dst` right before it,
+/// with `r` a copy of `src` (either via register move or spilled to stack).
 fn input_word(ss: List<Step>, call: u64) -> u64? {
+    return input_word_abi(ss, call, RSI, RDX)
+}
+
+fn input_word_abi(ss: List<Step>, call: u64, dst_reg: u8, src_reg: u8) -> u64? {
     var k: usize? = none
     for (i, s) in ss.enumerate() {
         if s.at == call {
@@ -1304,15 +1462,25 @@ fn input_word(ss: List<Step>, call: u64) -> u64? {
     while j > 0 {
         j -= 1
         let s = ss[j]
-        if not writes(s, RSI) {
+        if not writes(s, dst_reg) {
             continue
         }
-        if s.kind != LOAD or s.base == RSP {
+        if s.kind != LOAD or s.base == RSP or s.base == RBP {
             return none
         }
         let base = s.base
-        let copied = ss.any(|m| m.at < s.at and m.kind == MOV_REG and m.reg == base and m.base == RDX)
-        return if copied or base == RDX { some(s.disp) } else { none }
+        if base == src_reg or ss.any(|m| m.at < s.at and m.kind == MOV_REG and m.reg == base and m.base == src_reg) {
+            return some(s.disp)
+        }
+        // Check if src_reg was spilled to [frame+slot] and reloaded into base.
+        for m in ss {
+            if m.at < s.at and m.kind == STORE and m.reg == src_reg and (m.base == RSP or m.base == RBP) {
+                if ss.any(|l| l.at > m.at and l.at < s.at and l.kind == LOAD and l.reg == base and l.base == m.base and l.disp == m.disp) {
+                    return some(s.disp)
+                }
+            }
+        }
+        return none
     }
     return none
 }
@@ -1338,7 +1506,7 @@ pub fn locate_views(image: Image, gpui: Found, found: mut Found) -> bool {
     var list = String("list = [\n")
     var count = 0
     for v in views {
-        if image.arch == "arm64" {
+        if image.arch == "arm64" or image.format == "pe" {
             // No slot: Cinder makes one (native/hook.calx `detour`).
             if let f = image.function(v.wrapper) {
                 if hookable(image, f) {
@@ -1418,6 +1586,9 @@ fn le32(bytes: List<u8>, at: usize) -> u32 {
 fn defer_draw_fn(image: Image) -> u64? {
     var found: List<u64> = []
     for f in functions_at(image, "elements/deferred.rs") {
+        if image.abi == "win64" and f.end - f.start > 0x200 {
+            continue
+        }
         let ss = steps_wide(image, f)
         for k in 0..ss.len() {
             if ss[k].kind != CALL {
@@ -1425,6 +1596,8 @@ fn defer_draw_fn(image: Image) -> u64? {
             }
             var window = false
             var clip = false
+            var child = false
+            var prio = false
             var j = k
             var back = 0
             while j > 0 and back < 12 {
@@ -1433,11 +1606,18 @@ fn defer_draw_fn(image: Image) -> u64? {
                 if ss[j].kind == CALL {
                     break
                 }
-                window = window or (ss[j].kind == MOV_REG and ss[j].reg == RDI and ss[j].base == R9)
-                clip = clip or (ss[j].kind == LEA and ss[j].reg == RCX and ss[j].base == RSP)
+                if image.abi == "win64" {
+                    child = child or (ss[j].kind == LEA and ss[j].reg == RDX and (ss[j].base == RSP or ss[j].base == RBP))
+                    clip = clip or (ss[j].kind == STORE and ss[j].base == RSP and ss[j].disp == 0x28)
+                    prio = prio or (ss[j].kind == STORE and ss[j].base == RSP and ss[j].disp == 0x20)
+                } else {
+                    window = window or (ss[j].kind == MOV_REG and ss[j].reg == RDI and ss[j].base == R9)
+                    clip = clip or (ss[j].kind == LEA and ss[j].reg == RCX and ss[j].base == RSP)
+                }
             }
+            let matched = if image.abi == "win64" { child and clip and prio } else { window and clip }
             let t = ss[k].target
-            if window and clip and image.is_function_start(t) and not found.contains(t) {
+            if matched and image.is_function_start(t) and not found.contains(t) {
                 found.push(t)
             }
         }
@@ -1565,7 +1745,7 @@ fn locate_layer(image: Image, found: mut Found) {
         arm64_layer(image, mut found)
         return
     }
-    if image.arch != "x86_64" or image.abi != "sysv" {
+    if image.arch != "x86_64" or (image.abi != "sysv" and image.abi != "win64") {
         return
     }
     let draw = defer_draw_fn(image) else {
@@ -1578,8 +1758,9 @@ fn locate_layer(image: Image, found: mut Found) {
     var pairs: List<u64> = []
     var counts: List<u64> = []
     var tests: List<u64> = []
-    // Part 1: `cmpb $0, d(%rdi); mov $1, %al; jne` starts with `80 BF`.
-    for addr in image.find_bytes(".text", [0x80u8, 0xBF]) {
+    // Part 1: `cmpb $0, d(%rdi/%rcx); mov $1, %al; jne` starts with `80 BF` (SysV) or `80 B9` (Win64).
+    let cmp_modrm: u8 = if image.abi == "win64" { 0xB9 } else { 0xBF }
+    for addr in image.find_bytes(".text", [0x80u8, cmp_modrm]) {
         let i = start + usize.wrap(addr - text.addr)
         if i + 32 >= end {
             continue
@@ -1680,7 +1861,10 @@ fn locate_layer(image: Image, found: mut Found) {
         return
     }
     let occlude = tests[0]
-    let sets = image.find_bytes(".text", [0xC6, 0x80, u8.wrap(occlude), u8.wrap(occlude >> 8), 0, 0, 1])
+    var sets = image.find_bytes(".text", [0xC6, 0x80, u8.wrap(occlude), u8.wrap(occlude >> 8), 0, 0, 1])
+    if image.abi == "win64" and sets.len() < 2 {
+        sets.extend(image.find_bytes(".text", [0xC6, 0x81, u8.wrap(occlude), u8.wrap(occlude >> 8), 0, 0, 1]))
+    }
     if sets.len() < 2 {
         found.problems.push("layer: nothing sets the hitbox to block the mouse")
         return

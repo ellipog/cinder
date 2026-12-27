@@ -11,7 +11,7 @@ import native.settings_model.{Listed, only_for}
 import native.settings_model.{trust_of, update_adds}
 import native.share_link.{link_name, mentions_share, shared_names, SHARE_MOST}
 import native.tile_art.{tile_letter, tile_look}
-import native.ui_tree.{read_contribution}
+import native.ui_tree.{TOKEN, read_contribution}
 import std.json.{Json, parse}
 
 /// A message as a payload had it: its id and the plugins its share links
@@ -448,8 +448,8 @@ pub fn card_node(c: Card) -> Json {
         ("gap", Json.Int(10)),
         ("padding", Json.Int(12)),
         ("radius", Json.Int(8)),
-        ("background", str_node(String("#F2F3F5FF"))),
-        ("border", node([("width", Json.Int(1)), ("color", str_node(String("#80848E40")))])),
+        ("background", str_node(String("background-secondary"))),
+        ("border", node([("width", Json.Int(1)), ("color", str_node(String("border-subtle")))])),
         ("max_width", Json.Int(240)),
         ("children", Json.Array(children)),
     ])
@@ -634,7 +634,8 @@ fn card_trees() ! String {
     assert(nodes.len() == 1)
     assert(nodes[0].children.len() == 2)
     for card in nodes[0].children {
-        assert((card.background.rgba & 0xff) == 0xff)
+        assert(card.background.kind == TOKEN and card.background.token == "background-secondary")
+        assert(card.border_color.kind == TOKEN and card.border_color.token == "border-subtle")
     }
     assert(text.contains(#""on_click":"install:translate""#) and text.contains(#""on_click":"confirm:codec""#) and text.contains(#""on_click":"cancel:codec""#))
     assert(text.contains(#""text":"Translates messages.","size":"sm","color":"text-default","truncate":3"#))

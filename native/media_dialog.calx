@@ -27,7 +27,7 @@ pub struct Filter {
 /// (`%USERPROFILE%\Downloads` on Windows).
 pub fn downloads_dir() -> String {
     if os() == "windows" {
-        let profile = variable("USERPROFILE") ?? String("C:\\")
+        let profile = variable("USERPROFILE") ?? String("C:")
         return "{profile}\\Downloads"
     }
     let home = variable("HOME") ?? String("/tmp")
@@ -110,7 +110,7 @@ pub fn free_path(dir: String, name: String) -> String {
 pub fn save_dialog(title: String, name: String, folder: String) -> String? ! String {
     return match os() {
         "linux" => try portal_save(title, name, folder),
-        "windows" => try windows_dialog("save", title, name, folder, false, false),
+        "windows" => try windows_dialog("save", title, name, folder, false, false, []),
         "macos" => try mac_save(title, name, folder),
         _ => fail "no save dialog on {os()}",
     }
@@ -121,7 +121,7 @@ pub fn open_dialog(title: String, multiple: bool, folders: bool, filters: List<F
     return match os() {
         "linux" => try portal_open(title, multiple, folders, filters),
         "windows" => {
-            let picked = try windows_dialog(if folders { "folder" } else { "open" }, title, "", "", multiple, folders)
+            let picked = try windows_dialog(if folders { "folder" } else { "open" }, title, "", "", multiple, folders, filters)
             match picked {
                 some(lines) => lines.lines().filter(|l| not l.is_empty()).map(|l| l.copy()),
                 none => [],
@@ -299,23 +299,53 @@ fn hex_digit(c: u8) -> u8 {
 const WINDOWS_DIALOG: str = #"
     Add-Type -AssemblyName System.Windows.Forms
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    $f = New-Object System.Windows.Forms.Form
+    $f.TopMost = $true
     $kind = $env:CINDER_DIALOG_KIND
     if ($kind -eq 'folder') {
       $d = New-Object System.Windows.Forms.FolderBrowserDialog
       $d.Description = $env:CINDER_DIALOG_TITLE
-      if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
+      if ($d.ShowDialog($f) -eq 'OK') { $d.SelectedPath }
       exit 0
     }
     if ($kind -eq 'save') { $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = $env:CINDER_DIALOG_NAME }
     else { $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = ($env:CINDER_DIALOG_MULTIPLE -eq '1') }
     $d.Title = $env:CINDER_DIALOG_TITLE
     if ($env:CINDER_DIALOG_FOLDER) { $d.InitialDirectory = $env:CINDER_DIALOG_FOLDER }
-    if ($d.ShowDialog() -eq 'OK') { if ($kind -eq 'save') { $d.FileName } else { $d.FileNames } }
+    if ($env:CINDER_DIALOG_FILTER) { $d.Filter = $env:CINDER_DIALOG_FILTER }
+    if ($d.ShowDialog($f) -eq 'OK') { if ($kind -eq 'save') { $d.FileName } else { $d.FileNames } }
     "#
 
+fn windows_filter_string(filters: List<Filter>) -> String {
+    var parts: List<String> = []
+    for f in filters {
+        if f.patterns.is_empty() {
+            continue
+        }
+        var pats: List<String> = []
+        for p in f.patterns {
+            let clean_p = p.replace("|", "").trim().copy()
+            if not clean_p.is_empty() {
+                pats.push(clean_p)
+            }
+        }
+        if pats.is_empty() {
+            continue
+        }
+        let clean_name = f.name.replace("|", " ").trim().copy()
+        let label = if clean_name.is_empty() { pats.join(", ") } else { clean_name }
+        parts.push("{label}|{pats.join(";")}")
+    }
+    return parts.join("|")
+}
+
 /// Gives what the dialog printed, a path a line, or none when cancelled.
-fn windows_dialog(kind: String, title: String, name: String, folder: String, multiple: bool, _folders: bool) -> String? ! String {
-    let cmd = Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-STA", "-Command", String(WINDOWS_DIALOG)])
+fn windows_dialog(kind: String, title: String, name: String, folder: String, multiple: bool, _folders: bool, filters: List<Filter>) -> String? ! String {
+    let filter_str = windows_filter_string(filters)
+    var cmd = Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-STA", "-Command", String(WINDOWS_DIALOG)])
+    if not filter_str.is_empty() {
+        cmd = cmd.env("CINDER_DIALOG_FILTER", filter_str)
+    }
     let out = try run_dialog(cmd, kind, title, name, folder, multiple)
     if not out.status.success() {
         fail "the dialog failed: {out.error_text().trim()}"
@@ -409,13 +439,24 @@ fn free_paths() ! String {
         ok(d) => d,
         err(e) => fail "{e}",
     }
+    let sep = if os() == "windows" { "\\" } else { "/" }
     let first = free_path(dir, "a.png")
-    assert(first == "{dir}/a.png")
+    assert(first == "{dir}{sep}a.png")
     if let err(e) = write(first, [1u8]) {
         fail "{e}"
     }
-    assert(free_path(dir, "a.png") == "{dir}/a (1).png")
+    assert(free_path(dir, "a.png") == "{dir}{sep}a (1).png")
     if let err(e) = remove_dir_all(dir) {
         fail "{e}"
     }
+}
+
+@test
+fn formats_windows_filters() {
+    let f: List<Filter> = [
+        Filter { name: String("Images"), patterns: [String("*.png"), String("*.jpg")] },
+        Filter { name: String("All|Files"), patterns: [String("*.*")] },
+    ]
+    assert(windows_filter_string(f) == "Images|*.png;*.jpg|All Files|*.*")
+    assert(windows_filter_string([]) == "")
 }

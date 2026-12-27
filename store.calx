@@ -127,6 +127,33 @@ fn native_doc() -> Toml ! String {
     }
 }
 
+fn is_abs_path(p: String) -> bool {
+    if p.starts_with("/") {
+        return true
+    }
+    if os() == "windows" {
+        if p.starts_with("\\\\") {
+            return true
+        }
+        if p.len() >= 3 and p.byte_at(1) == 0x3a {
+            let sep = p.byte_at(2)
+            return sep == 0x5c or sep == 0x2f
+        }
+    }
+    return false
+}
+
+fn norm_path(p: String) -> String {
+    if os() == "windows" {
+        return p.trim_prefix("\\\\?\\").replace("/", "\\").trim_suffix("\\").to_lower_root()
+    }
+    return p.trim_suffix("/").copy()
+}
+
+fn same_path(a: String, b: String) -> bool {
+    return norm_path(a) == norm_path(b)
+}
+
 fn settings() -> Settings ! String {
     let doc = try native_doc()
     var s = Settings { url: String(DEFAULT_URL), admin_key: "{config_dir()}/admin.key", release_key: "{config_dir()}/release.key", dev: [] }
@@ -143,14 +170,14 @@ fn settings() -> Settings ! String {
     }
     if let key = doc.path("store.admin_key") {
         let k = key.as_str() else fail "[store] admin_key in {native_path()} must be a string"
-        if not k.starts_with("/") {
+        if not is_abs_path(k) {
             fail "[store] admin_key in {native_path()} must be an absolute path"
         }
         s.admin_key = k
     }
     if let key = doc.path("store.release_key") {
         let k = key.as_str() else fail "[store] release_key in {native_path()} must be a string"
-        if not k.starts_with("/") {
+        if not is_abs_path(k) {
             fail "[store] release_key in {native_path()} must be an absolute path"
         }
         s.release_key = k
@@ -202,9 +229,23 @@ fn with_key(table: Toml, key: str, value: Toml) -> Toml {
     return Toml.Table(out)
 }
 
-/// Where the store keeps what it fetched: CINDER_CACHE, else the XDG cache dir.
+/// Where the store keeps what it fetched: CINDER_CACHE, else the XDG cache dir
+/// (or `%LOCALAPPDATA%\Cinder\cache` on Windows).
 fn cache_dir() -> String ! String {
     let mine = variable("CINDER_CACHE") ?? String()
+    if os() == "windows" {
+        if not mine.is_empty() {
+            if not is_abs_path(mine) {
+                fail "set CINDER_CACHE to an absolute path"
+            }
+            return mine
+        }
+        let local = variable("LOCALAPPDATA") ?? String()
+        if not local.is_empty() {
+            return "{local}\\Cinder\\cache"
+        }
+        fail "set LOCALAPPDATA or CINDER_CACHE to an absolute path"
+    }
     if mine.starts_with("/") and mine.len() > 1 {
         return mine
     }
@@ -1410,11 +1451,13 @@ fn collect(dir: String) -> List<SourceFile> ! String {
     var files: List<SourceFile> = []
     var skipped: List<String> = []
     var total: usize = 0
+    let norm_root = if os() == "windows" { root.trim_prefix("\\\\?\\").replace("\\", "/").trim_suffix("/") } else { root.trim_suffix("/") }
     for e in entries {
-        if e.path.len() <= root.len() + 1 {
+        let ep = if os() == "windows" { e.path.trim_prefix("\\\\?\\").replace("\\", "/") } else { e.path.copy() }
+        if ep.len() <= norm_root.len() + 1 {
             continue
         }
-        let rel = e.path[root.len() + 1..].copy()
+        let rel = ep[norm_root.len() + 1..].copy()
         if e.kind == fs.Kind.Dir {
             continue
         }
@@ -2014,9 +2057,16 @@ fn admin_diff(s: Settings, id: i64, open: bool) ! String {
     try write_atomic(path.copy(), text.to_bytes())
     println(path)
     if open {
-        match Command.new("xdg-open").arg(path.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn() {
+        let opener = if os() == "windows" {
+            Command.new("cmd.exe").args(["/c", "start", "", path.copy()]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+        } else if os() == "macos" {
+            Command.new("open").arg(path.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+        } else {
+            Command.new("xdg-open").arg(path.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+        }
+        match opener.spawn() {
             ok(_) => {},
-            err(e) => fail "cannot run xdg-open: {e}",
+            err(e) => fail "cannot open {path}: {e}",
         }
     }
 }
@@ -2092,9 +2142,16 @@ fn admin_source(s: Settings, id: i64, open: bool) ! String {
     }
     println(dir)
     if open {
-        match Command.new("xdg-open").arg(dir.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this().spawn() {
+        let opener = if os() == "windows" {
+            Command.new("cmd.exe").args(["/c", "start", "", dir.copy()]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+        } else if os() == "macos" {
+            Command.new("open").arg(dir.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+        } else {
+            Command.new("xdg-open").arg(dir.copy()).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).outlives_this()
+        }
+        match opener.spawn() {
             ok(_) => {},
-            err(e) => fail "cannot run xdg-open: {e}",
+            err(e) => fail "cannot open {dir}: {e}",
         }
     }
 }
@@ -2234,7 +2291,7 @@ fn dev(args: List<String>) ! String {
         if not fs.is_file("{dir}/plugin.toml") {
             fail "{dir} has no plugin.toml"
         }
-        if s.dev.contains(dir) {
+        if s.dev.any(|f| same_path(f.copy(), dir.copy())) {
             println("{dir} is a dev folder already")
             return
         }
@@ -2249,12 +2306,12 @@ fn dev(args: List<String>) ! String {
         }
         var folders: List<String> = []
         for f in s.dev {
-            if f != dir {
+            if not same_path(f.copy(), dir.copy()) {
                 folders.push(f.copy())
             }
         }
         for r in try read_records() {
-            if r.source == "dev" and r.dev_dir == dir {
+            if r.source == "dev" and same_path(r.dev_dir.copy(), dir.copy()) {
                 try take_plugin(r)
                 println("removed the plugin {r.name} built from {dir}")
             }
@@ -2299,7 +2356,7 @@ fn dev_list(s: Settings) ! String {
         }
         var installed = String()
         for r in records {
-            if r.source == "dev" and r.dev_dir == dir {
+            if r.source == "dev" and same_path(r.dev_dir.copy(), dir.copy()) {
                 installed = r.version.copy()
             }
         }
@@ -2356,7 +2413,7 @@ fn dev_build(dir: String) ! String {
         if r.source != "dev" {
             fail "{src.name} is installed from the store; remove it with cinder store remove {src.name} first"
         }
-        if r.dev_dir != root {
+        if not same_path(r.dev_dir.copy(), root.copy()) {
             fail "{src.name} is built from {r.dev_dir}; remove it with cinder dev remove {r.dev_dir} first"
         }
     }

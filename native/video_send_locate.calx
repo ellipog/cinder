@@ -21,15 +21,25 @@ import native.locate.{CALL, Found, LEA, LEA_RIP, MOV_IMM, RDX, RSI, Step, arg_re
 /// The driver's log text for a message it sends.
 const SENT: str = "voice gateway ->"
 
-/// `movq $0x60000020, 0x10(%rsi)`: a Formatter's default flags.
+/// `movq $0x60000020, 0x10(%rsi)`: a Formatter's default flags (SysV).
 pub fn formatter_flags() -> List<u8> {
     return [0x48, 0xC7, 0x46, 0x10, 0x20, 0x00, 0x00, 0x60]
 }
 
+/// `movq $0x60000020, 0x10(%rdx)`: a Formatter's default flags (Win64).
+pub fn formatter_flags_win64() -> List<u8> {
+    return [0x48, 0xC7, 0x42, 0x10, 0x20, 0x00, 0x00, 0x60]
+}
+
 /// `testl $0x800000, 0x10(%rsi)`: the alternate flag (`{:#}`), which
-/// serde_json's `Display for Value` tests first.
+/// serde_json's `Display for Value` tests first (SysV).
 fn alternate_test() -> List<u8> {
     return [0xF7, 0x46, 0x10, 0x00, 0x00, 0x80, 0x00]
+}
+
+/// `testl $0x800000, 0x10(%rdx)`: the alternate flag (`{:#}`) on Win64.
+fn alternate_test_win64() -> List<u8> {
+    return [0xF7, 0x42, 0x10, 0x00, 0x00, 0x80, 0x00]
 }
 
 /// Offsets of `needle` in `code`.
@@ -49,16 +59,27 @@ pub fn find_all(code: List<u8>, needle: List<u8>) -> List<usize> {
 /// Whether `head`, a function's first 16 bytes, is serde_json's
 /// `Display for Value`.
 pub fn is_display(head: List<u8>) -> bool {
-    return not find_all(head, alternate_test()).is_empty()
+    return not find_all(head.copy(), alternate_test()).is_empty() or not find_all(head, alternate_test_win64()).is_empty()
 }
 
 /// Whether `head`, a function's first bytes, is `Message::Text(String)`:
-/// `push %rbx; mov %rdi,%rbx; add $8,%rdi; call *slot(%rip)` (String
-/// into Bytes) then `movq $0,(%rbx)`, the Text tag.
+/// SysV: `push %rbx; mov %rdi,%rbx; add $8,%rdi; call *slot(%rip)` then
+/// `movq $0,(%rbx)`.
+/// Win64: `push %rsi/%rbx; sub $0x20,%rsp; mov %rcx,%rsi/%rbx; add $8,%rcx;
+/// call rel32` then `movq $0,(%rsi/%rbx)`.
 pub fn is_text_message(head: List<u8>) -> bool {
-    let start: List<u8> = [0x53, 0x48, 0x89, 0xFB, 0x48, 0x83, 0xC7, 0x08, 0xFF, 0x15]
-    let tag: List<u8> = [0x48, 0xC7, 0x03, 0x00, 0x00, 0x00, 0x00]
-    return head.len() >= 21 and head[0..10] == start and head[14..21] == tag
+    let sysv_start: List<u8> = [0x53, 0x48, 0x89, 0xFB, 0x48, 0x83, 0xC7, 0x08, 0xFF, 0x15]
+    let tag_rbx: List<u8> = [0x48, 0xC7, 0x03, 0x00, 0x00, 0x00, 0x00]
+    if head.len() >= 21 and head[0..10] == sysv_start and head[14..21] == tag_rbx {
+        return true
+    }
+    let win_rsi_start: List<u8> = [0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x83, 0xC1, 0x08, 0xE8]
+    let tag_rsi: List<u8> = [0x48, 0xC7, 0x06, 0x00, 0x00, 0x00, 0x00]
+    if head.len() >= 24 and head[0..13] == win_rsi_start and head[17..24] == tag_rsi {
+        return true
+    }
+    let win_rbx_start: List<u8> = [0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCB, 0x48, 0x83, 0xC1, 0x08, 0xE8]
+    return head.len() >= 24 and head[0..13] == win_rbx_start and head[17..24] == tag_rbx
 }
 
 /// Whether step `k` is a GOT call that `__rust_dealloc(ptr, size, align)`
@@ -108,7 +129,8 @@ fn flag_sites(image: Image, driver: Range) -> List<u64> {
         return out
     }
     let code = image.slice_at(driver.start, usize.wrap(driver.end - driver.start))
-    for at in find_all(code, formatter_flags()) {
+    let needle = if image.abi == "win64" { formatter_flags_win64() } else { formatter_flags() }
+    for at in find_all(code, needle) {
         out.push(driver.start + u64(at))
     }
     return out
@@ -147,6 +169,7 @@ fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
         k += 1
     }
     let arm = image.arch == "arm64"
+    let direct = arm or image.format == "pe"
     if k >= ss.len() or ss[k].target == 0 {
         return none
     }
@@ -154,7 +177,7 @@ fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
         if not is_display_arm64(head_words(image, ss[k].target, 8)) {
             return none
         }
-    } else if ss[k].disp == 0 or not is_display(image.slice_at(ss[k].target, 16)) {
+    } else if (ss[k].disp == 0 and not direct) or not is_display(image.slice_at(ss[k].target, 16)) {
         return none
     }
     let str_reg = sret_arg_reg(image, 0)
@@ -164,7 +187,7 @@ fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
     while j < ss.len() and calls_seen < 6 {
         var string_on_stack = false
         while j < ss.len() and ss[j].kind != CALL {
-            if ss[j].kind == LEA and ss[j].reg == str_reg and ss[j].base == sp {
+            if ss[j].kind == LEA and ss[j].reg == str_reg and (ss[j].base == sp or (image.arch == "x86_64" and ss[j].base == 5)) {
                 string_on_stack = true
             }
             j += 1
@@ -176,6 +199,8 @@ fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
         let site = ss[j].at
         let text_ok = if arm {
             ss[j].target != 0 and is_text_message_arm64(head_words(image, ss[j].target, 9))
+        } else if direct {
+            ss[j].target != 0 and image.slice_at(site, 1) == [0xE8] and is_text_message(image.slice_at(ss[j].target, 24))
         } else {
             ss[j].disp != 0 and (image.arch != "x86_64" or (image.slice_at(site, 2) == [0xFF, 0x15] and is_text_message(image.slice_at(ss[j].target, 21))))
         }
@@ -187,15 +212,16 @@ fn send_site(image: Image, ss: List<Step>, flags: u64) -> u64? {
     return none
 }
 
-/// `__rust_dealloc`: the GOT call target the driver calls most often in
+/// `__rust_dealloc`: the call target the driver calls most often in
 /// the dealloc shape.
 fn find_dealloc(image: Image, ss: List<Step>) -> u64? {
     let a1 = arg_reg(image, 1)
     let a2 = arg_reg(image, 2)
+    let direct = image.arch == "arm64" or image.format == "pe"
     var targets: List<u64> = []
     var counts: List<u64> = []
     for k in 0..ss.len() {
-        if not dealloc_shape_regs(ss, k, a1, a2, image.arch == "arm64") {
+        if not dealloc_shape_regs(ss, k, a1, a2, direct) {
             continue
         }
         var known = false
@@ -231,13 +257,25 @@ fn lea_targets(ss: List<Step>) -> List<u64> {
     return out
 }
 
-/// `__rust_alloc` from `__rust_dealloc`: the function ending where it
-/// starts, loading the same allocator state.
+/// `__rust_alloc` from `__rust_dealloc`: the function ending right before
+/// it (allowing up to 15 bytes of alignment padding), loading the same
+/// allocator state.
 fn find_alloc(image: Image, dealloc: u64) -> u64? {
-    let before = image.function(dealloc - 1) else return none
-    if before.end != dealloc or not image.is_function_start(dealloc) {
+    if not image.is_function_start(dealloc) {
         return none
     }
+    var before_opt: Range? = none
+    var p = dealloc
+    while p > 0 and dealloc - p < 16 {
+        p -= 1
+        if let f = image.function(p) {
+            if f.end <= dealloc and dealloc - f.end < 16 {
+                before_opt = some(f)
+            }
+            break
+        }
+    }
+    let before = before_opt else return none
     let shared = lea_targets(steps(image, dealloc))
     if shared.is_empty() {
         return none
@@ -324,6 +362,25 @@ fn finds_formatter_flags() {
     let code: List<u8> = [0x48, 0x89, 0xE1, 0x00, 0x48, 0xC7, 0x46, 0x10, 0x20, 0x00, 0x00, 0x60, 0x48, 0x89, 0x0E]
     assert(find_all(code.copy(), formatter_flags()) == [4])
     assert(find_all(code[0..10], formatter_flags()).is_empty())
+}
+
+@test
+fn win64_display_and_text_shapes() {
+    // Windows Phoenix 2.0.102170 serde_json `Display for Value`:
+    // sub $0x58,%rsp; testl $0x800000,0x10(%rdx)
+    assert(is_display([0x48, 0x83, 0xEC, 0x58, 0xF7, 0x42, 0x10, 0x00, 0x00, 0x80, 0x00, 0x48, 0x89, 0x54, 0x24, 0x28]))
+    // Its `Message::Text` constructor (Win64 direct E8 call).
+    let text: List<u8> = [
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x83, 0xC1, 0x08,
+        0xE8, 0x48, 0x48, 0xA5, 0xFE, 0x48, 0xC7, 0x06, 0x00, 0x00, 0x00, 0x00,
+    ]
+    assert(is_text_message(text.copy()))
+    var binary = text.copy()
+    binary[20] = 1
+    assert(not is_text_message(binary))
+    // Formatter default flags on Win64: movq $0x60000020, 0x10(%rdx).
+    let flags_code: List<u8> = [0x48, 0x8D, 0x95, 0x78, 0x01, 0x00, 0x00, 0x48, 0xC7, 0x42, 0x10, 0x20, 0x00, 0x00, 0x60]
+    assert(find_all(flags_code, formatter_flags_win64()) == [7])
 }
 
 @test

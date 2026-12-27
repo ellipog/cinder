@@ -85,6 +85,11 @@ fn theme_table(image: Image, found: mut Found) -> bool {
     }
     starts.sort()
     var closures: List<u64> = []
+    for p in parsers {
+        if not closures.contains(p.start) {
+            closures.push(p.start)
+        }
+    }
     for b in image.branches_to(starts) {
         if let f = image.function(b.1) {
             if not closures.contains(f.start) {
@@ -139,6 +144,24 @@ fn theme_table(image: Image, found: mut Found) -> bool {
             }
         }
         slots.clear()
+    } else if image.format == "pe" {
+        // Called directly via E8 on PE x86_64.
+        inits.sort()
+        for b in image.branches_to(inits) {
+            let f = image.function(b.1) else continue
+            if seen.contains(f.start) {
+                continue
+            }
+            seen.push(f.start)
+            let a = accessor(image, f, 0, b.0) else continue
+            init = b.0
+            if a.offset == 0 {
+                theme = some(a)
+            } else {
+                colors = some(a)
+            }
+        }
+        slots.clear()
     }
     for r in image.rip_refs(slots) {
         let f = image.function(r.1) else continue
@@ -146,7 +169,7 @@ fn theme_table(image: Image, found: mut Found) -> bool {
             continue
         }
         seen.push(f.start)
-        let a = accessor(image, f, r.0) else continue
+        let a = accessor(image, f, r.0, 0) else continue
         init = image.u64_at(r.0)
         if a.offset == 0 {
             theme = some(a)
@@ -205,10 +228,11 @@ fn arm64_accessor(image: Image, f: Range) -> Accessor? {
     return some(Accessor { start: f.start, themes: themes, state: state, size: size, offset: offset })
 }
 
-/// An accessor `f` that calls the initializer in GOT `slot`: it reads the
-/// `OnceLock`'s state, multiplies the theme id by the theme's size, and
-/// adds the static's address and, for colours, their offset.
-fn accessor(image: Image, f: Range, slot: u64) -> Accessor? {
+/// An accessor `f` that calls the initializer in GOT `slot` (or directly at
+/// `direct` on PE): it reads the `OnceLock`'s state, multiplies the theme id
+/// by the theme's size, and adds the static's address and, for colours, their
+/// offset.
+fn accessor(image: Image, f: Range, slot: u64, direct: u64) -> Accessor? {
     if f.end - f.start > 0x100 {
         return none
     }
@@ -232,12 +256,14 @@ fn accessor(image: Image, f: Range, slot: u64) -> Accessor? {
                 themes = addr
             } else if insn.opcode == 0x8B and state == 0 {
                 state = addr
-            } else if insn.opcode == 0xFF and addr == slot {
+            } else if insn.opcode == 0xFF and slot != 0 and addr == slot {
                 calls = true
             }
+        } else if insn.map == 0 and insn.opcode == 0xE8 and direct != 0 and next + sx32(rd32(code, i + insn.branch_at)) == direct {
+            calls = true
         } else if insn.map == 0 and insn.opcode == 0x69 and insn.has_modrm {
             size = u64(rd32(code, i + insn.len - 4))
-        } else if insn.map == 0 and insn.opcode == 0x83 and insn.has_modrm and (u32(insn.modrm) >> 6) == 3 and ext == 0 and themes != 0 and offset == 0 {
+        } else if insn.map == 0 and insn.opcode == 0x83 and insn.has_modrm and (u32(insn.modrm) >> 6) == 3 and ext == 0 and (insn.modrm & 7) != 4 and themes != 0 and offset == 0 {
             offset = u64(code[i + insn.len - 1])
         }
         i += insn.len
@@ -378,6 +404,75 @@ fn windows(image: Image, found: mut Found) {
         arm64_windows(image, mut found)
         return
     }
+    if image.abi == "win64" {
+        var refresh: u64 = 0
+        var flag: u64 = 0
+        let imm: List<u8> = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]
+        for h in image.find_bytes(".text", imm) {
+            if h < 12 {
+                continue
+            }
+            let pre = image.slice_at(h - 2, 2)
+            let cmp = image.slice_at(h + 8, 4)
+            if pre[0] != 0x48 or pre[1] < 0xB8 or pre[1] > 0xBF {
+                continue
+            }
+            if cmp[0] != 0x48 or cmp[1] != 0x39 or cmp[3] != 0x10 {
+                continue
+            }
+            let f = image.function(h) else continue
+            if f.end - f.start > 0x80 or h - f.start > 16 {
+                continue
+            }
+            let body = image.slice_at(h + 12, usize.wrap(f.end - (h + 12)))
+            var k: usize = 0
+            while k + 7 <= body.len() {
+                if body[k] == 0xC6 and (body[k + 1] & 0xF8) == 0x80 and body[k + 6] == 1 {
+                    let d = u64(rd32(body, k + 2))
+                    if d >= 0x1000 {
+                        if refresh != 0 and refresh != f.start {
+                            found.problems.push("theme: Window::refresh is ambiguous ({hexs(refresh)}, {hexs(f.start)})")
+                            return
+                        }
+                        refresh = f.start
+                        flag = d
+                        break
+                    }
+                }
+                k += 1
+            }
+        }
+        if refresh == 0 {
+            found.problems.push("theme: Window::refresh wasn't found")
+            return
+        }
+        var needle = le32(flag)
+        needle.push(0)
+        var draw: u64 = 0
+        for h in image.find_bytes(".text", needle) {
+            if h < 2 {
+                continue
+            }
+            let pre = image.slice_at(h - 2, 2)
+            if pre[0] != 0xC6 or (pre[1] & 0xF8) != 0x80 {
+                continue
+            }
+            let f = image.function(h) else continue
+            if draw != 0 and draw != f.start {
+                found.problems.push("theme: Window::draw is ambiguous")
+                return
+            }
+            draw = f.start
+        }
+        if draw == 0 {
+            found.problems.push("theme: Window::draw wasn't found")
+            return
+        }
+        found.lines.push("window_refresh = {hexs(refresh)}")
+        found.lines.push("window_refreshing = {hexs(flag)}")
+        found.lines.push("window_draw = {hexs(draw)}")
+        return
+    }
     // mov %rdi,%rax; mov INV(%rdi),%rdi; movabs $isize::MAX,%rcx; cmp %rcx,0x10(%rdi)
     let tail: List<u8> = [0x48, 0xB9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x48, 0x39, 0x4F, 0x10]
     let head: List<u8> = [0x48, 0x89, 0xF8, 0x48, 0x8B, 0xBF]
@@ -449,13 +544,22 @@ fn calls_vtable(image: Image, f: Range) -> bool {
     }
     let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
     var i: usize = 0
+    var loaded_rax: usize = 0
     while i < code.len() {
         let insn = decode(code, i)
         if insn.len == 0 {
             break
         }
-        if insn.map == 0 and insn.opcode == 0xFF and insn.has_modrm and insn.modrm == 0x50 {
-            return true
+        if insn.map == 0 and insn.opcode == 0x8B and insn.rex_w and insn.has_modrm and insn.modrm == 0x40 {
+            loaded_rax = i + insn.len
+        }
+        if insn.map == 0 and insn.opcode == 0xFF and insn.has_modrm {
+            if insn.modrm == 0x50 {
+                return true
+            }
+            if image.format == "pe" and insn.modrm == 0x15 and loaded_rax != 0 and i - loaded_rax <= 32 {
+                return true
+            }
         }
         i += insn.len
     }

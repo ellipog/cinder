@@ -187,7 +187,7 @@ fn run_offsets(image: Image, addr: u64) -> (u64, u64)? {
         }
         return none
     }
-    let b = image.slice_at(addr, 7)
+    let b = image.slice_at(addr, 14)
     if b.len() < 5 or b[0] != 0x48 or b[1] != 0x8B {
         return none
     }
@@ -210,6 +210,26 @@ fn run_offsets(image: Image, addr: u64) -> (u64, u64)? {
     if at + 3 <= b.len() and b[at] == 0xFF and b[at + 1] == 0x60 and b[at + 2] < 0x80 {
         return some((d1, u64(b[at + 2])))
     }
+    // Windows CFG: `mov rax, [rax+d2]; [rex.w] jmp [rip+__guard_dispatch_icall_fptr]`
+    if image.format == "pe" and at + 4 <= b.len() and b[at] == 0x48 and b[at + 1] == 0x8B {
+        var d2: u64 = 0
+        var j: usize = 0
+        if b[at + 2] == 0x40 and b[at + 3] < 0x80 {
+            d2 = u64(b[at + 3])
+            j = at + 4
+        } else if b[at + 2] == 0x00 {
+            d2 = 0
+            j = at + 3
+        }
+        if j != 0 {
+            if j < b.len() and b[j] == 0x48 {
+                j += 1
+            }
+            if j + 2 <= b.len() and b[j] == 0xFF and b[j + 1] == 0x25 {
+                return some((d1, d2))
+            }
+        }
+    }
     return none
 }
 
@@ -228,6 +248,12 @@ fn metadata(image: Image, ss: List<Step>, j: usize, k: usize) -> (u64, u64, u64)
         }
     }
     let r = task else return none
+    var r_src = r
+    for i in 0..j {
+        if ss[i].kind == MOV_REG and ss[i].reg == r {
+            r_src = ss[i].base
+        }
+    }
     var location: u64? = none
     var secs: u64? = none
     var nanos: u64? = none
@@ -240,7 +266,7 @@ fn metadata(image: Image, ss: List<Step>, j: usize, k: usize) -> (u64, u64, u64)
         if s.kind == CALL {
             break
         }
-        if s.kind != LOAD or s.base != r or s.base == sp {
+        if s.kind != LOAD or (s.base != r and s.base != r_src) or s.base == sp {
             continue
         }
         if s.reg == a2 and location == none {
@@ -429,11 +455,124 @@ fn mac_dispatcher(image: Image) -> (Methods, TaskShape) ! String {
     return out[0]
 }
 
+/// GPUI's dispatcher on Windows, `WindowsDispatcher`. Its `dispatch` method
+/// lives in `gpui_platform_windows/src/dispatcher.rs`, sits at vtable +0x20,
+/// and loads the threadpool task callback (which passes the task's metadata
+/// to the profiler and calls `Runnable::run`). `dispatch_on_main_thread` is at
+/// vtable +0x28, and `dispatch_on_main_thread_when_idle` calls the same send
+/// helper with a fixed priority byte in `dl` (`movb $imm, %dl`).
+fn win_dispatcher(image: Image) -> (Methods, TaskShape) ! String {
+    var out: List<(Methods, TaskShape)> = []
+    for f in functions_at(image, String("gpui_platform_windows/src/dispatcher.rs")) {
+        for slot in image.pointers_to(f.start) {
+            let v = vtable_start(image, slot) else continue
+            if slot != v + 0x20 {
+                continue
+            }
+            let main = image.u64_at(v + 0x28)
+            let main_ss = method(image, main) else continue
+            let send = first_call_except(main_ss.copy(), 0)
+            if send == 0 {
+                continue
+            }
+            var priority: u64? = none
+            for i in 6u64..16 {
+                let fn_addr = image.u64_at(v + i * 8)
+                let ss = method(image, fn_addr) else break
+                if priority != none {
+                    break
+                }
+                if not ss.any(|s| s.kind == CALL and s.target == send) {
+                    continue
+                }
+                let mf = image.function(fn_addr) else continue
+                let code = image.slice_at(mf.start, usize.wrap(mf.end - mf.start))
+                for k in 0..code.len() - 1 {
+                    // `movb $imm, %dl` (B2 imm) before the send call.
+                    if code[k] == 0xB2 and code[k + 1] > 0 and code[k + 1] <= 8 {
+                        priority = some(u64(code[k + 1]))
+                        break
+                    }
+                }
+                if priority == none {
+                    if let p = fixed_priority(ss, send, arg_reg(image, 1)) {
+                        if p > 0 and p <= 8 {
+                            priority = some(p)
+                        }
+                    }
+                }
+            }
+            let p = priority else continue
+            // Find the threadpool callback loaded in `dispatch`.
+            var shape: TaskShape? = none
+            for s in steps_in(image, f) {
+                if s.kind != LEA_RIP or not image.is_function_start(s.target) {
+                    continue
+                }
+                let cb_f = image.function(s.target) else continue
+                if cb_f.end - cb_f.start > 0x200 {
+                    continue
+                }
+                let cb_ss = steps_wide(image, cb_f)
+                var last_call: usize? = none
+                for k in 0..cb_ss.len() {
+                    if cb_ss[k].kind != CALL {
+                        continue
+                    }
+                    if let j = last_call {
+                        if let run = run_offsets(image, cb_ss[k].target) {
+                            if let meta = metadata(image, cb_ss, j, k) {
+                                shape = some(TaskShape { vtable: run.0, run: run.1, location: meta.0, secs: meta.1, nanos: meta.2 })
+                                break
+                            }
+                        }
+                    }
+                    last_call = some(k)
+                }
+                if shape != none {
+                    break
+                }
+            }
+            let t = shape else continue
+            // Validate fields fit before HEADER and don't overlap.
+            let fields = [(t.vtable, 8u64), (t.location, 8u64), (t.secs, 8u64), (t.nanos, 4u64)]
+            var valid = true
+            for (a, x) in fields.enumerate() {
+                if x.0 + x.1 > HEADER {
+                    valid = false
+                }
+                for (b, y) in fields.enumerate() {
+                    if a != b and x.0 < y.0 + y.1 and y.0 < x.0 + x.1 {
+                        valid = false
+                    }
+                }
+            }
+            if valid {
+                out.push((Methods { vtable: v, is_main: 0x18, main: 0x28, priority: p }, t))
+            }
+        }
+    }
+    if out.len() != 1 {
+        fail "{out.len()} WindowsDispatcher vtables match, expected 1"
+    }
+    return out[0]
+}
+
 /// The plan's `[dispatch]` table: how Cinder posts work to GPUI's main
 /// thread. Without it Cinder runs that work in place, as before.
 pub fn locate_dispatch(image: Image, found: mut Found) -> bool {
     if image.format == "macho" and image.arch == "arm64" {
         match mac_dispatcher(image) {
+            ok(v) => push_dispatch(v.0, v.1, mut found),
+            err(e) => {
+                found.problems.push("dispatch: {e}")
+                return false
+            },
+        }
+        return true
+    }
+    if image.format == "pe" {
+        match win_dispatcher(image) {
             ok(v) => push_dispatch(v.0, v.1, mut found),
             err(e) => {
                 found.problems.push("dispatch: {e}")

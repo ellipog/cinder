@@ -15,7 +15,7 @@ import native.media_clip.{clip_image, clip_text, clip_types, set_clip_image, set
 import native.media_dialog.{Filter, downloads_dir, free_path, open_dialog, safe_name, save_dialog}
 import native.media_image.{content_name, image_info}
 import std.bytes.{base64, from_base64}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{copy, exists, make_dir_all, metadata, read, remove_file, write}
 import std.http.{Header, Version, get, get_to_file, put, request}
 import std.image.{Color, Filter as ImageFilter, Image, Kind as PixelKind}
@@ -162,7 +162,7 @@ fn url_name(url: String) -> String {
 fn download(url: String, path: String) -> u64 ! String {
     let existed = exists(path)
     // No redirects: one could lead off Discord's servers.
-    var r = get_to_file(url, [], path, SAVE_MS, false, Version.Http1, 0, CONNECT_MS, 0, true)
+    var r = get_to_file(url, [], path, SAVE_MS, false, Version.Http1, 0, CONNECT_MS, 0, os() != "windows")
     let resp = match r.wait() {
         ok(x) => x,
         err(e) => {
@@ -539,7 +539,7 @@ fn fetch(json: String, plugin: String) -> String ! String {
     }
     let limit = inline_limit(a)
     // No cookies or token: the CDN's URLs carry their own signature.
-    var r = get(url, [], FETCH_MS, usize.wrap(limit), Version.Http1, 0, CONNECT_MS, 0, true)
+    var r = get(url, [], FETCH_MS, usize.wrap(limit), Version.Http1, 0, CONNECT_MS, 0, os() != "windows")
     let resp = match r.wait() {
         ok(x) => x,
         err(e) => fail "the download failed: {e}",

@@ -6,16 +6,35 @@ module native.media_locate
 import native.elf.{Image}
 import native.locate.{CALL, LEA_RIP, LOAD, LOAD8, MOV_IMM, MOV_REG, STORE, Found, Step, arg_reg, function_loading, hexs, sp_reg, sret_arg_reg, steps_in, steps_wide, trace}
 
-/// The stack slot the message menu keeps its input pointer in.
-fn input_slot(image: Image, ss: List<Step>) -> u64? {
+/// The stack slot `(base_reg, disp)` the message menu keeps its input pointer in.
+fn input_slot(image: Image, ss: List<Step>) -> (u8, u64)? {
     let inp = sret_arg_reg(image, 0)
     let sp = sp_reg(image)
     for s in ss {
-        if s.kind == STORE and s.reg == inp and s.base == sp {
-            return some(s.disp)
+        if s.kind == STORE and s.reg == inp and (s.base == sp or (image.arch == "x86_64" and s.base == 5)) {
+            return some((s.base, s.disp))
         }
     }
     return none
+}
+
+fn has_bytes(haystack: List<u8>, needle: List<u8>) -> bool {
+    if needle.is_empty() or haystack.len() < needle.len() {
+        return false
+    }
+    for i in 0..haystack.len() - needle.len() + 1 {
+        var matched = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    return false
 }
 
 /// Whether the function at `target` loads the text "png" with a length of
@@ -28,19 +47,29 @@ fn names_media(image: Image, target: u64) -> bool {
     }
     let fs = steps_in(image, f)
     let png = fs.any(|s| s.kind == LEA_RIP and image.slice_at(s.target, 3) == "png".to_bytes())
-    let three = fs.any(|s| s.kind == MOV_IMM and s.disp == 3)
-    return png and three
+    if not png {
+        return false
+    }
+    if fs.any(|s| s.kind == MOV_IMM and s.disp == 3) {
+        return true
+    }
+    if image.abi == "win64" {
+        // Win64 passes the 5th argument (len = 3) on the stack: movq $3, 0x20(%rsp).
+        let code = image.slice_at(f.start, usize.wrap(f.end - f.start))
+        return has_bytes(code, [0x48, 0xC7, 0x44, 0x24, 0x20, 0x03, 0x00, 0x00, 0x00])
+    }
+    return false
 }
 
 /// The offset of the media pointer in the message menu's input: the field
 /// loaded from the input whose value the menu hands, in rsi, to the
 /// extension helper.
-fn locate_menu_media(image: Image, ss: List<Step>, input: u64) -> u64 ! String {
-    let sp = sp_reg(image)
+fn locate_menu_media(image: Image, ss: List<Step>, input: (u8, u64)) -> u64 ! String {
+    let frame = input.0
     let a1 = arg_reg(image, 1)
     for k in 0..ss.len() {
         let s = ss[k]
-        if s.kind != LOAD or s.base != sp or s.disp != input or k + 1 >= ss.len() {
+        if s.kind != LOAD or s.base != frame or s.disp != input.1 or k + 1 >= ss.len() {
             continue
         }
         let field = ss[k + 1]
@@ -69,11 +98,11 @@ fn locate_menu_media(image: Image, ss: List<Step>, input: u64) -> u64 ! String {
     fail "media pointer not found"
 }
 
-fn locate_menu_link(image: Image, ss: List<Step>, input: u64, media: u64) -> u64 ! String {
-    let sp = sp_reg(image)
+fn locate_menu_link(_image: Image, ss: List<Step>, input: (u8, u64), media: u64) -> u64 ! String {
+    let frame = input.0
     for k in 0..ss.len() {
         let s = ss[k]
-        if s.kind != LOAD or s.base != sp or s.disp != input {
+        if s.kind != LOAD or s.base != frame or s.disp != input.1 {
             continue
         }
         var tail: u64? = none

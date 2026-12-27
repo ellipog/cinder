@@ -117,10 +117,16 @@ pub fn phoenix_data_dir() -> String {
             return d
         }
     }
-    // Windows (unverified: only Linux is tested).
-    if let a = variable("APPDATA") {
-        if not a.is_empty() {
-            return "{a}/discord/phoenix"
+    if os() == "windows" {
+        if let local = variable("LOCALAPPDATA") {
+            if not local.is_empty() {
+                return "{local}/Discord/phoenix"
+            }
+        }
+        if let a = variable("APPDATA") {
+            if not a.is_empty() {
+                return "{a}/discord/phoenix"
+            }
         }
     }
     let home = variable("HOME") ?? String()

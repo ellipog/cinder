@@ -586,7 +586,7 @@ pub const ACTION_FAILED: u8 = 4
 fn menu_target(home: String, name: String, export: String) -> String ! Error {
     try check_config_env()
     let dir = config_dir(home)
-    if not dir.starts_with("/") {
+    if not is_abs_path(dir) {
         fail "Cannot find Cinder's config folder"
     }
     let plugin = match load_plugin(dir, name) {

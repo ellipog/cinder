@@ -312,7 +312,7 @@ pub fn short(printed: String) -> String {
 
 /// Phoenix's version, from the path of its executable, or "".
 pub fn phoenix_build(exe: String) -> String {
-    for part in exe.split("/") {
+    for part in exe.replace("\\", "/").split("/") {
         if part.starts_with("phoenix-") and part.len() > 8 {
             return part[8..].copy()
         }
@@ -342,23 +342,36 @@ pub fn experiment_counts(summary: String) -> (u64, u64)? {
 
 /// `path` with the home folder written as `~`.
 pub fn tilde(path: String, home: String) -> String {
-    if home.len() > 1 and path.starts_with(home) and (path.len() == home.len() or path.byte_at(home.len()) == 0x2F) {
-        return "~{path[home.len()..]}"
+    let norm_path = path.replace("\\", "/")
+    var norm_home = home.replace("\\", "/")
+    while norm_home.len() > 1 and norm_home.ends_with("/") {
+        norm_home = norm_home[..norm_home.len() - 1].copy()
+    }
+    if norm_home.len() > 1 and not norm_home.ends_with(":") and norm_path.starts_with(norm_home) and (norm_path.len() == norm_home.len() or norm_path.byte_at(norm_home.len()) == 0x2F) {
+        return "~{norm_path[norm_home.len()..]}"
     }
     return path.copy()
 }
 
 /// The installed Cinder that starts Discord after a restart, when Cinder's
-/// tool is `{data}/releases/{release}/cinder`: `{data}/current/cinder`.
+/// tool is `{data}/releases/{release}/cinder` (`cinder.exe` on Windows):
+/// `{data}/current/cinder` on Unix, `{data}\bin\cinder.exe` on Windows.
 /// Anywhere else, such as a build Cinder is tested from, there's none.
 pub fn restart_tool(tool: String) -> String? {
-    let parts = tool.split("/")
+    let norm = tool.replace("\\", "/")
+    let parts = norm.split("/")
     let n = parts.len()
-    if n < 4 or parts[n - 1] != "cinder" or parts[n - 3] != "releases" or parts[n - 2].is_empty() or parts[n - 2] == ".." or not tool.starts_with("/") {
+    if n < 4 or parts[n - 3] != "releases" or parts[n - 2].is_empty() or parts[n - 2] == ".." {
         return none
     }
     let data = parts[..n - 3].join("/")
-    return some("{data}/current/cinder")
+    if parts[n - 1] == "cinder" and norm.starts_with("/") {
+        return some("{data}/current/cinder")
+    }
+    if parts[n - 1].to_lower_root() == "cinder.exe" and (norm.starts_with("//") or (norm.len() >= 3 and norm.byte_at(1) == 0x3A and norm.byte_at(2) == 0x2F)) {
+        return some("{data.replace("/", "\\")}\\bin\\cinder.exe")
+    }
+    return none
 }
 
 /// "by A, B", or "" without authors.
@@ -882,8 +895,9 @@ fn diff_said(s: Submission) -> String {
 
 /// The last part of `path`.
 fn base_name(path: String) -> String {
-    let at = path.find_last("/") else return path.copy()
-    return path[at + 1..].copy()
+    let norm = path.replace("\\", "/")
+    let at = norm.find_last("/") else return path.copy()
+    return norm[at + 1..].copy()
 }
 
 /// The Development tab: a card for each folder plugins are built from. A
@@ -973,6 +987,7 @@ fn small_facts() {
     assert(short("") == "it failed without saying why")
     assert(short("x".repeat(400)).len() == ERROR_CHARS + 3)
     assert(phoenix_build("/home/a/.config/discord/phoenix-2.0.101652/bin/discord-phoenix") == "2.0.101652")
+    assert(phoenix_build("C:\\Users\\a\\AppData\\Local\\Discord\\phoenix-2.0.102170\\Discord.exe") == "2.0.102170")
     assert(phoenix_build("/usr/bin/other") == "")
     assert(experiment_counts("12 on") == some((12u64, 0u64)))
     assert(experiment_counts("12 on, 2 overridden") == some((12u64, 2u64)))
@@ -980,10 +995,17 @@ fn small_facts() {
     assert(experiment_counts("many on") == none)
     assert(tilde("/home/a/code/x", "/home/a") == "~/code/x")
     assert(tilde("/home/ab/x", "/home/a") == "/home/ab/x")
+    assert(tilde("C:\\Users\\a\\AppData\\Roaming\\cinder/plugins", "C:\\Users\\a") == "~/AppData/Roaming/cinder/plugins")
+    assert(tilde("C:\\Users\\ab\\x", "C:\\Users\\a") == "C:\\Users\\ab\\x")
+    assert(base_name("C:\\Users\\a\\code\\my_plugin") == "my_plugin")
     assert(restart_tool("/home/a/.local/share/cinder/releases/0.1.0-0123456789ab/cinder") == some(String("/home/a/.local/share/cinder/current/cinder")))
     assert(restart_tool("/tmp/build/cinder") == none)
     assert(restart_tool("/x/releases/../cinder") == none)
     assert(restart_tool("releases/a/cinder") == none)
+    assert(restart_tool("C:\\Users\\a\\AppData\\Local\\Cinder\\releases\\0.1.0-0123456789ab\\cinder.exe") == some(String("C:\\Users\\a\\AppData\\Local\\Cinder\\bin\\cinder.exe")))
+    assert(restart_tool("C:\\Users\\a\\AppData\\Local\\Cinder/releases/0.1.0-0123456789ab/cinder.exe") == some(String("C:\\Users\\a\\AppData\\Local\\Cinder\\bin\\cinder.exe")))
+    assert(restart_tool("C:\\build\\cinder.exe") == none)
+    assert(restart_tool("C:\\x\\releases\\..\\cinder.exe") == none)
     assert(command_words("dev build /home/a/my plugin") == [String("dev"), String("build"), String("/home/a/my plugin")])
     assert(command_words("store install Translate") == [String("store"), String("install"), String("Translate")])
     assert(command_words("publish /x y") == [String("publish"), String("/x y")])

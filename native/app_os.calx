@@ -19,7 +19,7 @@ const MAC_NOTIFY: str = "display notification (system attribute \"CINDER_NOTIFY_
 /// another D-Bus session, for tests.
 pub fn notify_command(system: String, title: String, body: String, bus: String?) -> Command ! String {
     let cmd = if system == "windows" {
-        Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", String(WINDOWS_TOAST)])
+        Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", String(WINDOWS_TOAST)])
     } else if system == "macos" {
         Command.new("osascript").args(["-e", String(MAC_NOTIFY)])
     } else if system == "linux" or system == "freebsd" or system == "openbsd" {

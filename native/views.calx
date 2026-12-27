@@ -2440,7 +2440,18 @@ impl Hooks {
                 }
             }
         }
-        self.background.set_surface(window, fills, ink)
+        let before = if let s = self.background.surface { some(surface_rgba(s.base)) } else { none }
+        self.background.set_surface(window, fills.copy(), ink)
+        let after = if let s = self.background.surface { some(surface_rgba(s.base)) } else { none }
+        if after != before {
+            var fs = List<String>()
+            for c in fills {
+                fs.push("0x{c:08x}")
+            }
+            let ink_s = if let c = ink { "0x{c:08x}" } else { String("none") }
+            let out_s = if let c = after { "0x{c:08x}" } else { String("none") }
+            note(self.log.copy(), "views: chat surface fills=[{fs.join(",")}] ink={ink_s} -> {out_s}")
+        }
     }
 
     /// The group's inset is above the date divider, not below it.

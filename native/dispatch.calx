@@ -2,7 +2,7 @@ module native.dispatch
 
 import native.discord.{call3}
 import native.dispatch_locate.{HEADER}
-import native.hook.{CodeArena, Statics, os_mono_time, peek, poke, write_bytes}
+import native.hook.{CodeArena, Statics, os_mono_time, os_qpc, peek, poke, write_bytes}
 import std.env.{arch, os}
 import std.fs.{append_text}
 import std.toml.{Toml}
@@ -86,9 +86,14 @@ impl MainPoster {
         // zero, which Runnable::drop also takes, should GPUI drop the task.
         poke(task + self.task_vtable, self.tasks)
         poke(task + self.location_at, self.location)
-        let (secs, ns) = os_mono_time()
-        poke(task + self.secs_at, secs)
-        write_bytes(task + self.nanos_at, [u8.wrap(ns), u8.wrap(ns >> 8), u8.wrap(ns >> 16), u8.wrap(ns >> 24)])
+        if os() == "windows" {
+            // Rust's `std::time::Instant` on Windows is a single 8-byte QPC tick count.
+            poke(task + self.secs_at, os_qpc())
+        } else {
+            let (secs, ns) = os_mono_time()
+            poke(task + self.secs_at, secs)
+            write_bytes(task + self.nanos_at, [u8.wrap(ns), u8.wrap(ns >> 8), u8.wrap(ns >> 16), u8.wrap(ns >> 24)])
+        }
         poke(task + HEADER, self.side)
         _ = call3(self.post_fn, self.dispatcher, task, self.priority)
         return true
@@ -179,7 +184,14 @@ pub fn make_dispatch(plan: Toml, base: u64, arena: mut CodeArena, statics: mut S
         task_vtable: try word(t, "task_vtable"),
         location_at: try word(t, "task_location"),
         secs_at: try word(t, "task_secs"),
-        nanos_at: try word(t, "task_nanos"),
+        nanos_at: if os() == "windows" {
+            match word(t, "task_nanos") {
+                ok(v) => v,
+                err(_) => 0,
+            }
+        } else {
+            try word(t, "task_nanos")
+        },
         tasks: tasks,
         location: location,
         inc: inc,
@@ -220,6 +232,32 @@ pub fn main_poster(addr: u64, app: u64, notify: u64) -> MainPoster? {
             }
         }
         let out = if b.value.looked == 1 and b.value.app == app { b.value.poster.copy() } else { none }
+        _ = b.into_ptr()
+        return out
+    }
+}
+
+/// The verified `App*` captured by `main_poster`, or 0 if not yet found.
+pub fn dispatch_app(addr: u64) -> u64 {
+    if addr == 0 {
+        return 0
+    }
+    unsafe {
+        let b = cinder_ptr(addr).cast<Dispatch>().to_box()
+        let out = if b.value.looked == 1 { b.value.app } else { 0 }
+        _ = b.into_ptr()
+        return out
+    }
+}
+
+/// A copy of the verified `MainPoster` captured by `main_poster`, if ready.
+pub fn dispatch_poster(addr: u64) -> MainPoster? {
+    if addr == 0 {
+        return none
+    }
+    unsafe {
+        let b = cinder_ptr(addr).cast<Dispatch>().to_box()
+        let out = if b.value.looked == 1 { b.value.poster.copy() } else { none }
         _ = b.into_ptr()
         return out
     }

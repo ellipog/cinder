@@ -167,6 +167,12 @@ fn scan_text(image: Image, direct: u64, slots: List<u64>, store: u64) -> TextSca
         let word: List<u8> = [u8.wrap(w), u8.wrap(w >> 8), u8.wrap(w >> 16), u8.wrap(w >> 24)]
         return TextScan { refs: refs, stores: image.find_bytes(".text", word).filter(|a| (a & 3) == 0) }
     }
+    if image.abi == "win64" {
+        // mov %dl, store(%rcx) -> 88 91 <disp32>
+        let needle: List<u8> = [0x88, 0x91, u8.wrap(w), u8.wrap(w >> 8), u8.wrap(w >> 16), u8.wrap(w >> 24)]
+        let stores = image.find_bytes(".text", needle)
+        return TextScan { refs: refs, stores: stores }
+    }
     let needle: List<u8> = [0x40, 0x88, 0xB7, u8.wrap(w), u8.wrap(w >> 8), u8.wrap(w >> 16), u8.wrap(w >> 24)]
     let stores = image.find_bytes(".text", needle)
     return TextScan { refs: refs, stores: stores }
@@ -359,7 +365,7 @@ fn tail_call(image: Image, f: Range, s: Step) -> bool {
     if s.kind != JUMP or s.target == 0 {
         return false
     }
-    if image.arch == "arm64" {
+    if image.arch == "arm64" or image.format == "pe" {
         return s.target < f.start or s.target >= f.end
     }
     return s.disp != 0
@@ -509,9 +515,24 @@ fn arm64_callback_setter(ss: List<Step>) -> Setter? {
     return none
 }
 
+/// Whether `target` is a `memcpy` call: an unresolved GOT import (0) on
+/// ELF/Mach-O, or MSVC's statically linked CRT `memcpy` on PE x86_64.
+fn is_memcpy(image: Image, target: u64) -> bool {
+    if target == 0 {
+        return true
+    }
+    if image.format == "pe" and image.arch == "x86_64" {
+        let code = image.slice_at(target, 16)
+        if code.len() >= 13 and code[0] == 0x48 and code[1] == 0x8B and code[2] == 0xC1 and code[3] == 0x4C and code[4] == 0x8D and code[5] == 0x15 {
+            return true
+        }
+    }
+    return false
+}
+
 /// The size a `memcpy(dst, src, size)` before step `k` copied, if the last
 /// call before `k` was one: Discord calls memcpy through an unrelocated GOT
-/// slot, which reads as target 0.
+/// slot (target 0) on ELF/Mach-O, or CRT memcpy on PE.
 fn copied_before(image: Image, ss: List<Step>, k: usize) -> u64 {
     let a2 = arg_reg(image, 2)
     var j = k
@@ -519,7 +540,7 @@ fn copied_before(image: Image, ss: List<Step>, k: usize) -> u64 {
     while j > 0 {
         j -= 1
         if ss[j].kind == CALL {
-            if ss[j].target == 0 {
+            if is_memcpy(image, ss[j].target) {
                 copy = some(j)
             }
             break
@@ -552,7 +573,7 @@ fn child_shape(image: Image, addr: u64) -> (u64, u64)? {
             return some((ss[cs[0]].target, ss[cs[1]].target))
         }
     }
-    if cs.len() < 3 or ss[cs[2]].target != 0 or ss[cs[0]].target == 0 or ss[cs[1]].target == 0 {
+    if cs.len() < 3 or not is_memcpy(image, ss[cs[2]].target) or ss[cs[0]].target == 0 or ss[cs[1]].target == 0 {
         return none
     }
     return some((ss[cs[0]].target, ss[cs[1]].target))
@@ -561,9 +582,13 @@ fn child_shape(image: Image, addr: u64) -> (u64, u64)? {
 /// The one function that loads the `Location` of `path:line:col`.
 /// For each `(path, line, col)`, the function that builds its element at
 /// that line. Callers often inline it, so the Location turns up in several
-/// functions; the builder is the one most called through the GOT.
+/// functions; the builder is the one most called through the GOT (or
+/// directly on ARM64 / PE).
 fn builders_at(image: Image, anchors: List<(str, u32, u32)>) -> List<u64> ! String {
-    let got = image.section(".got") else fail "no .got"
+    let got = image.section(".got")
+    if got == none and image.arch != "arm64" and image.format != "pe" {
+        fail "no .got"
+    }
     var per_anchor: List<List<u64>> = []
     var all_loc_slots: List<u64> = []
     for a in anchors {
@@ -600,25 +625,28 @@ fn builders_at(image: Image, anchors: List<(str, u32, u32)>) -> List<u64> ! Stri
         if fs.is_empty() {
             fail "nothing at {a.0}:{a.1}:{a.2}"
         }
-        for f in fs {
-            for s in image.pointers_to(f.start) {
-                if s >= got.addr and s < got.addr + got.size {
-                    slots.push(s)
-                    owner.push((s, f.start))
+        if let g = got {
+            for f in fs {
+                for s in image.pointers_to(f.start) {
+                    if s >= g.addr and s < g.addr + g.size {
+                        slots.push(s)
+                        owner.push((s, f.start))
+                    }
                 }
             }
         }
         found.push(fs)
     }
     slots.sort()
-    let refs = image.rip_refs(slots)
+    let refs: List<(u64, u64)> = if slots.is_empty() { [] } else { image.rip_refs(slots) }
     var out: List<u64> = []
+    let direct_calls = image.arch == "arm64" or image.format == "pe"
     for (k, fs) in found.enumerate() {
         var best: u64 = 0
         var best_n: usize = 0
         var tie = false
         for f in fs {
-            var n: usize = if image.arch == "arm64" { image.branches_to([f.start]).len() } else { 0 }
+            var n: usize = if direct_calls { image.branches_to([f.start]).len() } else { 0 }
             for o in owner {
                 if o.1 == f.start {
                     n += refs.filter(|r| r.0 == o.0).len()
@@ -690,17 +718,17 @@ fn moved_before(ss: List<Step>, k: usize, reg: u8, window: usize) -> bool {
     return false
 }
 
-/// The displacement of the `lea disp(%rsp), reg` within the `window`
+/// The `(base, disp)` of the `lea disp(%rsp/%rbp), reg` within the `window`
 /// steps before step `k`, or none.
-fn stack_lea_before(image: Image, ss: List<Step>, k: usize, reg: u8, window: usize) -> u64? {
+fn stack_lea_before(image: Image, ss: List<Step>, k: usize, reg: u8, window: usize) -> (u8, u64)? {
     let sp = sp_reg(image)
     var j = k
     var seen: usize = 0
     while j > 0 and seen < window {
         j -= 1
         seen += 1
-        if ss[j].kind == LEA and ss[j].reg == reg and ss[j].base == sp {
-            return some(ss[j].disp)
+        if ss[j].kind == LEA and ss[j].reg == reg and (ss[j].base == sp or (image.arch == "x86_64" and ss[j].base == 5)) {
+            return some((ss[j].base, ss[j].disp))
         }
         if ss[j].kind == CALL {
             return none
@@ -756,7 +784,7 @@ fn find_img_new(image: Image, size: u64, inew: u64) -> List<u64> {
                 continue
             }
             let path = moved_before(ss, cs[1], p0, 4) and moved_before(ss, cs[1], p1, 4)
-            let copy = ss[cs[2]].target == 0 and ss[cs[1] + 1..cs[2]].any(|s| s.kind == MOV_IMM and s.reg == a2 and s.disp == size)
+            let copy = is_memcpy(image, ss[cs[2]].target) and ss[cs[1] + 1..cs[2]].any(|s| s.kind == MOV_IMM and s.reg == a2 and s.disp == size)
             if path and copy {
                 out.push(f.start)
             }
@@ -775,7 +803,7 @@ fn into_any(image: Image, addr: u64, size: u64) -> bool {
     for k in 0..ss.len() {
         if ss[k].kind == MOV_IMM and ss[k].reg == a2 and ss[k].disp > size and ss[k].disp < size + 0x200 {
             if let n = next_call(ss, k) {
-                if ss[n].target == 0 {
+                if is_memcpy(image, ss[n].target) {
                     copied = ss[k].disp
                 }
             }
@@ -880,7 +908,71 @@ fn find_div_id(image: Image, button_fns: List<Range>, div_new: u64) -> u64 {
 /// it loads the length, then the pointer 8 bytes before it, and stores the
 /// length back. The render is found through the vtable of a closure that
 /// button_base.rs defines.
-fn find_clicks(image: Image, button_fns: List<Range>, size: u64) -> u64 {
+fn find_clicks(image: Image, button_fns: List<Range>, div_id: u64, size: u64) -> u64 {
+    if image.format == "pe" and image.arch == "x86_64" and div_id != 0 {
+        // On Win64, `div_id`'s first call is `Div::interactivity(&mut self)`.
+        // Every `.on_click(...)` calls it and then checks `len == cap` on
+        // `Interactivity.click_listeners` (`mov reg, [r+cap+16]; cmp reg, [r+cap]`).
+        var interactivity_fn: u64 = 0
+        if let dr = image.function(div_id) {
+            for s in steps_wide(image, dr) {
+                if s.kind == CALL and s.target != 0 {
+                    interactivity_fn = s.target
+                    break
+                }
+            }
+        }
+        if interactivity_fn != 0 {
+            var pe_votes: Map<u64, u64> = Map()
+            let sites = image.branches_to([interactivity_fn])
+            let lim = if sites.len() > 600 { 600usize } else { sites.len() }
+            for idx in 0..lim {
+                let code = image.slice_at(sites[idx].1 + 5, 160)
+                var j: usize = 0
+                while j + 14 <= code.len() {
+                    if (code[j] == 0x48 or code[j] == 0x49 or code[j] == 0x4C or code[j] == 0x4D) and code[j + 1] == 0x8B and (code[j + 2] & 0xC0) == 0x80 {
+                        let len_at = u64(code[j + 3]) | (u64(code[j + 4]) << 8) | (u64(code[j + 5]) << 16) | (u64(code[j + 6]) << 24)
+                        let base_r = code[j + 2] & 7
+                        if len_at >= 0x110 and len_at + 8 <= size and len_at % 8 == 0 and base_r != 4 and base_r != 5 {
+                            if (code[j + 7] == 0x48 or code[j + 7] == 0x49 or code[j + 7] == 0x4C or code[j + 7] == 0x4D) and code[j + 8] == 0x3B and (code[j + 9] & 0xC0) == 0x80 {
+                                let cap_at = u64(code[j + 10]) | (u64(code[j + 11]) << 8) | (u64(code[j + 12]) << 16) | (u64(code[j + 13]) << 24)
+                                if cap_at + 16 == len_at {
+                                    // Require 16-byte elements (`shl reg, 4`), excluding 32-byte
+                                    // action/key listener Vecs (e.g. `0x2b8`).
+                                    var stride16 = false
+                                    let end_m = if j + 64 < code.len() { j + 64 } else { code.len() }
+                                    var m = j + 14
+                                    while m + 4 <= end_m {
+                                        if (code[m] == 0x48 or code[m] == 0x49) and code[m + 1] == 0xC1 and (code[m + 2] & 0xF8) == 0xE0 and code[m + 3] == 4 {
+                                            stride16 = true
+                                            break
+                                        }
+                                        m += 1
+                                    }
+                                    if stride16 {
+                                        pe_votes.insert(cap_at, (pe_votes.get(cap_at) ?? 0) + 1)
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    j += 1
+                }
+            }
+            var best_pe: u64 = 0
+            var most_pe: u64 = 0
+            for (at, n) in pe_votes {
+                if n > most_pe {
+                    best_pe = at
+                    most_pe = n
+                }
+            }
+            if best_pe != 0 {
+                return best_pe
+            }
+        }
+    }
     var vtables: List<u64> = []
     // A closure's vtable: drop, size and alignment, then its three calls.
     let backs: List<u64> = [0x18, 0x20, 0x28]
@@ -908,6 +1000,9 @@ fn find_clicks(image: Image, button_fns: List<Range>, size: u64) -> u64 {
         for k in 0..ss.len() {
             let len_at = ss[k].disp
             if ss[k].kind != LOAD or len_at < 0x18 or len_at + 8 > size {
+                continue
+            }
+            if image.arch == "x86_64" and (ss[k].base == 4 or ss[k].base == 5) {
                 continue
             }
             let hi = if k + 16 < ss.len() { k + 16 } else { ss.len() }
@@ -970,7 +1065,7 @@ fn kit_pieces(image: Image, div_new: u64, out: mut Values) {
     } else {
         out.notes.push("Div::id not found")
     }
-    let clicks = find_clicks(image, button_fns, size)
+    let clicks = find_clicks(image, button_fns, div_id, size)
     if clicks != 0 {
         out.lines.push("clicks = {hexs(clicks)}")
     } else {
@@ -1075,7 +1170,7 @@ fn find_mana_switch(image: Image, sy: List<Step>, hits: List<(usize, u64)>, div_
     }
     var switch_size_ok = false
     for k2 in calls(sd) {
-        if sd[k2].target == 0 and copied_before(image, sd, k2 + 1) == on_change.size {
+        if is_memcpy(image, sd[k2].target) and copied_before(image, sd, k2 + 1) == on_change.size {
             switch_size_ok = true
         }
     }
@@ -1086,7 +1181,7 @@ fn find_mana_switch(image: Image, sy: List<Step>, hits: List<(usize, u64)>, div_
     for t in [switch_label, switch_desc] {
         let ls = body(image, t, 600) else return none
         for k2 in calls(ls) {
-            let size = if ls[k2].target == 0 { copied_before(image, ls, k2 + 1) } else { 0 }
+            let size = if is_memcpy(image, ls[k2].target) { copied_before(image, ls, k2 + 1) } else { 0 }
             if size >= 0x100 and size < on_change.offset {
                 if switch_base != 0 and switch_base != size {
                     return none
@@ -1116,7 +1211,7 @@ fn find_mana_switch(image: Image, sy: List<Step>, hits: List<(usize, u64)>, div_
 /// the same base register into `arg0`, `arg1`, `arg2`, then calls or jumps
 /// to `App::notify`. When `tail_only` is true, keeps only GOT tail-jumps.
 fn cx_notify_targets(image: Image, fs: List<Step>, tail_only: bool) -> List<u64> {
-    let arm = image.arch == "arm64"
+    let direct = image.arch == "arm64" or image.format == "pe"
     var out: List<u64> = []
     let a0 = arg_reg(image, 0)
     let a1 = arg_reg(image, 1)
@@ -1127,7 +1222,7 @@ fn cx_notify_targets(image: Image, fs: List<Step>, tail_only: bool) -> List<u64>
             continue
         }
         if tail_only {
-            if s.kind != JUMP or (s.disp == 0 and not arm) {
+            if s.kind != JUMP or (s.disp == 0 and not direct) {
                 continue
             }
         } else if s.kind != CALL and s.kind != JUMP {
@@ -1244,7 +1339,38 @@ fn settings(image: Image) -> Values ! String {
             page_offset = s.disp
             // The host is the first capture, in the first argument itself
             // when they aren't behind a pointer.
-            section_direct = image.arch == "arm64" and trace(ss_section, k, s.base) == (0u8, 0u64)
+            let host_reg = if image.arch == "arm64" { 0u8 } else { sret_arg_reg(image, 0) }
+            if image.arch == "arm64" {
+                section_direct = trace(ss_section, k, s.base) == (host_reg, 0u64)
+            } else if image.format == "pe" {
+                var r = s.base
+                var j = k
+                var ok_direct = false
+                while j > 0 {
+                    j -= 1
+                    let st = ss_section[j]
+                    if st.kind == CALL {
+                        let saved = r == 3 or r == 6 or r == 7 or (r >= 12 and r <= 15)
+                        if not saved {
+                            break
+                        }
+                        continue
+                    }
+                    if st.reg != r {
+                        continue
+                    }
+                    if st.kind == MOV_REG {
+                        r = st.base
+                        if r == host_reg {
+                            ok_direct = true
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                section_direct = ok_direct or r == host_reg
+            }
             break
         }
     }
@@ -1420,11 +1546,17 @@ fn settings(image: Image) -> Values ! String {
     // Button::variant (Secondary = 1) is set directly after Button::new on the
     // upload-logs button; Button::size sits 7 bytes before variant.
     var button_variant: u64 = 0
-    // ARM64 stores it from the stack pointer, past where the button is.
-    let button_at = if image.arch == "arm64" { trace(us, button_k, 8) } else { (0u8, 0u64) }
+    // ARM64 and Win64 store it relative to the stack/frame pointer, past where the button is.
+    let button_at = if image.arch == "arm64" {
+        trace(us, button_k, 8)
+    } else if image.format == "pe" {
+        trace(us, button_k, arg_reg(image, 0))
+    } else {
+        (0u8, 0u64)
+    }
     for k in button_k + 1..click_k {
         var s = us[k]
-        if button_at.0 == 31 and s.base == 31 {
+        if (button_at.0 == 31 or (image.format == "pe" and (button_at.0 == 4 or button_at.0 == 5))) and s.base == button_at.0 {
             s.disp = s.disp.wrapping_sub(button_at.1)
         }
         if s.kind == STORE_IMM8 and s.target == 1 and s.disp >= 0x200 and s.disp < 0x500 {
@@ -1435,6 +1567,24 @@ fn settings(image: Image) -> Values ! String {
     var button_size: u64 = 0
     if button_variant >= 7 {
         button_size = button_variant - 7
+    } else if image.format == "pe" and image.arch == "x86_64" {
+        // On Win64, Button::new writes default size (2) via `mov byte [rax+disp32], cl`
+        // (`88 88 disp32`) after setting `cl = 2`; `button_variant` sits 7 bytes after it.
+        if let br = image.function(mana_button) {
+            let code = image.slice_at(br.start, usize.wrap(br.end - br.start))
+            var j: usize = 0
+            while j + 6 <= code.len() {
+                if code[j] == 0x88 and code[j + 1] == 0x88 {
+                    let disp = u64(code[j + 2]) | (u64(code[j + 3]) << 8) | (u64(code[j + 4]) << 16) | (u64(code[j + 5]) << 24)
+                    if disp >= 0x200 and disp < 0x500 {
+                        button_size = disp
+                        button_variant = disp + 7
+                        break
+                    }
+                }
+                j += 1
+            }
+        }
     }
     var action_row: u64 = 0
     var row_k: usize = 0

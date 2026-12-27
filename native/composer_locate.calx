@@ -3,7 +3,7 @@ module native.composer_locate
 import native.arm64
 import native.arm64.{Kind}
 import native.elf.{Image, Range}
-import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, MOV_IMM, Step, arg_reg, functions_at, hexs, loads_text, next_call, sp_reg, sret_arg_reg, steps_in, steps_wide, trace}
+import native.locate.{CALL, Found, JUMP, LEA, LEA_RIP, LOAD, MOV_IMM, STORE, Step, arg_reg, functions_at, hexs, loads_text, next_call, sp_reg, sret_arg_reg, steps_in, steps_wide, trace}
 import native.x86.{decode}
 
 /// A function's steps, or none when `addr` isn't a function start or the
@@ -287,7 +287,21 @@ fn locate_editor(image: Image, update: u64, drop: u64) -> Editor ! String {
                 continue
             }
             let name = rip_before(ss, k, a2)
-            let vtable = if a5 != 0xFF { rip_before(ss, k, a5) } else { 0u64 }
+            var vtable: u64 = if a5 != 0xFF { rip_before(ss, k, a5) } else { 0u64 }
+            if a5 == 0xFF {
+                // Win64 passes the 6th argument on the stack at [rsp+0x28].
+                var q = k
+                while q > 0 {
+                    q -= 1
+                    if ss[q].kind == CALL {
+                        break
+                    }
+                    if ss[q].kind == STORE and ss[q].base == sp and ss[q].disp == 0x28 {
+                        vtable = rip_before(ss, q, ss[q].reg)
+                        break
+                    }
+                }
+            }
             if name == 0 or vtable == 0 or not image.text_at(name, 0x36).ends_with("::RichTextState") {
                 continue
             }
@@ -312,17 +326,18 @@ fn locate_editor(image: Image, update: u64, drop: u64) -> Editor ! String {
                 }
             }
             let cs = small(image, image.u64_at(vtable + 0x20), 0x400) else continue
-            // Calls through the GOT, in order: the weak clone first; then
-            // insert_text, focus and the weak drop, which the unwind path
-            // calls again.
+            // Calls through the GOT (ELF), or direct calls (ARM64 / PE), in
+            // order: the weak clone first; then insert_text, focus and the
+            // weak drop, which the unwind path calls again.
+            let direct = image.arch == "arm64" or image.format == "pe"
             var got: List<u64> = []
             for s in cs {
-                if s.kind == CALL and (s.disp != 0 or (image.arch == "arm64" and s.target != 0)) {
+                if s.kind == CALL and ((not direct and s.disp != 0) or (direct and s.disp == 0 and s.target != 0)) {
                     got.push(s.target)
                 }
             }
             var n: usize = 3
-            if image.arch == "arm64" {
+            if direct {
                 // Every call is direct, so the closure's own drops of a
                 // String are among them. The weak drop is what the entity's
                 // drop ends with, focus comes before it, and insert_text is
@@ -333,7 +348,7 @@ fn locate_editor(image: Image, update: u64, drop: u64) -> Editor ! String {
                 while w < got.len() and got[w] != last.target {
                     w += 1
                 }
-                if offset == 0 {
+                if offset == 0 and image.arch == "arm64" {
                     offset = field_offset(image, f, ss[k].at)
                 }
                 if w < 4 or w >= got.len() or offset == 0 {
@@ -566,30 +581,41 @@ fn locate_attach(image: Image) -> Attach ! String {
                 }
             }
             let s = site else continue
-            if (ss[s].disp == 0 and image.arch != "arm64") or (image.arch == "x86_64" and (image.u8_at(ss[s].at) != 0xFF or image.u8_at(ss[s].at + 1) != 0x15)) {
+            let direct = image.arch == "arm64" or image.format == "pe"
+            if (ss[s].disp == 0 and not direct) or (image.arch == "x86_64" and image.format != "pe" and (image.u8_at(ss[s].at) != 0xFF or image.u8_at(ss[s].at + 1) != 0x15)) {
                 continue
             }
-            var slot: u64? = none
+            if image.format == "pe" and image.arch == "x86_64" and image.u8_at(ss[s].at) != 0xE8 {
+                continue
+            }
+            var slot: (u8, u64)? = none
             var q = s + 1
             while q < ss.len() and q < s + (if arm { 9 } else { 4 }) {
-                if ss[q].kind == LEA and (a4 == 0xFF or ss[q].reg == a4) and ss[q].base == sp {
-                    slot = some(ss[q].disp)
+                let is_frame = ss[q].base == sp or (image.arch == "x86_64" and ss[q].base == 5)
+                if a4 == 0xFF {
+                    if ss[q].kind == STORE and ss[q].reg == 0 and is_frame {
+                        slot = some((ss[q].base, ss[q].disp))
+                        break
+                    }
+                } else if ss[q].kind == LEA and ss[q].reg == a4 and is_frame {
+                    slot = some((ss[q].base, ss[q].disp))
                 }
                 q += 1
             }
             let rc = slot else continue
+            let frame = rc.0
             // `if rc.strong - 1 == 0 { drop_slow(&rc) }`
             var r = s + 2
-            while arm and r + 1 < ss.len() {
+            while direct and r + 1 < ss.len() {
                 // The count's load can come some way before.
-                if ss[r].kind == LEA and ss[r].reg == a0 and ss[r].base == sp and ss[r].disp == rc and ss[r + 1].kind == CALL {
+                if ss[r].kind == LEA and ss[r].reg == a0 and ss[r].base == frame and ss[r].disp == rc.1 and ss[r + 1].kind == CALL {
                     return Attach { builder: f.start, site: ss[s].at, rc_drop: ss[r + 1].target }
                 }
                 r += 1
             }
             while r + 1 < ss.len() {
-                let loaded = ss[r - 1].kind == LOAD and ss[r - 1].base == sp and ss[r - 1].disp == rc
-                if loaded and ss[r].kind == LEA and ss[r].reg == a0 and ss[r].base == sp and ss[r].disp == rc and ss[r + 1].kind == CALL {
+                let loaded = ss[r - 1].kind == LOAD and ss[r - 1].base == frame and ss[r - 1].disp == rc.1
+                if loaded and ss[r].kind == LEA and ss[r].reg == a0 and ss[r].base == frame and ss[r].disp == rc.1 and ss[r + 1].kind == CALL {
                     return Attach { builder: f.start, site: ss[s].at, rc_drop: ss[r + 1].target }
                 }
                 r += 1

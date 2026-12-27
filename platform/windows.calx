@@ -89,24 +89,54 @@ pub fn phoenix_exe() -> String ! Error {
     return "{root}\\phoenix-{version}\\Discord.exe"
 }
 
+fn clean_old_commands(bin: String) {
+    if let ok(items) = fs.list(bin) {
+        for name in items {
+            if name.starts_with("cinder.exe.") and name.ends_with(".old") {
+                if let err(_) = fs.remove_file("{bin}\\{name}") {
+                    // Still running or locked; try again next time.
+                }
+            }
+        }
+    }
+}
+
 /// Copies the active release's `cinder.exe` into `p.command` and ensures its
 /// folder is on the user's PATH.
 pub fn add_command(p: Paths) -> Placed ! Error {
     let bin = parent_dir(p.command) else fail "Invalid command path."
     try fs.make_dir_all(bin)
+    clean_old_commands(bin)
     let release = active_release_dir(p.data) else fail "No active Cinder release."
     let src = "{release}\\cinder.exe"
     let pending = "{p.command}.{Uuid.random()}.tmp"
     try fs.copy(src, pending)
+    var moved_aside = String()
+    if fs.is_file(p.command) {
+        let old = "{p.command}.{Uuid.random()}.old"
+        if let ok = fs.rename(p.command, old) {
+            moved_aside = old
+        }
+    }
     if let err(reason) = fs.rename(pending, p.command) {
+        if not moved_aside.is_empty() {
+            if let err(_) = fs.rename(moved_aside, p.command) {
+                // Best-effort rollback.
+            }
+        }
         if let err(_) = fs.remove_file(pending) {
             // Best-effort cleanup.
         }
         fail reason
     }
-    // Best-effort: add `%LOCALAPPDATA%\Cinder\bin` to HKCU\Environment\Path.
+    if not moved_aside.is_empty() {
+        if let err(_) = fs.remove_file(moved_aside) {
+            // Locked while running; cleaned up on a later install/uninstall.
+        }
+    }
+    // Best-effort: add `%LOCALAPPDATA%\Cinder\bin` to HKCU\Environment\Path, preserving REG_EXPAND_SZ.
     let ps = "powershell.exe"
-    let script = #"$d=$env:CINDER_BIN; $cur=[Environment]::GetEnvironmentVariable('Path','User'); $parts=@(); if($cur){$parts=$cur -split ';' | Where-Object {$_ -ne ''}}; if(-not ($parts | Where-Object {$_.TrimEnd('\') -ieq $d.TrimEnd('\')})){$parts+=$d; [Environment]::SetEnvironmentVariable('Path',($parts -join ';'),'User')}"#
+    let script = #"$d=$env:CINDER_BIN; $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$true); if(-not $k){$k=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')}; if($k){try{$cur=[string]$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $parts=@(); if($cur){$parts=$cur -split ';' | Where-Object {$_ -ne ''}}; if(-not ($parts | Where-Object {$_.TrimEnd('\') -ieq $d.TrimEnd('\')})){$parts+=$d; $k.SetValue('Path',($parts -join ';'),[Microsoft.Win32.RegistryValueKind]::ExpandString)}}finally{$k.Close()}}"#
     if let err(_) = Command.new(ps).args(["-NoProfile", "-NonInteractive", "-Command", String(script)]).env("CINDER_BIN", bin).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).timeout(15000).status() {
         // Best-effort PATH update.
     }
@@ -118,8 +148,14 @@ pub fn remove_command(p: Paths) -> bool ! Error {
     if (try fs.kind(p.command)) == none {
         return false
     }
-    try fs.remove_file(p.command)
+    if let err(reason) = fs.remove_file(p.command) {
+        let old = "{p.command}.{Uuid.random()}.old"
+        if let err(_) = fs.rename(p.command, old) {
+            fail reason
+        }
+    }
     if let bin = parent_dir(p.command) {
+        clean_old_commands(bin)
         if let ok(items) = fs.list(bin) {
             if items.is_empty() {
                 if let err(_) = fs.remove_dir(bin) {
@@ -142,7 +178,7 @@ pub fn add_launcher(p: Paths) -> Placed ! Error {
     } else {
         current_exe()
     }
-    let script = "$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:CINDER_LNK); $s.TargetPath=$env:CINDER_EXE; $s.Arguments='launch'; $s.Description='Cinder'; $s.Save()"
+    let script = "$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut($env:CINDER_LNK); $s.TargetPath=$env:CINDER_EXE; $s.Arguments='launch'; $s.IconLocation=\"$($env:CINDER_EXE),0\"; $s.Description='Cinder'; $s.Save()"
     let result = try Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", String(script)]).env("CINDER_LNK", p.launcher).env("CINDER_EXE", target).stdin(Stdio.Null).timeout(15000).output()
     if not result.status.success() {
         fail "Couldn't create Start Menu shortcut: {result.error_text().trim()}"
@@ -159,8 +195,15 @@ pub fn remove_launcher(p: Paths) -> bool ! Error {
     return true
 }
 
-/// The Phoenix client that's running, if one is.
+fn same_form(path: String) -> String {
+    return path.replace("/", "\\").trim_prefix("\\\\?\\").to_lower_root()
+}
+
+/// The Phoenix client that's running for the current LOCALAPPDATA Discord
+/// install, if one is.
 pub fn running_phoenix() -> Process? ! Error {
+    let root = try discord_root()
+    let prefix = "{same_form(root).trim_suffix("\\")}\\"
     let k = try Kernel32.open()
     var active: Process? = none
     for pid in try k.list_processes() {
@@ -176,7 +219,7 @@ pub fn running_phoenix() -> Process? ! Error {
             err(_) => String(),
         }
         k.close(h)
-        if exe.is_empty() {
+        if exe.is_empty() or not same_form(exe.copy()).starts_with(prefix) {
             continue
         }
         match program_kind(exe) {
@@ -209,14 +252,22 @@ pub fn loaded_release(pid: u32) -> String? {
     return parent_dir(path)
 }
 
-/// Asks Phoenix to close cleanly (WM_CLOSE via taskkill without /F) and waits.
+/// Closes Phoenix and waits for it to exit. Sends WM_CLOSE first; because
+/// Discord minimizes to the system tray on WM_CLOSE, falls back to forcing
+/// the process tree down if it doesn't exit promptly.
 pub fn close_phoenix(client: Process) ! Error {
     let pid = client.id()
-    if let err(_) = Command.new("taskkill.exe").args(["/PID", "{pid}"]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).timeout(10000).status() {
+    let k = try Kernel32.open()
+    if let err(_) = Command.new("taskkill.exe").args(["/PID", "{pid}"]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).timeout(5000).status() {
         // Check process exit below.
     }
-    let k = try Kernel32.open()
-    if not k.wait_pid(pid, 10000) {
+    if k.wait_pid(pid, 1500) {
+        return
+    }
+    if let err(_) = Command.new("taskkill.exe").args(["/F", "/T", "/PID", "{pid}"]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).timeout(5000).status() {
+        // Check process exit below.
+    }
+    if not k.wait_pid(pid, 8000) {
         fail "Phoenix didn't close in time. Quit Discord and retry."
     }
 }

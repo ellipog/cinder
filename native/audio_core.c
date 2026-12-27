@@ -1175,6 +1175,638 @@ int32_t cinder_audio_tap_state(void) {
     return atomic_load(&engine_patched) ? atomic_load(&patches_done) : -atomic_load(&patches_done) - 1;
 }
 
+#elif defined(_WIN32)
+
+/* ---- The tap (Windows / WASAPI) -------------------------------------------
+ *
+ * Discord's media engine (discord_media_core.dll) opens WASAPI audio clients
+ * through ole32!CoCreateInstance (CLSID_MMDeviceEnumerator -> IMMDevice ->
+ * IAudioClient) or mmdevapi!ActivateAudioInterfaceAsync (IAudioClient).
+ * We patch those IAT imports in the engine DLL (and LoadLibrary* in the host
+ * process if the engine isn't loaded yet), then hook the COM vtable slots
+ * down to IAudioRenderClient::{GetBuffer,ReleaseBuffer} (output) and
+ * IAudioCaptureClient::{GetBuffer,ReleaseBuffer} (input).
+ *
+ * Nothing on the audio thread locks or allocates. Capture buffers are copied
+ * into a pre-allocated per-stream buffer when filters/gain are active so
+ * read-only shared buffers are never written in place. */
+#include <stdlib.h>
+
+void cinder_native_patch_words(const uint64_t *words, size_t count, int32_t *results);
+
+#define STREAMS 64
+#define COPY_BYTES 65536
+#define AUDCLNT_BUFFERFLAGS_SILENT 0x2u
+#define WAVE_FMT_PCM 1u
+#define WAVE_FMT_IEEE_FLOAT 3u
+#define WAVE_FMT_EXTENSIBLE 0xFFFEu
+
+struct wave_fmt {
+    uint16_t format_tag;
+    uint16_t channels;
+    uint32_t samples_per_sec;
+    uint32_t avg_bytes_per_sec;
+    uint16_t block_align;
+    uint16_t bits_per_sample;
+    uint16_t cb_size;
+};
+
+struct wave_fmt_ext {
+    struct wave_fmt fmt;
+    uint16_t valid_bits;
+    uint32_t channel_mask;
+    GUID sub_format;
+};
+
+static const GUID kCLSID_MMDeviceEnumerator = {
+    0xBCDE0395u, 0xE52Fu, 0x467Cu, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
+static const GUID kIID_IAudioClient = {
+    0x1CB9AD4Cu, 0xDBFAu, 0x4C32u, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
+static const GUID kIID_IAudioClient2 = {
+    0x726778CDu, 0xF60Au, 0x4EDAu, {0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA}};
+static const GUID kIID_IAudioClient3 = {
+    0x7ED4EE07u, 0x8E67u, 0x4CD4u, {0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42}};
+static const GUID kIID_IAudioRenderClient = {
+    0xF294ACFCu, 0x3146u, 0x4483u, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2}};
+static const GUID kIID_IAudioCaptureClient = {
+    0xC8ADBD64u, 0xE71Eu, 0x48A0u, {0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}};
+static const GUID kSubFormat_PCM = {
+    0x00000001u, 0x0000u, 0x0010u, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+static const GUID kSubFormat_IEEE_FLOAT = {
+    0x00000003u, 0x0000u, 0x0010u, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+
+static int guid_eq(const GUID *a, const GUID *b) { return a && b && memcmp(a, b, sizeof(GUID)) == 0; }
+
+static int is_audio_client_iid(const GUID *iid) {
+    return guid_eq(iid, &kIID_IAudioClient) || guid_eq(iid, &kIID_IAudioClient2) || guid_eq(iid, &kIID_IAudioClient3);
+}
+
+static void parse_wave_format(const void *p, int32_t *fmt, uint32_t *channels, uint32_t *rate, uint32_t *block_align) {
+    *fmt = FMT_NONE;
+    *channels = 0;
+    *rate = 0;
+    *block_align = 0;
+    if (!p) return;
+    const struct wave_fmt *w = (const struct wave_fmt *)p;
+    *channels = w->channels;
+    *rate = w->samples_per_sec;
+    *block_align = w->block_align;
+    if (w->format_tag == WAVE_FMT_PCM && w->bits_per_sample == 16) {
+        *fmt = FMT_S16;
+    } else if (w->format_tag == WAVE_FMT_IEEE_FLOAT && w->bits_per_sample == 32) {
+        *fmt = FMT_F32;
+    } else if (w->format_tag == WAVE_FMT_EXTENSIBLE && w->cb_size >= 22) {
+        const struct wave_fmt_ext *e = (const struct wave_fmt_ext *)p;
+        if (guid_eq(&e->sub_format, &kSubFormat_PCM) && w->bits_per_sample == 16)
+            *fmt = FMT_S16;
+        else if (guid_eq(&e->sub_format, &kSubFormat_IEEE_FLOAT) && w->bits_per_sample == 32)
+            *fmt = FMT_F32;
+    }
+    if (*block_align == 0 && *channels > 0) *block_align = *channels * (*fmt == FMT_F32 ? 4u : *fmt == FMT_S16 ? 2u : 0u);
+}
+
+struct client_fmt {
+    _Atomic(void *) client;
+    int32_t fmt;
+    uint32_t channels;
+    uint32_t rate;
+    uint32_t block_align;
+};
+
+struct stream {
+    _Atomic(void *) key;
+    int32_t direction;
+    int32_t fmt;
+    uint32_t channels;
+    uint32_t rate;
+    uint32_t block_align;
+    uint8_t *copy;
+    uint8_t *render_buf;
+    uint32_t render_frames;
+    _Atomic uint64_t buffers;
+};
+
+static struct client_fmt client_fmts[STREAMS];
+static uint32_t client_fmt_next;
+static struct stream streams[STREAMS];
+static atomic_flag streams_lock = ATOMIC_FLAG_INIT;
+
+static void remember_client_fmt(void *client, const void *wave_fmt) {
+    if (!client || !wave_fmt) return;
+    int32_t fmt;
+    uint32_t ch, rate, align;
+    parse_wave_format(wave_fmt, &fmt, &ch, &rate, &align);
+    while (atomic_flag_test_and_set_explicit(&streams_lock, memory_order_acquire)) relax();
+    struct client_fmt *slot = NULL;
+    for (int i = 0; i < STREAMS; i++) {
+        if (atomic_load(&client_fmts[i].client) == client) {
+            slot = &client_fmts[i];
+            break;
+        }
+        if (!slot && !atomic_load(&client_fmts[i].client)) slot = &client_fmts[i];
+    }
+    if (!slot) {
+        slot = &client_fmts[client_fmt_next % STREAMS];
+        client_fmt_next = (client_fmt_next + 1u) % STREAMS;
+    }
+    atomic_store_explicit(&slot->client, (void *)0, memory_order_release);
+    slot->fmt = fmt;
+    slot->channels = ch;
+    slot->rate = rate;
+    slot->block_align = align;
+    atomic_store_explicit(&slot->client, client, memory_order_release);
+    atomic_flag_clear_explicit(&streams_lock, memory_order_release);
+}
+
+static void drop_client_fmt(void *client) {
+    if (!client) return;
+    while (atomic_flag_test_and_set_explicit(&streams_lock, memory_order_acquire)) relax();
+    for (int i = 0; i < STREAMS; i++) {
+        if (atomic_load(&client_fmts[i].client) == client) {
+            atomic_store_explicit(&client_fmts[i].client, (void *)0, memory_order_release);
+            break;
+        }
+    }
+    atomic_flag_clear_explicit(&streams_lock, memory_order_release);
+}
+
+static int lookup_client_fmt(void *client, int32_t *fmt, uint32_t *ch, uint32_t *rate, uint32_t *align) {
+    for (int i = 0; i < STREAMS; i++) {
+        if (atomic_load_explicit(&client_fmts[i].client, memory_order_acquire) == client) {
+            *fmt = client_fmts[i].fmt;
+            *ch = client_fmts[i].channels;
+            *rate = client_fmts[i].rate;
+            *align = client_fmts[i].block_align;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static struct stream *find_stream(void *key) {
+    if (!key) return NULL;
+    for (int i = 0; i < STREAMS; i++)
+        if (atomic_load_explicit(&streams[i].key, memory_order_acquire) == key) return &streams[i];
+    return NULL;
+}
+
+static void add_stream(void *key, int32_t direction, int32_t fmt, uint32_t ch, uint32_t rate, uint32_t align) {
+    if (!key) return;
+    while (atomic_flag_test_and_set_explicit(&streams_lock, memory_order_acquire)) relax();
+    struct stream *s = find_stream(key);
+    for (int i = 0; !s && i < STREAMS; i++)
+        if (!atomic_load(&streams[i].key)) s = &streams[i];
+    if (s) {
+        atomic_store(&s->key, (void *)0);
+        s->direction = direction;
+        s->fmt = fmt;
+        s->channels = ch;
+        s->rate = rate;
+        s->block_align = align;
+        s->render_buf = NULL;
+        s->render_frames = 0;
+        atomic_store(&s->buffers, 0);
+        if (direction == DIR_INPUT && !s->copy) s->copy = (uint8_t *)malloc(COPY_BYTES);
+        atomic_store_explicit(&s->key, key, memory_order_release);
+    }
+    atomic_flag_clear_explicit(&streams_lock, memory_order_release);
+}
+
+static void drop_stream(void *key) {
+    struct stream *s = find_stream(key);
+    if (s) atomic_store_explicit(&s->key, (void *)0, memory_order_release);
+}
+
+int32_t cinder_audio_streams(char *out, int32_t cap) {
+    int32_t at = 0;
+    if (cap > 0) out[0] = 0;
+    for (int i = 0; i < STREAMS; i++) {
+        struct stream *s = &streams[i];
+        if (!atomic_load(&s->key)) continue;
+        char line[96];
+        int n = snprintf(line, sizeof line, "wasapi %s %s %u %u %llu\n", s->direction == DIR_INPUT ? "input" : "output",
+                         s->fmt == FMT_S16 ? "s16" : s->fmt == FMT_F32 ? "f32" : "other", s->channels, s->rate,
+                         (unsigned long long)atomic_load(&s->buffers));
+        if (n <= 0 || at + n >= cap) break;
+        memcpy(out + at, line, (size_t)n + 1);
+        at += n;
+    }
+    return at;
+}
+
+/* Patches one COM vtable slot in place via cinder_native_patch_words. Stores
+ * the original target in *real_slot once; skips patching if another class's
+ * vtable holds a different implementation. */
+static void hook_vtable_slot(void *obj, size_t slot, void *tap, _Atomic(void *) *real_slot) {
+    if (!obj) return;
+    void **vtbl = *(void ***)obj;
+    if (!vtbl) return;
+    void *was = __atomic_load_n(&vtbl[slot], __ATOMIC_ACQUIRE);
+    if (!was || was == tap) return;
+    void *expected = NULL;
+    if (!atomic_compare_exchange_strong(real_slot, &expected, was) && expected != was) return;
+    uint64_t words[3] = {(uint64_t)(uintptr_t)&vtbl[slot], (uint64_t)(uintptr_t)was, (uint64_t)(uintptr_t)tap};
+    int32_t result = 2;
+    cinder_native_patch_words(words, 1, &result);
+}
+
+/* -- COM method hooks -- */
+
+typedef ULONG(STDMETHODCALLTYPE *release_fn)(void *);
+typedef HRESULT(STDMETHODCALLTYPE *render_get_buf_fn)(void *, UINT32, BYTE **);
+typedef HRESULT(STDMETHODCALLTYPE *render_rel_buf_fn)(void *, UINT32, DWORD);
+typedef HRESULT(STDMETHODCALLTYPE *capture_get_buf_fn)(void *, BYTE **, UINT32 *, DWORD *, UINT64 *, UINT64 *);
+typedef HRESULT(STDMETHODCALLTYPE *capture_rel_buf_fn)(void *, UINT32);
+typedef HRESULT(STDMETHODCALLTYPE *client_init_fn)(void *, int, DWORD, int64_t, int64_t, const void *, const GUID *);
+typedef HRESULT(STDMETHODCALLTYPE *client_get_svc_fn)(void *, const GUID *, void **);
+typedef HRESULT(STDMETHODCALLTYPE *device_activate_fn)(void *, const GUID *, DWORD, void *, void **);
+typedef HRESULT(STDMETHODCALLTYPE *coll_item_fn)(void *, UINT, void **);
+typedef HRESULT(STDMETHODCALLTYPE *enum_endpoints_fn)(void *, int, DWORD, void **);
+typedef HRESULT(STDMETHODCALLTYPE *enum_default_fn)(void *, int, int, void **);
+typedef HRESULT(STDMETHODCALLTYPE *enum_get_dev_fn)(void *, LPCWSTR, void **);
+typedef HRESULT(STDMETHODCALLTYPE *async_result_fn)(void *, HRESULT *, void **);
+
+static _Atomic(void *) real_render_release;
+static _Atomic(void *) real_render_get_buf;
+static _Atomic(void *) real_render_rel_buf;
+static _Atomic(void *) real_capture_release;
+static _Atomic(void *) real_capture_get_buf;
+static _Atomic(void *) real_capture_rel_buf;
+static _Atomic(void *) real_client_release;
+static _Atomic(void *) real_client_init;
+static _Atomic(void *) real_client_get_svc;
+static _Atomic(void *) real_device_activate;
+static _Atomic(void *) real_coll_item;
+static _Atomic(void *) real_enum_endpoints;
+static _Atomic(void *) real_enum_default;
+static _Atomic(void *) real_enum_get_dev;
+static _Atomic(void *) real_async_result;
+
+static ULONG STDMETHODCALLTYPE tap_render_release(void *self) {
+    release_fn real = (release_fn)atomic_load_explicit(&real_render_release, memory_order_acquire);
+    ULONG rc = real(self);
+    if (rc == 0) drop_stream(self);
+    return rc;
+}
+
+static HRESULT STDMETHODCALLTYPE tap_render_get_buf(void *self, UINT32 frames, BYTE **data) {
+    render_get_buf_fn real = (render_get_buf_fn)atomic_load_explicit(&real_render_get_buf, memory_order_relaxed);
+    HRESULT hr = real(self, frames, data);
+    if (SUCCEEDED(hr) && data && *data) {
+        struct stream *s = find_stream(self);
+        if (s) {
+            s->render_buf = *data;
+            s->render_frames = frames;
+        }
+    }
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE tap_render_rel_buf(void *self, UINT32 frames, DWORD flags) {
+    struct stream *s = find_stream(self);
+    if (s) {
+        uint8_t *buf = s->render_buf;
+        s->render_buf = NULL;
+        s->render_frames = 0;
+        if (buf && frames > 0 && !(flags & AUDCLNT_BUFFERFLAGS_SILENT) && s->block_align > 0) {
+            process(DIR_OUTPUT, buf, frames * s->block_align, s->fmt, s->channels, s->rate, 1);
+            atomic_fetch_add_explicit(&s->buffers, 1, memory_order_relaxed);
+        }
+    }
+    render_rel_buf_fn real = (render_rel_buf_fn)atomic_load_explicit(&real_render_rel_buf, memory_order_relaxed);
+    return real(self, frames, flags);
+}
+
+static ULONG STDMETHODCALLTYPE tap_capture_release(void *self) {
+    release_fn real = (release_fn)atomic_load_explicit(&real_capture_release, memory_order_acquire);
+    ULONG rc = real(self);
+    if (rc == 0) drop_stream(self);
+    return rc;
+}
+
+static HRESULT STDMETHODCALLTYPE tap_capture_get_buf(void *self, BYTE **data, UINT32 *frames, DWORD *flags,
+                                                     UINT64 *dev_pos, UINT64 *qpc_pos) {
+    capture_get_buf_fn real = (capture_get_buf_fn)atomic_load_explicit(&real_capture_get_buf, memory_order_relaxed);
+    HRESULT hr = real(self, data, frames, flags, dev_pos, qpc_pos);
+    if (SUCCEEDED(hr) && data && *data && frames && *frames > 0) {
+        struct stream *s = find_stream(self);
+        if (s && s->block_align > 0) {
+            int silent = flags && (*flags & AUDCLNT_BUFFERFLAGS_SILENT);
+            uint32_t bytes = *frames * s->block_align;
+            if (!silent && bytes > 0) {
+                if (busy(DIR_INPUT) && s->copy && bytes <= COPY_BYTES) {
+                    memcpy(s->copy, *data, bytes);
+                    process(DIR_INPUT, s->copy, bytes, s->fmt, s->channels, s->rate, 1);
+                    *data = s->copy;
+                } else {
+                    process(DIR_INPUT, *data, bytes, s->fmt, s->channels, s->rate, 0);
+                }
+            }
+            atomic_fetch_add_explicit(&s->buffers, 1, memory_order_relaxed);
+        }
+    }
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE tap_capture_rel_buf(void *self, UINT32 frames) {
+    capture_rel_buf_fn real = (capture_rel_buf_fn)atomic_load_explicit(&real_capture_rel_buf, memory_order_relaxed);
+    return real(self, frames);
+}
+
+static HRESULT STDMETHODCALLTYPE tap_client_init(void *self, int share_mode, DWORD stream_flags, int64_t buf_dur,
+                                                 int64_t periodicity, const void *fmt, const GUID *session_guid) {
+    client_init_fn real = (client_init_fn)atomic_load_explicit(&real_client_init, memory_order_acquire);
+    HRESULT hr = real(self, share_mode, stream_flags, buf_dur, periodicity, fmt, session_guid);
+    if (SUCCEEDED(hr) && fmt) remember_client_fmt(self, fmt);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE tap_client_get_svc(void *self, const GUID *riid, void **ppv) {
+    client_get_svc_fn real = (client_get_svc_fn)atomic_load_explicit(&real_client_get_svc, memory_order_acquire);
+    HRESULT hr = real(self, riid, ppv);
+    if (SUCCEEDED(hr) && ppv && *ppv && riid) {
+        int32_t fmt = FMT_NONE;
+        uint32_t ch = 0, rate = 0, align = 0;
+        lookup_client_fmt(self, &fmt, &ch, &rate, &align);
+        if (guid_eq(riid, &kIID_IAudioRenderClient)) {
+            add_stream(*ppv, DIR_OUTPUT, fmt, ch, rate, align);
+            hook_vtable_slot(*ppv, 2, (void *)tap_render_release, &real_render_release);
+            hook_vtable_slot(*ppv, 3, (void *)tap_render_get_buf, &real_render_get_buf);
+            hook_vtable_slot(*ppv, 4, (void *)tap_render_rel_buf, &real_render_rel_buf);
+        } else if (guid_eq(riid, &kIID_IAudioCaptureClient)) {
+            add_stream(*ppv, DIR_INPUT, fmt, ch, rate, align);
+            hook_vtable_slot(*ppv, 2, (void *)tap_capture_release, &real_capture_release);
+            hook_vtable_slot(*ppv, 3, (void *)tap_capture_get_buf, &real_capture_get_buf);
+            hook_vtable_slot(*ppv, 4, (void *)tap_capture_rel_buf, &real_capture_rel_buf);
+        }
+    }
+    return hr;
+}
+
+static ULONG STDMETHODCALLTYPE tap_client_release(void *self) {
+    release_fn real = (release_fn)atomic_load_explicit(&real_client_release, memory_order_acquire);
+    ULONG rc = real(self);
+    if (rc == 0) drop_client_fmt(self);
+    return rc;
+}
+
+static void hook_audio_client(void *client) {
+    hook_vtable_slot(client, 2, (void *)tap_client_release, &real_client_release);
+    hook_vtable_slot(client, 3, (void *)tap_client_init, &real_client_init);
+    hook_vtable_slot(client, 14, (void *)tap_client_get_svc, &real_client_get_svc);
+}
+
+static HRESULT STDMETHODCALLTYPE tap_device_activate(void *self, const GUID *iid, DWORD cls_ctx, void *params,
+                                                     void **out) {
+    device_activate_fn real = (device_activate_fn)atomic_load_explicit(&real_device_activate, memory_order_acquire);
+    HRESULT hr = real(self, iid, cls_ctx, params, out);
+    if (SUCCEEDED(hr) && out && *out && is_audio_client_iid(iid)) hook_audio_client(*out);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE tap_coll_item(void *self, UINT idx, void **dev) {
+    coll_item_fn real = (coll_item_fn)atomic_load_explicit(&real_coll_item, memory_order_acquire);
+    HRESULT hr = real(self, idx, dev);
+    if (SUCCEEDED(hr) && dev && *dev) hook_vtable_slot(*dev, 3, (void *)tap_device_activate, &real_device_activate);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE tap_enum_endpoints(void *self, int flow, DWORD mask, void **coll) {
+    enum_endpoints_fn real = (enum_endpoints_fn)atomic_load_explicit(&real_enum_endpoints, memory_order_acquire);
+    HRESULT hr = real(self, flow, mask, coll);
+    if (SUCCEEDED(hr) && coll && *coll) hook_vtable_slot(*coll, 4, (void *)tap_coll_item, &real_coll_item);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE tap_enum_default(void *self, int flow, int role, void **dev) {
+    enum_default_fn real = (enum_default_fn)atomic_load_explicit(&real_enum_default, memory_order_acquire);
+    HRESULT hr = real(self, flow, role, dev);
+    if (SUCCEEDED(hr) && dev && *dev) hook_vtable_slot(*dev, 3, (void *)tap_device_activate, &real_device_activate);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE tap_enum_get_dev(void *self, LPCWSTR id, void **dev) {
+    enum_get_dev_fn real = (enum_get_dev_fn)atomic_load_explicit(&real_enum_get_dev, memory_order_acquire);
+    HRESULT hr = real(self, id, dev);
+    if (SUCCEEDED(hr) && dev && *dev) hook_vtable_slot(*dev, 3, (void *)tap_device_activate, &real_device_activate);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE tap_async_result(void *self, HRESULT *act_hr, void **iface) {
+    async_result_fn real = (async_result_fn)atomic_load_explicit(&real_async_result, memory_order_acquire);
+    HRESULT hr = real(self, act_hr, iface);
+    if (SUCCEEDED(hr) && act_hr && SUCCEEDED(*act_hr) && iface && *iface) hook_audio_client(*iface);
+    return hr;
+}
+
+typedef HRESULT(WINAPI *co_create_fn)(const GUID *, void *, DWORD, const GUID *, void **);
+typedef HRESULT(WINAPI *activate_async_fn)(LPCWSTR, const GUID *, void *, void *, void **);
+typedef HMODULE(WINAPI *load_lib_w_fn)(LPCWSTR);
+typedef HMODULE(WINAPI *load_lib_ex_w_fn)(LPCWSTR, HANDLE, DWORD);
+typedef HMODULE(WINAPI *load_lib_a_fn)(LPCSTR);
+typedef HMODULE(WINAPI *load_lib_ex_a_fn)(LPCSTR, HANDLE, DWORD);
+
+static _Atomic(void *) real_co_create;
+static _Atomic(void *) real_activate_async;
+static _Atomic(void *) real_load_lib_w;
+static _Atomic(void *) real_load_lib_ex_w;
+static _Atomic(void *) real_load_lib_a;
+static _Atomic(void *) real_load_lib_ex_a;
+
+static char engine_name[128];
+static _Atomic int32_t engine_patched;
+static _Atomic int32_t patches_done;
+static atomic_flag patching = ATOMIC_FLAG_INIT;
+
+static HRESULT WINAPI tap_co_create(const GUID *rclsid, void *outer, DWORD cls_ctx, const GUID *riid, void **ppv) {
+    co_create_fn real = (co_create_fn)atomic_load_explicit(&real_co_create, memory_order_acquire);
+    HRESULT hr = real(rclsid, outer, cls_ctx, riid, ppv);
+    if (SUCCEEDED(hr) && ppv && *ppv && guid_eq(rclsid, &kCLSID_MMDeviceEnumerator)) {
+        hook_vtable_slot(*ppv, 3, (void *)tap_enum_endpoints, &real_enum_endpoints);
+        hook_vtable_slot(*ppv, 4, (void *)tap_enum_default, &real_enum_default);
+        hook_vtable_slot(*ppv, 5, (void *)tap_enum_get_dev, &real_enum_get_dev);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI tap_activate_async(LPCWSTR dev_path, const GUID *riid, void *params, void *handler, void **op) {
+    activate_async_fn real = (activate_async_fn)atomic_load_explicit(&real_activate_async, memory_order_acquire);
+    HRESULT hr = real(dev_path, riid, params, handler, op);
+    if (SUCCEEDED(hr) && op && *op && is_audio_client_iid(riid))
+        hook_vtable_slot(*op, 3, (void *)tap_async_result, &real_async_result);
+    return hr;
+}
+
+/* -- Finding and patching PE IAT imports -- */
+
+static int str_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen) {
+            unsigned char a = (unsigned char)p[i];
+            unsigned char b = (unsigned char)needle[i];
+            if (!a) return 0;
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+            if (a != b) break;
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int matches_engine_name(const char *path) {
+    if (!path || !engine_name[0]) return 0;
+    if (str_contains_ci(path, engine_name)) return 1;
+    if (strncmp(engine_name, "lib", 3) == 0 && engine_name[3] && str_contains_ci(path, engine_name + 3)) return 1;
+    return 0;
+}
+
+static int patch_pe_iat(HMODULE mod, const char *func_name, void *tap, _Atomic(void *) *real_slot) {
+    if (!mod) return 0;
+    uint8_t *base = (uint8_t *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    const IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir->VirtualAddress || !dir->Size) return 0;
+    const IMAGE_IMPORT_DESCRIPTOR *imp = (const IMAGE_IMPORT_DESCRIPTOR *)(base + dir->VirtualAddress);
+    int patched = 0;
+    for (; imp->Name != 0; imp++) {
+        if (!imp->OriginalFirstThunk || !imp->FirstThunk) continue;
+        const IMAGE_THUNK_DATA *ilt = (const IMAGE_THUNK_DATA *)(base + imp->OriginalFirstThunk);
+        IMAGE_THUNK_DATA *iat = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
+        for (; ilt->u1.AddressOfData != 0; ilt++, iat++) {
+            if (IMAGE_SNAP_BY_ORDINAL(ilt->u1.Ordinal)) continue;
+            const IMAGE_IMPORT_BY_NAME *by_name = (const IMAGE_IMPORT_BY_NAME *)(base + ilt->u1.AddressOfData);
+            if (strcmp((const char *)by_name->Name, func_name) != 0) continue;
+            void *was = __atomic_load_n((void **)&iat->u1.Function, __ATOMIC_ACQUIRE);
+            if (!was || was == tap) continue;
+            atomic_store(real_slot, was);
+            uint64_t words[3] = {(uint64_t)(uintptr_t)&iat->u1.Function, (uint64_t)(uintptr_t)was,
+                                 (uint64_t)(uintptr_t)tap};
+            int32_t result = 2;
+            cinder_native_patch_words(words, 1, &result);
+            if (result == 0) patched++;
+        }
+    }
+    return patched;
+}
+
+static int patch_engine_module(HMODULE mod) {
+    if (!mod || ((uintptr_t)mod & 3) != 0) return -1;
+    int n = 0;
+    n += patch_pe_iat(mod, "CoCreateInstance", (void *)tap_co_create, &real_co_create);
+    n += patch_pe_iat(mod, "ActivateAudioInterfaceAsync", (void *)tap_activate_async, &real_activate_async);
+    if (n > 0) {
+        atomic_store(&engine_patched, 1);
+        atomic_fetch_add(&patches_done, n);
+    }
+    return n;
+}
+
+static HMODULE find_engine_module(void) {
+    typedef BOOL(WINAPI * enum_mods_fn)(HANDLE, HMODULE *, DWORD, LPDWORD);
+    enum_mods_fn enum_mods = NULL;
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32) enum_mods = (enum_mods_fn)(void *)GetProcAddress(k32, "K32EnumProcessModules");
+    if (!enum_mods) {
+        HMODULE psapi = LoadLibraryW(L"psapi.dll");
+        if (psapi) enum_mods = (enum_mods_fn)(void *)GetProcAddress(psapi, "EnumProcessModules");
+    }
+    if (!enum_mods) return NULL;
+    HMODULE mods[1024];
+    DWORD needed = 0;
+    if (!enum_mods(GetCurrentProcess(), mods, sizeof mods, &needed)) return NULL;
+    DWORD count = needed / sizeof(HMODULE);
+    if (count > 1024) count = 1024;
+    wchar_t wpath[1024];
+    char u8path[1024];
+    for (DWORD i = 0; i < count; i++) {
+        DWORD wlen = GetModuleFileNameW(mods[i], wpath, 1024);
+        if (wlen == 0 || wlen >= 1024) continue;
+        int n = WideCharToMultiByte(CP_UTF8, 0, wpath, (int)wlen, u8path, (int)sizeof u8path - 1, NULL, NULL);
+        if (n <= 0) continue;
+        u8path[n] = 0;
+        if (matches_engine_name(u8path)) return mods[i];
+    }
+    return NULL;
+}
+
+static void maybe_patch_loaded_w(HMODULE h, LPCWSTR path, DWORD flags) {
+    if (!h || ((uintptr_t)h & 3) != 0 || (flags & 0x62u) != 0 || !path || atomic_load(&engine_patched)) return;
+    char u8[1024];
+    int n = WideCharToMultiByte(CP_UTF8, 0, path, -1, u8, (int)sizeof u8, NULL, NULL);
+    if (n <= 0 || !matches_engine_name(u8)) return;
+    if (!atomic_flag_test_and_set(&patching)) {
+        if (!atomic_load(&engine_patched)) patch_engine_module(h);
+        atomic_flag_clear(&patching);
+    }
+}
+
+static void maybe_patch_loaded_a(HMODULE h, LPCSTR path, DWORD flags) {
+    if (!h || ((uintptr_t)h & 3) != 0 || (flags & 0x62u) != 0 || !path || atomic_load(&engine_patched) ||
+        !matches_engine_name(path))
+        return;
+    if (!atomic_flag_test_and_set(&patching)) {
+        if (!atomic_load(&engine_patched)) patch_engine_module(h);
+        atomic_flag_clear(&patching);
+    }
+}
+
+static HMODULE WINAPI tap_load_lib_w(LPCWSTR path) {
+    load_lib_w_fn real = (load_lib_w_fn)atomic_load_explicit(&real_load_lib_w, memory_order_acquire);
+    HMODULE h = real(path);
+    maybe_patch_loaded_w(h, path, 0);
+    return h;
+}
+
+static HMODULE WINAPI tap_load_lib_ex_w(LPCWSTR path, HANDLE file, DWORD flags) {
+    load_lib_ex_w_fn real = (load_lib_ex_w_fn)atomic_load_explicit(&real_load_lib_ex_w, memory_order_acquire);
+    HMODULE h = real(path, file, flags);
+    maybe_patch_loaded_w(h, path, flags);
+    return h;
+}
+
+static HMODULE WINAPI tap_load_lib_a(LPCSTR path) {
+    load_lib_a_fn real = (load_lib_a_fn)atomic_load_explicit(&real_load_lib_a, memory_order_acquire);
+    HMODULE h = real(path);
+    maybe_patch_loaded_a(h, path, 0);
+    return h;
+}
+
+static HMODULE WINAPI tap_load_lib_ex_a(LPCSTR path, HANDLE file, DWORD flags) {
+    load_lib_ex_a_fn real = (load_lib_ex_a_fn)atomic_load_explicit(&real_load_lib_ex_a, memory_order_acquire);
+    HMODULE h = real(path, file, flags);
+    maybe_patch_loaded_a(h, path, flags);
+    return h;
+}
+
+int32_t cinder_audio_tap_install(const char *engine) {
+    if (!engine || !engine[0] || strlen(engine) >= sizeof engine_name) return -1;
+    if (engine_name[0]) return atomic_load(&patches_done);
+    strncpy(engine_name, engine, sizeof engine_name - 1);
+    HMODULE mod = find_engine_module();
+    if (mod) return patch_engine_module(mod);
+    HMODULE exe = GetModuleHandleW(NULL);
+    if (!exe) return -1;
+    int p = 0;
+    p += patch_pe_iat(exe, "LoadLibraryW", (void *)tap_load_lib_w, &real_load_lib_w);
+    p += patch_pe_iat(exe, "LoadLibraryExW", (void *)tap_load_lib_ex_w, &real_load_lib_ex_w);
+    p += patch_pe_iat(exe, "LoadLibraryA", (void *)tap_load_lib_a, &real_load_lib_a);
+    p += patch_pe_iat(exe, "LoadLibraryExA", (void *)tap_load_lib_ex_a, &real_load_lib_ex_a);
+    atomic_fetch_add(&patches_done, p);
+    return p > 0 ? 0 : -1;
+}
+
+int32_t cinder_audio_tap_state(void) {
+    return atomic_load(&engine_patched) ? atomic_load(&patches_done) : -atomic_load(&patches_done) - 1;
+}
+
 #else
 
 int32_t cinder_audio_tap_install(const char *engine) {

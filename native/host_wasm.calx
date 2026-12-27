@@ -6,8 +6,11 @@ module native.host_wasm
 // reach native/host.calx's `cinder_wasm_import`.
 
 import std.bytes.{hex}
+import std.env.{os}
 import std.fs
+import std.fs.{FsError}
 import std.hash.{sha256}
+import std.thread
 import std.uuid.{Uuid}
 
 @link("cinder_wasm")
@@ -110,6 +113,11 @@ pub fn compile(engine: u64, bytes: List<u8>) -> u64 ! String {
     return code
 }
 
+/// Windows' error for a file another program doesn't share.
+const SHARING_VIOLATION: i32 = 32
+const CACHE_RENAME_TRIES: i32 = 20
+const CACHE_RENAME_WAIT_NS: u64 = 5000000
+
 /// Loads a precompiled module from `cache_dir` (keyed by SHA-256 of `bytes`
 /// and bridge version), or compiles `bytes` and caches the serialized code.
 /// Incompatible or corrupt cache entries are transparently ignored and
@@ -145,7 +153,26 @@ pub fn compile_cached(engine: u64, bytes: List<u8>, cache_dir: String) -> u64 ! 
         }
         let tmp = "{path}.{Uuid.random()}.tmp"
         if let ok = fs.write(tmp.copy(), out) {
-            if let err(_) = fs.rename(tmp.copy(), path) {
+            var moved = false
+            for attempt in 0..CACHE_RENAME_TRIES {
+                let refused = match fs.rename(tmp.copy(), path.copy()) {
+                    ok => {
+                        moved = true
+                        break
+                    },
+                    err(e) => e,
+                }
+                let held = match refused {
+                    FsError.Denied => true,
+                    FsError.Os(err_code) => err_code == SHARING_VIOLATION,
+                    _ => false,
+                }
+                if os() != "windows" or not held or attempt + 1 >= CACHE_RENAME_TRIES {
+                    break
+                }
+                unsafe { thread.sleep(CACHE_RENAME_WAIT_NS) }
+            }
+            if not moved {
                 if let err(_) = fs.remove_file(tmp) {
                     // Best-effort cleanup.
                 }

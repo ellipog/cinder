@@ -22,7 +22,7 @@ import native.video.{phoenix_data_dir}
 import std.env.{arch, os, variable}
 import std.fs.{append_text, exists, list, metadata, read_text}
 import std.json.{parse}
-import std.process.{Command, Stdio, attach}
+import std.process.{Command, Stdio, attach, exit}
 import std.sqlite.{Database, Value}
 import std.thread.{Task, sleep}
 import std.time.{Timestamp}
@@ -721,6 +721,9 @@ impl Task for Restarter {
             },
         }
         note(self.log.copy(), "experiments: restarting Discord")
+        if os() == "windows" {
+            exit(0)
+        }
         // SIGTERM, as Cinder's installer closes Phoenix.
         if let p = attach(pid) {
             if let err(e) = p.signal(15) {

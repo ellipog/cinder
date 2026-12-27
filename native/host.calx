@@ -262,6 +262,19 @@ pub fn start(options: Options) -> Host {
     return host
 }
 
+/// Last `/` or `\` in `path`, or none.
+fn last_sep(path: String) -> usize? {
+    let slash = path.find_last("/")
+    let back = path.find_last("\\")
+    if let s = slash {
+        if let b = back {
+            return some(if s > b { s } else { b })
+        }
+        return some(s)
+    }
+    return back
+}
+
 /// Cinder's own log, where the host also says when it skips a plugin for
 /// being slow: CINDER_LOG, else native.log beside the plugin logs' folder,
 /// where inject.calx keeps it.
@@ -269,13 +282,13 @@ fn native_log(logs: String) -> String {
     if let path = variable("CINDER_LOG") {
         return path
     }
-    let at = logs.find_last("/") else return "{logs}/native.log"
+    let at = last_sep(logs) else return "{logs}/native.log"
     return "{logs[..at]}/native.log"
 }
 
 /// Where compiled `.cwasm` artifacts are cached beside the plugin logs.
 fn wasm_cache_dir(logs: String) -> String {
-    let at = logs.find_last("/") else return "{logs}/wasm"
+    let at = last_sep(logs) else return "{logs}/wasm"
     return "{logs[..at]}/wasm"
 }
 
@@ -458,6 +471,8 @@ impl Task for Ticker {
     fn run(own self) {
         var halt = self.halt
         var grace: i32 = 0
+        let tick_ns = host_wasm.TICK_MS * 1000000
+        var last = now_ns()
         while not unsafe { thread.stopping() } {
             if halt.next() != none {
                 return
@@ -471,12 +486,26 @@ impl Task for Ticker {
                     return
                 }
                 grace = 10
+                last = now_ns()
                 if halt.next() != none {
                     return
                 }
             }
-            host_wasm.tick(self.engine)
-            unsafe { thread.sleep(host_wasm.TICK_MS * 1000000) }
+            let now = now_ns()
+            let elapsed = if now > last { now - last } else { 0 }
+            var n: u64 = if elapsed >= tick_ns { elapsed / tick_ns } else { 1 }
+            if n > 2002 {
+                n = 2002
+                last = now
+            } else if elapsed >= tick_ns {
+                last += n * tick_ns
+            } else {
+                last = now
+            }
+            for _ in 0..n {
+                host_wasm.tick(self.engine)
+            }
+            unsafe { thread.sleep(tick_ns) }
         }
     }
 }
@@ -509,7 +538,7 @@ fn work(w: own Worker) {
     let m = w.manifest
     let data = "{config_dir()}/data/{m.name}"
     _ = made(data)
-    if let at = w.log.find_last("/") {
+    if let at = last_sep(w.log) {
         _ = made(w.log[..at].copy())
     }
     let record = Plugin { name: m.name.copy(), slot: w.slot, data: data, log: w.log.copy(), permissions: m.permissions.copy(), hosts: m.hosts.copy(), provides: m.provides.copy(), settings: m.settings.copy(), inputs: [], answer: none, result: String(), state: zeros(STATE_SLOTS), storage: Map(), storage_loaded: false, timers: [], next_timer: 1, refused: String(), dev: w.dev, calls: [], next_call: 1, inbox: w.jobs.share() }
@@ -1201,8 +1230,8 @@ pub fn log_level(level: String) -> String {
 fn write_log(path: String, level: String, text: String) {
     if let ok(info) = fs.metadata(path) {
         if info.size > LOG_LIMIT {
-            if let err(_) = fs.rename(path, "{path}.1") {
-                return
+            if let err(_) = replace(path, "{path}.1") {
+                // Keep appending if rotation is blocked (e.g. Windows file lock).
             }
         }
     }
@@ -1488,14 +1517,25 @@ fn storage_capability(c: mut Plugin, name: String, args: Json) -> Reply {
     return Reply.Failed("no capability {name}")
 }
 
+/// Whether `stem` (uppercased) is a Windows reserved DOS device name.
+fn is_windows_device(stem: String) -> bool {
+    for dev in ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"] {
+        if stem == dev {
+            return true
+        }
+    }
+    return false
+}
+
 /// Whether `path` stays inside the files folder: names of letters, digits,
-/// `.`, `_` and `-`, joined by `/`, none of them `.` or `..`.
+/// `.`, `_` and `-`, joined by `/`, none of them `.`, `..`, ending in `.`,
+/// or a Windows reserved device name.
 pub fn safe_path(path: String) -> bool {
     if path.is_empty() or path.len() > 200 {
         return false
     }
     for part in path.split("/") {
-        if part.is_empty() or part == "." or part == ".." {
+        if part.is_empty() or part == "." or part == ".." or part.ends_with(".") {
             return false
         }
         for r in part.runes() {
@@ -1503,6 +1543,10 @@ pub fn safe_path(path: String) -> bool {
             if not allowed {
                 return false
             }
+        }
+        let stem = if let at = part.find(".") { part[..at].to_upper_root() } else { part.to_upper_root() }
+        if is_windows_device(stem) {
+            return false
         }
     }
     return true
@@ -1800,7 +1844,7 @@ pub fn plan_fetch(granted: List<String>, hosts: List<String>, args: Json) -> Fet
 
 /// Sends a checked network.fetch and waits for its answer.
 fn send_fetch(f: Fetch) -> Reply {
-    var request = http.request(f.method, f.url, f.headers, f.body, u32.wrap(f.timeout_ms), FETCH_LIMIT, redirects: 0, public_only: not f.local)
+    var request = http.request(f.method, f.url, f.headers, f.body, u32.wrap(f.timeout_ms), FETCH_LIMIT, redirects: 0, public_only: not f.local and os() != "windows")
     let response = match request.wait() {
         ok(r) => r,
         err(e) => return Reply.Failed("the request failed: {e}"),
@@ -1960,12 +2004,16 @@ fn host_plugins(c: Call) -> Reply {
 
 @test
 fn paths_and_urls() {
-    for good in ["a.txt", "cache/x-1_2.json", "A/B/C"] {
+    for good in ["a.txt", "cache/x-1_2.json", "A/B/C", "console.txt", "com10", "my_nul.txt"] {
         assert(safe_path(good))
     }
-    for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/", "a b", "a\\b", "~/x"] {
+    for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/", "a b", "a\\b", "~/x", "a.", "dir/file./x", "CON", "con.txt", "PRN", "aux.json", "a/NUL.a.b", "COM1", "com9.dat", "LPT1", "lpt9.bin"] {
         assert(not safe_path(bad))
     }
+    assert(last_sep("C:\\Users\\a\\logs") == some(10usize))
+    assert(last_sep("C:\\Users\\a/logs") == some(10usize))
+    assert(last_sep("/var/logs") == some(4usize))
+    assert(last_sep("logs") == none)
     assert(url_host("https://API.example.com/v1?q=1") == some(String("api.example.com")))
     assert(url_host("http://localhost:8080/x") == some(String("localhost")))
     assert(url_host("https://user@evil.com/") == none and url_host("ftp://x.com") == none)

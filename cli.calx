@@ -4,6 +4,7 @@
 import gui.{run_window}
 import platform.{discord_blocked, notify, open_access_settings}
 import setup.{Installed, Opened, Question, Step, Ui, check_update, install, open_discord, status, uninstall, update, version}
+import std.c.{CLibrary}
 import std.env.{os, variable}
 import std.io.{Lines, flush, is_terminal}
 import std.path.{parent_dir}
@@ -61,10 +62,33 @@ fn home_dir() -> String {
 /// `text` with the home folder written as `~`.
 fn short(text: String) -> String {
     let home = home_dir()
-    if home.len() > 1 {
-        return text.replace("{home}/", "~/")
+    let h = home.trim_suffix("\\").trim_suffix("/")
+    if h.len() <= 1 {
+        return text.copy()
     }
-    return text.copy()
+    if os() == "windows" {
+        let hl = h.replace("/", "\\").to_lower_root()
+        let tl = text.replace("/", "\\").to_lower_root()
+        if tl.len() != text.len() {
+            return text.copy()
+        }
+        let pat = "{hl}\\"
+        var out = String()
+        var pos: usize = 0
+        while pos < text.len() {
+            if let at = tl[pos..].find(pat) {
+                let abs = pos + at
+                out.push_str(text[pos..abs])
+                out.push_str("~")
+                pos = abs + hl.len()
+            } else {
+                out.push_str(text[pos..])
+                break
+            }
+        }
+        return out
+    }
+    return text.replace("{h}/", "~/")
 }
 
 /// Progress lines on standard output, and questions on standard input.
@@ -236,11 +260,34 @@ fn without_terminal() ! Error {
     }
 }
 
+/// On Windows, whether this process is the sole owner of its console window
+/// (for example, double-clicked in Explorer). When true, frees the console so
+/// the installer window can open without a terminal behind it.
+fn started_from_explorer() -> bool {
+    if os() != "windows" {
+        return false
+    }
+    let k = match unsafe { CLibrary.open("kernel32.dll") } {
+        ok(lib) => lib,
+        err(_) => return false,
+    }
+    if not k.has("GetConsoleProcessList") or not k.has("FreeConsole") {
+        return false
+    }
+    var pids: List<u32> = [0, 0]
+    let count = unsafe { k.symbol("GetConsoleProcessList").to_fn<extern "C" fn(*u32, u32) -> u32>()(pids.as_mut_ptr(), 2) }
+    if count <= 1 {
+        _ = unsafe { k.symbol("FreeConsole").to_fn<extern "C" fn() -> i32>()() }
+        return true
+    }
+    return false
+}
+
 /// Runs an install command. Gives false, doing nothing, for arguments that
 /// aren't one, so the caller handles them.
 pub fn handle(argv: List<String>) -> bool ! Error {
     if argv.is_empty() {
-        if is_terminal() {
+        if is_terminal() and not started_from_explorer() {
             report(try install(Terminal { yes: false, prompt: false }))
         } else {
             try without_terminal()
